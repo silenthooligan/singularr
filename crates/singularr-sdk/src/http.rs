@@ -313,6 +313,11 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "replace-import"
             | "rename-files"
             | "delete-files"
+            | "write-subtitles"
+            | "download-subtitles"
+            | "make-subtitles"
+            | "translate-subtitles"
+            | "remove-download"
     )
 }
 
@@ -925,6 +930,8 @@ pub struct ActCall {
     /// The fields of a multipart body, by name: each once and no other, none of them a file (a
     /// part with a file name or a content type). `None`: the body is no multipart body.
     pub parts: Option<Vec<String>>,
+    /// The part that is a file. With it, `parts` are the fields that may be beside it.
+    pub file: Option<String>,
 }
 
 impl ActCall {
@@ -941,6 +948,16 @@ impl ActCall {
             }
         }
         let parts_hold = match (&self.parts, body) {
+            (Some(names), Body::Multipart(parts)) if self.file.is_some() => {
+                let (files, fields): (Vec<&Part>, Vec<&Part>) =
+                    parts.iter().partition(|p| p.file_name.is_some());
+                matches!(files.as_slice(), [file] if Some(&file.name) == self.file.as_ref())
+                    && fields.iter().enumerate().all(|(n, field)| {
+                        names.contains(&field.name)
+                            && field.content_type.is_none()
+                            && !fields[..n].iter().any(|other| other.name == field.name)
+                    })
+            }
             (None, Body::Multipart(_)) => false,
             (None, _) => true,
             (Some(names), Body::Multipart(parts)) => {
@@ -1088,6 +1105,7 @@ impl Calls {
             body: None,
             query: None,
             parts: None,
+            file: None,
         });
         self
     }
@@ -1103,6 +1121,7 @@ impl Calls {
             body: None,
             query: Some(Vec::new()),
             parts: None,
+            file: None,
         });
         self
     }
@@ -1124,6 +1143,7 @@ impl Calls {
             body: Some(rule),
             query: None,
             parts: None,
+            file: None,
         });
         self
     }
@@ -1149,6 +1169,7 @@ impl Calls {
                     .collect(),
             ),
             parts: None,
+            file: None,
         });
         self
     }
@@ -1175,6 +1196,7 @@ impl Calls {
                     .collect(),
             ),
             parts: None,
+            file: None,
         });
         self
     }
@@ -1197,6 +1219,30 @@ impl Calls {
             body: None,
             query: Some(Vec::new()),
             parts: Some(parts.iter().map(|p| p.to_string()).collect()),
+            file: None,
+        });
+        self
+    }
+
+    /// The act `action` that sends a file: a multipart body with one file, in the part `file`, and
+    /// beside it none but these fields, each once at most.
+    pub fn act_file(
+        mut self,
+        action: &'static str,
+        method: Method,
+        path: &str,
+        file: &str,
+        fields: &[&str],
+    ) -> Calls {
+        self.acts.push(ActCall {
+            record_only: false,
+            action,
+            method,
+            path: path.to_string(),
+            body: None,
+            query: None,
+            parts: Some(fields.iter().map(|p| p.to_string()).collect()),
+            file: Some(file.to_string()),
         });
         self
     }
@@ -1444,6 +1490,38 @@ impl Allowlist {
         list.rules
             .insert(format!("https://{TMDB_IMAGE_HOST}:443"), rule);
         list
+    }
+
+    /// OpenSubtitles.com, for an installation with its key: the search, the account and the sign-in,
+    /// a download once the owner allows it, and the files at an address of their own. One switch
+    /// holds for both hosts of its API.
+    pub fn allow_subtitles(&mut self) {
+        use crate::subtitles as s;
+        let mut api = HostRule::new(s::OPENSUBTITLES, true, s::calls());
+        api.metadata_provider = true;
+        // It takes five a second at most, and one sign-in. What fails waits for the next pass.
+        api.profile.rate = Some(Rate {
+            calls: 1,
+            per: Duration::from_secs(1),
+        });
+        api.profile.retry.attempts = 1;
+        api.profile.in_flight = 1;
+        api.profile.max_body = 4 << 20;
+        for host in [s::OPENSUBTITLES_HOST, s::OPENSUBTITLES_VIP_HOST] {
+            self.rules
+                .insert(format!("https://{host}:443"), api.clone());
+        }
+        let mut files = HostRule::new(
+            s::OPENSUBTITLES_FILES,
+            true,
+            Calls::default().get_exact(s::FILE_PATH, &[], &[]),
+        );
+        files.profile.in_flight = 1;
+        files.profile.max_body = s::SUBTITLE_MAX;
+        self.rules.insert(
+            format!("https://{}:443", s::OPENSUBTITLES_FILES_HOST),
+            files,
+        );
     }
 
     /// The hosts Singularr Requests may reach, and nothing else: TMDB (search and title facts,

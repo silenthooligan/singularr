@@ -12,12 +12,14 @@
 //!   kind of a title) and an arr's own reading of a name. Features `openapi` and `sqlx` add the
 //!   derives the app needs.
 //! - [`read`]: readers for a service's answers.
+//! - [`subtitles`]: what a provider of subtitles is asked and what it offers.
 //! - `testkit` (feature `testkit`): a transport that answers from a table and keeps every call.
 //!   Tests in every crate use it.
 //!
 //! The crate holds no HTTP client, no database and no file access. The app sends the calls.
 #![forbid(unsafe_code)]
 
+pub mod ai;
 pub mod error;
 pub mod http;
 pub mod indexers;
@@ -26,8 +28,10 @@ pub mod manifest;
 pub mod metadata;
 pub mod model;
 pub mod read;
+pub mod subtitles;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+pub mod whisper;
 
 /// Types appearing in the public connector ports and their asynchronous implementations.
 pub use async_trait::async_trait;

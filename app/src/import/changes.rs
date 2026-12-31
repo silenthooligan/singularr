@@ -15,7 +15,7 @@ use super::matching::Title;
 use super::model::{CLOSED, FileRow, ImportRow, Probed};
 use super::name::{self, Record};
 use super::place::{self, call, wire};
-use super::{ACTOR, ImportDeps, conventions, examine, replacements, server, title_of};
+use super::{ACTOR, ImportDeps, conventions, examine, replacements, server, subtitles, title_of};
 use crate::acquire::wanted::Chosen;
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, DefinedLibrary};
@@ -39,8 +39,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use singularr_core::convention::clean_title;
 use singularr_core::decision::{Wanted, title_words};
+use singularr_core::edition::EditionList;
 use singularr_core::naming::parse_library_name;
-use singularr_platform::placement::{CHANGE_FILES, FileChange, Moved, sampled_print};
+use singularr_platform::placement::{CHANGE_FILES, FileChange, Moved, Standing, sampled_print};
 use singularr_platform::storage::tree::{self, Entry, EntryKind};
 use sqlx::PgConnection;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -721,6 +722,114 @@ fn its_episodes(f: &FileRow) -> impl Iterator<Item = (i32, i32)> + '_ {
         .flat_map(|s| f.episodes.iter().map(move |e| (s, *e)))
 }
 
+/// The place of one file in a library: a movie's cut, or episodes, and the path something was put
+/// at, in the title's folder or a season's.
+pub(super) struct Slot<'a> {
+    pub library: &'a str,
+    /// None: a movie.
+    pub season: Option<i32>,
+    pub episodes: &'a [i32],
+    pub edition: Option<&'a str>,
+    pub path: &'a str,
+}
+
+const NO_LIBRARY: &str = "The file is in no folder of this library";
+const SEVERAL_FILES: &str = "The folder has several files of it. Keep one, then try again.";
+const OTHER_EPISODES: &str = "The library's file also holds other episodes";
+
+/// The file that fills a place now, whatever another tool made of the one put there: the one at its
+/// path, else the only one of that cut or those episodes in the same folder. `Ok(None)`: there is
+/// none. `Err`: why nobody can tell. It reads the disk alone: a file comes back whether or not the
+/// catalog still knows its title.
+pub(super) async fn stands(
+    deps: &ImportDeps,
+    slot: &Slot<'_>,
+) -> Result<Result<Option<Standing>, String>, sqlx::Error> {
+    let library = {
+        let mut conn = deps.pool.acquire().await?;
+        defined::read(&mut conn, slot.library).await?
+    };
+    let root = library.and_then(|l| {
+        l.definition
+            .destinations
+            .iter()
+            .map(|d| d.root.trim_end_matches('/').to_string())
+            .filter(|root| slot.path.starts_with(&format!("{root}/")))
+            .max_by_key(String::len)
+    });
+    let Some(root) = root else {
+        return Ok(Err(NO_LIBRARY.to_string()));
+    };
+    let below = slot.path[root.len() + 1..].to_string();
+    let (folder, file) = below.rsplit_once('/').unwrap_or(("", &below));
+    let listed = {
+        let (root, folder) = (root.clone(), folder.to_string());
+        blocking(move || tree::list(Path::new(&root), &folder, examine::ENTRIES)).await
+    };
+    let Ok(Ok(entries)) = listed else {
+        return Ok(Err(name::UNAVAILABLE.to_string()));
+    };
+    let entries = entries.unwrap_or_default();
+    let videos: Vec<&str> = entries
+        .iter()
+        .filter(|e| video(e))
+        .map(|e| e.relative.as_str())
+        .collect();
+    let name = match fills(&videos, file, slot, &deps.editions) {
+        Ok(Some(name)) => name,
+        Ok(None) => return Ok(Ok(None)),
+        Err(why) => return Ok(Err(why.to_string())),
+    };
+    let below = join(folder, name);
+    let read = blocking(move || {
+        let file = tree::open(Path::new(&root), &below).ok()?;
+        Some(Standing {
+            path: PathBuf::from(format!("{root}/{below}")),
+            bytes: file.metadata().ok()?.len(),
+            print: sampled_print(&file).ok()?,
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+    Ok(read.map(Some).ok_or_else(|| name::UNAVAILABLE.to_string()))
+}
+
+/// Which of a folder's videos fills a place where `file` was put.
+fn fills<'a>(
+    videos: &[&'a str],
+    file: &str,
+    slot: &Slot<'_>,
+    editions: &EditionList,
+) -> Result<Option<&'a str>, &'static str> {
+    let holds = |name: &str| match slot.season {
+        None => {
+            let cut = editions.read_file(name);
+            // A plain file is of the default cut, by its name too.
+            slot.edition
+                .map_or(!cut.marked, |edition| cut.label == edition)
+        }
+        Some(season) => {
+            let (its, episodes) = decide::slot_of(name);
+            its.is_none_or(|s| s == season) && episodes.iter().any(|e| slot.episodes.contains(e))
+        }
+    };
+    let there: Vec<&str> = match videos.iter().find(|v| **v == file) {
+        Some(same) => vec![same],
+        None => videos.iter().copied().filter(|v| holds(v)).collect(),
+    };
+    let one = match there.as_slice() {
+        [] => return Ok(None),
+        [one] => *one,
+        _ => return Err(SEVERAL_FILES),
+    };
+    let more = |e: &i32| !slot.episodes.contains(e);
+    if slot.season.is_some() && decide::slot_of(one).1.iter().any(more) {
+        return Err(OTHER_EPISODES);
+    }
+    Ok(Some(one))
+}
+
 // The change ---------------------------------------------------------------------------------------
 
 /// What the owner confirms.
@@ -795,13 +904,13 @@ fn no_access(delete: bool) -> AppError {
 }
 
 /// Rename or delete the files the owner reviewed. The worker moves each set together; a title's
-/// many files can take several. Answers how many sets were queued.
+/// many files can take several. Answers the changes queued, by id.
 pub async fn ask(
     deps: &ImportDeps,
     library: &str,
     ask: FileChangeAsk,
     actor: &str,
-) -> AppResult<usize> {
+) -> AppResult<Vec<String>> {
     let kind = match ask.kind.as_str() {
         "movie" => TitleKind::Movie,
         "show" => TitleKind::Show,
@@ -874,7 +983,7 @@ pub async fn ask(
     {
         return Err(changed());
     }
-    let queued = sets.len();
+    let mut queued = Vec::with_capacity(sets.len());
     for set in sets {
         let id = set.change.id.to_string();
         let act = NewAct {
@@ -912,6 +1021,7 @@ pub async fn ask(
         .bind(actor)
         .execute(tx.conn())
         .await?;
+        queued.push(id);
     }
     tx.commit().await?;
     Ok(queued)
@@ -1265,6 +1375,7 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
     if fresh == 0 {
         return Ok(());
     }
+    subtitles::moved(tx.conn(), &row.id, &row.change, undo).await?;
     let ids = catalog::titles_by_tmdb(tx.conn(), &row.kind, row.tmdb_id).await?;
     let title_id = ids.first().copied().filter(|_| ids.len() == 1);
     let subject = title_id.map_or_else(
@@ -1680,5 +1791,48 @@ mod tests {
         ] {
             assert_eq!(carried(file, &videos), video, "{file}");
         }
+    }
+
+    #[test]
+    fn a_place_is_filled_by_its_own_file_or_the_only_one_like_it() {
+        let editions = EditionList::shipped();
+        let of = |season, episodes: &'static [i32], edition, file, videos: &[&'static str]| {
+            let slot = Slot {
+                library: "films",
+                season,
+                episodes,
+                edition,
+                path: file,
+            };
+            fills(videos, file, &slot, editions)
+        };
+        let film = |edition, videos: &[&'static str]| of(None, &[], edition, "Film.mkv", videos);
+        assert_eq!(
+            film(None, &["Film.mkv", "Film copy.mkv"]),
+            Ok(Some("Film.mkv"))
+        );
+        assert_eq!(
+            film(None, &["Film [x265].mkv"]),
+            Ok(Some("Film [x265].mkv"))
+        );
+        assert_eq!(film(None, &[]), Ok(None));
+        assert_eq!(film(None, &["A.mkv", "B.mkv"]), Err(SEVERAL_FILES));
+        // Another cut is another movie file.
+        let cut = "Film (1999) {edition-Director's Cut}.mkv";
+        assert_eq!(film(None, &[cut]), Ok(None));
+        assert_eq!(film(Some("Director's Cut"), &[cut, "B.mkv"]), Ok(Some(cut)));
+        assert_eq!(film(Some("Theatrical"), &[cut, "B.mkv"]), Ok(Some("B.mkv")));
+
+        let show = |videos: &[&'static str]| of(Some(1), &[2], None, "Show - S01E02.mkv", videos);
+        assert_eq!(
+            show(&["Show - S01E01.mkv", "Show - S01E02 [x265].mkv"]),
+            Ok(Some("Show - S01E02 [x265].mkv"))
+        );
+        assert_eq!(show(&["Show - S01E01.mkv", "Show - S02E02.mkv"]), Ok(None));
+        assert_eq!(show(&["Show - S01E02-E03.mkv"]), Err(OTHER_EPISODES));
+        assert_eq!(
+            show(&["Show - S01E02 a.mkv", "Show - S01E02 b.mkv"]),
+            Err(SEVERAL_FILES)
+        );
     }
 }

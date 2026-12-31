@@ -210,7 +210,7 @@ volumes:
   placement-ipc:
 ```
 
-Then open **Settings → Integrations → Placement worker** and select **Test**. The list asks the worker each time it is read, so the worker shows as down while it does not answer. Its action **Place a download's file in a library** is read-only until you switch it to write access. Only the owner can switch it on; an API key with settings access cannot. Until then each import waits at Named with the reason Read-only.
+Then open **Settings → Integrations → Placement worker** and select **Test**. The list asks the worker each time it is read, so the worker shows as down while it does not answer. Its action **Place a download's file in a library** is read-only until you switch it to write access. Only the owner can switch it on, or `SINGULARR_PLACEMENT_ACCESS=place` in the environment; an API key with settings access cannot. Until then each import waits at Named with the reason Read-only.
 
 - A file goes only into an empty slot. An import whose slot another file holds waits with **Name in use**.
 - Before each placement, the worker checks that it can read the download and write to the library, that the volume has room for the file and that at most the title and season folders are missing. A refusal holds the import with the worker's reason and nothing is written.
@@ -480,12 +480,13 @@ scope the saving of settings.
 
 Start with read access. Review the actions for each instance in **Settings → Integrations**. A setting in the environment or instance file can fix its permissions. Check the active permissions before allowing a viewer's requests to proceed automatically. An approved request can trigger search, download and import without another owner click.
 
-Use a comma-separated list to grant only the actions you need. The broad `act` setting excludes the following ten actions, which require explicit grants.
+Use a comma-separated list to grant only the actions you need. The broad `act` setting excludes the following actions, which require explicit grants.
 
 - Seerr requires `request` to send a request.
 - Radarr requires `manage-folders` to register a root. Changing the destination of one missing movie also needs `edit`. Neither folder action moves files.
 - Radarr import rules require `import-edit` and `edit` to change a movie, `delete-file` to recycle its file, or `mark-failed` to mark a grab failed. Recycling can remove media permanently. Check the manager's recycling settings and your backup first.
-- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
+- qBittorrent requires `remove-download` to delete a torrent Singularr added, with its files, by the rules of [Download cleanup](#download-cleanup).
+- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `write-subtitles` writes [a download's text subtitles](native-subtitles.md#subtitles-from-a-download) beside its video, and [those Singularr finds](native-subtitles.md#find-missing-subtitles), and lets the owner remove them. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
 
 | Setting | Meaning |
 |---|---|
@@ -502,7 +503,8 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
 | `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | Prowlarr indexers, search capabilities, sync profiles and current availability. Open Settings → Integrations → Indexers and select the connection. |
-| `<TYPE>_ACCESS` | `read`, `act` (except the eight explicit opt-ins above) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
+| `SINGULARR_PLACEMENT_ACCESS`, `SINGULARR_OPENSUBTITLES_ACCESS`, `SINGULARR_WHISPER_ACCESS` | the same for the placement worker, OpenSubtitles.com and Whisper. Unset: read-only until the owner allows an action in Settings, Integrations |
+| `<TYPE>_ACCESS` | with the prefix of the address (`RADARR_ACCESS`, `QBIT_ACCESS`): `read`, `act` (except the explicit opt-ins above) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
 
 The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `access` take:
 
@@ -512,10 +514,23 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Plex | `scan` Refresh a library folder after import. |
 | Seerr | `request` Submit a request to Seerr. |
 | qBittorrent, SABnzbd | `grab` Submit a release to the external client. |
+| qBittorrent | `remove-download` Remove a download Singularr added, with its files. Only the owner or the environment can allow it. |
 | Radarr | `edit` Change a movie's profile and folder. `manage-folders` Register an existing root, or with `edit` change the next destination of one missing movie. `import-edit`, `delete-file` and `mark-failed` control the import actions above. |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
-| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `rename-files`, `delete-files`, `export-recording` and `replace-recording` control replacement, changes to library files and recording outputs as described above. |
+| OpenSubtitles.com (id `opensubtitles`) | `download-subtitles` Download subtitles within the account's daily allowance. Only the owner or the environment can allow it. |
+| Whisper (id `whisper`) | `make-subtitles` Make subtitles from a video's sound. Only the owner or the environment can allow it. |
+| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `rename-files`, `delete-files`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, changes to library files, subtitles and recording outputs as described above. |
+
+### Download cleanup
+
+**Settings → Integrations → Download cleanup** removes torrents Singularr added to qBittorrent. Every rule starts off, and qBittorrent needs its `remove-download` permission.
+
+- **Give up on stuck downloads** after a number of hours without progress. The release is refused for its title, another one is searched, and then the torrent is removed. Paused and queued time does not count, nor does time without a network. A gain below half a percent of the size is no progress.
+- **Remove failed downloads** once the search for another release has run.
+- **Remove finished downloads** once the library has its own copy, and the torrent seeded for the days or to the ratio you set or qBittorrent stopped it. A season pack stays until every episode it was added for is done.
+
+A removal deletes the torrent's files from the download folder, never a file in a library. Nothing is removed when most of Singularr's downloads in a client fail at once, when you moved the torrent to another category, or when it was added again. Torrents from other programs are never touched. SABnzbd is not cleaned up yet.
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
 Singularr checks up to 12 titles per site every two minutes across movies, shows and Discover.
@@ -575,6 +590,20 @@ connector type, instance ID or connector environment variable. Move those integr
 their separate deployment before starting the Plex configuration. Keep a database backup
 when changing integration IDs, as the workspace reconciles its catalog to the configured IDs.
 
+## Cleanup
+
+**Cleanup** in the sidebar removes movies and whole seasons from a library Singularr manages, by rules you set for that library. Every library starts off. A trial lists titles and removes nothing. The placement worker needs its `delete-files` permission.
+
+- **Titles:** what viewers requested, or everything. With the first choice, a title you requested yourself stays.
+- **Days after watched:** a movie, or a season with every episode played to 90% or marked as watched, by anyone, since it was added. The days count from the last play.
+- **Days without a play:** the days count from the last play of any season of the show, or from when the title was added. Leave either field empty to turn that rule off.
+- **Days of notice:** a title is listed at least this long before it goes. **Keep** takes it off the list for good.
+- **Removals per day:** in any 24 hours.
+
+A removal moves the files to the library's recovery folder and stops looking for the title. **Restore** brings both back for as long as the library keeps deleted files, and a restored title is kept from then on. A kept title follows the rules again after **Stop keeping**.
+
+Plays of every connected media server count. A title stays while it is protected or was just played. A watched season also stays while episodes are still to come or missing. Nothing is removed when the play history was not read completely in the last two days, when plays are kept for a shorter time than the rules look back, or when a folder holds files Plex does not list.
+
 ## Statistics
 
 Statistics counts every play of every media server: each server's sessions, a Plex server's own
@@ -600,6 +629,27 @@ An address is never written to the log.
 
 IP geolocation by [DB-IP](https://db-ip.com), licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## Metrics
+
+`/metrics` answers in the Prometheus text format. Set `SINGULARR_METRICS_TOKEN` to ask for a bearer token. These describe what Singularr does to your files, from its own records, so a restart loses no count:
+
+| Metric | Labels | What it says |
+|---|---|---|
+| `singularr_library_files_total` | `library`, `change` | files `placed` (replacements included), `replaced`, `renamed`, `deleted`, `restored`, `removed` for good, and each `subtitle` written |
+| `singularr_file_acts` | `action`, `state` | changes `under_way`, and those the placement worker has not answered (`unanswered`) |
+| `singularr_file_acts_oldest_seconds` | | the age of the oldest of them. 0: none |
+| `singularr_file_acts_failed_total` | `action` | changes that failed |
+| `singularr_kept_files`, `singularr_kept_bytes` | `library` | replaced originals and deleted files that can be restored, and their size |
+| `singularr_kept_lost` | `library` | kept files that are missing or damaged. Anything above 0 needs a look |
+| `singularr_kept_stuck` | `library` | kept files past their days that could not be removed |
+| `singularr_kept_checked_seconds` | `library` | the longest time since a kept file was checked. Each is due every 6 hours |
+| `singularr_placement_up` | | 1 while the placement worker answers. Absent without one |
+| `singularr_automatic` | `library`, `work` | 1 where `search`, `upgrades`, `replace`, `subtitles` or `retention` runs by itself |
+| `singularr_replacements_day`, `singularr_replacements_day_limit` | `library` | files replaced automatically in the last 24 hours, and the limit |
+| `singularr_titles_leaving`, `singularr_titles_leaving_bytes` | `library` | titles on the Cleanup list, and their size |
+| `singularr_imports`, `singularr_imports_waiting` | `state`, `why` | open imports, and what they wait for |
+| `singularr_subtitle_work` | `task` | subtitles being compared with the sound (`time`) or written by Whisper (`make`) |
 
 ## Guides
 
@@ -631,6 +681,10 @@ License, Copyright (c) 2021 TRaSH.
 |---|---|---|
 | `SINGULARR_TMDB_TOKEN` | unset | a TMDB API read token |
 | `SINGULARR_TVDB_KEY` | unset | a TVDB v4 API key |
+| `SINGULARR_OPENSUBTITLES_API_KEY`, `SINGULARR_OPENSUBTITLES_USER`, `SINGULARR_OPENSUBTITLES_PASSWORD` | unset | an OpenSubtitles.com API key and account, to [find missing subtitles](native-subtitles.md#find-missing-subtitles) |
+| `SINGULARR_WHISPER_URL` | unset | the address of your Whisper service, to [make missing subtitles](native-subtitles.md#make-subtitles-with-whisper). The sound of the videos goes there. |
+| `SINGULARR_WHISPER_API_KEY` | unset | its key, if it asks for one |
+| `SINGULARR_WHISPER_MODEL` | `whisper-1` | the model asked for, where a server has OpenAI's interface |
 | `SINGULARR_WATCH_REGION` | `US` | the region of release dates, certifications and where to watch |
 | `MEILI_MASTER_KEY` | required | Key for the bundled Meilisearch service. Generate at least 16 characters with `openssl rand -hex 32`. |
 | `SINGULARR_PLEX_WEB_URL` | `https://app.plex.tv/desktop` | Plex's web app, for a title's Plex link |

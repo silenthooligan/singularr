@@ -274,12 +274,18 @@ pub const KINDS: &[(&str, &str)] = &[
     ("title_removed", "title.removed"),
     ("monitoring_changed", "monitoring.changed"),
     ("search_schedule_changed", "search.scheduled"),
+    ("subtitle_schedule_changed", "subtitles.scheduled"),
+    ("retention_changed", "retention.changed"),
+    ("title_leaving", "retention.leaving"),
+    ("title_kept", "retention.kept"),
+    ("title_released", "retention.released"),
     ("original_returned", "file.returned"),
     ("original_removed", "file.released"),
     ("library_files_renamed", "file.renamed"),
     ("library_files_deleted", "file.deleted"),
     ("library_files_restored", "file.restored"),
     ("library_files_removed", "file.purged"),
+    ("kept_file_lost", "file.lost"),
     ("copy_added", "file.added"),
     ("copy_replaced", "file.replaced"),
     ("copy_replaced", "file.upgraded"),
@@ -784,12 +790,54 @@ pub fn summary(e: &Event, names: &Names) -> String {
             }
             line
         }
+        "subtitle_schedule_changed" => {
+            let after = b.get("after").unwrap_or(&Value::Null);
+            let mode = match text(after, "mode") {
+                Some("on") => "on",
+                Some("trial") => "on trial",
+                _ => "off",
+            };
+            format!("Subtitle search {mode} in {}", library())
+        }
+        "retention_changed" => {
+            let mode = match b.get("after").and_then(|a| text(a, "mode")) {
+                Some("on") => "on",
+                Some("trial") => "on trial",
+                _ => "off",
+            };
+            format!("Automatic removal {mode} in {}", library())
+        }
+        "title_leaving" | "title_kept" | "title_released" => {
+            let title = text(b, "title").unwrap_or("A title");
+            let which = match int(b, "season") {
+                Some(0) => format!("{title}, specials"),
+                Some(n) => format!("{title}, season {n}"),
+                None => title.to_string(),
+            };
+            match e.kind.as_str() {
+                "title_leaving" if text(b, "reason") == Some("watched") => {
+                    format!("{which} leaves soon: watched")
+                }
+                "title_leaving" => format!("{which} leaves soon: not played"),
+                "title_kept" => format!("{which} kept"),
+                _ => format!("{which} no longer kept"),
+            }
+        }
         "original_returned" => "Original brought back, replacement kept aside".to_string(),
         "original_removed" => match (text(b, "kept"), flag(b, "returned")) {
             (Some(why), _) => format!("Replaced file not removed: {why}"),
             (None, true) => "Replacement kept aside removed".to_string(),
             (None, false) => "Replaced original removed".to_string(),
         },
+        "kept_file_lost" => {
+            let which = if flag(b, "deleted") {
+                "Deleted file"
+            } else {
+                "Replaced original"
+            };
+            let why = text(b, "why").unwrap_or("The kept file is gone");
+            format!("{which} cannot be restored: {why}")
+        }
         "library_files_renamed"
         | "library_files_deleted"
         | "library_files_restored"
@@ -967,8 +1015,12 @@ pub fn summary(e: &Event, names: &Names) -> String {
         // A Native grab's download failed in its client, and its release allowed again.
         "download_failed" => {
             let client = text(b, "client_name").unwrap_or("its download client");
+            let what = match b.get("stuck_hours").and_then(Value::as_i64) {
+                Some(_) => "No progress in",
+                None => "Failed in",
+            };
             labeled(
-                &format!("Failed in {client}"),
+                &format!("{what} {client}"),
                 text(b, "release").map(str::to_string),
             )
         }

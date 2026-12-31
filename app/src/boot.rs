@@ -210,7 +210,13 @@ async fn serve_owner() -> Result<(), String> {
         }),
     );
     announce_sign_in(&sign_in).await;
-    let gauges = sync::spawn_gauges(pool.clone());
+    let gauges = sync::spawn_gauges(
+        pool.clone(),
+        config
+            .placement_socket
+            .clone()
+            .map(std::path::PathBuf::from),
+    );
     let (requested, mut requests) = tokio::sync::watch::channel(0);
     let (applied, _) = tokio::sync::watch::channel(-1);
     let updates = Arc::new(ConnectionUpdates {
@@ -411,6 +417,10 @@ struct Generation {
     failed_searches: Option<tokio::task::JoinHandle<()>>,
     /// The searches the libraries' schedules make, with the jobs (#648).
     scheduled: Option<tokio::task::JoinHandle<()>>,
+    /// The searches for the libraries' missing subtitles, with the jobs (#662).
+    subtitles: Option<tokio::task::JoinHandle<()>>,
+    /// The removal of what the owner's rules let go, with the jobs (#677).
+    retention: Option<tokio::task::JoinHandle<()>>,
     jobs: Option<singularr::lifecycle::jobs::Jobs>,
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
@@ -451,6 +461,14 @@ impl Generation {
         if let Some(scheduled) = self.scheduled {
             scheduled.abort();
             let _ = scheduled.await;
+        }
+        if let Some(subtitles) = self.subtitles {
+            subtitles.abort();
+            let _ = subtitles.await;
+        }
+        if let Some(retention) = self.retention {
+            retention.abort();
+            let _ = retention.await;
         }
         if let Some(sync) = &self.sync {
             sync.stop();
@@ -1037,6 +1055,14 @@ async fn owner_generation(
     let scheduled = jobs
         .is_some()
         .then(|| singularr::workflows::scheduled::spawn(state.clone()));
+    // And those for their missing subtitles, with the work on what they bring.
+    let subtitles = jobs
+        .is_some()
+        .then(|| singularr::subtitles::spawn(state.clone()));
+    // And the removal of what the owner's rules let go.
+    let retention = jobs
+        .is_some()
+        .then(|| singularr::retention::spawn(state.clone()));
     let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,
@@ -1044,6 +1070,8 @@ async fn owner_generation(
         fulfillment,
         failed_searches,
         scheduled,
+        subtitles,
+        retention,
         jobs,
         sync,
         lease,
@@ -1065,6 +1093,8 @@ mod tests {
             fulfillment: None,
             failed_searches: None,
             scheduled: None,
+            subtitles: None,
+            retention: None,
             sync: None,
             lease: None,
             fenced: Some(fenced),

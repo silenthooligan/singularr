@@ -8,6 +8,7 @@
 //! variable and no instance file key fixes it. Every other field is a read-only view of the
 //! configuration, shown with its source, so the Settings page shows the whole configuration.
 
+use crate::acquire::cleanup;
 use crate::catalog::movie_imports as imports;
 use crate::core::config::{Config, redact_url};
 use crate::processing::setup;
@@ -310,6 +311,86 @@ pub static SECTIONS: &[Section] = &[
                 ],
             },
             Group {
+                id: "subtitles",
+                label: "Subtitle provider",
+                help: "",
+                fields: &[
+                    Field::new(
+                        "integrations.opensubtitlesKey",
+                        "OpenSubtitles.com API key",
+                        Kind::Secret,
+                        "",
+                    )
+                    .env(&["SINGULARR_OPENSUBTITLES_API_KEY"])
+                    .restart(),
+                    Field::new(
+                        "integrations.opensubtitlesUser",
+                        "OpenSubtitles.com user name",
+                        Kind::Secret,
+                        "",
+                    )
+                    .env(&["SINGULARR_OPENSUBTITLES_USER"])
+                    .restart(),
+                    Field::new(
+                        "integrations.opensubtitlesPassword",
+                        "OpenSubtitles.com password",
+                        Kind::Secret,
+                        "",
+                    )
+                    .env(&["SINGULARR_OPENSUBTITLES_PASSWORD"])
+                    .restart(),
+                    Field::new(
+                        "integrations.whisperAddress",
+                        "Whisper address",
+                        Kind::Url { relative: false },
+                        "",
+                    )
+                    .env(&["SINGULARR_WHISPER_URL"])
+                    .restart(),
+                    Field::new(
+                        "integrations.whisperKey",
+                        "Whisper API key",
+                        Kind::Secret,
+                        "",
+                    )
+                    .env(&["SINGULARR_WHISPER_API_KEY"])
+                    .restart(),
+                    Field::new(
+                        "integrations.whisperModel",
+                        "Whisper model",
+                        Kind::Text,
+                        "",
+                    )
+                    .env(&["SINGULARR_WHISPER_MODEL"])
+                    .by_default(Fallback::Text("whisper-1"))
+                    .restart(),
+                    Field::new(
+                        "integrations.aiAddress",
+                        "AI service address",
+                        Kind::Url { relative: false },
+                        "With OpenAI's interface",
+                    )
+                    .env(&["SINGULARR_AI_URL"])
+                    .restart(),
+                    Field::new(
+                        "integrations.aiKey",
+                        "AI service API key",
+                        Kind::Secret,
+                        "",
+                    )
+                    .env(&["SINGULARR_AI_API_KEY"])
+                    .restart(),
+                    Field::new(
+                        "integrations.aiModel",
+                        "AI model",
+                        Kind::Text,
+                        "Needed when the service has several",
+                    )
+                    .env(&["SINGULARR_AI_MODEL"])
+                    .restart(),
+                ],
+            },
+            Group {
                 id: "connections",
                 label: "Connections",
                 help: "",
@@ -399,6 +480,74 @@ pub static SECTIONS: &[Section] = &[
                         "",
                     )
                     .by_default(Fallback::Bool(false))
+                    .saves(),
+                ],
+            },
+            // What becomes of the downloads Singularr added (`acquire::cleanup`).
+            Group {
+                id: "downloads",
+                label: "Download cleanup",
+                help: "Only for torrents added here. Needs the Remove permission of qBittorrent",
+                fields: &[
+                    Field::new(
+                        cleanup::STUCK,
+                        "Give up on stuck downloads",
+                        Kind::Bool,
+                        "Removes the download and all files, then searches for another release",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        cleanup::STUCK_HOURS,
+                        "Without progress for",
+                        Kind::Number {
+                            min: 1,
+                            max: 720,
+                            unit: Some("hours"),
+                        },
+                        "Paused and queued time does not count",
+                    )
+                    .by_default(Fallback::Int(cleanup::STUCK_HOURS_DEFAULT))
+                    .saves(),
+                    Field::new(
+                        cleanup::FAILED,
+                        "Remove failed downloads",
+                        Kind::Bool,
+                        "With their files, once a new search has run",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        cleanup::FINISHED,
+                        "Remove finished downloads",
+                        Kind::Bool,
+                        "With their files, once imported and done seeding",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        cleanup::SEED_DAYS,
+                        "Seed for",
+                        Kind::Number {
+                            min: 0,
+                            max: 365,
+                            unit: Some("days"),
+                        },
+                        "",
+                    )
+                    .by_default(Fallback::Int(cleanup::SEED_DAYS_DEFAULT))
+                    .saves(),
+                    Field::new(
+                        cleanup::SEED_RATIO,
+                        "Or until this share ratio",
+                        Kind::Number {
+                            min: 0,
+                            max: 100,
+                            unit: None,
+                        },
+                        "0: only the days count",
+                    )
+                    .by_default(Fallback::Int(0))
                     .saves(),
                 ],
             },

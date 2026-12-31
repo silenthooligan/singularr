@@ -1225,7 +1225,8 @@
             ? [{label:'Manage library', page:'settings', hash:{tab:'libraries', library:l.id}}] : [])] };
       }),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.permits('library') ? [{ id:'subtitles', label:'Subtitles', icon:'subtitles', page:'library', query:{workspace:'subtitles',library:MQ.param('workspace')==='subtitles'?MQ.param('library'):null},
-        children:[sub('Inventory'),sub('Preferences',{tab:'preferences'}),sub('Provider preview',{tab:'preview'})] }] : []),
+        children:[sub('Inventory'),...(MQ.caller?.kind==='owner'?[sub('Automatic search',{tab:'search'})]:[]),sub('Preferences',{tab:'preferences'}),sub('File details',{tab:'preview'})] }] : []),
+      ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'cleanup', label:'Cleanup', icon:'trash', page:'library', query:{workspace:'cleanup',library:MQ.param('workspace')==='cleanup'?MQ.param('library'):null} }] : []),
       ...(desktop ? watching : []),
       { group: desktop ? 'Acquire' : 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: desktop && MQ.live && MQ.caller?.kind === 'owner' ? [

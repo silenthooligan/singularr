@@ -47,7 +47,7 @@ For a real return plan, account for all work in flight, pause new decisions and 
 | A better copy appears | It waits for your confirmation, or replaces the file when the library [replaces automatically](#replace-files-automatically). Permissions and file protections apply both ways. | Review the same cut or exact episode. Check **Replaced files** and bring an original back if the new one is wrong. |
 | A client response or Plex listing is late | Missing confirmation stays pending. Recovery rechecks recorded work after a restart. | Reconcile the client identity, import receipt, disk and readable Plex part. Avoid a second submission. |
 | A household member requested the title | Approval and fulfillment use the selected scope. A sibling episode cannot prove delivery. | Verify access and the viewer's own receipt. Prior request history is separate. |
-| A language is missing | [Subtitle inventory](native-subtitles.md) checks track evidence and previews sample matches. | Actual acquisition, alignment and placement are outside the preview. Keep any required subtitle workflow available. |
+| A language is missing | [Subtitle inventory](native-subtitles.md) checks track evidence. Singularr can [look for missing ones](native-subtitles.md#find-missing-subtitles) on OpenSubtitles.com. | The timing is not adjusted to the sound. Keep any required subtitle workflow available. |
 
 Download clients and Plex stay external. Processing depends on a separately installed worker when used. None of these checks requires disconnecting a working manager.
 
@@ -199,7 +199,11 @@ A better file for a movie or episode you already hold waits as **Upgrade held** 
 
 Each file is kept in `.singularr-recovery` below the library's folder, on the same disk, until it is removed. Check free space before choosing a long time or a high limit.
 
-**Replaced files** lists each replacement with its original. **Bring back** returns the original to its name and keeps the replacement in its place. That title is not replaced automatically again until you confirm a replacement yourself. An original that was already deleted cannot come back. If either file changed since, nothing is moved or deleted and the row says so.
+**Replaced files** lists each replacement with its original. **Bring back** returns the original to its name and moves the file in its place aside, where it is kept for the same number of days. It does not matter whether Tdarr or another tool re-encoded or renamed that file since, or deleted it. If the folder has several files of the same movie or episode, keep one first. That title is not replaced automatically again until you confirm a replacement yourself.
+
+After its days, an original is removed only while the title still has a file. Otherwise it stays, and the row says why.
+
+Every kept file is checked about every 6 hours. One that is missing or damaged shows **Cannot be restored** here, in **Activity** and in the [metrics](configuration.md#metrics).
 
 Setting the library back to **Confirm each one** also stops a replacement that has not reached the placement worker.
 
@@ -214,7 +218,7 @@ In a library Singularr manages, open the title and choose **Rename or delete** b
 3. When deleting, leave **Unmonitor this movie** or **Unmonitor these episodes** on unless you want them searched for again.
 4. Confirm with the button at the bottom. **Changes** shows when it is done.
 
-- Subtitles, artwork and other files that start with the video's name go with it. The list names them. Everything else in the folder stays.
+- Subtitles, artwork and other files that start with the video's name go with it, [those Singularr wrote](native-subtitles.md#subtitles-from-a-download) too. The list names them. Everything else in the folder stays.
 - A renamed file stays in its folder. A name already in use is a conflict and is not overwritten.
 - If a file changed after the list was read, nothing in its set moves. A change covers up to 40 files at a time, so a long season can take several.
 - A deleted file moves to `.singularr-recovery` and still takes up space. **Restore** brings it back, with its folder and its monitoring. It is removed for good after the days set for **Keep replaced and deleted files**. With **No limit** it stays.

@@ -1060,13 +1060,23 @@ impl Outbound {
             .inspect_err(|e| Self::refused(req.method, e))
     }
 
-    /// Metadata credentials are limited to built-in provider reads. Reject a
+    /// Provider credentials are limited to built-in provider reads. Reject a
     /// more specific integration path even if it uses the same label.
     pub fn admit_provider(&self, req: &OutRequest, id: &str) -> Result<(), OutboundError> {
+        self.admit_provider_as(req, id, Class::Read)
+    }
+
+    /// [`Outbound::admit_provider`] for one of the provider's acts, while it is allowed.
+    pub fn admit_provider_as(
+        &self,
+        req: &OutRequest,
+        id: &str,
+        expected: Class,
+    ) -> Result<(), OutboundError> {
         self.allow
             .classify(req.method, &req.url, &req.body)
             .and_then(|(_, rule, class)| {
-                if class == Class::Read && rule.is_provider(id) {
+                if class == expected && rule.is_provider(id) {
                     Ok(())
                 } else {
                     Err(OutboundError::AuthorityUnavailable)
@@ -1099,6 +1109,9 @@ impl Outbound {
         let host = checked.url.host_str().unwrap_or_default().to_string();
         let path = if checked.target {
             TARGET_ADDRESS.to_string()
+        } else if checked.label == singularr_sdk::subtitles::OPENSUBTITLES_FILES {
+            // Whoever has the address can read the file for some hours.
+            "(subtitle file)".to_string()
         } else {
             checked.url.path().to_string()
         };

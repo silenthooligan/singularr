@@ -3016,7 +3016,7 @@ fn release_call(
     socket: &Path,
     placement: &singularr_platform::placement::Placement,
 ) -> std::io::Result<u64> {
-    singularr_platform::placement::socket::release(socket, placement)
+    singularr_platform::placement::socket::release(socket, placement, None)
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -13,10 +13,12 @@
 //!   title reads; what the library holds, and whether an episode has aired.
 //! - `schedule`: when a Native library searches by itself, what is wanted, and what each search
 //!   came to.
+//! - `cleanup`: a stuck download given up on, a failed or finished one taken out of its client.
 //! - `failed`: a grab's download its client lists as Failed, recorded once; its release refused
 //!   for the title's scope.
 
 pub mod acts;
+pub mod cleanup;
 pub mod eligibility;
 pub mod episode;
 pub mod explanation;

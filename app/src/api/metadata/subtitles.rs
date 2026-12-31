@@ -30,6 +30,9 @@ fn track(stem: &str, name: &str) -> Option<Sidecar> {
     let mut language = None;
     let mut forced = false;
     let mut sdh = false;
+    // Another one of the same language has a number first: `Film.2.en.srt`.
+    let mut fields = fields.peekable();
+    fields.next_if(|n| matches!(n.as_bytes(), [b'2'..=b'9'] | [b'1'..=b'9', b'0'..=b'9']));
     for field in fields {
         let token = field.to_ascii_lowercase();
         match token.as_str() {
@@ -85,7 +88,7 @@ fn video_stem(path: &str) -> Option<&str> {
     .then_some(stem)
 }
 
-fn matching_tracks(entries: &[Entry], file: &str) -> Option<Vec<Sidecar>> {
+fn matching_tracks<'a>(entries: &'a [Entry], file: &str) -> Option<Vec<(&'a str, Sidecar)>> {
     let stem = video_stem(file)?;
     let mut tracks = Vec::new();
     let mut video_seen = false;
@@ -115,7 +118,19 @@ fn matching_tracks(entries: &[Entry], file: &str) -> Option<Vec<Sidecar>> {
         tracks.push((name, t));
     }
     tracks.sort_unstable_by_key(|(name, _)| *name);
-    video_seen.then(|| tracks.into_iter().map(|(_, t)| t).collect())
+    video_seen.then_some(tracks)
+}
+
+/// The subtitle files beside a video: their paths below the root, and what their names say.
+pub(crate) fn files(root: &Path, relative: &str) -> Option<Vec<(String, Sidecar)>> {
+    let (folder, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+    let entries = tree::list(root, folder, FOLDER_LIMIT).ok()??;
+    let below = |file: &str| match folder {
+        "" => file.to_string(),
+        folder => format!("{folder}/{file}"),
+    };
+    let tracks = matching_tracks(&entries, name)?;
+    Some(tracks.into_iter().map(|(f, t)| (below(f), t)).collect())
 }
 
 struct Listing {
@@ -181,6 +196,7 @@ fn scan(root: &Path, v: &Video, folders: &mut HashMap<String, Listing>) -> Optio
     }
     let entries = &folders.get(folder)?.entries;
     let tracks = matching_tracks(entries, name)?;
+    let tracks = tracks.into_iter().map(|(_, t)| t).collect();
     if directory()? != version {
         return None;
     }
@@ -334,6 +350,8 @@ mod tests {
             entry("Film (2020) {edition-Extended}.en.forced.SRT"),
             entry("Film (2020) {edition-Extended}.fr.SDH.ass"),
             entry("Film (2020) {edition-Extended}.pt-BR.vtt"),
+            entry("Film (2020) {edition-Extended}.2.en.sdh.srt"),
+            entry("Film (2020) {edition-Extended}.1.en.srt"),
             entry("Film (2020) {edition-Extended}.director.srt"),
         ];
         assert!(track("Film", "Film.DC.srt").is_none());
@@ -345,13 +363,20 @@ mod tests {
         for file in ["Film.mkv", "Film.en.mkv"] {
             assert!(matching_tracks(&overlap, file).is_none());
         }
-        let tracks = matching_tracks(&entries, video).unwrap();
-        assert_eq!(tracks.len(), 3);
-        assert!(tracks[0].forced && !tracks[0].sdh);
-        assert_eq!(tracks[0].codec, "srt");
-        assert_eq!(tracks[1].language.as_deref(), Some("fr"));
-        assert!(tracks[1].sdh);
-        assert_eq!(tracks[2].language.as_deref(), Some("pt-br"));
+        let (names, tracks): (Vec<_>, Vec<_>) = matching_tracks(&entries, video)
+            .unwrap()
+            .into_iter()
+            .unzip();
+        assert_eq!(tracks.len(), 4);
+        assert_eq!(names[0], "Film (2020) {edition-Extended}.2.en.sdh.srt");
+        // The second English one, by its number.
+        assert_eq!(tracks[0].language.as_deref(), Some("en"));
+        assert!(tracks[0].sdh && !tracks[0].forced);
+        assert!(tracks[1].forced && !tracks[1].sdh);
+        assert_eq!(tracks[1].codec, "srt");
+        assert_eq!(tracks[2].language.as_deref(), Some("fr"));
+        assert!(tracks[2].sdh);
+        assert_eq!(tracks[3].language.as_deref(), Some("pt-br"));
         assert!(matching_tracks(&entries, "Film (2020).mkv").is_none());
         let mut ambiguous = entries.to_vec();
         ambiguous.push(entry("Film (2020) {edition-Extended}.mp4"));

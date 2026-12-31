@@ -179,13 +179,18 @@ fn the_types_and_groups_are_data() {
     let kinds = kinds();
     assert_eq!(
         kinds.len(),
-        IntegrationType::ALL.len() + 2,
-        "and the two providers"
+        IntegrationType::ALL.len() + 5,
+        "and the three providers, Whisper and the AI service"
     );
     for k in &kinds {
         assert!(groups.contains(&k.group), "{}", k.kind);
-        // Every type has a secret.
-        assert!(k.fields.iter().any(|f| f.kind == "secret"), "{}", k.kind);
+        // Every type has a secret but Whisper and the AI service: one at home asks for none.
+        assert_eq!(
+            k.fields.iter().any(|f| f.kind == "secret"),
+            !matches!(k.kind.as_str(), "whisper" | "ai"),
+            "{}",
+            k.kind
+        );
         // Only the listed integrations have actions. The request site
         // still requires the owner's explicit request grant.
         assert_eq!(
@@ -200,6 +205,9 @@ fn the_types_and_groups_are_data() {
                     | "sabnzbd"
                     | "plex"
                     | "seerr"
+                    | "opensubtitles"
+                    | "whisper"
+                    | "ai"
             ),
             "{}",
             k.kind
@@ -330,10 +338,13 @@ fn the_download_clients_are_types_of_one_group() {
             (label, "downloads", None)
         );
         assert!(k.available && !k.reads.is_empty(), "{id}");
-        let writes: &[&str] = if matches!(id, "qbittorrent" | "sabnzbd") {
-            &["Add a release"]
-        } else {
-            &[]
+        let writes: &[&str] = match id {
+            "qbittorrent" => &[
+                "Add a release",
+                "Remove a finished or failed download with its files",
+            ],
+            "sabnzbd" => &["Add a release"],
+            _ => &[],
         };
         assert_eq!(k.writes, writes, "{id}");
         assert_eq!(
@@ -640,8 +651,8 @@ fn a_new_manifest_is_listed_with_no_other_edit() {
     let mut types: Vec<&Manifest> = ALL.to_vec();
     types.push(&SAMPLE);
     let listed = kinds_in(&types);
-    // The metadata providers follow the types.
-    assert_eq!(listed.len(), ALL.len() + 1 + 2);
+    // The providers, Whisper and the AI service follow the types.
+    assert_eq!(listed.len(), ALL.len() + 1 + 5);
     let sample = listed.iter().find(|k| k.kind == "sample").unwrap();
     assert_eq!(
         (

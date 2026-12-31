@@ -121,11 +121,16 @@ impl Configured {
 impl Configured {
     /// The POST of an act, with the session of the last sign-in and the Referer qBittorrent
     /// checks.
-    async fn act_request(&self, path: &str, body: Body) -> Result<OutRequest, EngineError> {
+    async fn act_request(
+        &self,
+        action: &'static str,
+        path: &str,
+        body: Body,
+    ) -> Result<OutRequest, EngineError> {
         let mut req = OutRequest::post(format!("{}{path}", self.base), body)
             .header("Referer", self.base.clone());
         self.out
-            .admit_integration(&req, &self.id, &self.base, Some(Class::Act("grab")))?;
+            .admit_integration(&req, &self.id, &self.base, Some(Class::Act(action)))?;
         if let Some(cookie) = self.session.lock().await.clone() {
             req = req.header("Cookie", cookie);
         }
@@ -144,7 +149,7 @@ impl Endpoint for Configured {
         Ok(res)
     }
     async fn add(&self, body: Body, check: &dyn SendCheck) -> Result<OutResponse, EngineError> {
-        let req = self.act_request(ADD_PATH, body).await?;
+        let req = self.act_request("grab", ADD_PATH, body).await?;
         let mut res = self.out.send_checked(req, check).await?;
         res.headers.clear();
         Ok(res)
@@ -157,10 +162,30 @@ impl Endpoint for Configured {
             });
         }
         let req = self
-            .act_request(DELETE_TAGS_PATH, Body::Multipart(vec![field("tags", mark)]))
+            .act_request(
+                "grab",
+                DELETE_TAGS_PATH,
+                Body::Multipart(vec![field("tags", mark)]),
+            )
             .await?;
         let res = self.out.send_checked(req, check).await?;
         expect_ok(&format!("{}{DELETE_TAGS_PATH}", self.base), &res)?;
+        Ok(())
+    }
+    async fn remove(&self, hash: &str, check: &dyn SendCheck) -> Result<(), EngineError> {
+        if !is_hash(hash) {
+            return Err(EngineError::NotSent {
+                engine: self.id.clone(),
+                message: "the download has no torrent hash".to_string(),
+            });
+        }
+        let body = Body::Multipart(vec![
+            field("hashes", &hash.to_ascii_lowercase()),
+            field("deleteFiles", "true"),
+        ]);
+        let req = self.act_request(REMOVE, DELETE_PATH, body).await?;
+        let res = self.out.send_checked(req, check).await?;
+        expect_ok(&format!("{}{DELETE_PATH}", self.base), &res)?;
         Ok(())
     }
 }
@@ -474,7 +499,10 @@ mod tests {
                 .check_call(Method::Post, &format!("{delete}?tags=singularr"), &mark)
                 .is_err()
         );
-        assert_eq!(ACTIONS.iter().map(|a| a.id).collect::<Vec<_>>(), ["grab"]);
+        assert_eq!(
+            ACTIONS.iter().map(|a| a.id).collect::<Vec<_>>(),
+            ["grab", "remove-download"]
+        );
         assert!(is_mark(MARK) && is_mark(&format!("{MARK_PREFIX}0123456789abcdef")));
         for tag in [
             "singularr",

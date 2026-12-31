@@ -7,8 +7,8 @@
 //! is the one the review saw: its size and sampled print at the start, its inode and size at each
 //! move.
 use super::filesystem::{
-    RECOVERY, RELEASED, UNDOING, UNDONE, check_journal_mount, check_mount, child, chosen,
-    lock_named, make_all, nearest, open_directory, present, publish_record, refused,
+    KEPT_CHANGED, KEPT_GONE, RECOVERY, RELEASED, UNDOING, UNDONE, check_journal_mount, check_mount,
+    child, chosen, lock_named, make_all, nearest, open_directory, present, publish_record, refused,
     remove_partial, same_file,
 };
 use super::{CHANGE_FILES, FOLDERS, FileChange, WriterRoots, sampled_print};
@@ -260,7 +260,7 @@ pub(super) fn change(roots: &WriterRoots, request: &FileChange, begin: bool) -> 
 }
 
 /// The file a review saw: its size and its sampled print. Answers its inode.
-fn as_reviewed(dir: &File, name: &OsStr, bytes: u64, print: &str) -> io::Result<u64> {
+pub(super) fn as_reviewed(dir: &File, name: &OsStr, bytes: u64, print: &str) -> io::Result<u64> {
     let file = entry(dir, name)?.ok_or_else(|| refused(FILE_CHANGED))?;
     if file.metadata()?.len() != bytes || sampled_print(&file)? != print {
         return Err(refused(FILE_CHANGED));
@@ -455,6 +455,40 @@ pub(super) fn purge(roots: &WriterRoots, request: &FileChange) -> io::Result<u64
     }
     job.sync_all()?;
     Ok(freed)
+}
+
+/// Whether the files a finished change set aside are still there and still the same. Nothing is
+/// written.
+pub(super) fn intact(roots: &WriterRoots, request: &FileChange) -> io::Result<()> {
+    valid(request)?;
+    let root = root_of(roots, request)?;
+    let Some((job, _)) = recorded(&root, request)? else {
+        return Err(Error::new(ErrorKind::NotConnected, NOT_BEGUN));
+    };
+    if has(&job, RELEASED)? {
+        return Err(refused(REMOVED));
+    }
+    if has(&job, UNDONE)? {
+        return Err(refused("The files are back in the library"));
+    }
+    if has(&job, UNDOING)? || !has(&job, CHANGED)? {
+        return Err(Error::new(
+            ErrorKind::WouldBlock,
+            "The change is in progress",
+        ));
+    }
+    for (i, file) in request.files.iter().enumerate() {
+        if file.to.is_none() {
+            let name = format!("file-{i}");
+            let Some(kept) = entry(&job, name.as_ref())? else {
+                return Err(refused(KEPT_GONE));
+            };
+            if kept.metadata()?.len() != file.bytes || sampled_print(&kept)? != file.print {
+                return Err(refused(KEPT_CHANGED));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// At the worker's start: a change or a way back a stop cut short is finished. False when the job

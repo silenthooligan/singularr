@@ -7,7 +7,7 @@ change settings or behavior.
 
 ### Your files and data
 
-- Automatic search, automatic replacement and the removal of replaced files are off until you turn them on, library by library. Renaming and deleting need two new switches of the placement worker.
+- Automatic search, the search for subtitles, automatic replacement, the removal of watched or unplayed titles and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting and writing subtitles each need a new switch of the placement worker.
 - Every replaced or deleted file is kept until you set a number of days. Then it is removed for good once they pass, and can no longer be brought back.
 
 ### New
@@ -15,10 +15,22 @@ change settings or behavior.
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
 - Automatic search for upgrades, and automatic replacement of a movie or episode file with a better one, within a daily limit
-- **Replaced files** lists each original and can bring it back
+- **Replaced files** lists each original and can bring it back, also after Tdarr or another tool re-encoded or renamed the new file
+- Kept originals and deleted files are checked every few hours. One that can no longer be restored is shown at once.
+- `/metrics` counts every change to your library files, what is kept for recovery, and changes that failed or still wait
 - Import a finished download by hand from **Downloads**, or say what its files are when they could not be matched
 - A torrent that another tool unpacked in its folder is imported. One with only archives waits ten minutes for that.
 - Rename a title's files to your file rule, or delete them, from its page in a library Singularr manages. Subtitles go with their video, and each change can be taken back.
+- Write the text subtitles of a download beside its video, named by language. They stay with it when it is renamed or replaced.
+- Find missing subtitles on OpenSubtitles.com, by language and minimum score, and download one by hand. Each library starts off. A trial downloads nothing.
+- Subtitles found there are compared with the sound of their video. One that runs early or late is corrected, and one for another cut is not taken.
+- Connect a Whisper service of your own to make the subtitles nobody offers. It needs only an address.
+- Connect an AI service of your own, such as Ollama, to translate a subtitle nobody offers from another one the video has
+- The environment can fix what the placement worker, OpenSubtitles.com, Whisper and the AI service may do
+- An import cut short by a restart starts again by itself when the library was not changed yet
+- A weak subtitle is replaced when a clearly better one appears
+- Download cleanup for qBittorrent: give up on stuck torrents and search for another release, and remove failed and finished ones. Each rule starts off.
+- **Cleanup** removes movies and seasons that were watched or not played for a while, by rules you set. Each title is listed days before it goes, can be kept, and can be restored afterwards.
 
 ## 0.4.3 (beta)
 

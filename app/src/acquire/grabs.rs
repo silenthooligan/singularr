@@ -18,7 +18,7 @@
 //! - **The send.** Once, within an hour of the ask. Right before the add goes out, after every
 //!   wait of the way out, the client's `grab` access is read again from the saved grants under
 //!   the shared lock an owner's change takes exclusively, held until the answer is in, and the
-//!   grant of the key that asked is read again ([`GrabCheck`]). A release whose torrent the client
+//!   grant of the key that asked is read again ([`ActCheck`]). A release whose torrent the client
 //!   holds already is not sent: the grab says so and waits for the owner. A clear no fails it.
 //!   An answer that cannot tell leaves it unknown.
 //! - **The reads.** A read names the download: a torrent by the mark every torrent of a grab
@@ -399,20 +399,21 @@ pub fn with(outbox: Outbox, pool: &PgPool, engines: &Arc<EngineSet>, sync: bool)
 
 /// A download client's words of an act's error, fit to keep: a fixed word for a connection's
 /// failure, never its text.
-fn failure_words(e: &EngineError) -> String {
+pub(super) fn failure_words(e: &EngineError) -> String {
     crate::core::outbound::short_reason(&e.to_string())
         .unwrap_or("Not sent")
         .to_string()
 }
 
-/// What a call of a grab to its client checks once more right before it goes out, after every
+/// What a call to a download client checks once more right before it goes out, after every
 /// wait of the way out (a sign-in's read, a turn, a `Retry-After`, a slot): the saved access of
-/// the client's `grab`, read under the shared lock an owner's change takes exclusively and held
+/// the action, read under the shared lock an owner's change takes exclusively and held
 /// until the answer is in, then the grant of the key that asked. Its refusal says why, in the
 /// act's words.
-struct GrabCheck {
+pub(super) struct ActCheck {
     pool: PgPool,
     integration: String,
+    action: &'static str,
     /// The access the environment or the instance file fixes: no saved grant to read.
     fixed: bool,
     /// Who asked: a key's grants are read again. `None`: a step of Singularr's own.
@@ -421,16 +422,18 @@ struct GrabCheck {
     refused: Mutex<Option<(String, &'static str)>>,
 }
 
-impl GrabCheck {
-    fn new(
+impl ActCheck {
+    pub(super) fn new(
         pool: &PgPool,
         engines: &EngineSet,
         integration: &str,
+        action: &'static str,
         asker: Option<&str>,
-    ) -> GrabCheck {
-        GrabCheck {
+    ) -> ActCheck {
+        ActCheck {
             pool: pool.clone(),
             integration: integration.to_string(),
+            action,
             fixed: engines.access.of(integration).fixed(),
             asker: asker.map(str::to_string),
             held: Mutex::new(None),
@@ -451,14 +454,14 @@ impl GrabCheck {
             crate::engines::store::lock_access(&mut tx, &self.integration, false)
                 .await
                 .map_err(|_| unchecked())?;
-            match store::allowed_now(&mut tx, &self.integration, GRAB).await {
+            match store::allowed_now(&mut tx, &self.integration, self.action).await {
                 Ok(true) => Some(tx),
                 Ok(false) => return Err(("Read-only".to_string(), ACCESS)),
                 Err(_) => return Err(unchecked()),
             }
         };
         if let Some(actor) = &self.asker {
-            let need = Need::act(Area::Acquire, &self.integration, GRAB);
+            let need = Need::act(Area::Acquire, &self.integration, self.action);
             match Outbox::key_hold(&self.pool, actor, need).await {
                 Ok(None) => {}
                 Ok(Some(why)) => return Err((why.error, GRANT)),
@@ -469,7 +472,7 @@ impl GrabCheck {
     }
 
     /// The lock let go once the answer is in. Why the check refused, when it did.
-    async fn release(&self) -> Option<(String, &'static str)> {
+    pub(super) async fn release(&self) -> Option<(String, &'static str)> {
         let held = self
             .held
             .lock()
@@ -486,7 +489,7 @@ impl GrabCheck {
 }
 
 #[async_trait]
-impl SendCheck for GrabCheck {
+impl SendCheck for ActCheck {
     async fn allows(&self) -> bool {
         match self.judge().await {
             Ok(held) => {
@@ -575,10 +578,11 @@ impl Deliver for ClientGrabs {
         };
         // Right before the add goes out, the access and the asker's grant are read again; the
         // access stays locked until the answer is in.
-        let check = GrabCheck::new(
+        let check = ActCheck::new(
             &self.pool,
             &self.engines,
             &act.integration,
+            GRAB,
             Some(act.actor.as_str()),
         );
         let added = client.add(&release, &check).await;
@@ -819,7 +823,7 @@ async fn unmark(pool: &PgPool, engines: &EngineSet, client: &Arc<dyn DownloadCli
         }
     };
     for (act, mark) in marked {
-        let check = GrabCheck::new(pool, engines, client.id(), None);
+        let check = ActCheck::new(pool, engines, client.id(), GRAB, None);
         let taken_off = client.unmark(&mark, &check).await;
         check.release().await;
         match taken_off {

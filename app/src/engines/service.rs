@@ -76,6 +76,8 @@ pub struct EngineSet {
     /// The key the links of releases are sealed with.
     pub sealer: super::feeds::Sealer,
     pub indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>>,
+    /// Where missing subtitles are looked for and made, when either is set.
+    pub subtitles: Option<crate::subtitles::Subtitles>,
     pub slots: Vec<EngineSlot>,
     /// What Singularr may do with each integration: read it, or read it and act on it.
     pub access: AccessBook,
@@ -314,6 +316,23 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
             allow.allow_integration(&p.id, url, calls)?;
         }
     }
+    if super::access::subtitles(config).is_some() {
+        allow.allow_subtitles();
+    }
+    if let Some(service) = &config.whisper
+        && super::access::whisper(config).is_some()
+    {
+        allow.allow_integration(
+            super::access::WHISPER,
+            &service.url,
+            singularr_sdk::whisper::calls(),
+        )?;
+    }
+    if let Some(service) = &config.ai
+        && super::access::ai(config).is_some()
+    {
+        allow.allow_integration(super::access::AI, &service.url, singularr_sdk::ai::calls())?;
+    }
     // Singularr's own search index, when one is configured: not an engine, so it takes writes.
     if let Some((url, _)) = config.search.meilisearch() {
         allow.allow_service("meilisearch", url)?;
@@ -466,6 +485,7 @@ impl EngineSet {
         set.plexes = plexes;
         set.play_history = play_history;
         set.indexers = indexers;
+        set.subtitles = crate::subtitles::Subtitles::connect(config, out);
         set.sealer = super::feeds::Sealer::of(config);
         // The book shares the switches of the allowlist the adapters call through, so what it
         // says is what `core::outbound` enforces.
@@ -490,6 +510,7 @@ impl EngineSet {
             processors: Vec::new(),
             play_history: None,
             indexers: Vec::new(),
+            subtitles: None,
             feeds: Default::default(),
             preflight: Default::default(),
             request_preflight: Default::default(),
@@ -1185,8 +1206,8 @@ mod tests {
                 assert!(!rule.access.allows("mark-failed"));
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
             } else if rule.label == "qbittorrent" {
-                // qBittorrent adds a release and deletes its grab's mark, read-only until the
-                // owner allows it.
+                // qBittorrent adds a release, deletes its grab's mark and removes a download,
+                // read-only until the owner allows each.
                 assert_eq!(
                     rule.acts
                         .iter()
@@ -1194,7 +1215,8 @@ mod tests {
                         .collect::<Vec<_>>(),
                     vec![
                         ("grab", Method::Post, "/api/v2/torrents/add"),
-                        ("grab", Method::Post, "/api/v2/torrents/deleteTags")
+                        ("grab", Method::Post, "/api/v2/torrents/deleteTags"),
+                        ("remove-download", Method::Post, "/api/v2/torrents/delete")
                     ],
                     "{origin}"
                 );
@@ -1217,7 +1239,7 @@ mod tests {
             if rule.label == geoip::LABEL {
                 assert_eq!(rule.gets.len(), 1, "{origin}");
             } else if rule.label == "qbittorrent" {
-                assert_eq!(rule.gets.len(), 4, "{origin}");
+                assert_eq!(rule.gets.len(), 5, "{origin}");
             } else if rule.label == "singularr:tmdb-images" {
                 assert_eq!(origin, "https://image.tmdb.org:443");
                 let paths: Vec<_> = rule.gets.iter().map(|get| get.path.as_str()).collect();
@@ -1993,7 +2015,11 @@ mod tests {
             if matches!(label, "qbittorrent" | "sabnzbd") {
                 let mut acts: Vec<&str> = r.acts.iter().map(|a| a.action).collect();
                 acts.dedup();
-                assert_eq!(acts, ["grab"], "{label}");
+                let expected: &[&str] = match label {
+                    "qbittorrent" => &["grab", "remove-download"],
+                    _ => &["grab"],
+                };
+                assert_eq!(acts, expected, "{label}");
                 assert!(allow.switch(label).is_some(), "{label} has its switch");
             } else {
                 assert!(r.acts.is_empty(), "{label} takes no act");
@@ -2019,7 +2045,8 @@ mod tests {
                 "/api/v2/torrents/info",
                 "/api/v2/torrents/categories",
                 "/api/v2/app/defaultSavePath",
-                "/api/v2/sync/maindata"
+                "/api/v2/sync/maindata",
+                "/api/v2/transfer/info"
             ]
         );
         assert!(rule("http://10.0.0.63:6789").no_get);

@@ -91,10 +91,13 @@ fn runtime_outbox(
         crate::requests::connected::Delivery::new(pool, engines, request_sync).register(acts);
     let acts = crate::acquire::acts::with(acts, pool, engines, sync);
     let acts = crate::acquire::grabs::with(acts, pool, engines, sync);
+    let acts = crate::acquire::cleanup::with(acts, pool, engines, sync);
     let acts = crate::processing::worker_acts::with(acts, pool, engines, sync);
     let acts = crate::processing::handback::with(acts, pool, engines, sync);
     let acts = crate::import::place::with(acts, pool, engines, sync);
     let acts = crate::import::server::with(acts, pool, engines, sync);
+    let acts = crate::subtitles::acts::with(acts, pool, engines, sync);
+    let acts = crate::subtitles::making::with(acts, pool, engines, sync);
     crate::processing::controller_acts::with(acts, pool, journal, engines, sync)
 }
 

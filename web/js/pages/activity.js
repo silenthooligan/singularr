@@ -204,6 +204,13 @@
       ${!history && imp.notReplaced && f.reason === 'Upgrade held' ? html`<p class="ac-import-why" data-tone="warn">Not replaced automatically: ${imp.notReplaced}</p>` : ''}
     </article>`;
   };
+  /* The text subtitles of a download: which were written beside the video, and why another was not. */
+  const subtitles = list => {
+    if (!list.length) return '';
+    const out = list.filter(s => s.state === 'left_out').length;
+    return html`<details class="mq-why ac-import-aside" data-subtitles><summary>${MQ.plural(list.length, 'subtitle')}${out ? `, ${out === list.length ? 'all' : fmt.num(out)} left out` : ''}</summary>
+      <ul>${list.map(s => html`<li><code>${s.name}</code><small>${MQ.writtenSubtitle(s)}</small></li>`)}</ul></details>`;
+  };
   const importSection = (q, imp, history = false) => {
     const placed = imp.files.filter(f => !setAside(f));
     const aside = imp.files.filter(setAside);
@@ -215,7 +222,8 @@
       ${changed ? html`<div class="ac-import-note">${MQ.callout('Library changed', revision, 'info', html`<button type="button" class="mq-btn mq-btn--sm" data-import-act="use-current">Use current settings</button>`)}</div>` : ''}
       ${placed.length ? html`<div class="mq-files ac-import-files">${placed.map(f => importFile(f, imp, history))}</div>` : ''}
       ${aside.length ? html`<details class="mq-why ac-import-aside"><summary>${MQ.plural(aside.length, 'file set aside', 'files set aside')}</summary>
-        <ul>${aside.map(f => html`<li><code>${f.name}</code><small>${f.reason || KIND[f.kind] || f.kind}</small></li>`)}</ul></details>` : ''}`;
+        <ul>${aside.map(f => html`<li><code>${f.name}</code><small>${f.reason || KIND[f.kind] || f.kind}</small></li>`)}</ul></details>` : ''}
+      ${subtitles(imp.subtitles || [])}`;
   };
   const IMPORT_ACT = { match: ['Match files', 'check'], retry: ['Retry', 'refresh', 'Retry requested'], cancel: ['Cancel import', 'x', 'Import canceled'],
     scan: ['Scan again', 'refresh', 'Scan requested'], check: ['Check again', 'search', 'Checking Plex'] };

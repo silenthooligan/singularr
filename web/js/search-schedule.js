@@ -16,7 +16,7 @@
   const LIMITS = { dailyLimit: [1, 1000], repeatHours: [6, 2160], replaceLimit: [1, 200] };
   const KEEP = [0, 3, 7, 14, 30, 90];
   /* A replaced file: its state in words. */
-  const KEPT = { kept: ['Original kept', 'info'], returning: ['Returning', 'warn'], returned: ['Original back', 'ok'], removed: ['Original removed', 'mute'] };
+  const KEPT = { kept: ['Original kept', 'info'], returning: ['Returning', 'warn'], returned: ['Original back', 'ok'], removed: ['Original removed', 'mute'], lost: ['Cannot be restored', 'bad'] };
   const days = n => (n ? MQ.plural(n, 'day') : 'No limit');
 
   MQ.searchSchedule = host => {
@@ -203,6 +203,7 @@
         <td><span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${label}</span>
           <small title="${fmt.datetime(r.replacedAt)}">${r.automatic ? 'Replaced automatically' : 'Replaced manually'} ${fmt.rel(r.replacedAt)}</small>
           ${r.goesAt ? html`<small>${r.state === 'returned' ? 'Replacement' : 'Original'} kept until ${fmt.datetime(r.goesAt)}</small>` : ''}
+          ${r.checkedAt && r.state !== 'lost' ? html`<small title="${fmt.datetime(r.checkedAt)}">Kept file checked ${fmt.rel(r.checkedAt)}</small>` : ''}
           ${r.problem ? html`<small>${r.problem}</small>` : ''}
           ${r.state === 'kept' ? html`<button type="button" class="mq-btn mq-btn--sm" data-ss-back="${r.act}" data-name="${r.original}"${MQ.raw(data.canReplace ? '' : ' disabled')} aria-label="Bring back ${r.original}">Bring back</button>` : ''}</td></tr>`;
     }
@@ -223,7 +224,7 @@
       }
     }
     async function back(button) {
-      if (!await MQ.ask('Bring this original back?', `“${button.dataset.name}” returns to the library. The replacement is kept aside, and this title is not replaced automatically again.`, 'Bring back')) return;
+      if (!await MQ.ask('Bring this original back?', `“${button.dataset.name}” returns to the library. The file in its place is kept aside, and this title is not replaced automatically again.`, 'Bring back')) return;
       button.disabled = true;
       const r = await MQ.send('POST', `/acquire/replacements/${button.dataset.ssBack}/undo`);
       MQ.toast(r.ok ? 'Bringing the original back' : r.data?.detail || r.data?.title || "Couldn't bring the original back", r.ok ? 'ok' : 'bad');
@@ -234,7 +235,7 @@
       const row = MQ.fileChange(c);
       return html`<tr><td><a class="mq-link" href="${MQ.to('title', { id: `${l.kind}-${c.tmdb}`, library: l.library }, { at: 'library' })}">${c.title}</a></td>
         <td>${row.what}</td><td>${fmt.size(c.bytes)}</td>
-        <td>${row.state}<small title="${fmt.datetime(c.doneAt)}">${fmt.rel(c.doneAt)}</small>${row.until ? html`<small>${row.until}</small>` : ''}${c.problem ? html`<small>${c.problem}</small>` : ''}
+        <td>${row.state}<small title="${fmt.datetime(c.doneAt)}">${fmt.rel(c.doneAt)}</small>${row.until ? html`<small>${row.until}</small>` : ''}${c.checkedAt && c.state === 'done' ? html`<small title="${fmt.datetime(c.checkedAt)}">Kept file checked ${fmt.rel(c.checkedAt)}</small>` : ''}${c.problem ? html`<small>${c.problem}</small>` : ''}
           ${row.back ? html`<button type="button" class="mq-btn mq-btn--sm" data-ss-restore="${c.id}"${MQ.raw(data.canDelete ? '' : ' disabled')} aria-label="Restore ${c.title}">Restore</button>` : ''}</td></tr>`;
     }
     async function deleted() {

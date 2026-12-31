@@ -79,7 +79,7 @@ async fn deliver(fx: &Fx) {
 }
 
 /// Everything there is to do now, from the pass over a file to its place in the library.
-async fn finish(fx: &Fx) {
+pub(super) async fn finish(fx: &Fx) {
     for _ in 0..2 {
         look_now(fx).await;
         settle(&fx.deps).await;
@@ -360,12 +360,33 @@ async fn what_may_not_be_replaced_stays_and_says_why() {
     }
 }
 
-/// An original is removed once its days have passed, counted from the day they were set, and only
-/// while the file that replaced it is the one placed.
+/// The library's file, whatever another tool made of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Since {
+    Placed,
+    ReEncoded,
+    Renamed,
+    Gone,
+}
+
+/// Another tool re-encodes the placed file, and may give it another name.
+fn re_encode(placed: &std::path::Path, since: Since) -> (PathBuf, Vec<u8>) {
+    let to = match since {
+        Since::Renamed => placed.with_file_name("Fixture Film (1999) [WEBDL-1080p][x265].mkv"),
+        _ => placed.to_path_buf(),
+    };
+    std::fs::remove_file(placed).unwrap();
+    video(&to);
+    let bytes = grow(&to, 77);
+    (to, bytes)
+}
+
+/// An original is removed once its days have passed, counted from the day they were set, beside
+/// whatever file the title has then, and never when it has none.
 #[tokio::test]
-async fn an_original_goes_after_its_days_and_never_beside_a_changed_file() {
-    for changed in [false, true] {
-        let name = format!("replace_keep_{changed}");
+async fn an_original_goes_after_its_days_and_never_as_the_only_copy() {
+    for since in [Since::Placed, Since::ReEncoded, Since::Renamed, Since::Gone] {
+        let name = format!("replace_keep_{since:?}").to_lowercase();
         let Some((fx, _top, _worker)) = with_worker(&name).await else {
             return;
         };
@@ -386,21 +407,22 @@ async fn an_original_goes_after_its_days_and_never_beside_a_changed_file() {
         assert!(original.exists());
         let path = format!("{SCHEDULES}/films/replacements");
         assert!(read(&fx, &path).await["rows"][0]["goesAt"].is_string());
-        if changed {
-            rewrite(&placement.destination);
+        let mut now = placement.destination.clone();
+        match since {
+            Since::Placed => {}
+            Since::ReEncoded | Since::Renamed => now = re_encode(&now, since).0,
+            Since::Gone => std::fs::remove_file(&now).unwrap(),
         }
         days_pass(&fx, 1).await;
         import::pass(&fx.deps).await.unwrap();
         let row = read(&fx, &path).await["rows"][0].clone();
-        assert!(placement.destination.exists());
+        assert_eq!(now.exists(), since != Since::Gone);
         assert_eq!(kinds_after(fx.pool(), "original_removed").await, 1);
-        if changed {
+        if since == Since::Gone {
             assert_eq!(std::fs::read(&original).unwrap(), old);
             assert_eq!(row["state"], "kept", "{row}");
-            assert!(
-                row["problem"].is_string() && row["goesAt"].is_null(),
-                "{row}"
-            );
+            assert_eq!(row["problem"], "The library has no file in its place");
+            assert!(row["goesAt"].is_null(), "{row}");
         } else {
             assert!(!original.exists());
             assert_eq!(row["state"], "removed", "{row}");
@@ -413,8 +435,201 @@ async fn an_original_goes_after_its_days_and_never_beside_a_changed_file() {
         days_pass(&fx, 1).await;
         import::pass(&fx.deps).await.unwrap();
         assert_eq!(kinds_after(fx.pool(), "original_removed").await, 1);
+        if since == Since::Gone {
+            // The title has a file again: the next day's try removes the original.
+            video(&now);
+            sqlx::query("UPDATE native_replacements SET tried_at=now()-interval '25 hours'")
+                .execute(fx.pool())
+                .await
+                .unwrap();
+            import::pass(&fx.deps).await.unwrap();
+            assert!(!original.exists());
+            assert_eq!(kinds_after(fx.pool(), "original_removed").await, 2);
+        }
         fx.db.drop_db().await;
     }
+}
+
+/// Another tool re-encodes every new file, and may rename it: the original still comes back, and
+/// what stood in its place is kept as long.
+#[tokio::test]
+async fn an_original_comes_back_past_a_re_encoded_file() {
+    for since in [Since::ReEncoded, Since::Renamed, Since::Gone] {
+        let name = format!("replace_past_{since:?}").to_lowercase();
+        let Some((fx, _top, _worker)) = with_worker(&name).await else {
+            return;
+        };
+        allow_replacement(&fx, true).await;
+        let old = held_film(&fx, "PAST1").await;
+        let rules = json!({"replaceMode": "auto", "keepDays": 7});
+        rule(&fx, "films", rules).await;
+        finish(&fx).await;
+        let (act, placement, original) = kept(&fx).await;
+        let aside = original.with_file_name("removed");
+        let made = match since {
+            Since::Gone => {
+                std::fs::remove_file(&placement.destination).unwrap();
+                None
+            }
+            _ => Some(re_encode(&placement.destination, since)),
+        };
+
+        let app = routes::router(fx.st.clone());
+        let undo = format!("/api/v1/acquire/replacements/{act}/undo");
+        // Two files of the film: nobody can tell which one makes way.
+        if since == Since::Renamed {
+            let other = placement
+                .destination
+                .with_file_name("Fixture Film (1999) copy.mkv");
+            video(&other);
+            let (status, _, answer) = call(&app, "POST", &undo, OWNER, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+            std::fs::remove_file(&other).unwrap();
+        }
+        let (status, _, answer) = call(&app, "POST", &undo, OWNER, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        finish(&fx).await;
+        assert_eq!(std::fs::read(old_film(&fx)).unwrap(), old);
+        let path = format!("{SCHEDULES}/films/replacements");
+        assert_eq!(read(&fx, &path).await["rows"][0]["state"], "returned");
+        if let Some((at, bytes)) = &made {
+            assert!(!at.exists());
+            assert_eq!(&std::fs::read(&aside).unwrap(), bytes);
+        }
+        days_pass(&fx, 8).await;
+        import::pass(&fx.deps).await.unwrap();
+        assert!(!aside.exists());
+        let row = read(&fx, &path).await["rows"][0].clone();
+        assert!(row["releasedAt"].is_string(), "{row}");
+        assert_eq!(std::fs::read(old_film(&fx)).unwrap(), old);
+        fx.db.drop_db().await;
+    }
+}
+
+/// Every metric in a scrape by its series, as this thread records them.
+struct Scrape {
+    handle: axum_prometheus::metrics_exporter_prometheus::PrometheusHandle,
+}
+
+impl Scrape {
+    async fn of(&self, fx: &Fx, series: &str) -> f64 {
+        import::watch::gauges(fx.pool(), fx.deps.socket.as_deref())
+            .await
+            .unwrap();
+        let text = self.handle.render();
+        text.lines()
+            .find_map(|l| l.strip_prefix(series)?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{series} is not in\n{text}"))
+    }
+}
+
+/// What is kept is read again every few hours. One that is gone or damaged shows at once in the
+/// list, the journal and the metrics, which name everything done to the library's files.
+#[tokio::test]
+async fn a_kept_original_that_cannot_come_back_is_told() {
+    use axum_prometheus::{metrics, metrics_exporter_prometheus::PrometheusBuilder};
+    let Some((fx, _top, worker)) = with_worker("replace_lost").await else {
+        return;
+    };
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let scrape = Scrape {
+        handle: recorder.handle(),
+    };
+    let _here = metrics::set_default_local_recorder(&recorder);
+    allow_replacement(&fx, true).await;
+    held_film(&fx, "LOST1").await;
+    assert_eq!(
+        scrape
+            .of(&fx, r#"singularr_imports_waiting{why="upgrade_held"}"#)
+            .await,
+        1.0
+    );
+    rule(
+        &fx,
+        "films",
+        json!({"replaceMode": "auto", "replaceLimit": 4, "keepDays": 7}),
+    )
+    .await;
+    finish(&fx).await;
+    let (_, placement, original) = kept(&fx).await;
+    let bytes = placement.expected.unwrap().bytes as f64;
+    let files = r#"singularr_library_files_total{library="films",change="#;
+    for (series, value) in [
+        (format!("{files}\"replaced\"}}"), 1.0),
+        (format!("{files}\"placed\"}}"), 1.0),
+        (format!("{files}\"deleted\"}}"), 0.0),
+        (r#"singularr_kept_files{library="films"}"#.into(), 1.0),
+        (r#"singularr_kept_bytes{library="films"}"#.into(), bytes),
+        (r#"singularr_kept_lost{library="films"}"#.into(), 0.0),
+        (
+            r#"singularr_automatic{library="films",work="replace"}"#.into(),
+            1.0,
+        ),
+        (
+            r#"singularr_automatic{library="films",work="search"}"#.into(),
+            0.0,
+        ),
+        (r#"singularr_replacements_day{library="films"}"#.into(), 1.0),
+        (
+            r#"singularr_replacements_day_limit{library="films"}"#.into(),
+            4.0,
+        ),
+        (
+            r#"singularr_imports_waiting{why="upgrade_held"}"#.into(),
+            0.0,
+        ),
+        (
+            r#"singularr_file_acts{action="replace-import",state="under_way"}"#.into(),
+            0.0,
+        ),
+        (
+            r#"singularr_file_acts_failed_total{action="replace-import"}"#.into(),
+            0.0,
+        ),
+        ("singularr_file_acts_oldest_seconds".into(), 0.0),
+        ("singularr_placement_up".into(), 1.0),
+    ] {
+        assert_eq!(scrape.of(&fx, &series).await, value, "{series}");
+    }
+
+    let path = format!("{SCHEDULES}/films/replacements");
+    import::pass(&fx.deps).await.unwrap();
+    let row = read(&fx, &path).await["rows"][0].clone();
+    assert_eq!(
+        (&row["state"], &row["problem"]),
+        (&json!("kept"), &Value::Null)
+    );
+    assert!(row["checkedAt"].is_string(), "{row}");
+    // Damaged: seen at the next check, not before its hours have passed, and told once.
+    let whole = std::fs::read(&original).unwrap();
+    rewrite(&original);
+    let later = "UPDATE native_replacements SET checked_at=checked_at-interval '7 hours'";
+    import::pass(&fx.deps).await.unwrap();
+    assert_eq!(read(&fx, &path).await["rows"][0]["state"], "kept");
+    for _ in 0..2 {
+        sqlx::query(later).execute(fx.pool()).await.unwrap();
+        import::pass(&fx.deps).await.unwrap();
+    }
+    let row = read(&fx, &path).await["rows"][0].clone();
+    assert_eq!(
+        (&row["state"], &row["problem"]),
+        (&json!("lost"), &json!("The kept file changed"))
+    );
+    assert_eq!(kinds_after(fx.pool(), "kept_file_lost").await, 1);
+    assert_eq!(
+        scrape
+            .of(&fx, r#"singularr_kept_lost{library="films"}"#)
+            .await,
+        1.0
+    );
+    // Put back from a backup, it is well again.
+    std::fs::write(&original, whole).unwrap();
+    sqlx::query(later).execute(fx.pool()).await.unwrap();
+    import::pass(&fx.deps).await.unwrap();
+    assert_eq!(read(&fx, &path).await["rows"][0]["state"], "kept");
+    drop(worker);
+    assert_eq!(scrape.of(&fx, "singularr_placement_up").await, 0.0);
+    fx.db.drop_db().await;
 }
 
 /// The owner brings an original back: it returns under its name, the replacement is kept in its

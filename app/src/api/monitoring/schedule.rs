@@ -457,10 +457,13 @@ struct Replacement {
     bytes: i64,
     replaced_at: DateTime<Utc>,
     /// `kept`: the original can come back; `returning`; `returned`: it did, and the replacement's
-    /// file is kept in its place; `removed`: the original is gone.
+    /// file is kept in its place; `lost`: the kept file is gone or changed, so nothing can come
+    /// back; `removed`: the original was removed.
     state: String,
     /// When the kept file is removed. None: never, or it is gone.
     goes_at: Option<DateTime<Utc>>,
+    /// When the kept file was last read and found as it was, or not (`lost`).
+    checked_at: Option<DateTime<Utc>>,
     released_at: Option<DateTime<Utc>>,
     undone_at: Option<DateTime<Utc>>,
     /// Why the original did not come back, or why the kept file stays.
@@ -491,12 +494,14 @@ pub(super) async fn replacements(
             CASE WHEN r.undone_at IS NOT NULL THEN 'returned'
                  WHEN r.released_at IS NOT NULL THEN 'removed'
                  WHEN u.state NOT IN ('failed','cancelled') THEN 'returning'
+                 WHEN r.lost IS NOT NULL THEN 'lost'
                  ELSE 'kept' END AS state,
             CASE WHEN r.released_at IS NULL AND r.kept_why IS NULL AND s.keep_days IS NOT NULL
                  THEN {GOES_AT} END AS goes_at,
+            CASE WHEN r.released_at IS NULL THEN r.checked_at END AS checked_at,
             r.released_at,r.undone_at,
             CASE WHEN u.state IN ('failed','cancelled') THEN coalesce(u.error,'Not brought back')
-                 ELSE r.kept_why END AS problem
+                 WHEN r.released_at IS NULL THEN coalesce(r.lost,r.kept_why) END AS problem
          FROM native_replacements r
          LEFT JOIN native_search_schedules s ON s.library_id=r.library_id
          LEFT JOIN acts u ON u.id=r.undo_act_id

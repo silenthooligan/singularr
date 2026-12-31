@@ -134,7 +134,7 @@ async fn release_of(pool: &PgPool, act: i64) -> String {
 async fn read(fx: &Fx, client: &str) -> usize {
     let c = fx.st.engines.download_client(client).expect("the client");
     let listing = c.listing().await.expect("the client answers");
-    failed::observe(&fx.t.pool, &fx.st.journal, client, &listing.downloads)
+    failed::observe(&fx.t.pool, &fx.st.journal, client, &listing.downloads, None)
         .await
         .unwrap()
 }
@@ -584,11 +584,18 @@ async fn check_delay_rollback(name: &str, held: bool) {
         .await
         .unwrap();
     assert!(!applied(pool, 102).await);
-    let state = failed::one(pool, id).await.unwrap().unwrap();
-    assert_eq!(state.search, "skipped");
+    // Read by its own columns: those of later migrations are gone.
+    let search = async || {
+        sqlx::query_scalar::<_, String>("SELECT search FROM failed_releases WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(search().await, "skipped");
     super::db::MIGRATOR.run_to(102, pool).await.unwrap();
     assert!(applied(pool, 102).await);
-    assert!(failed::due(pool, 10).await.unwrap().is_empty());
+    assert_eq!(search().await, "skipped", "no search is due");
     fx.t.drop_db().await;
 }
 
@@ -766,7 +773,7 @@ async fn a_late_torrent_timestamp_restarts_the_unconfirmed_failure_clock() {
         lists(&fx, &[job]);
         let downloads = client.listing().await.unwrap().downloads;
         assert_eq!(
-            failed::observe(pool, &fx.st.journal, "qbittorrent", &downloads)
+            failed::observe(pool, &fx.st.journal, "qbittorrent", &downloads, None)
                 .await
                 .unwrap(),
             expected,
@@ -1312,7 +1319,7 @@ async fn an_unusual_torrent_job_id_keeps_both_failures_in_a_batch() {
     assert_eq!(adds(&fx), before);
     // Missing jobs, unrelated healthy downloads and the same failing listing do
     // not establish recovery.
-    failed::observe(pool, &fx.st.journal, "qbittorrent", &[])
+    failed::observe(pool, &fx.st.journal, "qbittorrent", &[], None)
         .await
         .unwrap();
     lists(
@@ -1377,9 +1384,15 @@ async fn an_unusual_torrent_job_id_keeps_both_failures_in_a_batch() {
         .unwrap();
     other_job.added_at = Some(chrono::Utc::now());
     assert_eq!(
-        failed::observe(pool, &fx.st.journal, "qbittorrent", &listing.downloads)
-            .await
-            .unwrap(),
+        failed::observe(
+            pool,
+            &fx.st.journal,
+            "qbittorrent",
+            &listing.downloads,
+            None
+        )
+        .await
+        .unwrap(),
         0
     );
     assert!(
@@ -1395,9 +1408,15 @@ async fn an_unusual_torrent_job_id_keeps_both_failures_in_a_batch() {
     // job cannot make it eligible to release the original hold on the next read.
     store(&fx, "qbittorrent", listing.downloads.clone()).await;
     assert_eq!(
-        failed::observe(pool, &fx.st.journal, "qbittorrent", &listing.downloads)
-            .await
-            .unwrap(),
+        failed::observe(
+            pool,
+            &fx.st.journal,
+            "qbittorrent",
+            &listing.downloads,
+            None
+        )
+        .await
+        .unwrap(),
         0
     );
     assert!(
@@ -2285,7 +2304,7 @@ async fn half_of_the_clients_grabs_is_not_a_majority() {
         .unwrap();
     let stale = fx.st.journal.fenced(std::sync::Arc::new(Lost));
     assert!(
-        matches!(failed::observe(pool,&stale,"qbittorrent",&listing.downloads).await,
+        matches!(failed::observe(pool,&stale,"qbittorrent",&listing.downloads, None).await,
         Err(sqlx::Error::Protocol(why)) if why=="lease lost"),
         "a stale worker saved a recovery"
     );

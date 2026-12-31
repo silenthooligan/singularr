@@ -1051,8 +1051,8 @@ pub struct AddedDownload {
 /// A download client: torrents (qBittorrent, Transmission, Deluge) or usenet downloads
 /// (SABnzbd, NZBGet). It lists its downloads. Each adapter declares the calls it sends
 /// ([`crate::http::Calls`]). qBittorrent and SABnzbd declare one action, `grab`: adding a
-/// release the client fetches itself, passed only while that action's access is `act`. The
-/// others declare none.
+/// release the client fetches itself, passed only while that action's access is `act`.
+/// qBittorrent declares `remove-download` too. The others declare none.
 #[async_trait]
 pub trait DownloadClient: Send + Sync {
     /// Whether the adapter adds releases ([`DownloadClient::add`]): it declares `grab`.
@@ -1088,6 +1088,22 @@ pub trait DownloadClient: Send + Sync {
     /// `check` allows it. Nothing for a client without marks.
     async fn unmark(&self, _mark: &str, _check: &dyn SendCheck) -> Result<(), EngineError> {
         Ok(())
+    }
+    /// Whether the adapter takes a download out of its client ([`DownloadClient::remove`]).
+    fn removes(&self) -> bool {
+        false
+    }
+    /// Take one download out of the client, with the files it downloaded: the `remove-download`
+    /// act, sent once while `check` allows it. `id` is the client's own ([`ClientDownload::id`]).
+    async fn remove(&self, _id: &str, _check: &dyn SendCheck) -> Result<(), EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "removing a download is not supported".to_string(),
+        })
+    }
+    /// Whether the client reaches its network. `None`: it does not say.
+    async fn connected(&self) -> Result<Option<bool>, EngineError> {
+        Ok(None)
     }
     /// Default completed-download folder and space, where the service exposes them.
     async fn download_folder(&self) -> Result<ReportedFolder, EngineError> {

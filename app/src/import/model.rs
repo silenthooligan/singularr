@@ -463,6 +463,9 @@ pub struct ImportView {
     pub updated_at: DateTime<Utc>,
     pub closed_at: Option<DateTime<Utc>>,
     pub files: Vec<ImportFileView>,
+    /// The text subtitles of its download: each written beside its video, or left out with why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<super::subtitles::LibrarySubtitle>,
     /// What the owner can do now: `match`, `retry`, `cancel`, `use-current`. None of them once a
     /// file is placed; only `retry`, a look now, while one is placing.
     pub actions: Vec<String>,
@@ -647,6 +650,7 @@ impl ImportView {
             updated_at: row.updated_at,
             closed_at: row.closed_at,
             files: files.iter().map(ImportFileView::of).collect(),
+            subtitles: Vec::new(),
         }
     }
 }

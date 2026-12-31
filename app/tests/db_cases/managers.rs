@@ -893,7 +893,7 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    // Ten for Radarr, five for Sonarr, a grab for qBittorrent and a request for Seerr.
+    // Ten for Radarr, five for Sonarr, two for qBittorrent and a request for Seerr.
     for action in ["delete-file", "mark-failed", "manage-folders"] {
         assert!(recorded.contains(&("radarr".to_owned(), action.to_owned())));
         assert!(!book.allows("radarr", action));
@@ -901,7 +901,7 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     assert!(recorded.contains(&("radarr".to_owned(), "import-edit".to_owned())));
     assert!(!book.allows("radarr", "import-edit"));
     assert!(recorded.contains(&("seerr".to_owned(), "request".to_owned())));
-    assert_eq!(recorded.len(), 17, "{recorded:?}");
+    assert_eq!(recorded.len(), 18, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -1040,7 +1040,10 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
             } else if panel["id"] == "seerr" {
                 json!([{"id":"request","label":"Submit a movie or whole seasons for the requester","access":"read"}])
             } else if panel["id"] == "qbittorrent" {
-                json!([{"id": "grab", "label": "Add a release", "access": "read"}])
+                json!([
+                    {"id": "grab", "label": "Add a release", "access": "read"},
+                    {"id": "remove-download", "label": "Remove a finished or failed download with its files", "access": "read"}
+                ])
             } else {
                 json!([])
             },

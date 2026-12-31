@@ -462,6 +462,18 @@ impl crate::workflows::Runtime for AppState {
         &self.native_searches
     }
 
+    fn download_rules(&self) -> crate::acquire::cleanup::Rules {
+        crate::acquire::cleanup::Rules::of(&self.settings)
+    }
+
+    fn plays_kept(&self) -> Option<i64> {
+        crate::plays::service::keep_days(&self.settings)
+    }
+
+    fn files(&self) -> crate::core::error::AppResult<crate::import::ImportDeps> {
+        crate::api::imports::deps(self)
+    }
+
     fn outbox(&self) -> crate::core::outbox::Outbox {
         AppState::outbox(self)
     }

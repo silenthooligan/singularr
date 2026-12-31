@@ -246,7 +246,8 @@
       "selectsConnected": false,
       "type": "qbittorrent",
       "writes": [
-        "Add a release"
+        "Add a release",
+        "Remove a finished or failed download with its files"
       ]
     },
     {
@@ -701,6 +702,81 @@
       "selectsConnected": false,
       "type": "tvdb",
       "writes": []
+    },
+    {
+      "available": true,
+      "description": "Missing subtitles for library videos",
+      "fields": [
+        {
+          "help": "Read from an environment variable",
+          "key": "key",
+          "label": "API key",
+          "part": "connection",
+          "placeholder": null,
+          "type": "secret"
+        }
+      ],
+      "group": "metadata",
+      "label": "OpenSubtitles.com",
+      "max": 1,
+      "reads": [
+        "Subtitles by title, episode and file"
+      ],
+      "selectsConnected": false,
+      "type": "opensubtitles",
+      "writes": [
+        "Download subtitles within the account's daily allowance"
+      ]
+    },
+    {
+      "available": true,
+      "description": "Subtitles made from a video's sound",
+      "fields": [
+        {
+          "help": "Read from an environment variable",
+          "key": "address",
+          "label": "Address",
+          "part": "connection",
+          "placeholder": null,
+          "type": "url"
+        }
+      ],
+      "group": "metadata",
+      "label": "Whisper",
+      "max": 1,
+      "reads": [
+        "The language spoken in a video"
+      ],
+      "selectsConnected": false,
+      "type": "whisper",
+      "writes": [
+        "Make subtitles from a video's sound"
+      ]
+    },
+    {
+      "available": true,
+      "description": "Subtitles translated by a language model",
+      "fields": [
+        {
+          "help": "Read from an environment variable",
+          "key": "address",
+          "label": "Address",
+          "part": "connection",
+          "placeholder": null,
+          "type": "url"
+        }
+      ],
+      "group": "metadata",
+      "label": "AI service",
+      "max": 1,
+      "reads": [
+        "Models"
+      ],
+      "selectsConnected": false,
+      "type": "ai",
+      "writes": [
+        "Translate subtitles into another language"
+      ]
     }
   ]
 }

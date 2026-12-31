@@ -1,5 +1,5 @@
 //! Local IPC. Only the dedicated process needs writable library mounts or a recovery journal.
-use super::{FileChange, Placement, Receipt, WriterRoots};
+use super::{FileChange, Placement, Receipt, SUBTITLE_BYTES, Standing, SubtitleFile, WriterRoots};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Error, Read, Write};
@@ -37,13 +37,25 @@ enum Request {
     Status {
         placement: Placement,
     },
+    /// `standing`: the title's file, when it is no longer the one placed.
     Release {
         placement: Placement,
+        #[serde(default)]
+        standing: Option<Standing>,
     },
     /// Take a replacement back. `begin` false only finishes one already begun.
     Undo {
         placement: Placement,
+        #[serde(default)]
+        standing: Option<Standing>,
         begin: bool,
+    },
+    /// Whether what a replacement retains, or a change set aside, is there and unchanged.
+    Intact {
+        placement: Placement,
+    },
+    IntactChange {
+        change: FileChange,
     },
     /// Move library files together. `begin` false only finishes a change already begun.
     Change {
@@ -58,6 +70,12 @@ enum Request {
     /// Remove for good the files such a change set aside.
     PurgeChange {
         change: FileChange,
+    },
+    /// Write a text subtitle beside its video, or take one away. Its bytes follow the line.
+    Subtitle {
+        subtitle: SubtitleFile,
+        #[serde(skip)]
+        content: Vec<u8>,
     },
 }
 
@@ -122,13 +140,33 @@ const UNKNOWN_REPLY: &str =
 /// How long a connection has, from its accept, to send its whole request.
 const REQUEST: Duration = Duration::from_secs(10);
 
-/// A request line read by `deadline`: each read waits what is left of it, 5 s at most, so a peer
+/// What a peer sends next, by `deadline`: each read waits what is left of it, 5 s at most, so one
 /// that sends a byte now and then holds its connection no longer than the deadline.
-fn read_by<T: DeserializeOwned>(socket: &UnixStream, deadline: Instant) -> io::Result<T> {
+fn more_by(mut socket: &UnixStream, deadline: Instant, bytes: &mut Vec<u8>) -> io::Result<()> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(Error::new(
+            io::ErrorKind::TimedOut,
+            "a placement request took too long",
+        ));
+    }
+    socket.set_read_timeout(Some(left.min(Duration::from_secs(5))))?;
+    let mut chunk = [0u8; 16 * 1024];
+    let n = socket.read(&mut chunk)?;
+    if n == 0 {
+        return Err(Error::other("invalid placement protocol message"));
+    }
+    bytes.extend_from_slice(&chunk[..n]);
+    Ok(())
+}
+
+/// A request line read by `deadline`, and what came after it.
+fn read_by<T: DeserializeOwned>(
+    socket: &UnixStream,
+    deadline: Instant,
+) -> io::Result<(T, Vec<u8>)> {
     let invalid = || Error::other("invalid placement protocol message");
-    let mut reader = socket;
     let mut bytes = Vec::new();
-    let mut chunk = [0u8; 4096];
     let line = loop {
         if let Some(end) = bytes.iter().position(|b| *b == b'\n') {
             break end + 1;
@@ -136,24 +174,13 @@ fn read_by<T: DeserializeOwned>(socket: &UnixStream, deadline: Instant) -> io::R
         if bytes.len() > LIMIT as usize {
             return Err(invalid());
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(Error::new(
-                io::ErrorKind::TimedOut,
-                "a placement request took too long",
-            ));
-        }
-        socket.set_read_timeout(Some(left.min(Duration::from_secs(5))))?;
-        let n = reader.read(&mut chunk)?;
-        if n == 0 {
-            return Err(invalid());
-        }
-        bytes.extend_from_slice(&chunk[..n]);
+        more_by(socket, deadline, &mut bytes)?;
     };
     if line > LIMIT as usize {
         return Err(invalid());
     }
-    Ok(serde_json::from_slice(&bytes[..line])?)
+    let request = serde_json::from_slice(&bytes[..line])?;
+    Ok((request, bytes.split_off(line)))
 }
 
 fn send(socket: &mut UnixStream, body: &impl Serialize) -> io::Result<()> {
@@ -166,6 +193,11 @@ fn send(socket: &mut UnixStream, body: &impl Serialize) -> io::Result<()> {
 }
 
 fn request(socket: &Path, body: Request) -> io::Result<Reply> {
+    request_with(socket, body, &[])
+}
+
+/// A request and the bytes that follow it.
+fn request_with(socket: &Path, body: Request, after: &[u8]) -> io::Result<Reply> {
     let mut conn = UnixStream::connect(socket)?;
     conn.set_write_timeout(Some(Duration::from_secs(10)))?;
     let seconds = if matches!(
@@ -178,6 +210,7 @@ fn request(socket: &Path, body: Request) -> io::Result<Reply> {
     };
     conn.set_read_timeout(Some(Duration::from_secs(seconds)))?;
     send(&mut conn, &body)?;
+    conn.write_all(after)?;
     read(&conn)
 }
 
@@ -266,13 +299,18 @@ pub fn receipt(socket: &Path, placement: &Placement) -> io::Result<Option<Receip
 }
 
 /// Release what a finished placement retains, once its installed file is still the one its
-/// receipt recorded. Answers the bytes of the original removed by this call (0 when an earlier
+/// receipt recorded, or the title has the file `standing` names. Answers the bytes of the original removed by this call (0 when an earlier
 /// call removed it).
-pub fn release(socket: &Path, placement: &Placement) -> io::Result<u64> {
+pub fn release(
+    socket: &Path,
+    placement: &Placement,
+    standing: Option<&Standing>,
+) -> io::Result<u64> {
     match request(
         socket,
         Request::Release {
             placement: placement.clone(),
+            standing: standing.cloned(),
         },
     )? {
         Reply::Released { bytes } => Ok(bytes),
@@ -289,14 +327,20 @@ pub fn release(socket: &Path, placement: &Placement) -> io::Result<u64> {
     }
 }
 
-/// Take a replacement back: its original returns to the library, its own file stays in the
-/// journal. True once it did, false while the worker is at it. `begin` false starts nothing and
+/// Take a replacement back: its original returns to the library, and the file in its place
+/// (`standing` where it is no longer the one placed) stays in the journal. True once it did, false while the worker is at it. `begin` false starts nothing and
 /// only finishes what was begun. A definite no is `InvalidData`, one never begun `NotConnected`.
-pub fn undo(socket: &Path, placement: &Placement, begin: bool) -> io::Result<bool> {
+pub fn undo(
+    socket: &Path,
+    placement: &Placement,
+    standing: Option<&Standing>,
+    begin: bool,
+) -> io::Result<bool> {
     match request(
         socket,
         Request::Undo {
             placement: placement.clone(),
+            standing: standing.cloned(),
             begin,
         },
     )? {
@@ -341,6 +385,19 @@ pub fn undo_change(socket: &Path, change: &FileChange, begin: bool) -> io::Resul
     moved(request(socket, Request::UndoChange { change, begin })?)
 }
 
+/// Whether what a replacement retains is there and unchanged. A definite no is `InvalidData`, one
+/// the worker never had `NotConnected`. False while the worker is at it.
+pub fn intact(socket: &Path, placement: &Placement) -> io::Result<bool> {
+    let placement = placement.clone();
+    moved(request(socket, Request::Intact { placement })?)
+}
+
+/// The same of the files a change set aside.
+pub fn intact_change(socket: &Path, change: &FileChange) -> io::Result<bool> {
+    let change = change.clone();
+    moved(request(socket, Request::IntactChange { change })?)
+}
+
 /// Remove for good the files a change set aside. Answers the bytes this call removed.
 pub fn purge_change(socket: &Path, change: &FileChange) -> io::Result<u64> {
     let change = change.clone();
@@ -358,6 +415,16 @@ pub fn purge_change(socket: &Path, change: &FileChange) -> io::Result<u64> {
         Reply::Unread { message } => Err(Error::other(Unread(message))),
         _ => Err(Error::other("unexpected placement worker response")),
     }
+}
+
+/// Write a text subtitle beside its video, or take away one Singularr wrote. True once it is done,
+/// false while the worker is at it. A definite no is `InvalidData`. Safe to ask again.
+pub fn subtitle(socket: &Path, subtitle: &SubtitleFile, content: &[u8]) -> io::Result<bool> {
+    let body = Request::Subtitle {
+        subtitle: subtitle.clone(),
+        content: Vec::new(),
+    };
+    moved(request_with(socket, body, content)?)
 }
 
 /// The connections being read at once. One more is closed unread until one of them is read: a
@@ -404,7 +471,21 @@ impl Taken {
 /// A connection's request, read on its own thread by [`REQUEST`] from its accept.
 fn read_request(socket: &UnixStream, accepted: Instant) -> io::Result<Request> {
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-    read_by::<Request>(socket, accepted + REQUEST)
+    let deadline = accepted + REQUEST;
+    let (mut request, mut after) = read_by::<Request>(socket, deadline)?;
+    if let Request::Subtitle { subtitle, content } = &mut request {
+        let bytes = subtitle.content.as_ref().map_or(0, |c| c.bytes);
+        // One that is too big is refused by its request alone.
+        if bytes <= SUBTITLE_BYTES {
+            let bytes = bytes as usize;
+            while after.len() < bytes {
+                more_by(socket, deadline, &mut after)?;
+            }
+            after.truncate(bytes);
+            *content = after;
+        }
+    }
+    Ok(request)
 }
 
 /// A write enters the queue only if there is room. Count a Place as taken
@@ -422,7 +503,8 @@ fn take(
         | Request::Undo { .. }
         | Request::Change { .. }
         | Request::UndoChange { .. }
-        | Request::PurgeChange { .. } => None,
+        | Request::PurgeChange { .. }
+        | Request::Subtitle { .. } => None,
         _ => return answer(socket, request, roots, taken),
     };
     // Keep admission and the pending count together. A fast writer cannot
@@ -487,9 +569,9 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
         // A Place is in hand until its reply is worked out, whatever its journal says.
         Request::Status { placement } if taken.has(placement.id) => Reply::Pending,
         // Only a definite answer is one to review: another request's intent, its files released,
-        // a placement that stopped, a file no longer as recorded, a destination under none of the
-        // worker's library roots. Any other error may pass: the status is unread, in the worker's
-        // words, and the next read answers.
+        // a placement that stopped with the library changed, a file no longer as recorded, a
+        // destination under none of the worker's library roots. Any other error may pass: the
+        // status is unread, in the worker's words, and the next read answers.
         Request::Status { placement } => match super::filesystem::receipt(roots, &placement) {
             Ok(Some(receipt)) => Reply::Placed { receipt },
             Ok(None) => Reply::Pending,
@@ -505,22 +587,24 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
             }
         },
         // Only a definite answer is one to review, as for a status: any other error may pass.
-        Request::Undo { placement, begin } => {
-            match super::filesystem::undo(roots, &placement, begin) {
-                Ok(()) => Reply::Undone,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => Reply::Review {
+        Request::Undo {
+            placement,
+            standing,
+            begin,
+        } => match super::filesystem::undo(roots, &placement, standing.as_ref(), begin) {
+            Ok(()) => Reply::Undone,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Reply::Review {
+                message: e.to_string(),
+            },
+            Err(e) => {
+                tracing::warn!(placement = %placement.id, error = %e, "an original was not brought back");
+                Reply::Unread {
                     message: e.to_string(),
-                },
-                Err(e) => {
-                    tracing::warn!(placement = %placement.id, error = %e, "an original was not brought back");
-                    Reply::Unread {
-                        message: e.to_string(),
-                    }
                 }
             }
-        }
+        },
         Request::Change { change, begin } => settled(
             change.id,
             super::moves::change(roots, &change, begin),
@@ -536,7 +620,25 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
                 Reply::Released { bytes }
             })
         }
-        Request::Release { placement } => match super::filesystem::release(roots, &placement) {
+        Request::Subtitle { subtitle, content } => settled(
+            subtitle.id,
+            super::subtitles::subtitle(roots, &subtitle, &content),
+            |()| Reply::Changed,
+        ),
+        Request::Intact { placement } => settled(
+            placement.id,
+            super::filesystem::intact(roots, &placement),
+            |()| Reply::Changed,
+        ),
+        Request::IntactChange { change } => {
+            settled(change.id, super::moves::intact(roots, &change), |()| {
+                Reply::Changed
+            })
+        }
+        Request::Release {
+            placement,
+            standing,
+        } => match super::filesystem::release(roots, &placement, standing.as_ref()) {
             Ok(bytes) => Reply::Released { bytes },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
             Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
@@ -547,8 +649,8 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
     }
 }
 
-/// The reply to a change of library files. Only a definite answer is one to review: any other error
-/// may pass, and the next request answers.
+/// The reply to a change of library files or to a subtitle. Only a definite answer is one to
+/// review: any other error may pass, and the next request answers.
 fn settled<T>(id: Uuid, done: io::Result<T>, reply: impl FnOnce(T) -> Reply) -> Reply {
     match done {
         Ok(done) => reply(done),

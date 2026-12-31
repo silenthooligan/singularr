@@ -1807,7 +1807,9 @@ pub(super) async fn for_failure(
         let Ok(listing) = client.listing().await else {
             return unconfirmed();
         };
-        match failed::check_delayed(s.pool(), original, retry.failure, &listing.downloads).await? {
+        let hours = s.download_rules().stuck_hours;
+        let downloads = &listing.downloads;
+        match failed::check_delayed(s.pool(), original, retry.failure, downloads, hours).await? {
             RetryCheck::Failed => {}
             RetryCheck::Stop(why) => return skipped(&why),
             RetryCheck::Unconfirmed => return unconfirmed(),

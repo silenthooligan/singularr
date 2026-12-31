@@ -669,7 +669,7 @@
         const file = i.source === 'file';
         const external = file || i.source === 'environment';
         const related = integrationGroups().filter(g => (i.group === 'metadata' && g.id === 'metadata')
-          || (i.type === 'radarr' && g.id === 'movieImports') || (i.group === 'processing' && g.id === 'processing')
+          || (i.type === 'radarr' && g.id === 'movieImports') || (i.type === 'qbittorrent' && g.id === 'downloads') || (i.group === 'processing' && g.id === 'processing')
           || (g.id === 'connections' && i.group !== 'metadata'));
         const manager = MQ.live && MQ.caller?.kind === 'owner' && ['radarr', 'sonarr'].includes(i.type);
         const workspaceKey = manager && MQ.managerConnection.local(fields);
@@ -784,7 +784,7 @@
         });
         const acc = accessOf(i);
         if (acc) {
-          const needsOwner = id => ['manage-folders', 'request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'replace-import', 'rename-files', 'delete-files', 'place'].includes(id);
+          const needsOwner = id => ['manage-folders', 'request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'replace-import', 'rename-files', 'delete-files', 'write-subtitles', 'download-subtitles', 'make-subtitles', 'translate-subtitles', 'remove-download', 'place'].includes(id);
           const ownerOnly = id => MQ.live && needsOwner(id) && MQ.caller?.kind !== 'owner';
           const set = async (action, v) => {
             if (!MQ.live || !local('access') || acc.fixed || (v === 'act' && ownerOnly(action.id))) return false;

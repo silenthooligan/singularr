@@ -10,6 +10,9 @@ use crate::core::config::{Config, Integration, IntegrationType};
 use crate::core::model::Grant;
 use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
+use crate::engines::access::{
+    AI, AI_NAME, OPENSUBTITLES, OPENSUBTITLES_NAME, WHISPER, WHISPER_NAME,
+};
 use crate::engines::model::IntegrationView;
 use crate::engines::store::EngineStateRow;
 use chrono::{DateTime, Utc};
@@ -107,7 +110,7 @@ pub fn kinds() -> Vec<IntegrationKind> {
 /// These types, each as its manifest states it, then the metadata providers.
 pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
     let mut out: Vec<IntegrationKind> = types.iter().map(|m| kind_of(m)).collect();
-    for (id, label, description, reads, field, secret) in [
+    for (id, label, description, reads, writes, field, secret) in [
         (
             "tmdb",
             "TMDB",
@@ -118,6 +121,7 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
                 "Collections",
                 "Artwork, trailers and where to watch",
             ][..],
+            &[][..],
             "token",
             "Read access token",
         ),
@@ -126,8 +130,36 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             "TVDB",
             "Episode order and numbering",
             &["Series and seasons"][..],
+            &[][..],
             "key",
             "API key",
+        ),
+        (
+            OPENSUBTITLES,
+            OPENSUBTITLES_NAME,
+            "Missing subtitles for library videos",
+            &["Subtitles by title, episode and file"][..],
+            &["Download subtitles within the account's daily allowance"][..],
+            "key",
+            "API key",
+        ),
+        (
+            WHISPER,
+            WHISPER_NAME,
+            "Subtitles made from a video's sound",
+            &["The language spoken in a video"][..],
+            &["Make subtitles from a video's sound"][..],
+            "address",
+            "Address",
+        ),
+        (
+            AI,
+            AI_NAME,
+            "Subtitles translated by a language model",
+            &["Models"][..],
+            &["Translate subtitles into another language"][..],
+            "address",
+            "Address",
         ),
     ] {
         out.push(IntegrationKind {
@@ -138,12 +170,12 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             max: Some(1),
             available: true,
             reads: reads.iter().map(|r| r.to_string()).collect(),
-            writes: Vec::new(),
+            writes: writes.iter().map(|w: &&str| w.to_string()).collect(),
             selects_connected: false,
             fields: vec![type_field(
                 field,
                 secret,
-                "secret",
+                if field == "address" { "url" } else { "secret" },
                 None,
                 "Read from an environment variable",
                 "connection",
@@ -385,6 +417,66 @@ pub fn placement_panel(
         access: access.access.as_str().to_string(),
         access_source: access.source.to_string(),
         actions,
+    }
+}
+
+/// The provider of subtitles as an integration: a metadata provider that also has an action.
+pub fn subtitles_panel(
+    access: &crate::engines::access::AccessState,
+    needs: Option<&str>,
+    checks: &[Check],
+) -> IntegrationPanel {
+    let actions = access.action_views();
+    IntegrationPanel {
+        writes: actions.iter().map(|a| a.label.clone()).collect(),
+        access: access.access.as_str().to_string(),
+        access_source: access.source.to_string(),
+        actions,
+        ..provider_panel(
+            OPENSUBTITLES,
+            OPENSUBTITLES_NAME,
+            needs.is_none(),
+            needs,
+            singularr_sdk::subtitles::OPENSUBTITLES_HOST,
+            checks,
+        )
+    }
+}
+
+/// The Whisper service as an integration, by the address it is reached at.
+pub fn whisper_panel(
+    access: &crate::engines::access::AccessState,
+    address: Option<&str>,
+    checks: &[Check],
+) -> IntegrationPanel {
+    let of = (WHISPER, WHISPER_NAME, "SINGULARR_WHISPER_URL");
+    service_panel(of, access, address, checks)
+}
+
+/// The AI service, the same way.
+pub fn ai_panel(
+    access: &crate::engines::access::AccessState,
+    address: Option<&str>,
+    checks: &[Check],
+) -> IntegrationPanel {
+    service_panel((AI, AI_NAME, "SINGULARR_AI_URL"), access, address, checks)
+}
+
+fn service_panel(
+    (id, name, var): (&str, &str, &str),
+    access: &crate::engines::access::AccessState,
+    address: Option<&str>,
+    checks: &[Check],
+) -> IntegrationPanel {
+    let actions = access.action_views();
+    let needs = address.is_none().then_some(var);
+    IntegrationPanel {
+        address: address.map(crate::core::config::redact_url),
+        writes: actions.iter().map(|a| a.label.clone()).collect(),
+        access: access.access.as_str().to_string(),
+        access_source: access.source.to_string(),
+        actions,
+        ..provider_panel(id, name, needs.is_none(), needs, "", checks)
     }
 }
 

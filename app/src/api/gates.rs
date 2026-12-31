@@ -566,6 +566,19 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/acquire/libraries/{library}/files/changes"),
     ("post", "/acquire/libraries/{library}/files/changes"),
     ("post", "/acquire/file-changes/{id}/undo"),
+    ("post", "/acquire/subtitles/{id}/remove"),
+    ("get", "/acquire/subtitles/schedules"),
+    ("put", "/acquire/subtitles/schedules/{library}"),
+    ("get", "/acquire/subtitles/schedules/{library}/results"),
+    ("post", "/acquire/subtitles/search"),
+    ("post", "/acquire/subtitles/take"),
+    ("post", "/acquire/subtitles/make"),
+    ("post", "/acquire/subtitles/translate"),
+    ("get", "/acquire/retention"),
+    ("put", "/acquire/retention/{library}"),
+    ("get", "/acquire/retention/{library}/titles"),
+    ("post", "/acquire/retention/{library}/keep"),
+    ("post", "/acquire/retention/{library}/release"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -722,10 +735,11 @@ const AREAS: &[(Area, &str, &str)] = &[
 pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
 
 /// The area of an integration's action: a manager's search, grab, import or removal is
-/// acquire's, and so are a download client's grab, the placement worker's `place` and a Plex
+/// acquire's, and so are a download client's grab and removal, the placement worker's `place` and a Plex
 /// server's `scan`.
 fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
-    let client_grab = action == crate::acquire::grabs::GRAB
+    let client_grab = [crate::acquire::grabs::GRAB, crate::acquire::cleanup::REMOVE]
+        .contains(&action)
         && state.config.downloads.iter().any(|c| c.id == integration);
     // The placement worker's `place`: an import's, Acquire's.
     let placement =
@@ -912,6 +926,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         }
         if path.starts_with("/acquire/libraries") || path.starts_with("/acquire/file-changes") {
             return caller.owner_only("Library files");
+        }
+        if path.starts_with("/acquire/subtitles") {
+            return caller.owner_only("Library subtitles");
         }
         if path == "/activity/deliveries" {
             return caller.owner_only("Delivery history");
@@ -1160,6 +1177,24 @@ pub fn grant_line(method: &str, path: &str) -> String {
     {
         return "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files."
             .into();
+    }
+    if path.starts_with("/acquire/subtitles") && OWNER_ONLY.contains(&(method, path)) {
+        return match path {
+            "/acquire/subtitles/{id}/remove" => {
+                "**Grant:** only the owner may remove a subtitle. It needs the placement action write-subtitles."
+            }
+            "/acquire/subtitles/take" => {
+                "**Grant:** only the owner may download a subtitle. It needs the action download-subtitles of OpenSubtitles.com and the placement action write-subtitles."
+            }
+            "/acquire/subtitles/translate" => {
+                "**Grant:** only the owner may have a subtitle translated. It needs the action translate-subtitles of the AI service and the placement action write-subtitles."
+            }
+            "/acquire/subtitles/make" => {
+                "**Grant:** only the owner may have a subtitle made. It needs the action make-subtitles of the Whisper service and the placement action write-subtitles."
+            }
+            _ => "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        }
+        .into();
     }
     if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may read delivery history.".to_string();

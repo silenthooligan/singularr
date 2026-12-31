@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 const FOLDER: &str = "Films/Fixture Film (1999) {tmdb-4242}";
 const SERIES: &str = "Series/Fixture Show (2001) {tvdb-74343}";
 
-async fn allow(fx: &Fx, on: bool) {
+pub(super) async fn allow(fx: &Fx, on: bool) {
     let to = if on { "act" } else { "read" };
     let body = json!({"actions": {"rename-files": to, "delete-files": to}});
     let (status, _, detail) = call(
@@ -26,7 +26,7 @@ async fn allow(fx: &Fx, on: bool) {
     assert_eq!(status, StatusCode::OK, "{detail}");
 }
 
-async fn known(fx: &Fx) {
+pub(super) async fn known(fx: &Fx) {
     sqlx::query(
         "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title,year) VALUES
             ('movie:4242','movie',4242,'Fixture Film','fixture film',1999),
@@ -37,7 +37,7 @@ async fn known(fx: &Fx) {
     .unwrap();
 }
 
-async fn monitor(fx: &Fx, library: &str, kind: &str, tmdb: i64) {
+pub(super) async fn monitor(fx: &Fx, library: &str, kind: &str, tmdb: i64) {
     sqlx::query(
         "INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
          VALUES($1,$2,$3,true,'user:owner@example.com')",
@@ -70,7 +70,7 @@ fn film_folder(fx: &Fx) -> PathBuf {
     folder
 }
 
-fn names(folder: &Path) -> Vec<String> {
+pub(super) fn names(folder: &Path) -> Vec<String> {
     entries(folder).into_iter().map(|e| e.0).collect()
 }
 
@@ -126,7 +126,7 @@ async fn changes(fx: &Fx, library: &str) -> Vec<Value> {
 }
 
 /// Every act of the worker sent and read, then the pass that takes note of it.
-async fn finish(fx: &Fx) {
+pub(super) async fn finish(fx: &Fx) {
     for states in [&["pending"][..], &["sent", "unknown"][..]] {
         let open: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM acts WHERE integration='placement' AND state=ANY($1) ORDER BY id",

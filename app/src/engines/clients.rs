@@ -324,7 +324,11 @@ mod tests {
             let declared: Vec<&str> = actions(kind).iter().map(|a| a.id).collect();
             let mut acts: Vec<&str> = calls(kind).acts.iter().map(|a| a.action).collect();
             acts.dedup();
-            let expected: &[&str] = if adds { &["grab"] } else { &[] };
+            let expected: &[&str] = match kind {
+                ClientKind::Qbittorrent => &["grab", "remove-download"],
+                ClientKind::Sabnzbd => &["grab"],
+                _ => &[],
+            };
             assert_eq!(
                 (declared.as_slice(), acts.as_slice()),
                 (expected, expected),

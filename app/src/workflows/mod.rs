@@ -33,13 +33,19 @@ pub trait Runtime: Clone + Send + Sync + 'static {
     fn metadata(&self) -> &ProviderSet;
     fn policy(&self) -> &PolicyHandle;
     fn native_searches(&self) -> &automatic::Running;
+    /// The owner's rules for the downloads of the grabs.
+    fn download_rules(&self) -> crate::acquire::cleanup::Rules;
+    /// How many days plays are kept. None: forever.
+    fn plays_kept(&self) -> Option<i64>;
+    /// What a change of a library's files needs.
+    fn files(&self) -> crate::core::error::AppResult<crate::import::ImportDeps>;
     fn outbox(&self) -> Outbox;
 }
 
 pub(crate) const SEND_WAIT: Duration = Duration::from_secs(30);
 
 /// Only public reasons belong in a request or a retry record.
-fn reason(error: AppError) -> String {
+pub(crate) fn reason(error: AppError) -> String {
     match error {
         AppError::Db(_) => "Database unavailable".into(),
         AppError::Internal(_) => "Internal error".into(),

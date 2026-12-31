@@ -924,16 +924,41 @@ impl Handler for DownloadsJob {
                     }
                 };
                 // A grab's download Failed on reads five minutes apart is recorded once: its
-                // release is refused for its title and the title is free (`acquire::failed`).
+                // release is refused for its title and the title is free (`acquire::failed`). One
+                // without progress for the owner's hours counts as Failed (`acquire::cleanup`).
+                let rules = crate::acquire::cleanup::Rules::of(&sync.deps.settings);
+                if let Err(e) = crate::acquire::cleanup::count_idle(
+                    &sync.deps.pool,
+                    &client,
+                    &listing.downloads,
+                )
+                .await
+                {
+                    tracing::warn!(client = %id, error = %e, "the progress of a client's downloads could not be counted");
+                }
                 if let Err(e) = crate::acquire::failed::observe(
                     &sync.deps.pool,
                     &journal,
                     &id,
                     &listing.downloads,
+                    rules.stuck_hours,
                 )
                 .await
                 {
                     tracing::warn!(client = %id, error = %e, "the failed downloads of a client could not be read");
+                }
+                if let Err(e) = crate::acquire::cleanup::pass(
+                    &sync.deps.pool,
+                    &journal,
+                    &outbox,
+                    &sync.deps.engines,
+                    &client,
+                    &listing.downloads,
+                    &rules,
+                )
+                .await
+                {
+                    tracing::warn!(client = %id, error = %e, "the downloads to remove could not be read");
                 }
                 match store_listing(
                     &sync.deps,
@@ -1173,8 +1198,8 @@ pub async fn refresh_gauges(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 /// Refresh the gauges every 30 seconds. Started by the server on its own, so the numbers
 /// are there when the sync is switched off.
-pub fn spawn_gauges(pool: PgPool) -> JoinHandle<()> {
-    tokio::spawn(gauges_loop(pool))
+pub fn spawn_gauges(pool: PgPool, placement: Option<std::path::PathBuf>) -> JoinHandle<()> {
+    tokio::spawn(gauges_loop(pool, placement))
 }
 
 /// The key of the movie folders' scan in the job runtime.
@@ -1235,12 +1260,15 @@ impl Handler for FolderScan {
     }
 }
 
-async fn gauges_loop(pool: PgPool) {
+async fn gauges_loop(pool: PgPool, placement: Option<std::path::PathBuf>) {
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {
         tick.tick().await;
         if let Err(e) = refresh_gauges(&pool).await {
             tracing::debug!(error = %e, "gauges were not refreshed");
+        }
+        if let Err(e) = crate::import::watch::gauges(&pool, placement.as_deref()).await {
+            tracing::warn!(error = %e, "the gauges of the library files were not refreshed");
         }
     }
 }

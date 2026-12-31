@@ -63,9 +63,19 @@ pub(super) fn start(top: &Path, libraries: &[&Path], staging: &Path) -> Worker {
 /// A test's fixture with the placement worker configured and running: the movie and show roots
 /// its libraries, the download root its staging root.
 pub(super) async fn with_worker(name: &str) -> Option<(Fx, Folder, Worker)> {
+    with_worker_and(name, &[]).await
+}
+
+/// The same, with more variables set.
+pub(super) async fn with_worker_and(
+    name: &str,
+    extra: &[(&str, &str)],
+) -> Option<(Fx, Folder, Worker)> {
     let top = Folder::new(&format!("{name}-worker"));
     let socket = socket_in(&top.0).display().to_string();
-    let fx = fixture_with(name, &[("SINGULARR_PLACEMENT_SOCKET", socket.as_str())]).await?;
+    let mut env = vec![("SINGULARR_PLACEMENT_SOCKET", socket.as_str())];
+    env.extend_from_slice(extra);
+    let fx = fixture_with(name, &env).await?;
     let worker = start(&top.0, &[&fx.movies, &fx.shows], &fx.downloads);
     Some((fx, top, worker))
 }
@@ -445,6 +455,34 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
         acts.iter().all(|a| a.1 == "confirmed" && a.2 == 1),
         "{acts:?}"
     );
+    fx.db.drop_db().await;
+}
+
+/// A run takes an import through every step that waits for nothing. It stops at the worker and at a
+/// wait, which it looks at once.
+#[tokio::test]
+async fn one_run_takes_a_download_to_the_worker_and_one_more_to_placed() {
+    let Some((fx, _top, _worker)) = with_worker("place_one_run").await else {
+        return;
+    };
+    feature_download(&fx, "films", "PAPB1").await;
+    let state = async || only(fx.pool()).await.0;
+    // Not switched on: named, and waiting for the owner.
+    let first = import::run(&fx.deps).await.unwrap();
+    let row = state().await;
+    assert_eq!((first.started, row.state.as_str()), (1, "named"), "{row:?}");
+    assert_eq!(row.wait_class.as_deref(), Some("read_only"), "{row:?}");
+    assert_eq!(import::run(&fx.deps).await.unwrap().moved, 0);
+    switch_on(&fx).await;
+    import::run(&fx.deps).await.unwrap();
+    assert_eq!(state().await.state, "placing");
+    assert_eq!(place_acts(&fx).await.len(), 1);
+    // The worker has it: another run changes nothing.
+    import::run(&fx.deps).await.unwrap();
+    assert_eq!(state().await.state, "placing");
+    deliver(&fx).await;
+    import::run(&fx.deps).await.unwrap();
+    assert_eq!(state().await.state, "placed");
     fx.db.drop_db().await;
 }
 
@@ -2174,8 +2212,12 @@ fn the_import_code_writes_no_file() {
         "libc::",
     ];
     let mut read = 0;
-    for e in std::fs::read_dir(&dir).unwrap() {
-        let path = e.unwrap().path();
+    let mut paths = vec![dir];
+    while let Some(path) = paths.pop() {
+        if path.is_dir() {
+            paths.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
         let text = std::fs::read_to_string(&path).unwrap();
         let code = text.split("#[cfg(test)]").next().unwrap();
         for w in writes {

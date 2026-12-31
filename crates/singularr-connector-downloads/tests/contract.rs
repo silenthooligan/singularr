@@ -48,6 +48,9 @@ impl qbit::Endpoint for Recorded {
     async fn unmark(&self, _mark: &str, _check: &dyn SendCheck) -> Result<(), EngineError> {
         panic!("unexpected tag removal")
     }
+    async fn remove(&self, _hash: &str, _check: &dyn SendCheck) -> Result<(), EngineError> {
+        panic!("unexpected removal")
+    }
 }
 
 #[async_trait]
@@ -115,7 +118,7 @@ impl sabnzbd::Endpoint for Recorded {
 }
 
 #[tokio::test]
-async fn each_manifest_constructs_the_matching_reader_and_only_two_declare_grab() {
+async fn each_manifest_constructs_the_matching_reader_and_only_two_declare_acts() {
     let mut ids = Vec::new();
     for reg in ALL {
         let kind = reg.manifest.type_id;
@@ -123,12 +126,25 @@ async fn each_manifest_constructs_the_matching_reader_and_only_two_declare_grab(
         let client = (reg.connect)("configured".into(), &Recorded).unwrap();
         assert_eq!(client.id(), "configured");
         assert_eq!(client.kind(), kind);
-        let adds = matches!(kind, "qbittorrent" | "sabnzbd");
-        assert_eq!(client.adds(), adds);
-        assert_eq!(reg.manifest.actions.len(), usize::from(adds));
+        let actions: &[&str] = match kind {
+            "qbittorrent" => &["grab", "remove-download"],
+            "sabnzbd" => &["grab"],
+            _ => &[],
+        };
+        assert_eq!(client.adds(), !actions.is_empty());
+        let declared: Vec<&str> = reg.manifest.actions.iter().map(|a| a.id).collect();
+        assert_eq!(declared, actions);
         let calls = (reg.calls)();
-        assert_eq!(!calls.acts.is_empty(), adds);
-        assert!(calls.acts.iter().all(|a| a.action == "grab"));
+        for action in actions {
+            assert!(
+                calls.acts.iter().any(|a| a.action == *action),
+                "{kind}: no call for {action}"
+            );
+        }
+        assert!(
+            calls.acts.iter().all(|a| actions.contains(&a.action)),
+            "{kind}: a call without its action"
+        );
         assert!(calls.no_get || !calls.gets.is_empty());
         let files = client.listing().await.unwrap();
         assert_eq!(files.downloads.len(), usize::from(kind == "qbittorrent"));

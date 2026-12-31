@@ -144,6 +144,17 @@ pub async fn take_open(pool: &PgPool, limit: i64) -> Result<Vec<ImportRow>, sqlx
     .await
 }
 
+/// One import, while it is open and due a look.
+pub async fn due(pool: &PgPool, id: i64) -> Result<Option<ImportRow>, sqlx::Error> {
+    sqlx::query_as::<_, ImportRow>(sqlx::AssertSqlSafe(format!(
+        "{IMPORT} WHERE i.id = $1 AND i.closed_at IS NULL
+           AND (i.next_look_at IS NULL OR i.next_look_at <= now())"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// An import a pass steps now: the next pass takes the others first.
 pub async fn looked(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE native_imports SET looked_at = now() WHERE id = $1")

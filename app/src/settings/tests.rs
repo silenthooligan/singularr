@@ -564,8 +564,10 @@ fn everything_the_configuration_reads_is_visible() {
             "{name} is read nowhere the test looks"
         );
     }
+    // What an access variable fixes is shown on its integration's own page.
     let ours = |n: &&str| {
         (n.starts_with("SINGULARR_") || *n == "DATABASE_URL")
+            && !n.ends_with("_ACCESS")
             && !n.starts_with("SINGULARR_REQUESTS_")
             && *n != "SINGULARR_FACE"
     };

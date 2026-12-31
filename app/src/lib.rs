@@ -58,6 +58,16 @@ pub mod requests;
 #[cfg(feature = "ssr")]
 pub mod import;
 
+/// Missing subtitles of the Native libraries: what is wanted, the search at a provider, the choice and
+/// the download.
+#[cfg(feature = "ssr")]
+pub mod subtitles;
+
+/// Movies and seasons of the Native libraries removed by the owner's rules: watched, or not played for a
+/// long time.
+#[cfg(feature = "ssr")]
+pub mod retention;
+
 pub mod music;
 
 pub mod homemovies;

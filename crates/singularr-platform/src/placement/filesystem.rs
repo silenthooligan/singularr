@@ -1,4 +1,4 @@
-use super::{Content, Destination, Placement, Receipt, WriterRoots};
+use super::{Content, Destination, Placement, Receipt, Standing, WriterRoots};
 use rustix::fs::{
     AtFlags, FlockOperation, Mode, OFlags, RenameFlags, flock, linkat, mkdirat, open, openat,
     renameat, renameat_with, unlinkat,
@@ -910,6 +910,34 @@ fn backup_dir(roots: &WriterRoots, request: &Placement, create: bool) -> io::Res
     open_dir(&journal, request.id.to_string().as_ref())
 }
 
+/// Where a finished placement keeps its original. A replacement in one folder keeps it in its own
+/// journal, also once that folder is gone.
+fn kept_dir(roots: &WriterRoots, job: &File, request: &Placement) -> io::Result<File> {
+    if request.original.parent() == request.destination.parent() {
+        job.try_clone()
+    } else {
+        backup_dir(roots, request, false)
+    }
+}
+
+/// Where an original returns to, its folders made again when another tool removed them.
+fn place_of<'a>(roots: &WriterRoots, original: &'a Path) -> io::Result<Location<'a>> {
+    match locate(&roots.libraries, original) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        other => return other,
+    }
+    let folder = original
+        .parent()
+        .ok_or_else(|| Error::other("a parent directory is required"))?;
+    let (root, dir, missing) = nearest(&roots.libraries, folder)?;
+    if missing.len() > usize::from(super::FOLDERS) {
+        return Err(refused("Library folder unavailable"));
+    }
+    check_mount(roots, folder, &root, &dir)?;
+    make_all(roots, folder, &root, dir, missing)?;
+    locate(&roots.libraries, original)
+}
+
 /// The installed file and the retained original as a receipt records them.
 fn stamps(
     roots: &WriterRoots,
@@ -1058,10 +1086,35 @@ fn not_as_recorded(e: &Error) -> bool {
     ) || matches!(Errno::from_io_error(e), Some(Errno::LOOP | Errno::NOTDIR))
 }
 
+fn if_there<T>(found: io::Result<T>) -> io::Result<Option<T>> {
+    match found {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+/// Whether a placement that stopped left the library as it was: its original was not taken out, and
+/// its own file has no name there.
+fn untouched(roots: &WriterRoots, job: &File, request: &Placement) -> io::Result<bool> {
+    let backup = if request.mode == Destination::MoveToFolder {
+        if_there(backup_dir(roots, request, false))?
+    } else {
+        Some(job.try_clone()?)
+    };
+    if let Some(backup) = backup
+        && present(&backup, "original".as_ref())?.is_some()
+    {
+        return Ok(false);
+    }
+    // Without its folder no file stands there.
+    let dest = if_there(locate(&roots.libraries, &request.destination))?;
+    dest.map_or(Ok(true), |dest| Ok(!published(job, &dest)?))
+}
+
 /// Read-only reconciliation after an RPC timeout or controller restart. The definite answers are
-/// `NotConnected` (no intent: never taken) and `InvalidData` (another request's intent, its files
-/// released, a placement that stopped, a file no longer as recorded). Any other error is one that
-/// may pass.
+/// `NotConnected` (no intent, or one that stopped before the library changed: it may be sent again)
+/// and `InvalidData` (another request's intent, its files released, a placement that stopped with
+/// the library changed, a file no longer as recorded). Any other error is one that may pass.
 pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Option<Receipt>> {
     #[cfg(test)]
     if UNREADABLE.lock().expect("unreadable").contains(&request.id) {
@@ -1099,6 +1152,10 @@ pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Op
         // An exclusive lock identifies an active copy. The startup pass resolves an interruption.
         return match flock(&job, FlockOperation::NonBlockingLockShared) {
             Err(Errno::AGAIN) => Ok(None),
+            Ok(()) if untouched(roots, &job, request)? => Err(Error::new(
+                io::ErrorKind::NotConnected,
+                "The placement stopped before the library changed",
+            )),
             Ok(()) => Err(Error::new(
                 io::ErrorKind::InvalidData,
                 "The previous placement stopped. Review the retained files and retry.",
@@ -1185,12 +1242,17 @@ fn still_placed(roots: &WriterRoots, job: &File, request: &Placement) -> io::Res
 }
 
 /// Release what a finished placement retains: the verified copy of the displaced original and
-/// the private link to the installed output. Only while the installed file and the retained copy
-/// are the ones its receipt recorded: the replacement is still in the library. Once a
-/// replacement was taken back, what goes is its own file, and only while the original is in the
-/// library. The intent and the receipt record stay, with a marker. A release cut short is
-/// finished by the next one. Answers the bytes of the file this call removed.
-pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u64> {
+/// the private link to the installed output. Only while the library's file is the one its receipt
+/// recorded or, with `standing`, while the title has that file: another tool may have re-encoded
+/// it. Once a replacement was taken back, what goes is its own file, and the one that held the
+/// title's place then, and only while the original or `standing` is in the library. The intent
+/// and the receipt record stay, with a marker. A release cut short is finished by the next one.
+/// Answers the bytes of the files this call removed.
+pub(super) fn release(
+    roots: &WriterRoots,
+    request: &Placement,
+    standing: Option<&Standing>,
+) -> io::Result<u64> {
     let job = held_job(roots, request)?;
     let undone = present(&job, UNDONE.as_ref())?.is_some();
     if !undone && present(&job, UNDOING.as_ref())?.is_some() {
@@ -1200,7 +1262,12 @@ pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u6
         ));
     }
     if present(&job, RELEASED.as_ref())?.is_none() {
-        if undone {
+        if let Some(standing) = standing {
+            if present(&job, "placed".as_ref())?.is_none() {
+                return Err(refused(UNFINISHED));
+            }
+            stands(roots, standing)?;
+        } else if undone {
             let original = locate(&roots.libraries, &request.original)?;
             if !same_name_held(&job, &original)? {
                 return Err(refused(
@@ -1214,7 +1281,7 @@ pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u6
     }
     let mut freed = 0;
     if request.expected.is_some() && request.mode != Destination::CopyToFolder {
-        let backup = match backup_dir(roots, request, false) {
+        let backup = match kept_dir(roots, &job, request) {
             Ok(backup) => Some(backup),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -1235,10 +1302,30 @@ pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u6
             backup.sync_all()?;
         }
     }
+    if undone && let Some(file) = present(&job, REMOVED.as_ref())? {
+        freed += file.metadata()?.len();
+        remove_partial(&job, REMOVED)?;
+    }
     // A second name of the installed file: the library's own entry stays.
     remove_partial(&job, "ready")?;
     job.sync_all()?;
     Ok(freed)
+}
+
+const UNFINISHED: &str = "The placement did not finish. Its retained files stay for review.";
+
+/// The library's file the app read just now: its folder, its name and its inode.
+fn stands<'a>(roots: &WriterRoots, standing: &'a Standing) -> io::Result<(Location<'a>, u64)> {
+    let gone = |e: Error| match e.kind() {
+        io::ErrorKind::NotFound => refused(super::moves::FILE_CHANGED),
+        _ => e,
+    };
+    let at = locate(&roots.libraries, &standing.path).map_err(gone)?;
+    let inode = super::moves::as_reviewed(&at.parent, at.name, standing.bytes, &standing.print)?;
+    if standing.bytes == 0 {
+        return Err(refused("The library's file is empty"));
+    }
+    Ok((at, inode))
 }
 
 /// Whether the library's entry is the retained original itself.
@@ -1252,11 +1339,42 @@ fn same_name_held(job: &File, original: &Location<'_>) -> io::Result<bool> {
     }
 }
 
-/// Take a finished replacement back: the retained original returns to its name, and the
-/// replacement's file stays in the journal. Only while both are the ones the receipt recorded,
-/// and into a free name. Begun, it is finished by the next call or by the worker's next start.
-/// `begin` false only finishes one already begun, and answers `NotConnected` without one.
-pub(super) fn undo(roots: &WriterRoots, request: &Placement, begin: bool) -> io::Result<()> {
+/// The library's file that makes way for an original, by its path and inode: the record of
+/// [`UNDOING`]. Without one (an earlier worker wrote none) it is the replacement itself.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct MakesWay {
+    file: Option<(std::path::PathBuf, u64)>,
+}
+
+impl MakesWay {
+    fn read(job: &File, request: &Placement) -> io::Result<MakesWay> {
+        let mut bytes = Vec::new();
+        if let Some(marker) = present(job, UNDOING.as_ref())? {
+            marker.take(32_769).read_to_end(&mut bytes)?;
+        }
+        if !bytes.is_empty() {
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        let ready = regular(job, "ready".as_ref())?;
+        Ok(MakesWay {
+            file: Some((request.destination.clone(), ready.metadata()?.ino())),
+        })
+    }
+}
+
+/// Take a finished replacement back: the retained original returns to its name, and the file that
+/// holds the title's place goes into the journal. That is the replacement as its receipt recorded
+/// it or, with `standing`, the file the app read there just now, whatever another tool made of it.
+/// Nothing is there: the original only returns. Begun, it is finished by the next call or by the
+/// worker's next start. `begin` false only finishes one already begun, and answers `NotConnected`
+/// without one.
+pub(super) fn undo(
+    roots: &WriterRoots,
+    request: &Placement,
+    standing: Option<&Standing>,
+    begin: bool,
+) -> io::Result<()> {
     if request.mode != Destination::Replace
         || request.original.parent() != request.destination.parent()
     {
@@ -1269,71 +1387,78 @@ pub(super) fn undo(roots: &WriterRoots, request: &Placement, begin: bool) -> io:
     if present(&job, UNDONE.as_ref())?.is_some() {
         return Ok(());
     }
-    let begun = present(&job, UNDOING.as_ref())?.is_some();
-    if !begun && !begin {
+    if present(&job, UNDOING.as_ref())?.is_some() {
+        return finish_undo(roots, &job, request);
+    }
+    if !begin {
         return Err(Error::new(
             io::ErrorKind::NotConnected,
             "The original was not asked back",
         ));
     }
-    if !begun && present(&job, RELEASED.as_ref())?.is_some() {
+    if present(&job, RELEASED.as_ref())?.is_some() {
         return Err(refused("The original was removed"));
     }
-    if !begun {
-        still_placed(roots, &job, request)?;
+    if present(&job, "placed".as_ref())?.is_none() {
+        return Err(refused(UNFINISHED));
     }
-    let original = locate(&roots.libraries, &request.original)?;
-    let dest = locate(&roots.libraries, &request.destination)?;
-    check_journal_mount(&job, &dest.parent)?;
-    if !same_file(&original.parent, &dest.parent)? {
-        return Err(refused("The library folder changed"));
+    if Content::read(&regular(&job, "original".as_ref())?)? != *expected {
+        return Err(refused("The original changed. Both files stay for review."));
     }
-    if !begun {
-        if original.name != dest.name && present(&original.parent, original.name)?.is_some() {
-            return Err(refused(NAME_TAKEN));
+    let original = place_of(roots, &request.original)?;
+    check_journal_mount(&job, &original.parent)?;
+    let makes_way = match standing {
+        Some(standing) => {
+            let (at, inode) = stands(roots, standing)?;
+            check_journal_mount(&job, &at.parent)?;
+            Some((standing.path.clone(), inode))
         }
-        if Content::read(&regular(&job, "original".as_ref())?)? != *expected {
-            return Err(refused("The original changed. Both files stay for review."));
+        None if present(&original.parent, file_name(&request.destination)?)?.is_some() => {
+            still_placed(roots, &job, request)?;
+            let ready = regular(&job, "ready".as_ref())?;
+            Some((request.destination.clone(), ready.metadata()?.ino()))
         }
-        publish_record(&job, UNDOING, b"")?;
+        None => None,
+    };
+    if makes_way.as_ref().map(|(path, _)| path) != Some(&request.original)
+        && present(&original.parent, original.name)?.is_some()
+    {
+        return Err(refused(NAME_TAKEN));
     }
-    undo_locked(&job, &original, &dest)
+    let record = serde_json::to_vec(&MakesWay { file: makes_way })?;
+    publish_record(&job, UNDOING, &record)?;
+    finish_undo(roots, &job, request)
+}
+
+fn file_name(path: &Path) -> io::Result<&OsStr> {
+    path.file_name()
+        .ok_or_else(|| Error::other("a library or staging filename is required"))
 }
 
 const NAME_TAKEN: &str = "Another file has the original's name";
 
 /// The moves of [`undo`], each one safe to repeat. The library is without the file between two
-/// renames only. A name another file took in between, or a replacement that changed, puts
-/// everything back.
-fn undo_locked(job: &File, original: &Location<'_>, dest: &Location<'_>) -> io::Result<()> {
-    let ready = regular(job, "ready".as_ref())?;
+/// renames only. A name another file took in between, or a file that is not the one that makes way,
+/// puts everything back.
+fn undo_locked(
+    job: &File,
+    original: &Location<'_>,
+    makes_way: Option<(&Location<'_>, u64)>,
+) -> io::Result<()> {
     if !same_name_held(job, original)? {
-        if present(job, REMOVED.as_ref())?.is_none()
-            && let Some(current) = present(&dest.parent, dest.name)?
+        if let Some((at, _)) = makes_way
+            && present(job, REMOVED.as_ref())?.is_none()
+            && present(&at.parent, at.name)?.is_some()
         {
-            if !same_file(&current, &ready)? {
-                remove_partial(job, UNDOING)?;
-                job.sync_all()?;
-                return Err(refused(
-                    "The library file changed. Both files stay for review.",
-                ));
-            }
-            renameat_with(
-                &dest.parent,
-                dest.name,
-                job,
-                REMOVED,
-                RenameFlags::NOREPLACE,
-            )?;
+            renameat_with(&at.parent, at.name, job, REMOVED, RenameFlags::NOREPLACE)?;
             job.sync_all()?;
-            dest.parent.sync_all()?;
+            at.parent.sync_all()?;
         }
         let taken = present(job, REMOVED.as_ref())?;
-        let ours = taken
-            .as_ref()
-            .map(|file| same_file(file, &ready))
-            .transpose()?
-            .unwrap_or(true);
+        let ours = match (&taken, makes_way) {
+            (Some(file), Some((_, inode))) => file.metadata()?.ino() == inode,
+            _ => true,
+        };
         let linked = if ours {
             linkat(
                 job,
@@ -1352,15 +1477,9 @@ fn undo_locked(job: &File, original: &Location<'_>, dest: &Location<'_>) -> io::
             ))
         };
         if let Err(e) = linked {
-            if taken.is_some() {
-                renameat_with(
-                    job,
-                    REMOVED,
-                    &dest.parent,
-                    dest.name,
-                    RenameFlags::NOREPLACE,
-                )?;
-                dest.parent.sync_all()?;
+            if let (Some(_), Some((at, _))) = (&taken, makes_way) {
+                renameat_with(job, REMOVED, &at.parent, at.name, RenameFlags::NOREPLACE)?;
+                at.parent.sync_all()?;
             }
             remove_partial(job, UNDOING)?;
             job.sync_all()?;
@@ -1368,21 +1487,97 @@ fn undo_locked(job: &File, original: &Location<'_>, dest: &Location<'_>) -> io::
         }
         original.parent.sync_all()?;
     }
-    // A second name of `ready`, which stays.
-    remove_partial(job, REMOVED)?;
+    // The replacement itself has a second name, `ready`, which stays. Any other file stays here.
+    if let (Some(taken), Some(ready)) = (
+        present(job, REMOVED.as_ref())?,
+        present(job, "ready".as_ref())?,
+    ) && same_file(&taken, &ready)?
+    {
+        remove_partial(job, REMOVED)?;
+    }
     publish_record(job, UNDONE, b"")
 }
 
-/// A replacement whose way back a stop cut short: finished at the worker's start.
+/// A replacement whose way back was begun: finished here, or at the worker's start after a stop
+/// cut it short.
 fn finish_undo(roots: &WriterRoots, job: &File, request: &Placement) -> io::Result<()> {
     if present(job, UNDOING.as_ref())?.is_none() || present(job, UNDONE.as_ref())?.is_some() {
         return Ok(());
     }
-    let original = locate(&roots.libraries, &request.original)?;
-    let dest = locate(&roots.libraries, &request.destination)?;
-    check_journal_mount(job, &dest.parent)?;
-    undo_locked(job, &original, &dest)
+    let original = place_of(roots, &request.original)?;
+    check_journal_mount(job, &original.parent)?;
+    let record = MakesWay::read(job, request)?;
+    let at = match &record.file {
+        Some((path, inode)) => {
+            let at = place_of(roots, path)?;
+            check_journal_mount(job, &at.parent)?;
+            Some((at, *inode))
+        }
+        None => None,
+    };
+    undo_locked(job, &original, at.as_ref().map(|(at, inode)| (at, *inode)))
 }
+
+/// Whether what a finished replacement retains is still there and still the same: the original, or
+/// the replacement's own file once the original came back. Nothing is written.
+pub(super) fn intact(roots: &WriterRoots, request: &Placement) -> io::Result<()> {
+    let job = job_of(roots, request)?;
+    match flock(&job, FlockOperation::NonBlockingLockShared) {
+        Ok(()) => {}
+        Err(Errno::AGAIN) => {
+            return Err(Error::new(
+                io::ErrorKind::WouldBlock,
+                "The placement is in progress",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    if present(&job, RELEASED.as_ref())?.is_some() {
+        return Err(refused("The original was removed"));
+    }
+    let Some(marker) = present(&job, "placed".as_ref())? else {
+        return Err(refused(UNFINISHED));
+    };
+    let mut recorded = Vec::new();
+    marker.take(1024).read_to_end(&mut recorded)?;
+    let recorded: serde_json::Value = serde_json::from_slice(&recorded)?;
+    let undone = present(&job, UNDONE.as_ref())?.is_some();
+    let (dir, name, record, bytes) = if undone {
+        let bytes = request.output.bytes;
+        (job, "ready", &recorded["installed"], bytes)
+    } else {
+        let bytes = request.expected.as_ref().map_or(0, |c| c.bytes);
+        (
+            kept_dir(roots, &job, request)?,
+            "original",
+            &recorded["retained"],
+            bytes,
+        )
+    };
+    let file = present(&dir, name.as_ref())
+        .and_then(|f| f.ok_or_else(|| refused(KEPT_GONE)))
+        .map_err(|e| {
+            if not_as_recorded(&e) {
+                refused(KEPT_GONE)
+            } else {
+                e
+            }
+        })?;
+    // A receipt of an earlier worker recorded no print: its size alone is held against it.
+    let same = file.metadata()?.len() == bytes
+        && match record[3].as_str().filter(|p| p.starts_with("sha256:")) {
+            Some(print) => super::sampled_print(&file)? == print,
+            None => true,
+        };
+    if same {
+        Ok(())
+    } else {
+        Err(refused(KEPT_CHANGED))
+    }
+}
+
+pub(super) const KEPT_GONE: &str = "The kept file is gone";
+pub(super) const KEPT_CHANGED: &str = "The kept file changed";
 
 /// The worker is the sole owner of its journal and never unlinks an existing library entry.
 /// Publishing a name and restoring a displaced file both require an empty destination.
@@ -1661,7 +1856,9 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
             let result = (|| -> io::Result<()> {
                 let job = child(&journal, &name)?;
                 flock(&job, FlockOperation::NonBlockingLockExclusive)?;
-                if super::moves::recover(roots, &root, &job)? {
+                if super::moves::recover(roots, &root, &job)?
+                    || super::subtitles::recover(roots, &root, &job)?
+                {
                     return Ok(());
                 }
                 let Some(intent) = present(&job, "intent.json".as_ref())? else {

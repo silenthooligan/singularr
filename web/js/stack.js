@@ -32,7 +32,7 @@
       adds: 'IMDb and Rotten Tomatoes scores, nothing written' },
     { id: 'processing', note: 'Files processed after import', groups: ['processing'],
       adds: 'A worker rewrites files after import' },
-    { id: 'metadata', note: 'Titles, artwork, ratings and episode order', groups: ['metadata'] },
+    { id: 'metadata', note: 'Titles, artwork, ratings, episode order and subtitles', groups: ['metadata'] },
   ].map(r => ({ ...r, label: MQ.roleLabels[r.id] }));
   /* What each path requires from outside, and what Singularr fills itself on it. Import is Singularr's own on Native
      only where the server imports (nativeImport). */
