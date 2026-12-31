@@ -21,7 +21,7 @@
 <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/contributions-welcome-5B3D92" alt="Contributions welcome"></a>
 </p>
 
-Singularr is a self-hosted media manager for Plex that also reads Jellyfin and Emby. Manage movies and shows, review requests, compare releases, follow downloads and see what is playing in one desktop workspace.
+Singularr is a self-hosted media manager for Plex, Jellyfin and Emby. Manage movies and shows, review requests, compare releases, follow downloads, find subtitles and see what is playing in one desktop workspace.
 
 ## Who manages my library?
 
@@ -30,13 +30,13 @@ Open **Settings → Libraries**. The **Managed by** column and the label below e
 | Task | Singularr manages the library | Keep Radarr or Sonarr |
 |---|---|---|
 | Choose a library | Add a library or select a media server section and choose **Use Singularr**. | Use **Switch manager** on an existing library to review its manager and profile. |
-| Quality and upgrades | Pick a profile. In **Rules → Quality profiles**, test a release name and see which rules add points, which subtract them and whether the file would change. | The manager keeps its profiles and cutoffs. A mapping lets you compare the Singularr score. |
-| Search and import | Connect an indexer and an external download client. Configure the [placement worker](docs/placement-worker.md) for imports. | The assigned manager searches and imports. Singularr can send the actions you explicitly allow. |
+| Quality and upgrades | Pick a profile for the library, or for one title. In **Rules → Quality profiles**, test a release name and see which rules add points, which subtract them and whether the file would change. Better files are offered to you, or taken within a daily limit once you turn that on. | The manager keeps its profiles and cutoffs. A mapping lets you compare the Singularr score. |
+| Search and import | Connect Prowlarr, Jackett or an indexer, and an external download client. Configure the [placement worker](docs/placement-worker.md) for imports. Automatic search starts off, and a trial shows its choices first. | The assigned manager searches and imports. Singularr can send the actions you explicitly allow. |
 | Folders | Browse a configured mount and pick the destination. A server folder describes what the media server sees. | Inspect manager roots. An owner can register an existing Radarr folder and change the next import for a missing movie. Sonarr folder browsing is read-only. |
 
 ## Status
 
-**0.4.3 is a beta.** Start with [one familiar title](docs/configuration.md#check-one-title-on-desktop). Check its folder, profile, download route and playback before switching another library. Keep a [tested backup](docs/backup.md) and leave existing managers available until you have checked recovery. See the [changelog](CHANGELOG.md) for upgrade notes and the [roadmap](docs/roadmap.md) for coverage.
+**0.4.4 is a beta.** Start with [one familiar title](docs/configuration.md#check-one-title-on-desktop). Check its folder, profile, download route and playback before switching another library. Keep a [tested backup](docs/backup.md) and leave existing managers available until you have checked recovery. See the [changelog](CHANGELOG.md) for upgrade notes and the [roadmap](docs/roadmap.md) for coverage.
 
 ## Contributing
 
@@ -55,7 +55,8 @@ episodes and their availability. Your request history shows the exact episode yo
 ## Features
 
 - **Library:** movies, shows, music and home videos. Editions of one title (a theatrical cut and an
-  open matte copy) appear side by side. Movies searches, filters and sorts across the entire library
+  open matte copy) appear side by side, and a library Singularr manages can look for each edition
+  you choose. Movies searches, filters and sorts across the entire library
   and sends one page of results at a time. PostgreSQL keeps the browse index current in the
   background. Scores and links to their publishers travel with each movie. The full observations
   are available in its details. In Settings → Libraries, configure a discovered Plex movie
@@ -64,9 +65,14 @@ episodes and their availability. Your request history shows the exact episode yo
   an independent movie or show library. Choose its management mode and optional ordered folders
   inside the configured movie or show mount. Storage observations identify the workspace. The
   placement worker must verify a destination before import. Archiving retains the definition
-  and its revisions. You can read one with `GET /api/v1/libraries/{id}?revision=1`.
+  and its revisions. You can read one with `GET /api/v1/libraries/{id}?revision=1`. A library
+  Singularr manages is read from its own folders, not from the media server.
 - **Downloads** shows the queue, client, import progress and recovery actions. Check Wanted for missing titles and potential upgrades.
-- **Search** uses direct indexers or a supported manager. Inspect a release before sending it to the selected external client.
+- **Search** uses direct indexers or a supported manager. Inspect a release before sending it to the selected external client, or let a library search for what is missing by itself.
+- **Files:** import from a download client or any folder, by copy, hard link, symbolic link or move. Rename, move or delete a title's files. **Replaced files** lists every original and brings it back. **History** shows what came in, changed and left.
+- **Subtitles** come with a download, from OpenSubtitles.com, or from a Whisper or AI service of your own. They are timed to the sound of the video. [Subtitles](docs/native-subtitles.md)
+- **Services to connect:** OpenSubtitles.com, Whisper and AI are connected on the page, tried before they are saved. What each outside service adds, and what works without it, is in the [guide](docs/connected-services.md).
+- **Cleanup** removes movies and seasons by rules you set. Each title is listed days before it goes and can be kept or restored. Stuck, failed and finished torrents have rules of their own.
 - **Quality profiles** explain accepted qualities, format scores, ranked lists and upgrade limits. Try two names or compare a candidate to a library file. The [scoring guide](docs/profiles.md) walks through an example.
 - **Guides:** the whole [TRaSH Guides](https://github.com/TRaSH-Guides/Guides) catalog for Radarr
   and Sonarr, read once a day unless the owner turns that off. Custom formats with their
@@ -74,15 +80,16 @@ episodes and their availability. Your request history shows the exact episode yo
   each in a table to sort and filter. Review supported additions before saving a profile or format.
 - **Requests:** requests from the portal and from Seerr in one list. Each viewer may have a limited
   number of seasons of a show at a time.
-- **Processing** uses a separately installed Tdarr server and node. Configure the connection and use **Processing → Setup and guide** to test a disposable file. Review supported flows, runs and worker state in Singularr. Some steps require additional tools on the worker.
+- **Processing** uses a separately installed Tdarr server and node. Configure the connection and use **Processing → Setup and guide** to test a disposable file. Rules start a flow on import, through a whole library, on request or from another tool. Steps that Tdarr's own plugins cannot make run in the step runner, one plugin that Singularr offers for download.
 - **Flows:** one table of every flow, and a page per flow with its steps, runs, state in Tdarr and
   history. The step editor puts a setting's overrides by height and kind in one table. Save makes a
   version; History compares the versions and restores one.
 - **Playback** shows who is watching, the title, the player and how the stream is delivered. Inspect the session for transcoding details when the server supplies them. Use **Watch history** to review past sessions. The owner can see client addresses and estimated locations. Singularr updates the DB-IP IP to City Lite database monthly unless disabled. IP geolocation by [DB-IP](https://db-ip.com).
 - **Calendar:** episodes and movies by air and release date.
-- **Notifications:** a choice of channels per event: your own devices, Slack, Discord, Microsoft
-  Teams, Matrix, email, webhooks, ntfy, Telegram, Pushover, Pushbullet, Gotify and Apprise. Each can
-  keep to some libraries or people, stay quiet at night, or send one message a day. Webhooks use at-least-once delivery. If a receiver acts but its reply
+- **Notifications** reach your phone or computer from Singularr itself, once you turn the device on. People who
+  request hear of their own requests by email or on their own device. Other channels, chosen per event: Slack, Discord,
+  Microsoft Teams, Matrix, email, webhooks, ntfy, Telegram, Pushover, Pushbullet, Gotify and Apprise. Each can keep to
+  some libraries or people, stay quiet at night, or send one message a day. Webhooks use at-least-once delivery. If a receiver acts but its reply
   arrives after the two-minute attempt expires, Singularr can send the same event again.
   All three attempts use the same `Singularr-Delivery` header. Commit that identifier with
   local changes in one transaction, or pass it as an idempotency key to the service you call.
@@ -91,13 +98,14 @@ episodes and their availability. Your request history shows the exact episode yo
   The [Python receiver](examples/webhook_receiver.py) verifies signatures and records each
   delivery once in SQLite. It accepts a five-minute clock difference. Use a separate receiver
   database for each installation.
+- **Automations:** one page of everything that runs by itself, what it did lately and what needs attention.
 - **Journal:** every change and decision and the person or job behind it.
 - **API:** every action in the interface is available under `/api/v1`. The OpenAPI description is at
   `/api/v1/openapi.json`.
 
 ## Install
 
-Start with Docker Compose and a Plex server for library and playback data. A Jellyfin and an Emby server can be added beside it: their libraries, what plays now and their plays in Statistics. The owner signs in with an email address and a password, or through a sign-in proxy such as oauth2-proxy, Authelia or Authentik (Sign-in, below). Add an external download client for acquisition. Radarr and Sonarr are optional. Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
+Start with Docker Compose. Singularr reads the libraries it manages from their own folders. A media server is optional: it plays the files and says what was watched. Plex, Jellyfin and Emby can run side by side in one installation. Viewers sign in to Singularr Requests with Plex. The owner signs in with an email address and a password, or through a sign-in proxy such as oauth2-proxy, Authelia or Authentik (Sign-in, below). Add an external download client for acquisition. Radarr and Sonarr are optional. Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
 
 ```bash
 git clone https://github.com/silenthooligan/singularr.git
@@ -121,13 +129,13 @@ release's tag. Either command below checks an image before it runs: the first ne
 later, the second the GitHub CLI.
 
 ```bash
-cosign verify ghcr.io/silenthooligan/singularr:0.4.3 \
-  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.4.3 \
+cosign verify ghcr.io/silenthooligan/singularr:0.4.4 \
+  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.4.4 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.4.3 \
+gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.4.4 \
   --repo silenthooligan/singularr \
   --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml \
-  --source-ref refs/tags/v0.4.3
+  --source-ref refs/tags/v0.4.4
 ```
 
 For another release, change the version in the image, in the identity (`@refs/tags/v<version>`) and

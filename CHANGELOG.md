@@ -3,96 +3,43 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
-## Unreleased
+## 0.4.4 (beta)
 
 ### Before upgrading
 
-- Singularr Requests moved into the main container. Take the new `docker-compose.yml`, drop `--profile requests` from your commands and start once with `docker compose up -d --remove-orphans`: the old `requests` container holds the portal's port until it is removed. The portal's address, port and password stay as they are.
+- Back up PostgreSQL, your connection key and your files. Going back means restoring that backup.
+- Singularr Requests now runs in the main container. Take the new `docker-compose.yml`, drop `--profile requests` and start once with `docker compose up -d --remove-orphans`. ([#175](https://github.com/silenthooligan/singularr/pull/175))
 
 ### Your files and data
 
-- Automatic search, the search for subtitles, automatic replacement, the removal of watched or unplayed titles and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting, moving, replacing with a processed file and writing subtitles each need a new switch of the placement worker.
-- Every replaced or deleted file is kept until you set a number of days. Then it is removed for good once they pass, and can no longer be brought back.
-- An API key with every area can now also change library files and decide requests. Make it a narrower key if it should not.
-- `act` access to Transmission, Deluge or NZBGet now lets Singularr send downloads, and remove those it added to Transmission or Deluge. Set `read` to prevent that.
+- Everything automatic starts off. A search can run as a trial first. ([#168](https://github.com/silenthooligan/singularr/pull/168))
+- Each kind of change to library files needs its own switch of the placement worker. ([#168](https://github.com/silenthooligan/singularr/pull/168))
+- Replaced and deleted files are kept, for good or for days you set. ([#168](https://github.com/silenthooligan/singularr/pull/168))
+- An API key with every area can now change library files and decide requests. ([#171](https://github.com/silenthooligan/singularr/pull/171))
 
 ### New
 
-- Singularr serves Singularr Requests itself: one container, with the portal on a port of its own that holds the portal's routes alone and reads the database as the portal's own role. The portal can still run as a process of its own (`SINGULARR_FACE=requests`).
-- Singularr reads the folders and files of the libraries it manages itself. A media server is optional: Plex, Jellyfin or Emby play the files and say what was watched. Folders without a title and damaged files are listed at the library.
-- A processing rule can work **Through the library**: it takes the files already there, a few at a time, and starts the next one when one is done. A title that gets a tag later is found too.
-- A processing rule can ask for files where a dub plays first although the original language is there, and for files with image subtitles
-- **Start trial** also works for flows the step runner makes: a separate copy is encoded, verified and shown beside the file in the library, which stays as it is.
-- **Language by speech** in a flow listens to a file's audio tracks with your Whisper service, so a dub tagged as the original does not replace it. The run shows each track's tag beside what was heard.
-- **Services to connect**: OpenSubtitles.com, a Whisper service and an AI service each have a place under **Settings → Integrations** that says what they add. The owner connects them on the page, tried before they are saved and without a restart. OpenSubtitles.com needs only a user name and password; an API key of your own is optional.
-- A title moves to another folder of its library from its page, with everything in it, and back. After a flow gives a movie a profile with a folder of its own, the movie moves there by itself.
-- **Automations** lists everything Singularr does by itself on one page: what is on, on trial or off, what it did lately and what needs attention. A rule on request shows the call that starts it from another tool.
-- **Step runner**: one plugin for Tdarr, downloaded from **Processing → Flows**, makes the steps Tdarr's own plugins cannot, such as a bitrate cap, a choice by probe, Opus, and tracks by language. It needs no other container.
-- Singularr sends downloads to Transmission, Deluge and NZBGet, as it does to qBittorrent and SABnzbd. Download cleanup works with Transmission and Deluge too.
-- A library Singularr manages names its files as your Radarr or Sonarr does, colons included, and saves that the first time. Disconnecting the manager later changes no name. **Rules → Naming** shows each template's colon rule.
-- **Import methods**: each library takes its files by copy, hard link, symbolic link or move. The library's form says which ones your folders allow. Singularr keeps a download while the library links to it.
-- **Import files**, under **History**, brings in videos from any folder you name in `SINGULARR_NATIVE_IMPORT_ROOT`, such as ripped discs. No download client is needed. A title goes in by its files' names, or you match them.
-- A download client may name its folders by other paths than Singularr. The first finished download shows where they are, with nothing to set up.
-- Finished downloads of Transmission, Deluge and NZBGet can be imported by hand
-- Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
-- Jackett connects as an indexer manager with `JACKETT_URL` and `JACKETT_API_KEY`. All of its indexers can be searched, on request and by schedule.
-- A torrent from Prowlarr or Jackett that nobody shares is not taken.
-- Releases are found by every name TMDB lists for a title, however they write its accents, `&` or part number. An episode needs no year unless another known show has the same name.
-- **History** has its own place in the sidebar. One list shows what came into your libraries, what changed and what left: downloads, imports by hand, processing, cleanup, Radarr and Sonarr, and files somebody added, renamed or removed in the folders. Each row says how it came about. Filter by event, way and library, and load as far back as it goes.
-- **Wanted** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
-- **Notifications on this device** sends Singularr's notifications straight to a phone, tablet or computer, without Slack or another service. Turn each one on under **Settings → Notifications**. An iPhone or iPad needs Singularr on its Home Screen first. Messages are encrypted for the device.
-- People who request can turn on their own devices too, under **My requests** on Singularr Requests. They hear when a request is answered and when it is ready to watch.
-- People who request get an email when a request is answered and when it is ready to watch, at the address of their Plex account. Under **Settings → Notifications**, choose the mail server, which updates are told by email and on devices, one of three looks or a template of your own, and the words. Each person can turn it off.
-- **Notification rules**: a channel can keep to some libraries or to some people's requests, stay quiet at night, or send one message a day. Problems still arrive at once unless you say otherwise. Microsoft Teams, Matrix, Pushbullet and Apprise are new channels.
-- Notifications tell what Singularr itself imported, upgraded or deleted, once per download, and which download needs a hand. **Download failed** is new in a channel's events.
-- The automatic search uses its daily searches for missing titles and files below the cutoff quality. A better score alone comes from new releases.
-- What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit
-- **Import lists** adds the missing parts of your collections, TMDB's popular and coming titles, a genre or studio, and public lists of StevenLu and MDBList, within a daily limit. Each library starts off. Excluded titles stay out, and those of Radarr and Sonarr can be taken over.
-- A movie can be wanted in several editions, such as Theatrical and Director's Cut. Each is searched for, kept and upgraded by itself, and none replaces another. Choose them on the movie's page.
-- A title can have its own quality profile and folder in a library, and a library takes folders from several mounts. One Plex, Jellyfin or Emby library can hold HD and 4K folders.
-- Move a whole library's monitoring from Radarr or Sonarr after one review, with each title's profile and folder. Titles that cannot move are listed with the reason, and everything moved can be restored in one step.
-- **Discover** on Singularr Requests works without Seerr: its lists come from TMDB
-- A title keeps its genres, collection, dates and episode counts without Radarr or Sonarr, and the calendar shows what a library here monitors. TMDB gives them.
-- A title keeps the tags Radarr or Sonarr gave it when it moves. **Edit tags** on its page changes them, also those that protect its files from replacement.
-- A file keeps the release name, quality and group Radarr or Sonarr recorded after they are disconnected, and with them its score and its protection
-- The history of Radarr and Sonarr stays in **History** after they are disconnected
-- A title keeps its plays and the day it was added after the media server is disconnected, and a better file does not make it new
-- A library Singularr manages has its files read while Radarr or Sonarr stay connected beside it
-- New releases of the indexers in Prowlarr or Jackett are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
-- A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
-- Automatic search for upgrades, and automatic replacement of a movie or episode file with a better one, within a daily limit
-- **Replaced files** lists each original and can bring it back, also after Tdarr or another tool re-encoded or renamed the new file
-- Tdarr can process the files of a library Singularr manages, by hand or on each import. The result replaces the file, and the original can be brought back. It needs a new switch of the placement worker.
-- A flow can give a movie another quality profile once its file is processed, such as a 1080p profile after scaling down from 4K, in libraries Singularr manages too. It returns with the original file.
-- The media server is read again within minutes after Singularr changed its files, not only once an hour
-- Kept originals and deleted files are checked every few hours. One that can no longer be restored is shown at once.
-- `/metrics` counts every change to your library files, what is kept for recovery, and changes that failed or still wait
-- Import a finished download by hand from **Downloads**, or say what its files are when they could not be matched
-- A torrent that another tool unpacked in its folder is imported. One with only archives waits ten minutes for that.
-- Rename a title's files to your file rule, or delete them, from its page in a library Singularr manages. Subtitles go with their video, and each change can be taken back.
-- Write the text subtitles of a download beside its video, named by language. They stay with it when it is renamed or replaced.
-- Find missing subtitles on OpenSubtitles.com, by language and minimum score, and download one by hand. Each library starts off. A trial downloads nothing.
-- Subtitles found there are compared with the sound of their video. One that runs early or late is corrected, and one for another cut is not taken.
-- Read a Jellyfin and an Emby server beside Plex: their libraries, what plays now, and their plays in Statistics from the day they are connected. Each needs an address and an API key. Emby was not tried with a real server.
-- **Playback** shows when each running stream started
-- Subtitle files are found beside a video whose folder the media server sees under another name
-- Connect a Whisper service of your own to make the subtitles nobody offers. It needs only an address.
-- Connect an AI service of your own, such as Ollama, to translate a subtitle nobody offers from another one the video has
-- The environment can fix what the placement worker, OpenSubtitles.com, Whisper and the AI service may do
-- New files and folders are as open as the folder they go into, so a media server outside the worker's group can read them
-- An import cut short by a restart starts again by itself when the library was not changed yet
-- A weak subtitle is replaced when a clearly better one appears
-- A download that turns out to hold a program, no playable video, a disc image or an archive is refused for its title, and another release is searched at once.
-- Download cleanup for qBittorrent: give up on stuck torrents and search for another release, and remove failed and finished ones. Each rule starts off.
-- An API key can manage library files and decide requests, with two new grants. Other keys made before do not gain them.
-- **Cleanup** removes movies and seasons that were watched or not played for a while, by rules you set. Each title is listed days before it goes, can be kept, and can be restored afterwards.
+- Automatic search and upgrades within daily limits ([#168](https://github.com/silenthooligan/singularr/pull/168))
+- New releases from Prowlarr or Jackett, taken as they appear ([#171](https://github.com/silenthooligan/singularr/pull/171), [#172](https://github.com/silenthooligan/singularr/pull/172))
+- Import lists ([#172](https://github.com/silenthooligan/singularr/pull/172))
+- Move a whole library from Radarr or Sonarr, and back ([#172](https://github.com/silenthooligan/singularr/pull/172))
+- Import from any folder, by copy, hard link, symbolic link or move ([#176](https://github.com/silenthooligan/singularr/pull/176))
+- **History**: what came in, changed and left ([#176](https://github.com/silenthooligan/singularr/pull/176))
+- People who request hear by phone or by email, also in your own HTML ([#176](https://github.com/silenthooligan/singularr/pull/176), [#177](https://github.com/silenthooligan/singularr/pull/177))
+- Notifications on your devices, Teams, Matrix, Pushbullet and Apprise, with quiet hours and daily summaries ([#175](https://github.com/silenthooligan/singularr/pull/175), [#177](https://github.com/silenthooligan/singularr/pull/177))
+- Editions side by side, each with its own profile and upgrades ([#173](https://github.com/silenthooligan/singularr/pull/173), [#177](https://github.com/silenthooligan/singularr/pull/177))
+- HD and 4K in one library ([#172](https://github.com/silenthooligan/singularr/pull/172), [#174](https://github.com/silenthooligan/singularr/pull/174))
+- Shows that TMDB does not list ([#177](https://github.com/silenthooligan/singularr/pull/177))
+- Libraries, streams and plays of Jellyfin and Emby (Emby untested) ([#171](https://github.com/silenthooligan/singularr/pull/171), [#172](https://github.com/silenthooligan/singularr/pull/172))
+- Subtitles from downloads, OpenSubtitles.com, or your own Whisper or AI service ([#169](https://github.com/silenthooligan/singularr/pull/169), [#170](https://github.com/silenthooligan/singularr/pull/170))
+- Processing with Tdarr, on import or by rule, with the original kept ([#172](https://github.com/silenthooligan/singularr/pull/172), [#174](https://github.com/silenthooligan/singularr/pull/174))
+- Rules that remove watched or unplayed titles, listed days before ([#170](https://github.com/silenthooligan/singularr/pull/170))
+- Cleanup of failed and fake torrents ([#170](https://github.com/silenthooligan/singularr/pull/170), [#171](https://github.com/silenthooligan/singularr/pull/171))
 
 ### Fixed
 
-- Singularr Requests takes its own forms again in Chrome and Edge. Signing in, requesting and every other form ended on an empty page (error 403).
-- A menu near the edge of the window opens inside it
-- A show's monitoring can be moved from Sonarr. Every show was refused before.
-- One show that Sonarr gives no complete answer for no longer stops the review of the others. It is listed with the reason.
+- Sign-in to Singularr Requests failed in Chrome and Edge (error 403) ([#176](https://github.com/silenthooligan/singularr/pull/176))
+- Discover: missing networks, repeated pictures, unreadable logos in the light theme ([#178](https://github.com/silenthooligan/singularr/pull/178))
 
 ## 0.4.3 (beta)
 
