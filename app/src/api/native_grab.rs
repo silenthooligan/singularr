@@ -225,6 +225,7 @@ pub(super) async fn native_grab(
         confirmed: body.confirmed,
         intent: None,
         retry: None,
+        schedule: None,
     };
     Ok(
         match take(

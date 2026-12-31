@@ -10,11 +10,13 @@ use super::matching::Title;
 use super::model::{Decided, FileRow, ImportRow, Probed, ReasonWords, Replaced, ScorePart};
 use crate::catalog::defined::LibraryDestination;
 use regex::Regex;
-use singularr_core::decision::{self, HeldFile, Holding, Judge, Kind, Offer, title_words};
+use singularr_core::decision::{
+    self, HeldFile, Holding, Judge, Kind, Offer, cuts_named, title_words,
+};
 use singularr_core::edition::EditionList;
 use singularr_core::naming::parse_library_name;
 use singularr_core::policy::{EvalContext, Lane, Policy};
-use singularr_core::release::{self, ParsedRelease};
+use singularr_core::release::{self, MediaKind, ParsedRelease};
 use singularr_platform::placement::sampled_print;
 use singularr_platform::storage::tree::{self, Entry, EntryKind};
 use std::collections::HashMap;
@@ -55,6 +57,23 @@ impl Probes {
             }
             held.insert(path, (version, probed));
         }
+    }
+
+    /// What a held video's probe read, kept while the video's version stands. `None`: it cannot be
+    /// probed.
+    pub(super) async fn read(
+        &self,
+        file: &std::fs::File,
+        full: &Path,
+        version: &str,
+    ) -> Option<Probed> {
+        let key = full.display().to_string();
+        if let Some(probed) = self.get(&key, version) {
+            return Some(probed);
+        }
+        let probed = examine::summarize(&examine::probe(file, full).await.ok()?)?;
+        self.put(key, version.to_string(), probed.clone());
+        Some(probed)
     }
 }
 
@@ -119,7 +138,7 @@ fn destination_below(d: &LibraryDestination) -> String {
     d.relative.trim_matches('/').to_string()
 }
 
-fn join(a: &str, b: &str) -> String {
+pub(super) fn join(a: &str, b: &str) -> String {
     if a.is_empty() {
         b.to_string()
     } else {
@@ -127,7 +146,9 @@ fn join(a: &str, b: &str) -> String {
     }
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(io::Error::other)
@@ -218,6 +239,25 @@ pub fn season_of_folder(name: &str) -> Option<i32> {
         .flatten()
 }
 
+/// The season and the episodes a held video's own name gives.
+pub(super) fn slot_of(file: &str) -> (Option<i32>, Vec<i32>) {
+    let name = parse_library_name(file);
+    let parsed = release::parse(file);
+    let numbers = if name.episodes.is_empty() {
+        &parsed.episodes
+    } else {
+        &name.episodes
+    };
+    let mut episodes: Vec<i32> = numbers.iter().map(|n| i32::from(*n)).collect();
+    episodes.sort_unstable();
+    (name.season.or(parsed.season).map(i32::from), episodes)
+}
+
+/// Whether a folder's name carries a provider's id.
+pub(super) fn tagged(name: &str) -> bool {
+    IDS.is_match(name)
+}
+
 /// The videos of a title's folder (a show's: in its season folders too), each opened and probed,
 /// a probe kept while the video's version stands. `None`: a folder or a file could not be read,
 /// or a season's folder or a video is a link.
@@ -259,15 +299,7 @@ pub async fn held_files(folder: &Folder, show: bool, probes: &Probes) -> Option<
                 EntryKind::Folder => continue,
             }
             let path = join(&below, &e.relative);
-            let name = parse_library_name(&e.relative);
-            let parsed = release::parse(&e.relative);
-            let file_season = name.season.or(parsed.season).map(i32::from).or(season);
-            let mut episodes: Vec<i32> = if name.episodes.is_empty() {
-                parsed.episodes.iter().map(|n| i32::from(*n)).collect()
-            } else {
-                name.episodes.iter().map(|n| i32::from(*n)).collect()
-            };
-            episodes.sort_unstable();
+            let (named, episodes) = slot_of(&e.relative);
             let (root, at) = (folder.root.clone(), path.clone());
             let file = blocking(move || tree::open(Path::new(&root), &at))
                 .await
@@ -276,16 +308,7 @@ pub async fn held_files(folder: &Folder, show: bool, probes: &Probes) -> Option<
             let meta = file.metadata().ok()?;
             let version = version(&meta);
             let full = Path::new(&folder.root).join(&path);
-            let key = full.display().to_string();
-            let probed = match probes.get(&key, &version) {
-                Some(probed) => probed,
-                None => {
-                    let probe = examine::probe(&file, &full).await;
-                    let probed = examine::summarize(&probe.ok()?)?;
-                    probes.put(key, version.clone(), probed.clone());
-                    probed
-                }
-            };
+            let probed = probes.read(&file, &full, &version).await?;
             out.push(Held {
                 root: folder.root.clone(),
                 below: path,
@@ -293,7 +316,7 @@ pub async fn held_files(folder: &Folder, show: bool, probes: &Probes) -> Option<
                 size: i64::try_from(meta.len()).unwrap_or(i64::MAX),
                 version,
                 probed: Some(probed),
-                season: file_season,
+                season: named.or(season),
                 episodes,
             });
         }
@@ -362,6 +385,52 @@ pub enum Verdict {
     Refused,
     /// The decision reads another title, episode or cut.
     Unmatched,
+}
+
+/// What the name says of the title, its episodes and its cut, set to what the match settled: a
+/// file the owner matched by hand is what the owner says, whatever its name; a file of several
+/// episodes the match took is judged as its first, for the title's identity alone.
+fn settled(
+    mut p: ParsedRelease,
+    file: &FileRow,
+    row: &ImportRow,
+    editions: &EditionList,
+) -> ParsedRelease {
+    let number = |n: i32| u16::try_from(n).ok();
+    if !file.by_hand() {
+        let named: Vec<i32> = p.episodes.iter().map(|e| i32::from(*e)).collect();
+        if row.show() && file.episodes.len() > 1 && named == file.episodes {
+            p.episodes.truncate(1);
+        }
+        return p;
+    }
+    p.title = Some(row.title.clone());
+    p.year = row.year.and_then(number);
+    if row.show() {
+        p.kind = MediaKind::Episode;
+        p.season = file.season.and_then(number);
+        p.episodes = file
+            .episodes
+            .first()
+            .and_then(|n| number(*n))
+            .into_iter()
+            .collect();
+        return p;
+    }
+    p.kind = MediaKind::Movie;
+    p.season = None;
+    p.episodes.clear();
+    let read = editions.read_release(&p);
+    if file.cut.as_deref() != Some(read.key.as_str()) || cuts_named(editions, &read).len() > 1 {
+        let default = &editions.default_edition().key;
+        p.editions = file
+            .cut_label
+            .clone()
+            .filter(|_| file.cut.as_ref() != Some(default))
+            .into_iter()
+            .collect();
+    }
+    p
 }
 
 fn names_season(name: &str, season: i32) -> bool {
@@ -470,16 +539,19 @@ fn replacement<'a>(
         } else {
             editions.read_file(file.name())
         };
-        if incoming.key != cut || !incoming.also.is_empty() || cut.starts_with("other:") {
+        if cut.starts_with("other:")
+            || (!file.by_hand() && (incoming.key != cut || !incoming.also.is_empty()))
+        {
             return None;
         }
         // A release fallback supplies missing evidence only. An obfuscated
         // filename can still explicitly identify a different cut.
         let own = editions.read_file(file.name());
         let release = editions.read_release(&release::parse(&row.release));
-        if [own, release]
-            .iter()
-            .any(|read| !read.also.is_empty() || (read.marked && read.key != cut))
+        if !file.by_hand()
+            && [own, release]
+                .iter()
+                .any(|read| !read.also.is_empty() || (read.marked && read.key != cut))
         {
             return None;
         }
@@ -494,8 +566,9 @@ fn replacement<'a>(
         one
     };
     if !unambiguous_name(&candidate.name, file, row)
-        || !unambiguous_name(file.name(), file, row)
-        || (!row.show() && !unambiguous_name(&row.release, file, row))
+        || (!file.by_hand()
+            && (!unambiguous_name(file.name(), file, row)
+                || (!row.show() && !unambiguous_name(&row.release, file, row))))
     {
         return None;
     }
@@ -578,12 +651,23 @@ pub async fn decide_file(
         wanted.edition = file.cut.clone();
         held.iter().collect()
     };
+    let vacant = if row.show() {
+        mine.is_empty()
+    } else {
+        !mine.iter().any(|h| {
+            let read = editions.read_file(&h.name);
+            file.cut
+                .as_ref()
+                .is_none_or(|cut| read.key == *cut || read.also.contains(cut))
+        })
+    };
     let holding = if mine.is_empty() {
         Holding::Nothing
     } else {
         Holding::Files(mine.iter().map(|h| held_file(h, title, editions)).collect())
     };
     let (parsed, read) = read_name(file, row);
+    let parsed = settled(parsed, file, row, editions);
     // The match settled the title: the file is judged as the title's, by its ids, and its
     // episode and cut are checked again.
     let offer = Offer {
@@ -688,6 +772,7 @@ pub async fn decide_file(
             policy: c.basis.policy.clone(),
             held: c.basis.held.clone(),
             replaced,
+            vacant,
         },
     ))
 }

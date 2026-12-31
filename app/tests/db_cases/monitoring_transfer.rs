@@ -233,39 +233,7 @@ async fn episodes_require_complete_identity_and_later_changes_block_recovery() {
     )
     .await;
     assert_eq!(data["items"][0]["transferred"], false);
-    sqlx::raw_sql(include_str!("../../rollback/0127_request_watchlists.sql"))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0126_request_issues.sql"))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0125_request_availability.sql"))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0123_seerr_migration.sql"))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0122_request_updates.sql"))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0120_request_approvals.sql"))
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0119_monitoring_transfer.sql"))
+    sqlx::raw_sql(crate::rollbacks::back_to(118))
         .execute(&db.pool)
         .await
         .unwrap();

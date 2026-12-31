@@ -118,6 +118,7 @@ pub const OWNER_ONLY_SUBJECTS: &[&str] = &[
     "owner_session",
     "recording_run",
     "native_replacement",
+    "native_files",
     "request_viewer",
 ];
 

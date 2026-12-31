@@ -14,7 +14,7 @@ On desktop, open **Wanted** and choose a Native movie library. Filter saved choi
 | Recover a feed gap | The backlog shows collection gaps and the last automatic search outcome. | Check limits, search the missing interval and verify download and import separately. |
 | Review an upgrade | Each file has a score and protections. The movie status uses the highest score. The candidate still needs the right cut, quality, required formats and improvement. | Check naming, free space for both files and destination conflicts. A score alone cannot authorize replacement. |
 | Reorganize files | The title page can preview names. | Bulk moves, renames and replacements are outside this workflow. |
-| Recover an original | Same-cut replacement requires owner confirmation and both placement permissions. The receipt identifies the recovery copy. | Restoration is manual. Pause changes, preserve both files, verify identities, restore to an empty slot, rescan and check the exact Plex movie, cut and file. Leave the seeding source intact. |
+| Recover an original | Same-cut replacement requires both placement permissions and owner confirmation, or a library set to [replace automatically](profiles.md#replace-files-automatically). **Downloads → Wanted → Replaced files** lists each original and can bring it back. | Without Singularr, restore by hand. Pause changes, preserve both files, verify identities, restore to an empty slot, rescan and check the exact Plex movie, cut and file. Leave the seeding source intact. |
 
 The backlog does not schedule searches, subscribe to lists, change permissions or start replacements.
 

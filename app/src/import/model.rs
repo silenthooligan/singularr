@@ -55,6 +55,10 @@ pub struct ImportRow {
     pub updated_at: DateTime<Utc>,
     pub closed_at: Option<DateTime<Utc>>,
     pub closed_why: Option<String>,
+    /// Why its library did not replace the file by itself, when it was to.
+    pub replace_problem: Option<String>,
+    /// The owner who matched its files by hand.
+    pub matched_by: Option<String>,
 }
 
 impl ImportRow {
@@ -67,7 +71,16 @@ impl ImportRow {
     pub fn show(&self) -> bool {
         self.kind == "show"
     }
+
+    /// Started by the owner for a download no grab names: nothing of it is placed before the
+    /// owner matched its files.
+    pub fn by_hand(&self) -> bool {
+        self.grab_act_id.is_none()
+    }
 }
+
+/// How a file the owner matched by hand says so (`matched_by`).
+pub const HAND: &str = "hand";
 
 /// One file of an import as stored.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -92,6 +105,8 @@ pub struct FileRow {
     pub convention: Option<Value>,
     pub state: String,
     pub reason: Option<String>,
+    /// The owner who takes the file though the quality profile refuses it.
+    pub confirmed_by: Option<String>,
     /// The source's content, read once at placement: bytes, SHA-256 and the version it was read
     /// from.
     pub content: Option<Value>,
@@ -134,6 +149,7 @@ impl FileRow {
             convention: None,
             state: "listed".to_string(),
             reason: None,
+            confirmed_by: None,
             content: None,
             placement: None,
             act_id: None,
@@ -175,6 +191,20 @@ impl FileRow {
     /// A file to import: a video the steps carry on, whatever step it stands at.
     pub fn to_import(&self) -> bool {
         self.kind == "video" && !matches!(self.state.as_str(), "skipped" | "refused")
+    }
+
+    /// The owner said what it is.
+    pub fn by_hand(&self) -> bool {
+        self.matched_by.as_deref() == Some(HAND)
+    }
+
+    /// A video the examination read in full: one the owner may match by hand.
+    pub fn readable(&self) -> bool {
+        self.kind == "video"
+            && self.version.is_some()
+            && self.print.is_some()
+            && self.probe.is_some()
+            && !kept(&self.state)
     }
 
     /// Set aside as no file to import, with why.
@@ -270,6 +300,9 @@ pub struct Decided {
     pub held: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<Replaced>,
+    /// The library holds no file in its place: no file of the episode, or of the cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vacant: bool,
 }
 
 /// Where a file would go and what its name was rendered from.
@@ -330,8 +363,11 @@ pub struct ImportFileView {
     pub episodes: Vec<i32>,
     /// The cut, in words.
     pub edition: Option<String>,
-    /// `id`, `name` or `release`: what identified the title.
+    /// `id`, `name` or `release`: what identified the title; `hand`: the owner.
     pub matched_by: Option<String>,
+    /// The owner takes it though the quality profile refuses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmed: bool,
     pub decision: Option<Decided>,
     /// The name the file would have in the library, in full.
     pub target: Option<String>,
@@ -400,6 +436,8 @@ pub struct ImportView {
     /// It waits for nothing the owner can do (the stop of this part, a download its client
     /// finishes, an upgrade held): Activity reads it as Waiting, not as needing attention.
     pub expected: bool,
+    /// Why the library did not replace the file by itself, while the import waits for that.
+    pub not_replaced: Option<String>,
     pub since: Option<DateTime<Utc>>,
     /// `movie` or `show`.
     pub kind: String,
@@ -413,6 +451,9 @@ pub struct ImportView {
     pub edition: Option<String>,
     pub profile: String,
     pub library: ImportLibrary,
+    /// Started by the owner: no grab names the download.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hand: bool,
     /// The download client, by integration id, and the download's id there.
     pub client: String,
     pub download_id: String,
@@ -422,8 +463,8 @@ pub struct ImportView {
     pub updated_at: DateTime<Utc>,
     pub closed_at: Option<DateTime<Utc>>,
     pub files: Vec<ImportFileView>,
-    /// What the owner can do now: `retry`, `cancel`, `use-current`. None of them once a file is
-    /// placed; only `retry`, a look now, while one is placing.
+    /// What the owner can do now: `match`, `retry`, `cancel`, `use-current`. None of them once a
+    /// file is placed; only `retry`, a look now, while one is placing.
     pub actions: Vec<String>,
 }
 
@@ -521,6 +562,7 @@ impl ImportFileView {
             episodes: f.episodes.clone(),
             edition: f.cut_label.clone(),
             matched_by: f.matched_by.clone(),
+            confirmed: f.confirmed_by.is_some(),
             decision: f.decided(),
             target: named.map(|n| n.file),
             destination: f.destination.clone(),
@@ -570,6 +612,10 @@ impl ImportView {
             },
             wait: row.wait_class.clone().filter(|_| !closed),
             expected: !closed && row.wait_class.as_deref().is_some_and(super::expected),
+            not_replaced: row
+                .replace_problem
+                .clone()
+                .filter(|_| !closed && row.wait_class.as_deref() == Some("upgrade_held")),
             since: if closed {
                 row.closed_at
             } else {
@@ -584,7 +630,14 @@ impl ImportView {
             episodes: row.episodes.clone(),
             edition: row.edition.clone(),
             profile: row.profile.clone(),
-            actions: actions(row, &library),
+            by_hand: row.by_hand(),
+            actions: {
+                let mut out = actions(row, &library);
+                if super::manual::matchable(row, files) {
+                    out.insert(0, "match".to_string());
+                }
+                out
+            },
             library,
             client: row.client.clone(),
             download_id: row.download_id.clone(),

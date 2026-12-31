@@ -223,6 +223,22 @@ fn grab_card(cards: &Cards, g: &GrabRow) -> TitleCard {
         })
 }
 
+/// The card of the title the owner gave an import.
+fn import_card(cards: &Cards, i: &ImportRow) -> TitleCard {
+    i.title_id
+        .and_then(|id| cards.card(id))
+        .unwrap_or_else(|| TitleCard {
+            id: Some(format!("{}-{}", i.kind, i.tmdb_id)),
+            kind: i.kind.clone(),
+            title: i.title.clone(),
+            year: i.year,
+            poster: None,
+            rating: None,
+            rating_sources: Vec::new(),
+            state: None,
+        })
+}
+
 /// The step a grab puts first in its download's timeline.
 fn grabbed_step(g: &GrabRow) -> TimelineStep {
     TimelineStep {
@@ -491,7 +507,22 @@ async fn queue_rows(
             g.category.as_deref().unwrap_or_default() == d.category.as_deref().unwrap_or_default()
         })
     };
+    // The newest one the owner started, which says what the download is. One added again since
+    // under its id is another download.
+    let by_hand_of = |d: &Download| {
+        imports
+            .get(&(d.client.clone(), d.hash.clone()))
+            .copied()
+            .filter(|i| {
+                i.by_hand()
+                    && i.protocol == d.protocol
+                    && d.added_at.is_none_or(|added| added <= i.created_at)
+            })
+    };
     let import_of = |d: &Download| {
+        if let Some(i) = by_hand_of(d) {
+            return Some(i);
+        }
         let i = *imports.get(&(d.client.clone(), d.hash.clone()))?;
         let g = grab_of(d)?;
         (i.grab_act_id == Some(g.act_id)
@@ -513,7 +544,13 @@ async fn queue_rows(
     };
     let title_ids: Vec<i64> = downloads
         .iter()
-        .filter_map(|d| d.title_id.or_else(|| grab_of(d).and_then(|g| g.title_id)))
+        .flat_map(|d| {
+            [
+                d.title_id.or_else(|| grab_of(d).and_then(|g| g.title_id)),
+                by_hand_of(d).and_then(|i| i.title_id),
+            ]
+        })
+        .flatten()
         .collect();
     let cards = Cards::of_titles(pool, &title_ids).await?;
     let hashes: Vec<String> = downloads
@@ -592,9 +629,11 @@ async fn queue_rows(
         let client = integration_name(state, Some(&d.client))
             .unwrap_or_else(|| "the download client".to_string());
         let grab = grab_of(d);
-        let card = d
-            .title_id
-            .and_then(|id| cards.card(id))
+        // What the owner said it is, until that import is canceled.
+        let by_hand = by_hand_of(d).filter(|i| i.state != "cancelled");
+        let card = by_hand
+            .map(|i| import_card(&cards, i))
+            .or_else(|| d.title_id.and_then(|id| cards.card(id)))
             .or_else(|| grab.map(|g| grab_card(&cards, g)));
         let kind = kind_of(state, card.as_ref(), d.owner.as_deref(), p);
         let title = card.unwrap_or_else(|| TitleCard {
@@ -658,7 +697,7 @@ async fn queue_rows(
                 since: last_of(evs, "download_stuck"),
                 message: None,
             })
-        } else if d.orphan {
+        } else if d.orphan && by_hand.is_none() {
             Some(QueueAttention {
                 reason: sentence(d.orphan_reason.as_deref().unwrap_or("No manager")),
                 since: last_of(evs, "download_orphaned"),
@@ -668,8 +707,14 @@ async fn queue_rows(
             import.and_then(import_attention)
         };
         let facts = HeldFacts::from_release(p);
-        let season = p.season.map(i32::from);
-        let (episode, pack) = match (season, p.episodes.first()) {
+        // An import by hand is of one season, whatever the name reads as.
+        let asked = by_hand.and_then(|i| i.season);
+        let season = asked.or(p.season.map(i32::from));
+        let named = p
+            .episodes
+            .first()
+            .filter(|_| p.season.map(i32::from) == season);
+        let (episode, pack) = match (season, named) {
             (Some(s), Some(n)) => (
                 Some(EpisodeLine {
                     season: s,
@@ -729,7 +774,8 @@ async fn queue_rows(
                     .filter(|g| {
                         d.owner.is_none() && d.title_id.is_none_or(|id| g.title_id == Some(id))
                     })
-                    .map(|g| g.library_id.clone()),
+                    .map(|g| g.library_id.clone())
+                    .or_else(|| by_hand.map(|i| i.library_id.clone())),
                 id: format!("q-{}", d.hash.to_ascii_lowercase()),
                 kind,
                 title,
@@ -754,7 +800,7 @@ async fn queue_rows(
                     .or_else(|| import.and_then(import_stage))
                     .unwrap_or_else(|| {
                         labels::queue_stage(
-                            d.orphan,
+                            d.orphan && by_hand.is_none(),
                             d.progress,
                             d.queue_state.is_some(),
                             d.usenet(),
@@ -783,7 +829,7 @@ async fn queue_rows(
                 timeline: steps,
                 request,
                 import: import
-                    .filter(|_| same_category(d))
+                    .filter(|i| i.by_hand() || same_category(d))
                     .and_then(|i| import_views.iter().find(|v| v.id == i.id))
                     .cloned(),
             },

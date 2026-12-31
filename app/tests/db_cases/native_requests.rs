@@ -30,6 +30,8 @@ mod policy_intake;
 mod request_availability;
 #[path = "request_updates.rs"]
 mod request_updates;
+#[path = "scheduled_search.rs"]
+mod scheduled_search;
 #[path = "seerr_migration.rs"]
 mod seerr_migration;
 #[path = "withdrawals.rs"]
@@ -1545,7 +1547,7 @@ async fn approval_rollback_never_discards_a_chosen_cut() {
     };
     let pool = &fx.t.pool;
     async fn back_to_parts(pool: &PgPool) {
-        sqlx::raw_sql(super::support::BACK_TO_0110)
+        sqlx::raw_sql(crate::rollbacks::back_to(110))
             .execute(pool)
             .await
             .unwrap();

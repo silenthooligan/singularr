@@ -12,6 +12,7 @@ use singularr_platform::storage::tree::{self, EntryKind, Walked};
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Levels below a download's folder the examination reads at most.
 pub const DEPTH: usize = 4;
@@ -26,6 +27,9 @@ pub const NO_VIDEO: &str = "No video file";
 pub const UNREADABLE: &str = "Unreadable video";
 /// A video in a container off the probe's list (`media::VIDEO_FORMATS`), named after it.
 pub const CONTAINER: &str = "Container not accepted";
+
+/// How long a video beside its archives was not written to before it is taken as unpacked.
+const SETTLED: Duration = Duration::from_secs(60);
 
 /// Past what its client lists, the bytes a download's folder may hold before another download's
 /// files are taken to share it: a torrent's partly kept pieces of files left out, a usenet job's
@@ -223,9 +227,9 @@ pub fn below(content: &str, relative: &str, one_file: bool) -> String {
 }
 
 /// Examine the download at `content` below `root`. `listed` is the size its client lists: a
-/// torrent whose files hold less is not done, and a folder that holds clearly more (for a usenet
-/// job, more than twice as much: its archives may stay beside what they held) is shared with
-/// another download.
+/// torrent whose files hold less is not done, and a folder that holds clearly more is shared with
+/// another download. Archives may stay beside what they held: a usenet job may hold twice what
+/// its client lists, a torrent as much again as its archives.
 pub async fn examine(
     root: &str,
     content: &str,
@@ -281,9 +285,14 @@ pub async fn examine(
     }
     // More on disk than the client lists, past the margin: the folder is not the download's
     // alone, and nothing of it is judged.
+    let archives = files
+        .iter()
+        .filter(|f| f.kind == "archive")
+        .filter_map(|f| f.size_bytes)
+        .fold(0_i64, i64::saturating_add);
     let bound = |n: i64| {
-        n.saturating_mul(if torrent { 1 } else { 2 })
-            .saturating_add(margin(n))
+        let beside = if torrent { archives.min(n) } else { n };
+        n.saturating_add(beside).saturating_add(margin(n))
     };
     if listed.is_some_and(|n| on_disk > bound(n)) {
         return Ok(Exam::Shared);
@@ -322,7 +331,12 @@ pub async fn examine(
                 links,
                 print,
                 probed,
+                settled,
             } => {
+                // A tool still unpacks it: a cut-off video reads well up to where it ends.
+                if torrent && archives > 0 && !settled {
+                    return Ok(Exam::Incomplete);
+                }
                 f.size_bytes = Some(size);
                 f.version = Some(version);
                 f.links = links;
@@ -387,6 +401,8 @@ enum Read {
         links: Option<i32>,
         print: String,
         probed: Probed,
+        /// Not written to for a minute.
+        settled: bool,
     },
     /// No video stream or running time, or no probe at all.
     Unreadable,
@@ -425,6 +441,9 @@ async fn read_video(root: &Path, relative: &str) -> io::Result<Read> {
             links: links(&after),
             print,
             probed,
+            settled: after.modified().map_or(true, |at| {
+                at.elapsed().map_or(true, |since| since >= SETTLED)
+            }),
         },
         None => Read::Unreadable,
     })

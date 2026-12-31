@@ -409,6 +409,8 @@ struct Generation {
     fulfillment: Option<tokio::task::JoinHandle<()>>,
     /// The searches again of failed downloads, with the jobs (GitHub #12).
     failed_searches: Option<tokio::task::JoinHandle<()>>,
+    /// The searches the libraries' schedules make, with the jobs (#648).
+    scheduled: Option<tokio::task::JoinHandle<()>>,
     jobs: Option<singularr::lifecycle::jobs::Jobs>,
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
@@ -445,6 +447,10 @@ impl Generation {
         if let Some(searches) = self.failed_searches {
             searches.abort();
             let _ = searches.await;
+        }
+        if let Some(scheduled) = self.scheduled {
+            scheduled.abort();
+            let _ = scheduled.await;
         }
         if let Some(sync) = &self.sync {
             sync.stop();
@@ -1027,12 +1033,17 @@ async fn owner_generation(
     let failed_searches = jobs
         .is_some()
         .then(|| singularr::workflows::recovery::spawn(state.clone()));
+    // And the searches the libraries' schedules make.
+    let scheduled = jobs
+        .is_some()
+        .then(|| singularr::workflows::scheduled::spawn(state.clone()));
     let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,
         browse,
         fulfillment,
         failed_searches,
+        scheduled,
         jobs,
         sync,
         lease,
@@ -1053,6 +1064,7 @@ mod tests {
             jobs: None,
             fulfillment: None,
             failed_searches: None,
+            scheduled: None,
             sync: None,
             lease: None,
             fenced: Some(fenced),

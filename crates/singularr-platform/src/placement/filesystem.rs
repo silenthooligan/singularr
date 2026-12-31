@@ -10,7 +10,7 @@ use std::io::{self, Error, Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
-const RECOVERY: &str = ".singularr-recovery";
+pub(super) const RECOVERY: &str = ".singularr-recovery";
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -20,7 +20,7 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
 
-fn child(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(super) fn child(parent: &File, name: &OsStr) -> io::Result<File> {
     Ok(openat(parent, name, DIR, Mode::empty())?.into())
 }
 
@@ -54,7 +54,7 @@ fn create(parent: &File, name: &str) -> io::Result<File> {
     .into())
 }
 
-fn remove_partial(parent: &File, name: &str) -> io::Result<()> {
+pub(super) fn remove_partial(parent: &File, name: &str) -> io::Result<()> {
     match unlinkat(parent, name, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(e.into()),
@@ -73,7 +73,7 @@ fn clone_or_copy(mut source: &File, mut output: &File) -> io::Result<()> {
     }
 }
 
-fn publish_record(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
+pub(super) fn publish_record(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
     remove_partial(dir, "record.tmp")?;
     let mut file = create(dir, "record.tmp")?;
     file.write_all(data)?;
@@ -99,7 +99,10 @@ fn configured_root<'a>(roots: &'a [std::path::PathBuf], path: &Path) -> io::Resu
 
 /// The root a path lies under, the longest of them, and the path's folders below it: plain names
 /// only, the journal's name never among them.
-fn chosen<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<(File, Vec<&'a OsStr>)> {
+pub(super) fn chosen<'a>(
+    roots: &[std::path::PathBuf],
+    path: &'a Path,
+) -> io::Result<(File, Vec<&'a OsStr>)> {
     let root = configured_root(roots, path)?;
     let mut names = Vec::new();
     for component in path.strip_prefix(root).map_err(Error::other)?.components() {
@@ -114,7 +117,10 @@ fn chosen<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<(File,
     Ok((open(root, DIR, Mode::empty())?.into(), names))
 }
 
-fn open_directory(roots: &[std::path::PathBuf], path: &Path) -> io::Result<(File, File)> {
+pub(super) fn open_directory(
+    roots: &[std::path::PathBuf],
+    path: &Path,
+) -> io::Result<(File, File)> {
     let (root, names) = chosen(roots, path)?;
     let mut dir = root.try_clone()?;
     for name in names {
@@ -125,7 +131,7 @@ fn open_directory(roots: &[std::path::PathBuf], path: &Path) -> io::Result<(File
 
 /// A folder opened from its root as far as it exists: the root, the deepest folder that exists
 /// and the names below it that do not, outermost first.
-fn nearest<'a>(
+pub(super) fn nearest<'a>(
     roots: &[std::path::PathBuf],
     path: &'a Path,
 ) -> io::Result<(File, File, Vec<&'a OsStr>)> {
@@ -213,10 +219,15 @@ const MADE: &str = "folders.json";
 /// intent at a time. Another request of it meanwhile is told the placement is in progress
 /// (`WouldBlock`), and a status read answers Pending.
 fn lock_job(root: &File, request: &Placement) -> io::Result<File> {
+    lock_named(root, request.id)
+}
+
+/// The journal folder of a request of this id, made where it is missing and locked as above.
+pub(super) fn lock_named(root: &File, id: uuid::Uuid) -> io::Result<File> {
     #[cfg(test)]
     LOCKS.with(|n| n.set(n.get() + 1));
     let journal = directory(root, RECOVERY.as_ref())?;
-    let job = directory(&journal, request.id.to_string().as_ref())?;
+    let job = directory(&journal, id.to_string().as_ref())?;
     flock(&job, FlockOperation::NonBlockingLockExclusive)?;
     Ok(job)
 }
@@ -233,7 +244,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
         .destination
         .parent()
         .ok_or_else(|| Error::other("a parent directory is required"))?;
-    let (root, mut dir, missing) = nearest(&roots.libraries, folder)?;
+    let (root, dir, missing) = nearest(&roots.libraries, folder)?;
     if missing.is_empty() {
         return Ok(None);
     }
@@ -254,6 +265,19 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
             .collect();
         publish_record(&job, MADE, &serde_json::to_vec(&names)?)?;
     }
+    make_all(roots, folder, &root, dir, missing)?;
+    Ok(Some((root, job)))
+}
+
+/// Make the named folders, one inside the other below `dir`, each with the library's mode and
+/// group. Answers the innermost.
+pub(super) fn make_all(
+    roots: &WriterRoots,
+    folder: &Path,
+    root: &File,
+    mut dir: File,
+    missing: Vec<&OsStr>,
+) -> io::Result<File> {
     for name in missing {
         let made = match mkdirat(&dir, name, Mode::from_raw_mode(0o750)) {
             Ok(()) => true,
@@ -261,7 +285,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
             Err(e) => return Err(e.into()),
         };
         let next = child(&dir, name)?;
-        check_mount(roots, folder, &root, &next)?;
+        check_mount(roots, folder, root, &next)?;
         if made {
             // A parent kept with setgid passes the bit on, as a folder made by hand keeps it.
             let inherited = next.metadata()?.mode() & 0o2000;
@@ -272,7 +296,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
         }
         dir = next;
     }
-    Ok(Some((root, job)))
+    Ok(dir)
 }
 
 /// What a test does where a placement's folders are made and `make_folders` has returned, its job
@@ -388,7 +412,7 @@ pub(super) fn simulate_remount(job: Option<&Path>) {
 
 /// A job lock can predate the final path walk. Even the same root inode can be
 /// reopened on a new mount. Check the two handles actually used for publication.
-fn check_journal_mount(job: &File, parent: &File) -> io::Result<()> {
+pub(super) fn check_journal_mount(job: &File, parent: &File) -> io::Result<()> {
     if different_mount(mount_key(job)?, mount_key(parent)?) {
         return Err(Error::new(
             io::ErrorKind::InvalidInput,
@@ -399,7 +423,12 @@ fn check_journal_mount(job: &File, parent: &File) -> io::Result<()> {
 }
 
 /// Check the handles in use now, even if a previous import check passed.
-fn check_mount(roots: &WriterRoots, folder: &Path, root: &File, dir: &File) -> io::Result<()> {
+pub(super) fn check_mount(
+    roots: &WriterRoots,
+    folder: &Path,
+    root: &File,
+    dir: &File,
+) -> io::Result<()> {
     let unavailable = || Error::new(io::ErrorKind::InvalidInput, "Library folder unavailable");
     let mount = |file: &File| mount_key(file).map_err(|_| unavailable());
     if different_mount(mount(root)?, mount(dir)?) {
@@ -556,7 +585,7 @@ pub fn stage_input(
     result
 }
 
-fn present(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
+pub(super) fn present(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
     match regular(dir, name) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -564,7 +593,7 @@ fn present(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
     }
 }
 
-fn same_file(a: &File, b: &File) -> io::Result<bool> {
+pub(super) fn same_file(a: &File, b: &File) -> io::Result<bool> {
     let (a, b) = (a.metadata()?, b.metadata()?);
     Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
@@ -1094,14 +1123,16 @@ pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Op
 }
 
 /// The marker of a placement whose retained files were released.
-const RELEASED: &str = "released";
+pub(super) const RELEASED: &str = "released";
 
-/// Release what a finished placement retains: the verified copy of the displaced original and
-/// the private link to the installed output. Only while the installed file and the retained copy
-/// are the ones its receipt recorded: the replacement is still in the library. The intent and the
-/// receipt record stay, with a marker. A release cut short is finished by the next one. Answers
-/// the bytes of the original this call removed.
-pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u64> {
+/// The markers of a replacement taken back ([`undo`]): begun, then done.
+pub(super) const UNDOING: &str = "undoing";
+pub(super) const UNDONE: &str = "undone";
+/// The replacement's file on its way out of the library.
+const REMOVED: &str = "removed";
+
+/// A placement's journal locked for one request, its intent the one asked for.
+fn held_job(roots: &WriterRoots, request: &Placement) -> io::Result<File> {
     let job = job_of(roots, request)?;
     match flock(&job, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {}
@@ -1122,24 +1153,62 @@ pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u6
     let mut bytes = Vec::new();
     (&mut saved).take(32_769).read_to_end(&mut bytes)?;
     if bytes != serde_json::to_vec(request)? {
-        return Err(Error::other("placement release belongs to another request"));
+        return Err(Error::other("the placement journal names another request"));
+    }
+    Ok(job)
+}
+
+/// A definite no: asked again, the answer is the same.
+pub(super) fn refused(why: &str) -> Error {
+    Error::new(io::ErrorKind::InvalidData, why)
+}
+
+/// The placement finished, and the installed file and the retained copy are the ones its receipt
+/// recorded: the replacement is still in the library.
+fn still_placed(roots: &WriterRoots, job: &File, request: &Placement) -> io::Result<()> {
+    let Some(marker) = present(job, "placed".as_ref())? else {
+        return Err(refused(
+            "The placement did not finish. Its retained files stay for review.",
+        ));
+    };
+    let mut recorded = Vec::new();
+    marker.take(1024).read_to_end(&mut recorded)?;
+    let holds = locate(&roots.libraries, &request.destination)
+        .and_then(|dest| receipt_holds(roots, job, &dest, request, &recorded));
+    if holds.unwrap_or(false) {
+        Ok(())
+    } else {
+        Err(refused(
+            "The library file changed since the placement. Its retained files stay for review.",
+        ))
+    }
+}
+
+/// Release what a finished placement retains: the verified copy of the displaced original and
+/// the private link to the installed output. Only while the installed file and the retained copy
+/// are the ones its receipt recorded: the replacement is still in the library. Once a
+/// replacement was taken back, what goes is its own file, and only while the original is in the
+/// library. The intent and the receipt record stay, with a marker. A release cut short is
+/// finished by the next one. Answers the bytes of the file this call removed.
+pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u64> {
+    let job = held_job(roots, request)?;
+    let undone = present(&job, UNDONE.as_ref())?.is_some();
+    if !undone && present(&job, UNDOING.as_ref())?.is_some() {
+        return Err(Error::new(
+            io::ErrorKind::WouldBlock,
+            "The original is on its way back",
+        ));
     }
     if present(&job, RELEASED.as_ref())?.is_none() {
-        let Some(marker) = present(&job, "placed".as_ref())? else {
-            return Err(Error::new(
-                io::ErrorKind::InvalidData,
-                "The placement did not finish. Its retained files stay for review.",
-            ));
-        };
-        let mut recorded = Vec::new();
-        marker.take(1024).read_to_end(&mut recorded)?;
-        let holds = locate(&roots.libraries, &request.destination)
-            .and_then(|dest| receipt_holds(roots, &job, &dest, request, &recorded));
-        if !holds.unwrap_or(false) {
-            return Err(Error::new(
-                io::ErrorKind::InvalidData,
-                "The library file changed since the placement. Its retained files stay for review.",
-            ));
+        if undone {
+            let original = locate(&roots.libraries, &request.original)?;
+            if !same_name_held(&job, &original)? {
+                return Err(refused(
+                    "The library file changed since the original came back. The replaced file stays for review.",
+                ));
+            }
+        } else {
+            still_placed(roots, &job, request)?;
         }
         publish_record(&job, RELEASED, b"")?;
     }
@@ -1151,8 +1220,9 @@ pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u6
             Err(e) => return Err(e),
         };
         if let Some(backup) = backup {
-            if let Some(original) = present(&backup, "original".as_ref())? {
-                freed = original.metadata()?.len();
+            let goes = if undone { "ready" } else { "original" };
+            if let Some(file) = present(&backup, goes.as_ref())? {
+                freed = file.metadata()?.len();
             }
             for name in [
                 "original",
@@ -1169,6 +1239,149 @@ pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u6
     remove_partial(&job, "ready")?;
     job.sync_all()?;
     Ok(freed)
+}
+
+/// Whether the library's entry is the retained original itself.
+fn same_name_held(job: &File, original: &Location<'_>) -> io::Result<bool> {
+    match (
+        present(job, "original".as_ref())?,
+        present(&original.parent, original.name)?,
+    ) {
+        (Some(kept), Some(current)) => same_file(&kept, &current),
+        _ => Ok(false),
+    }
+}
+
+/// Take a finished replacement back: the retained original returns to its name, and the
+/// replacement's file stays in the journal. Only while both are the ones the receipt recorded,
+/// and into a free name. Begun, it is finished by the next call or by the worker's next start.
+/// `begin` false only finishes one already begun, and answers `NotConnected` without one.
+pub(super) fn undo(roots: &WriterRoots, request: &Placement, begin: bool) -> io::Result<()> {
+    if request.mode != Destination::Replace
+        || request.original.parent() != request.destination.parent()
+    {
+        return Err(refused("Only a replacement can be taken back"));
+    }
+    let Some(expected) = &request.expected else {
+        return Err(refused("Only a replacement can be taken back"));
+    };
+    let job = held_job(roots, request)?;
+    if present(&job, UNDONE.as_ref())?.is_some() {
+        return Ok(());
+    }
+    let begun = present(&job, UNDOING.as_ref())?.is_some();
+    if !begun && !begin {
+        return Err(Error::new(
+            io::ErrorKind::NotConnected,
+            "The original was not asked back",
+        ));
+    }
+    if !begun && present(&job, RELEASED.as_ref())?.is_some() {
+        return Err(refused("The original was removed"));
+    }
+    if !begun {
+        still_placed(roots, &job, request)?;
+    }
+    let original = locate(&roots.libraries, &request.original)?;
+    let dest = locate(&roots.libraries, &request.destination)?;
+    check_journal_mount(&job, &dest.parent)?;
+    if !same_file(&original.parent, &dest.parent)? {
+        return Err(refused("The library folder changed"));
+    }
+    if !begun {
+        if original.name != dest.name && present(&original.parent, original.name)?.is_some() {
+            return Err(refused(NAME_TAKEN));
+        }
+        if Content::read(&regular(&job, "original".as_ref())?)? != *expected {
+            return Err(refused("The original changed. Both files stay for review."));
+        }
+        publish_record(&job, UNDOING, b"")?;
+    }
+    undo_locked(&job, &original, &dest)
+}
+
+const NAME_TAKEN: &str = "Another file has the original's name";
+
+/// The moves of [`undo`], each one safe to repeat. The library is without the file between two
+/// renames only. A name another file took in between, or a replacement that changed, puts
+/// everything back.
+fn undo_locked(job: &File, original: &Location<'_>, dest: &Location<'_>) -> io::Result<()> {
+    let ready = regular(job, "ready".as_ref())?;
+    if !same_name_held(job, original)? {
+        if present(job, REMOVED.as_ref())?.is_none()
+            && let Some(current) = present(&dest.parent, dest.name)?
+        {
+            if !same_file(&current, &ready)? {
+                remove_partial(job, UNDOING)?;
+                job.sync_all()?;
+                return Err(refused(
+                    "The library file changed. Both files stay for review.",
+                ));
+            }
+            renameat_with(
+                &dest.parent,
+                dest.name,
+                job,
+                REMOVED,
+                RenameFlags::NOREPLACE,
+            )?;
+            job.sync_all()?;
+            dest.parent.sync_all()?;
+        }
+        let taken = present(job, REMOVED.as_ref())?;
+        let ours = taken
+            .as_ref()
+            .map(|file| same_file(file, &ready))
+            .transpose()?
+            .unwrap_or(true);
+        let linked = if ours {
+            linkat(
+                job,
+                "original",
+                &original.parent,
+                original.name,
+                AtFlags::empty(),
+            )
+            .map_err(|e| match e {
+                Errno::EXIST => refused(NAME_TAKEN),
+                e => e.into(),
+            })
+        } else {
+            Err(refused(
+                "The library file changed. Both files stay for review.",
+            ))
+        };
+        if let Err(e) = linked {
+            if taken.is_some() {
+                renameat_with(
+                    job,
+                    REMOVED,
+                    &dest.parent,
+                    dest.name,
+                    RenameFlags::NOREPLACE,
+                )?;
+                dest.parent.sync_all()?;
+            }
+            remove_partial(job, UNDOING)?;
+            job.sync_all()?;
+            return Err(e);
+        }
+        original.parent.sync_all()?;
+    }
+    // A second name of `ready`, which stays.
+    remove_partial(job, REMOVED)?;
+    publish_record(job, UNDONE, b"")
+}
+
+/// A replacement whose way back a stop cut short: finished at the worker's start.
+fn finish_undo(roots: &WriterRoots, job: &File, request: &Placement) -> io::Result<()> {
+    if present(job, UNDOING.as_ref())?.is_none() || present(job, UNDONE.as_ref())?.is_some() {
+        return Ok(());
+    }
+    let original = locate(&roots.libraries, &request.original)?;
+    let dest = locate(&roots.libraries, &request.destination)?;
+    check_journal_mount(job, &dest.parent)?;
+    undo_locked(job, &original, &dest)
 }
 
 /// The worker is the sole owner of its journal and never unlinks an existing library entry.
@@ -1448,6 +1661,9 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
             let result = (|| -> io::Result<()> {
                 let job = child(&journal, &name)?;
                 flock(&job, FlockOperation::NonBlockingLockExclusive)?;
+                if super::moves::recover(roots, &root, &job)? {
+                    return Ok(());
+                }
                 let Some(intent) = present(&job, "intent.json".as_ref())? else {
                     return Ok(());
                 };
@@ -1458,6 +1674,7 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
                 // Recorded: a stop between the record and the removal of an empty-slot install's
                 // second name left it.
                 if present(&job, "placed".as_ref())?.is_some() {
+                    finish_undo(roots, &job, &request)?;
                     return drop_output(&job, &request);
                 }
                 // Do not clean a pending job on a different mount, even when a title

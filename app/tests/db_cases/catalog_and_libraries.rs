@@ -3161,7 +3161,7 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
     jobs.stop().await;
     sync.stop();
     let mut conn = pool.acquire().await.unwrap();
-    sqlx::raw_sql(super::support::BACK_TO_0110)
+    sqlx::raw_sql(crate::rollbacks::back_to(110))
         .execute(&mut *conn)
         .await
         .unwrap();

@@ -3,6 +3,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+mod moves;
+
 struct Library(PathBuf);
 impl Drop for Library {
     fn drop(&mut self) {
@@ -497,6 +499,134 @@ fn a_release_removes_the_retained_copies_only_while_the_receipt_holds() {
         .join("original");
     assert_eq!(digest(&kept), *job.expected.as_ref().unwrap());
     assert_eq!(fs::read(&job.destination).unwrap(), b"a later download");
+}
+
+fn journal_of(roots: &WriterRoots, job: &Placement) -> PathBuf {
+    roots.libraries[0]
+        .join(".singularr-recovery")
+        .join(job.id.to_string())
+}
+
+#[test]
+fn a_replacement_is_taken_back_once_and_its_file_goes_with_the_release() {
+    for renamed in [false, true] {
+        let (_area, roots, mut job) = fixture();
+        if renamed {
+            job.destination = job.original.with_file_name("Film [1080p].mkv");
+        }
+        let undo = |begin| super::filesystem::undo(&roots, &job, begin);
+        // Nothing to take back before the placement finished, and nothing begun by a read.
+        assert_eq!(undo(true).unwrap_err().kind(), io::ErrorKind::NotConnected);
+        place(&roots, &job).unwrap();
+        assert_eq!(undo(false).unwrap_err().kind(), io::ErrorKind::NotConnected);
+        assert_eq!(digest(&job.destination), job.output);
+        undo(true).unwrap();
+        let kept = journal_of(&roots, &job);
+        assert_eq!(digest(&job.original), *job.expected.as_ref().unwrap());
+        assert_eq!(
+            fs::metadata(&job.original).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(job.destination.exists(), !renamed);
+        assert_eq!(digest(&kept.join("ready")), job.output);
+        undo(true).unwrap();
+        undo(false).unwrap();
+        super::filesystem::recover(&roots).unwrap();
+        assert_eq!(digest(&job.original), *job.expected.as_ref().unwrap());
+        // Its end removes the replacement's file, never the library's.
+        assert_eq!(
+            super::filesystem::release(&roots, &job).unwrap(),
+            job.output.bytes
+        );
+        assert!(!kept.join("ready").exists() && !kept.join("original").exists());
+        assert_eq!(digest(&job.original), *job.expected.as_ref().unwrap());
+    }
+}
+
+#[test]
+fn a_replacement_that_changed_or_was_released_is_not_taken_back() {
+    // The library's file is another one.
+    let (_area, roots, job) = fixture();
+    place(&roots, &job).unwrap();
+    fs::rename(&job.destination, job.destination.with_extension("moved")).unwrap();
+    fs::write(&job.destination, b"a later download").unwrap();
+    let error = super::filesystem::undo(&roots, &job, true).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&job.destination).unwrap(), b"a later download");
+    assert!(journal_of(&roots, &job).join("original").exists());
+    // The original's old name belongs to another file.
+    let (_area, roots, mut job) = fixture();
+    job.destination = job.original.with_file_name("Film [1080p].mkv");
+    place(&roots, &job).unwrap();
+    fs::write(&job.original, b"another film").unwrap();
+    let error = super::filesystem::undo(&roots, &job, true).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&job.original).unwrap(), b"another film");
+    assert_eq!(digest(&job.destination), job.output);
+    // The retained original is no longer the approved one.
+    let (_area, roots, job) = fixture();
+    place(&roots, &job).unwrap();
+    fs::write(journal_of(&roots, &job).join("original"), b"damaged video!").unwrap();
+    assert!(super::filesystem::undo(&roots, &job, true).is_err());
+    assert_eq!(digest(&job.destination), job.output);
+    // Its original was removed.
+    let (_area, roots, job) = fixture();
+    place(&roots, &job).unwrap();
+    super::filesystem::release(&roots, &job).unwrap();
+    let error = super::filesystem::undo(&roots, &job, true).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(digest(&job.destination), job.output);
+}
+
+#[test]
+fn a_way_back_cut_short_is_finished_by_the_worker_s_start_or_the_next_read() {
+    for (moved, linked, start) in [
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        let (_area, roots, job) = fixture();
+        place(&roots, &job).unwrap();
+        let kept = journal_of(&roots, &job);
+        fs::write(kept.join("undoing"), b"").unwrap();
+        if moved {
+            fs::rename(&job.destination, kept.join("removed")).unwrap();
+        }
+        if linked {
+            fs::hard_link(kept.join("original"), &job.original).unwrap();
+        }
+        // Nothing of it is removed meanwhile.
+        assert_eq!(
+            super::filesystem::release(&roots, &job).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        if start {
+            super::filesystem::recover(&roots).unwrap();
+        } else {
+            super::filesystem::undo(&roots, &job, false).unwrap();
+        }
+        assert_eq!(digest(&job.original), *job.expected.as_ref().unwrap());
+        assert_eq!(digest(&kept.join("ready")), job.output);
+        assert!(kept.join("undone").exists() && !kept.join("removed").exists());
+    }
+}
+
+#[test]
+fn a_name_taken_on_the_way_back_returns_the_replacement() {
+    let (_area, roots, mut job) = fixture();
+    job.destination = job.original.with_file_name("Film [1080p].mkv");
+    place(&roots, &job).unwrap();
+    let kept = journal_of(&roots, &job);
+    fs::write(kept.join("undoing"), b"").unwrap();
+    fs::write(&job.original, b"another film").unwrap();
+    let error = super::filesystem::undo(&roots, &job, false).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(digest(&job.destination), job.output);
+    assert_eq!(fs::read(&job.original).unwrap(), b"another film");
+    assert!(!kept.join("undoing").exists() && !kept.join("removed").exists());
 }
 
 #[test]

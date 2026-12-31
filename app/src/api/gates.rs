@@ -557,9 +557,21 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/acquire/decisions/{id}/replay"),
     ("get", "/acquire/backlog"),
     ("get", "/acquire/series-backlog"),
+    ("get", "/acquire/schedules"),
+    ("put", "/acquire/schedules/{library}"),
+    ("get", "/acquire/schedules/{library}/results"),
+    ("get", "/acquire/schedules/{library}/replacements"),
+    ("post", "/acquire/replacements/{act}/undo"),
+    ("get", "/acquire/libraries/{library}/files"),
+    ("get", "/acquire/libraries/{library}/files/changes"),
+    ("post", "/acquire/libraries/{library}/files/changes"),
+    ("post", "/acquire/file-changes/{id}/undo"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
+    ("post", "/imports"),
+    ("get", "/imports/{id}/match"),
+    ("post", "/imports/{id}/match"),
     ("post", "/imports/{id}/upgrade"),
     (
         "get",
@@ -876,6 +888,11 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may read this title image.".to_owned())
             });
         }
+        if matches!(path, "/imports" | "/imports/{id}/match") {
+            return caller
+                .owner_only("Importing by hand")
+                .map_err(|_| AppError::Forbidden("Only the owner can import by hand.".into()));
+        }
         if path == "/imports/{id}/upgrade" {
             return caller.owner_only("Native replacements").map_err(|_| {
                 AppError::Forbidden("Only the owner can replace an imported file.".into())
@@ -886,6 +903,15 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         }
         if matches!(path, "/acquire/backlog" | "/acquire/series-backlog") {
             return caller.owner_only("Native backlog");
+        }
+        if path.starts_with("/acquire/schedules") {
+            return caller.owner_only("Search schedules");
+        }
+        if path.starts_with("/acquire/replacements") {
+            return caller.owner_only("Native replacements");
+        }
+        if path.starts_with("/acquire/libraries") || path.starts_with("/acquire/file-changes") {
+            return caller.owner_only("Library files");
         }
         if path == "/activity/deliveries" {
             return caller.owner_only("Delivery history");
@@ -1107,6 +1133,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. Only the owner may read this title image."
             .to_owned();
     }
+    if matches!(path, "/imports" | "/imports/{id}/match") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner can import by hand.".into();
+    }
     if path == "/imports/{id}/upgrade" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Confirmation needs both placement actions, place and replace-import.".into();
     }
@@ -1117,6 +1146,20 @@ pub fn grant_line(method: &str, path: &str) -> String {
         && OWNER_ONLY.contains(&(method, path))
     {
         return "**Grant:** only the owner may review the Native backlog.".into();
+    }
+    if path.starts_with("/acquire/schedules") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may read or change when a library searches by itself."
+            .into();
+    }
+    if path.starts_with("/acquire/replacements") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may bring a replaced original back. It needs both placement actions, place and replace-import."
+            .into();
+    }
+    if (path.starts_with("/acquire/libraries") || path.starts_with("/acquire/file-changes"))
+        && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files."
+            .into();
     }
     if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may read delivery history.".to_string();

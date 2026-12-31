@@ -825,6 +825,55 @@ fn every_kind() -> Vec<Event> {
             "user:owner@example.com",
             json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396, "library": "series", "library_name": "Television", "season": 1, "episode": null, "episodes": [], "before": null, "after": true, "replaced": [{"season": 1, "episode": 3, "monitored": false}]}),
         ),
+        ev(
+            "search_schedule_changed",
+            "library",
+            "series",
+            "user:owner@example.com",
+            json!({"library": "series", "library_name": "Television", "before": null, "after": {"mode": "trial", "live_source": "prowlarr", "daily_limit": 50, "repeat_hours": 72, "upgrades": true, "replace_mode": "auto", "replace_limit": 10, "keep_days": 7}}),
+        ),
+        ev(
+            "original_returned",
+            "native_replacement",
+            "5",
+            "system:import",
+            json!({"act": 41, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies"}),
+        ),
+        ev(
+            "original_removed",
+            "native_replacement",
+            "5",
+            "system:import",
+            json!({"act": 41, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "file": "The Matrix (1999).mkv", "bytes": 4200, "kept": null, "returned": false}),
+        ),
+        ev(
+            "library_files_renamed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"change": "6f1c", "action": "rename", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": "Movies", "bytes": 4200, "files": [{"name": "matrix.mkv", "to": "The Matrix (1999).mkv"}]}),
+        ),
+        ev(
+            "library_files_deleted",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"change": "6f1c", "action": "delete", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": "Movies", "bytes": 4200, "files": [{"name": "The Matrix (1999).mkv", "to": null}]}),
+        ),
+        ev(
+            "library_files_restored",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"change": "6f1c", "action": "delete", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": "Movies", "bytes": 4200, "files": [{"name": "The Matrix (1999).mkv", "to": null}]}),
+        ),
+        ev(
+            "library_files_removed",
+            "title",
+            "7",
+            "system:import",
+            json!({"change": "6f1c", "action": "delete", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": null, "bytes": 4200, "kept": null, "files": [{"name": "The Matrix (1999).mkv", "to": null}]}),
+        ),
     ]
 }
 

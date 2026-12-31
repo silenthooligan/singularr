@@ -13,6 +13,7 @@ use singularr_core::decision::title_words;
 use singularr_core::edition::EditionList;
 use singularr_core::naming::parse_library_name;
 use singularr_core::profile::{Convention, NameKind};
+use singularr_core::release::ParsedRelease;
 use singularr_platform::storage::{folders, tree};
 use std::io;
 use std::path::Path;
@@ -21,6 +22,7 @@ pub const OCCUPIED: &str = "Name in use";
 pub const UNAVAILABLE: &str = "Library folder unavailable";
 pub const NO_ROOM: &str = "Not enough space";
 pub const TOO_LONG: &str = "Name too long";
+pub const NO_QUALITY: &str = "No quality in the file name";
 
 /// The room a destination keeps beyond the file.
 const SPARE: u64 = 1 << 30;
@@ -89,7 +91,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// SMB and Windows clients cannot keep. No character nobody sees either (an override of
 /// direction, a character of no width, the soft hyphen): a name that shows as another is not
 /// written. The two joiners that scripts and emoji are written with are kept.
-fn usable(name: &str) -> Result<(), String> {
+pub(super) fn usable(name: &str) -> Result<(), String> {
     if name.len() > 255 {
         return Err(TOO_LONG.to_string());
     }
@@ -109,9 +111,8 @@ fn usable(name: &str) -> Result<(), String> {
 
 /// The facts a name is written from: the title's, the file's own (its name, else the release's
 /// where it names no quality) and its probe's where the name says nothing.
-fn facts_of(file: &FileRow, ctx: &Context<'_>) -> Facts {
-    let (parsed, _) = decide::read_name(file, ctx.row);
-    let mut facts = Facts::of_release(&parsed);
+fn facts_of(file: &FileRow, parsed: &ParsedRelease, ctx: &Context<'_>) -> Facts {
+    let mut facts = Facts::of_release(parsed);
     if let Some(p) = file.probed() {
         let info = p.manager_info();
         let probed = Facts::default().with_manager(&ManagerFile {
@@ -139,6 +140,7 @@ fn facts_of(file: &FileRow, ctx: &Context<'_>) -> Facts {
         let first = file.episodes.first().copied();
         facts.season = file.season.map(i64::from);
         facts.episode = first.map(i64::from);
+        facts.last_episode = file.episodes.last().copied().map(i64::from);
         facts.episode_title = ctx
             .record
             .episode_titles
@@ -159,7 +161,13 @@ fn facts_of(file: &FileRow, ctx: &Context<'_>) -> Facts {
 
 /// Whether a file name reads back as the same title, year, episodes, quality and cut: else what
 /// the convention lacks.
-fn reads_back(name: &str, file: &FileRow, facts: &Facts, ctx: &Context<'_>) -> Result<(), String> {
+fn reads_back(
+    name: &str,
+    file: &FileRow,
+    parsed: &ParsedRelease,
+    facts: &Facts,
+    ctx: &Context<'_>,
+) -> Result<(), String> {
     let add = |token: &str| format!("Naming convention needs {token}");
     let back = parse_library_name(name).to_release();
     let title = title_words(back.title.as_deref().unwrap_or(""));
@@ -178,7 +186,9 @@ fn reads_back(name: &str, file: &FileRow, facts: &Facts, ctx: &Context<'_>) -> R
             return Err(add("{Season} and {Episode}"));
         }
     }
-    let (parsed, _) = decide::read_name(file, row);
+    if parsed.quality().is_none() {
+        return Err(NO_QUALITY.to_string());
+    }
     if back.quality() != parsed.quality() || facts.quality_title.is_none() {
         return Err(add("{Quality}"));
     }
@@ -194,6 +204,52 @@ fn reads_back(name: &str, file: &FileRow, facts: &Facts, ctx: &Context<'_>) -> R
     Ok(())
 }
 
+/// A file's name under the convention in force, with the convention's template and revision.
+struct Written {
+    name: String,
+    template: String,
+    rev: u32,
+}
+
+/// The name the convention gives a file, as `parsed` reads it now: one the library can keep, that
+/// reads back as the same file. Else why it has none.
+fn written(
+    file: &FileRow,
+    parsed: &ParsedRelease,
+    facts: &Facts,
+    ctx: &Context<'_>,
+) -> Result<Written, String> {
+    let kind = if ctx.row.show() {
+        NameKind::EpisodeFile
+    } else {
+        NameKind::MovieFile
+    };
+    let (template, rev) = template(ctx.conventions, kind);
+    let stem = convention::render(&template, facts);
+    let name = match file.name().rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() => format!("{stem}.{ext}"),
+        _ => stem,
+    };
+    usable(&name)?;
+    reads_back(&name, file, parsed, facts, ctx)?;
+    Ok(Written {
+        name,
+        template,
+        rev,
+    })
+}
+
+/// The name the convention gives a file the library holds already, from what its own name and its
+/// probe say of it.
+pub(super) fn held(file: &FileRow, ctx: &Context<'_>) -> Result<String, String> {
+    let parsed = parse_library_name(file.name()).to_release();
+    if parsed.quality().is_none() {
+        return Err(NO_QUALITY.to_string());
+    }
+    let facts = facts_of(file, &parsed, ctx);
+    written(file, &parsed, &facts, ctx).map(|w| w.name)
+}
+
 /// The destination of one file: its folders below a destination's root and its name, checked.
 pub async fn name_file(file: &FileRow, ctx: &Context<'_>) -> Naming {
     target(file, ctx, None).await
@@ -201,7 +257,8 @@ pub async fn name_file(file: &FileRow, ctx: &Context<'_>) -> Naming {
 
 pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&str>) -> Naming {
     let show = ctx.row.show();
-    let facts = facts_of(file, ctx);
+    let (parsed, _) = decide::read_name(file, ctx.row);
+    let facts = facts_of(file, &parsed, ctx);
     let (folder_kind, file_kind) = if show {
         (NameKind::SeriesFolder, NameKind::EpisodeFile)
     } else {
@@ -307,24 +364,14 @@ pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&
         };
         path.push(name);
     }
-    let (file_template, rev) = template(ctx.conventions, file_kind);
-    let stem = convention::render(&file_template, &facts);
-    let ext = file
-        .name()
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_string())
-        .unwrap_or_default();
-    let name = if ext.is_empty() {
-        stem
-    } else {
-        format!("{stem}.{ext}")
+    let Written {
+        name,
+        template,
+        rev,
+    } = match written(file, &parsed, &facts, ctx) {
+        Ok(w) => w,
+        Err(why) => return Naming::Refused(why),
     };
-    if let Err(why) = usable(&name) {
-        return Naming::Refused(why);
-    }
-    if let Err(why) = reads_back(&name, file, &facts, ctx) {
-        return Naming::Refused(why);
-    }
     let below = format!("{}/{name}", path.join("/"));
     // An occupied name: nothing is written over a file the decision did not choose to replace.
     let (r, b) = (root.clone(), below.clone());
@@ -342,7 +389,7 @@ pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&
             file: name,
             held_folder,
             kind: file_kind.key().to_string(),
-            template: file_template,
+            template,
             rev,
             facts: serde_json::to_value(&facts).unwrap_or_default(),
         },

@@ -1,0 +1,500 @@
+//! A library that replaces files by itself (#649): within its day's limit, never while it asks,
+//! the originals kept for the owner's number of days, and each one brought back on request. The
+//! placement worker runs as its own process on the test's folders.
+use super::native_import::{
+    FILM, Fx, Grab, OWNER, SHOW, deps_of, download, feature_download, film, grab, imports,
+    kinds_after, library, only, settle, video,
+};
+use super::native_place::{
+    act_state, allow_replacement, entries, episode_name, grow, look_now, rewrite, show_grab,
+    upgrade_request, with_worker,
+};
+use super::{Area, Grant, StatusCode, call, granted, routes};
+use serde_json::{Value, json};
+use singularr::import;
+use singularr_platform::placement::Placement;
+use std::path::PathBuf;
+
+const SCHEDULES: &str = "/api/v1/acquire/schedules";
+
+pub(super) async fn read(fx: &Fx, path: &str) -> Value {
+    let (status, _, answer) = call(&routes::router(fx.st.clone()), "GET", path, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    answer
+}
+
+/// A library's schedule as the owner reads it.
+async fn schedule(fx: &Fx, library: &str) -> Value {
+    let all = read(fx, SCHEDULES).await;
+    let rows = all["libraries"].as_array().unwrap();
+    rows.iter()
+        .find(|l| l["library"] == library)
+        .unwrap_or_else(|| panic!("{all}"))
+        .clone()
+}
+
+/// Save a library's settings with these changed, its searches off.
+pub(super) async fn rule(fx: &Fx, library: &str, change: Value) {
+    let now = schedule(fx, library).await;
+    let mut body = json!({"revision": now["revision"], "mode": "off", "liveSource": "none",
+        "dailyLimit": 50, "repeatHours": 72});
+    body.as_object_mut()
+        .unwrap()
+        .extend(change.as_object().unwrap().clone());
+    let (status, _, saved) = call(
+        &routes::router(fx.st.clone()),
+        "PUT",
+        &format!("{SCHEDULES}/{library}"),
+        OWNER,
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+}
+
+/// The acts on a library's files: id, action, state, actor.
+async fn acts(fx: &Fx) -> Vec<(i64, String, String, String)> {
+    sqlx::query_as(
+        "SELECT id,action,state,actor FROM acts WHERE integration='placement' ORDER BY id",
+    )
+    .fetch_all(fx.pool())
+    .await
+    .unwrap()
+}
+
+/// What the outbox's jobs do: every pending act sent and every sent one read once.
+async fn deliver(fx: &Fx) {
+    let open = |acts: Vec<(i64, String, String, String)>, states: &'static [&'static str]| {
+        acts.into_iter()
+            .filter(move |a| states.contains(&a.2.as_str()))
+            .map(|a| a.0)
+    };
+    for id in open(acts(fx).await, &["pending"]) {
+        fx.deps.outbox.send(id).await.unwrap();
+    }
+    for id in open(acts(fx).await, &["sent", "unknown"]) {
+        let (_, sends) = act_state(fx, id).await;
+        fx.deps.outbox.confirm(id, sends, 1).await.unwrap();
+    }
+}
+
+/// Everything there is to do now, from the pass over a file to its place in the library.
+async fn finish(fx: &Fx) {
+    for _ in 0..2 {
+        look_now(fx).await;
+        settle(&fx.deps).await;
+        deliver(fx).await;
+    }
+    look_now(fx).await;
+    settle(&fx.deps).await;
+}
+
+/// The movie library's original of the fixture film.
+fn old_film(fx: &Fx) -> PathBuf {
+    fx.movies
+        .join("Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv")
+}
+
+/// A better file of the film waiting beside its original, with the original's bytes.
+pub(super) async fn held_film(fx: &Fx, hash: &str) -> Vec<u8> {
+    let original = old_film(fx);
+    video(&original);
+    let bytes = grow(&original, 320);
+    feature_download(fx, "films", hash).await;
+    settle(&fx.deps).await;
+    assert_eq!(waits(fx).await, ["Upgrade held"]);
+    bytes
+}
+
+/// Why each open import waits.
+async fn waits(fx: &Fx) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT wait_reason FROM native_imports WHERE closed_at IS NULL AND state='decided' ORDER BY id",
+    )
+    .fetch_all(fx.pool())
+    .await
+    .unwrap()
+}
+
+/// Why each import was not replaced by itself.
+async fn problems(fx: &Fx) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT replace_problem FROM native_imports WHERE replace_problem IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(fx.pool())
+    .await
+    .unwrap()
+}
+
+/// The recorded placement of the one replacement, and the file kept for it.
+async fn kept(fx: &Fx) -> (i64, Placement, PathBuf) {
+    let (act, placement): (i64, Value) =
+        sqlx::query_as("SELECT act_id,placement FROM native_replacements")
+            .fetch_one(fx.pool())
+            .await
+            .unwrap();
+    let placement: Placement = serde_json::from_value(placement).unwrap();
+    let original = fx
+        .movies
+        .join(".singularr-recovery")
+        .join(placement.id.to_string())
+        .join("original");
+    (act, placement, original)
+}
+
+/// Move what the days are counted from into the past.
+pub(super) async fn days_pass(fx: &Fx, days: i32) {
+    for sql in [
+        "UPDATE native_replacements SET replaced_at=replaced_at-make_interval(days=>$1),
+            undone_at=undone_at-make_interval(days=>$1),tried_at=NULL",
+        "UPDATE native_file_changes SET done_at=done_at-make_interval(days=>$1),tried_at=NULL",
+        "UPDATE native_search_schedules SET keep_since=keep_since-make_interval(days=>$1)",
+    ] {
+        sqlx::query(sql)
+            .bind(days)
+            .execute(fx.pool())
+            .await
+            .unwrap();
+    }
+}
+
+/// Better files of three episodes wait while the library asks. Set to replace by itself, two of
+/// them go within its limit, whatever passes run at once or start again, and the third a day later.
+#[tokio::test]
+async fn a_library_asks_until_it_may_replace_and_then_keeps_to_its_day() {
+    let Some((fx, _top, _worker)) = with_worker("replace_day").await else {
+        return;
+    };
+    allow_replacement(&fx, true).await;
+    library(&fx, "series", "show", "Series", true).await;
+    let season = fx
+        .shows
+        .join("Series/Fixture Show (2001) {tvdb-74343}/Season 01");
+    let hashes = ["DAY1", "DAY2", "DAY3"];
+    for (n, hash) in (1..=3).zip(hashes) {
+        let old = season.join(format!(
+            "Fixture Show (2001) - S01E0{n} - Episode {n} [WEBDL-720p]-OLD.mkv"
+        ));
+        video(&old);
+        grow(&old, 200 + n as usize);
+        let content = format!("{hash}/{SHOW}");
+        video(&fx.downloads.join(&content).join(episode_name(n)));
+        let g = Grab {
+            episodes: vec![n as i32],
+            ..show_grab(hash)
+        };
+        grab(&fx, &g, "confirmed", true).await;
+        download(&fx, hash, &fx.content(&content), 1.0).await;
+    }
+    settle(&fx.deps).await;
+    assert_eq!(waits(&fx).await, ["Upgrade held"; 3]);
+    let before = entries(&season);
+    finish(&fx).await;
+    assert!(acts(&fx).await.is_empty(), "it asks");
+    assert_eq!(entries(&season), before);
+    assert_eq!(schedule(&fx, "series").await["counts"]["held"], 3);
+
+    rule(
+        &fx,
+        "series",
+        json!({"replaceMode": "auto", "replaceLimit": 2}),
+    )
+    .await;
+    // Two passes at once, then a process that started again.
+    let again = deps_of(&fx.st);
+    let (a, b) = tokio::join!(import::pass(&fx.deps), import::pass(&again));
+    a.unwrap();
+    b.unwrap();
+    settle(&deps_of(&fx.st)).await;
+    let queued = acts(&fx).await;
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert!(
+        queued
+            .iter()
+            .all(|a| a.1 == "replace-import" && a.3 == "user:automatic-replacement"),
+        "{queued:?}"
+    );
+    assert_eq!(problems(&fx).await, ["Daily limit reached"]);
+    finish(&fx).await;
+    let done = acts(&fx).await;
+    assert_eq!(done.len(), 2, "{done:?}");
+    assert!(done.iter().all(|a| a.2 == "confirmed"), "{done:?}");
+    let row = schedule(&fx, "series").await;
+    assert_eq!(
+        (
+            &row["counts"]["replaced"],
+            &row["counts"]["kept"],
+            &row["counts"]["held"]
+        ),
+        (&json!(2), &json!(2), &json!(1)),
+        "{row}"
+    );
+    let ids = imports(fx.pool()).await;
+    let waiting = read(&fx, &format!("/api/v1/imports/{}", ids[2])).await;
+    assert_eq!(waiting["notReplaced"], "Daily limit reached", "{waiting}");
+
+    // A day later there is room again.
+    sqlx::query(
+        "UPDATE acts SET created_at=created_at-interval '25 hours' WHERE action='replace-import'",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE native_imports SET replace_next_at=now() WHERE replace_next_at IS NOT NULL",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    finish(&fx).await;
+    assert_eq!(acts(&fx).await.len(), 3);
+    assert!(problems(&fx).await.is_empty());
+    let list = read(&fx, &format!("{SCHEDULES}/series/replacements")).await;
+    let rows = list["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{list}");
+    for r in rows {
+        assert_eq!(
+            (&r["automatic"], &r["state"]),
+            (&json!(true), &json!("kept"))
+        );
+        assert!(
+            r["original"]
+                .as_str()
+                .unwrap()
+                .ends_with("[WEBDL-720p]-OLD.mkv")
+        );
+        assert!(
+            r["goesAt"].is_null(),
+            "originals are kept without a number of days"
+        );
+    }
+    let names: Vec<String> = entries(&season).into_iter().map(|e| e.0).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names.iter().all(|n| !n.contains("OLD")), "{names:?}");
+    fx.db.drop_db().await;
+}
+
+/// Turned back to ask while a replacement waits for the worker, nothing is replaced and the owner
+/// can still confirm it.
+#[tokio::test]
+async fn turned_back_to_ask_a_queued_replacement_waits_for_the_owner() {
+    let Some((fx, _top, _worker)) = with_worker("replace_asks").await else {
+        return;
+    };
+    allow_replacement(&fx, true).await;
+    let old = held_film(&fx, "ASKS1").await;
+    rule(&fx, "films", json!({"replaceMode": "auto"})).await;
+    settle(&fx.deps).await;
+    assert_eq!(only(fx.pool()).await.0.state, "placing");
+    rule(&fx, "films", json!({"replaceMode": "ask"})).await;
+    finish(&fx).await;
+    let (row, files) = only(fx.pool()).await;
+    assert_eq!(
+        (row.state.as_str(), row.wait_reason.as_deref()),
+        ("decided", Some("Upgrade held")),
+        "{row:?} {files:?}"
+    );
+    assert_eq!(std::fs::read(old_film(&fx)).unwrap(), old);
+    let all = acts(&fx).await;
+    assert_eq!((all.len(), all[0].2.as_str()), (1, "failed"), "{all:?}");
+    // One refused leaves the day as it was.
+    assert_eq!(schedule(&fx, "films").await["counts"]["replaced"], 0);
+
+    let review = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+    upgrade_request(&fx, review, StatusCode::OK).await;
+    finish(&fx).await;
+    assert!(!old_film(&fx).exists());
+    let list = read(&fx, &format!("{SCHEDULES}/films/replacements")).await;
+    assert_eq!(list["rows"][0]["automatic"], false, "{list}");
+    fx.db.drop_db().await;
+}
+
+/// What a person would refuse is not replaced by the library either: a protected title, a file of
+/// another cut, a key's grab without the grant. Each says why, and the file stays.
+#[tokio::test]
+async fn what_may_not_be_replaced_stays_and_says_why() {
+    for (case, why) in [
+        ("protected", "protected"),
+        ("key", "Not in the key's grants"),
+        ("access", ""),
+    ] {
+        let Some((fx, _top, _worker)) = with_worker(&format!("replace_{case}")).await else {
+            return;
+        };
+        allow_replacement(&fx, case != "access").await;
+        let old = held_film(&fx, "STAYS1").await;
+        match case {
+            "protected" => {
+                sqlx::query("INSERT INTO processing_protections (kind,tmdb_id,reason,set_by) VALUES ('movie',4242,'Keep','user:owner')")
+                    .execute(fx.pool())
+                    .await
+                    .unwrap();
+            }
+            "key" => {
+                let grants = vec![Grant::only(
+                    Area::Acquire,
+                    &[("qbittorrent", &["grab"]), ("placement", &["place"])],
+                )];
+                let (_, key) = granted(&fx.st, "grabber", grants).await;
+                sqlx::query("UPDATE acts SET actor=$1 WHERE action='grab'")
+                    .bind(format!("key:{key}:grabber"))
+                    .execute(fx.pool())
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        rule(&fx, "films", json!({"replaceMode": "auto", "keepDays": 1})).await;
+        finish(&fx).await;
+        assert!(acts(&fx).await.is_empty(), "{case}");
+        assert_eq!(std::fs::read(old_film(&fx)).unwrap(), old, "{case}");
+        assert_eq!(waits(&fx).await, ["Upgrade held"], "{case}");
+        let said = problems(&fx).await;
+        if why.is_empty() {
+            assert!(said.is_empty(), "{case}: {said:?}");
+            assert_eq!(read(&fx, SCHEDULES).await["canReplace"], false);
+        } else {
+            assert!(said[0].contains(why), "{case}: {said:?}");
+        }
+        fx.db.drop_db().await;
+    }
+}
+
+/// An original is removed once its days have passed, counted from the day they were set, and only
+/// while the file that replaced it is the one placed.
+#[tokio::test]
+async fn an_original_goes_after_its_days_and_never_beside_a_changed_file() {
+    for changed in [false, true] {
+        let name = format!("replace_keep_{changed}");
+        let Some((fx, _top, _worker)) = with_worker(&name).await else {
+            return;
+        };
+        allow_replacement(&fx, true).await;
+        let old = held_film(&fx, "KEEP1").await;
+        rule(&fx, "films", json!({"replaceMode": "auto"})).await;
+        finish(&fx).await;
+        let (act, placement, original) = kept(&fx).await;
+        days_pass(&fx, 400).await;
+        import::pass(&fx.deps).await.unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), old, "no days were set");
+
+        // Set now: the days count from now, however old the replacement is.
+        rule(&fx, "films", json!({"replaceMode": "auto", "keepDays": 7})).await;
+        import::pass(&fx.deps).await.unwrap();
+        days_pass(&fx, 6).await;
+        import::pass(&fx.deps).await.unwrap();
+        assert!(original.exists());
+        let path = format!("{SCHEDULES}/films/replacements");
+        assert!(read(&fx, &path).await["rows"][0]["goesAt"].is_string());
+        if changed {
+            rewrite(&placement.destination);
+        }
+        days_pass(&fx, 1).await;
+        import::pass(&fx.deps).await.unwrap();
+        let row = read(&fx, &path).await["rows"][0].clone();
+        assert!(placement.destination.exists());
+        assert_eq!(kinds_after(fx.pool(), "original_removed").await, 1);
+        if changed {
+            assert_eq!(std::fs::read(&original).unwrap(), old);
+            assert_eq!(row["state"], "kept", "{row}");
+            assert!(
+                row["problem"].is_string() && row["goesAt"].is_null(),
+                "{row}"
+            );
+        } else {
+            assert!(!original.exists());
+            assert_eq!(row["state"], "removed", "{row}");
+            let undo = format!("/api/v1/acquire/replacements/{act}/undo");
+            let (status, _, answer) =
+                call(&routes::router(fx.st.clone()), "POST", &undo, OWNER, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        }
+        // Said once, not at every pass.
+        days_pass(&fx, 1).await;
+        import::pass(&fx.deps).await.unwrap();
+        assert_eq!(kinds_after(fx.pool(), "original_removed").await, 1);
+        fx.db.drop_db().await;
+    }
+}
+
+/// The owner brings an original back: it returns under its name, the replacement is kept in its
+/// place, and the same title is not replaced again by itself.
+#[tokio::test]
+async fn an_original_comes_back_and_is_not_replaced_again() {
+    let Some((fx, _top, _worker)) = with_worker("replace_back").await else {
+        return;
+    };
+    allow_replacement(&fx, true).await;
+    let old = held_film(&fx, "BACK1").await;
+    let rules = json!({"replaceMode": "auto", "keepDays": 7});
+    rule(&fx, "films", rules).await;
+    finish(&fx).await;
+    let (act, placement, original) = kept(&fx).await;
+    let new = std::fs::read(&placement.destination).unwrap();
+    assert!(!old_film(&fx).exists());
+
+    let app = routes::router(fx.st.clone());
+    let undo = format!("/api/v1/acquire/replacements/{act}/undo");
+    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::All)]).await;
+    let key = [("authorization", token.as_str())];
+    let (status, _, _) = call(&app, "POST", &undo, &key, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Twice: one act.
+    for _ in 0..2 {
+        let (status, _, answer) = call(&app, "POST", &undo, OWNER, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    }
+    let path = format!("{SCHEDULES}/films/replacements");
+    assert_eq!(read(&fx, &path).await["rows"][0]["state"], "returning");
+    finish(&fx).await;
+    let all = acts(&fx).await;
+    let asked: Vec<_> = all.iter().filter(|a| a.1 == "undo-replacement").collect();
+    assert_eq!(
+        (asked.len(), asked[0].2.as_str()),
+        (1, "confirmed"),
+        "{all:?}"
+    );
+    // Only the owner reads it.
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/acts/{}", asked[0].0),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(std::fs::read(old_film(&fx)).unwrap(), old);
+    assert!(!placement.destination.exists());
+    assert_eq!(read(&fx, &path).await["rows"][0]["state"], "returned");
+    assert_eq!(kinds_after(fx.pool(), "original_returned").await, 1);
+    let (row, _) = only(fx.pool()).await;
+    assert_eq!(row.state, "cancelled");
+    assert_eq!(row.closed_why.as_deref(), Some("Original brought back"));
+    let (status, _, _) = call(&app, "POST", &undo, OWNER, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "it is back already");
+
+    // The same release again, by hand: the owner decides, not the library.
+    let again = format!("AGAIN/{FILM}");
+    video(&fx.downloads.join(&again).join(format!("{FILM}.mkv")));
+    grab(&fx, &film("films", "BACK2"), "confirmed", true).await;
+    download(&fx, "BACK2", &fx.content(&again), 1.0).await;
+    finish(&fx).await;
+    assert_eq!(waits(&fx).await, ["Upgrade held"]);
+    assert_eq!(problems(&fx).await, ["Original brought back"]);
+    assert_eq!(std::fs::read(old_film(&fx)).unwrap(), old);
+
+    // The replacement kept in its place goes after the same days; the original stays.
+    let aside = original.parent().unwrap().to_path_buf();
+    let held: Vec<Vec<u8>> = std::fs::read_dir(&aside)
+        .unwrap()
+        .filter_map(|e| std::fs::read(e.unwrap().path()).ok())
+        .collect();
+    assert!(held.contains(&new), "the replacement is kept");
+    days_pass(&fx, 8).await;
+    import::pass(&fx.deps).await.unwrap();
+    let list = read(&fx, &path).await;
+    assert!(list["rows"][0]["releasedAt"].is_string(), "{list}");
+    assert_eq!(std::fs::read(old_film(&fx)).unwrap(), old);
+    fx.db.drop_db().await;
+}

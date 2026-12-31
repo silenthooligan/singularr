@@ -141,7 +141,7 @@ async fn pending_series(t: &TestDb, face: &PgPool) -> (Arc<Recorded>, Outbox, i6
 // A downgrade commits each change. Test its guard on a separate database so
 // the running worker always sees the current intent and withdrawal columns.
 async fn downgrade_to_grants(conn: &mut sqlx::PgConnection) {
-    sqlx::raw_sql(super::support::BACK_TO_0110)
+    sqlx::raw_sql(crate::rollbacks::back_to(110))
         .execute(&mut *conn)
         .await
         .unwrap();

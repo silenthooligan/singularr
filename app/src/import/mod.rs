@@ -30,13 +30,16 @@
 //!   link (`singularr_platform::storage::tree`). The files read once are read again by their
 //!   version at each pass: a download that changed is examined again.
 
+pub mod changes;
 pub mod decide;
 pub mod evidence;
 pub mod examine;
+pub mod manual;
 pub mod matching;
 pub mod model;
 pub mod name;
 pub mod place;
+pub mod replacements;
 pub mod server;
 pub mod store;
 pub mod upgrade;
@@ -104,9 +107,12 @@ pub const CATEGORY: &str = "Download category changed";
 pub const RETRIED: &str = "Retry already requested";
 pub const ADDED_AGAIN: &str = "Download added again";
 pub const PLACING: &str = "Placement in progress";
+pub const PACKED: &str = "Archives not unpacked yet";
 
 /// How long after a Retry another is refused.
 const RETRY_COOLDOWN: i64 = 30;
+/// How long an import waits for a tool to unpack a torrent's archives, in minutes.
+const UNPACKING: i64 = 10;
 /// How long a pass starts steps: past it, the imports left wait for the next pass.
 const BUDGET: Duration = Duration::from_secs(60);
 
@@ -114,13 +120,14 @@ const BUDGET: Duration = Duration::from_secs(60);
 /// what clears on its own (a copy the worker has in hand among it) or waits for a later part.
 /// Activity shows them as Waiting, not as needing attention. `place` read-only is the owner's to
 /// switch on: it needs attention.
-pub const EXPECTED: [&str; 6] = [
+pub const EXPECTED: [&str; 7] = [
     "no_placement_worker",
     "incomplete",
     "download_changed",
     "upgrade_held",
     "protected",
     "receipt_pending",
+    "unpacking",
 ];
 
 /// Whether a wait of this class needs nothing of the owner.
@@ -136,6 +143,7 @@ fn next_look(class: &str, waited: i64) -> Option<i64> {
         "no_running_time" | "no_episode_list" => Some(waited.clamp(60, 60 * 60)),
         // A copy the worker has in hand: its receipt is read again each minute.
         "receipt_pending" => Some(60),
+        "unpacking" => Some(30),
         _ => None,
     }
 }
@@ -292,7 +300,8 @@ impl Report {
     }
 }
 
-/// One pass: an import for each completed download a confirmed grab names, then one step for each
+/// One pass: the replacements and their originals (`replacements`), an import for each completed
+/// download a confirmed grab names, then one step for each
 /// open import due a look, those looked at longest ago first, until the pass's time budget.
 pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
     // What the owner switched since the last pass, the placement worker's `place` among it.
@@ -318,6 +327,13 @@ pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
         started: started.len(),
         ..Report::default()
     };
+    // Before the steps: a replacement queued now is read at this pass's look.
+    if let Err(e) = replacements::pass(deps).await {
+        tracing::warn!(error = %e, "the pass over replacements did not finish");
+    }
+    if let Err(e) = changes::pass(deps).await {
+        tracing::warn!(error = %e, "the pass over changed library files did not finish");
+    }
     let begun = std::time::Instant::now();
     let listings = decide::Listings::default();
     for row in store::take_open(&deps.pool, BATCH).await? {
@@ -352,6 +368,10 @@ struct Next {
     look: Option<i64>,
     /// The import closes `imported`: its fulfillments are written with it.
     fulfill: bool,
+    /// A replacement nobody confirmed: written only within its library's limit.
+    within_limit: bool,
+    /// The owner whose match of the files this step writes.
+    matched_by: Option<String>,
 }
 
 impl Next {
@@ -370,6 +390,8 @@ impl Next {
             events: Vec::new(),
             look: None,
             fulfill: false,
+            within_limit: false,
+            matched_by: None,
         }
     }
 
@@ -450,7 +472,9 @@ async fn commit(
         return Ok(false);
     }
     let mut tx = deps.journal.begin(&deps.pool).await?;
-    if !store::hold(tx.conn(), row.id, row.revision).await? {
+    if !store::hold(tx.conn(), row.id, row.revision).await?
+        || (next.within_limit && !replacements::room(tx.conn(), &row.library_id).await?)
+    {
         return Ok(false);
     }
     store::write(
@@ -467,6 +491,13 @@ async fn commit(
         },
     )
     .await?;
+    if let Some(owner) = &next.matched_by {
+        // A closed import the match opens again: the only open one of its download.
+        if store::another_open(tx.conn(), &row.client, &row.download_id, row.id).await? {
+            return Ok(false);
+        }
+        store::matched_by(tx.conn(), row.id, owner).await?;
+    }
     // Each placement's act in the transaction of its intent. A key or an open key another act
     // holds writes nothing: the next pass looks again. A scan (no file's, ordinal -1) whose
     // folder another act holds is left out, and the step is written without it: its wait and
@@ -784,10 +815,8 @@ async fn plan(
             match row.state.as_str() {
                 "examined" => match_step(deps, row, next).await,
                 "unmatched" => {
-                    let why = if files
-                        .iter()
-                        .any(|f| f.reason.as_deref() == Some(matching::TOO_SHORT))
-                    {
+                    let short = |f: &FileRow| f.reason.as_deref() == Some(matching::TOO_SHORT);
+                    let why = if !row.by_hand() && files.iter().any(short) {
                         matching::TOO_SHORT
                     } else {
                         matching::NEEDS_MATCH
@@ -928,6 +957,13 @@ async fn examine_step(
             "refused",
             &why,
         ),
+        Ok(Exam::Refused(why, _))
+            if why == examine::ARCHIVE
+                && row.protocol == "torrent"
+                && chrono::Utc::now() - row.created_at < chrono::Duration::minutes(UNPACKING) =>
+        {
+            next.waiting(Wait::of("unpacking", PACKED))
+        }
         Ok(Exam::Refused(why, files)) => Next { files, ..next }.closed("refused", &why),
         Ok(Exam::Incomplete) => next.waiting(Wait::of("incomplete", INCOMPLETE)),
         Ok(Exam::Shared) => next.waiting(Wait::of("shared_folder", SHARED)),
@@ -1086,21 +1122,27 @@ async fn match_step(deps: &ImportDeps, row: &ImportRow, next: Next) -> Result<Ne
         Ok(t) => t,
         Err(wait) => return Ok(next.waiting(wait)),
     };
-    Ok(
-        match matching::match_files(row, next.files.clone(), &title, &deps.editions) {
-            Matched::Files(files) => {
-                let n = files.iter().filter(|f| f.state == "matched").count();
-                Next { files, ..next }.to("matched").detail(units::counted(
-                    n as i64,
-                    "file matched",
-                    "files matched",
-                ))
-            }
-            Matched::Unmatched(why, files) => Next { files, ..next }
-                .to("unmatched")
-                .waiting(Wait::of("unmatched", why)),
-        },
-    )
+    let matched = matching::match_files(row, next.files.clone(), &title, &deps.editions);
+    if row.by_hand() {
+        // What the names say is a suggestion: the owner says what each file is.
+        let files = matching::suggested(matched);
+        return Ok(Next { files, ..next }
+            .to("unmatched")
+            .waiting(Wait::of("unmatched", matching::NEEDS_MATCH)));
+    }
+    Ok(match matched {
+        Matched::Files(files) => {
+            let n = files.iter().filter(|f| f.state == "matched").count();
+            Next { files, ..next }.to("matched").detail(units::counted(
+                n as i64,
+                "file matched",
+                "files matched",
+            ))
+        }
+        Matched::Unmatched(why, files) => Next { files, ..next }
+            .to("unmatched")
+            .waiting(Wait::of("unmatched", why)),
+    })
 }
 
 async fn decide_step(
@@ -1162,6 +1204,11 @@ async fn decide_step(
             Verdict::NotNeeded => {
                 f.state = "not_needed".to_string();
                 f.reason = Some(decided.label.clone());
+            }
+            // The owner takes it all the same, where the library holds nothing in its place.
+            Verdict::Refused if f.confirmed_by.is_some() && decided.vacant => {
+                f.state = "decided".to_string();
+                f.reason = None;
             }
             Verdict::Refused => f.refuse(&decided.label),
             Verdict::Unmatched => {
@@ -1770,6 +1817,8 @@ mod tests {
             events: Vec::new(),
             look: None,
             fulfill: false,
+            within_limit: false,
+            matched_by: None,
         }
     }
 

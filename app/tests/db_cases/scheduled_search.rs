@@ -1,0 +1,605 @@
+//! The searches a Native library makes by itself (#648): off without a schedule, a trial that
+//! sends nothing, on; the collected releases first, then the live source within the day's limit;
+//! what a request asks the live source for. The fixture is the automatic search's: a fake
+//! qBittorrent, a fake Prowlarr and a feed. Nothing here reaches a real service.
+
+use super::auto::{Fx, adds, decided, found, grabs, hook, offer, setup};
+use super::*;
+use crate::{Area, Grant, granted};
+use singularr::acquire::schedule::{self, Settings};
+use singularr::workflows::scheduled::{self, Passed};
+
+const TMDB_TV: &str = "https://api.themoviedb.org/3/tv/1396?";
+const SCHEDULES: &str = "/api/v1/acquire/schedules";
+
+/// Monitor a movie, or a whole show.
+async fn monitor(pool: &PgPool, library: &str, kind: &str, tmdb: i64, on: bool) {
+    sqlx::query(
+        "INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
+         VALUES($1,$2,$3,$4,'user:owner@example.com')
+         ON CONFLICT ON CONSTRAINT native_monitoring_scope
+         DO UPDATE SET monitored=excluded.monitored,set_at=clock_timestamp()",
+    )
+    .bind(library)
+    .bind(kind)
+    .bind(tmdb)
+    .bind(on)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The fixture's show with its first season: three episodes, two of them aired.
+fn show_record(fx: &Fx) {
+    let mut show: Value = serde_json::from_str(&fixture("tmdb_tv_1396.json")).unwrap();
+    show["seasons"] = json!([{"season_number": 1, "name": "Season 1", "episode_count": 3, "air_date": "2008-01-20"}]);
+    fx.recorded
+        .answer(Method::Get, TMDB_TV, 200, &show.to_string());
+}
+
+/// Save a library's schedule as the owner's page does, over the revision it is at.
+async fn plan(fx: &Fx, library: &str, mode: &str, source: &str, limit: i32) -> Value {
+    let now = get_ok(&fx.app, SCHEDULES).await;
+    let row = now["libraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["library"] == library)
+        .unwrap_or_else(|| panic!("{now}"));
+    let body = json!({"revision": row["revision"], "mode": mode, "liveSource": source,
+        "dailyLimit": limit, "repeatHours": 72});
+    let (status, _, saved) = call(
+        &fx.app,
+        "PUT",
+        &format!("{SCHEDULES}/{library}"),
+        &OWNER,
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    saved
+}
+
+async fn pass_once(fx: &Fx) -> Passed {
+    scheduled::pass(&fx.st).await.unwrap()
+}
+
+/// The results the owner reads: each scope's episode, outcome, reason and release.
+async fn results(fx: &Fx, library: &str) -> Vec<(Option<i64>, String, String, Option<String>)> {
+    let page = get_ok(&fx.app, &format!("{SCHEDULES}/{library}/results")).await;
+    page["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["episode"].as_i64(),
+                r["outcome"].as_str().unwrap().to_string(),
+                r["reason"].as_str().unwrap_or_default().to_string(),
+                r["release"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// The live searches Prowlarr was sent.
+fn asked_live(fx: &Fx) -> usize {
+    fx.recorded
+        .calls_sent()
+        .iter()
+        .filter(|c| c.url.contains("/api/v1/search?"))
+        .count()
+}
+
+/// Move the live searches made so far, and when each title was asked for, into the past.
+async fn hours_pass(pool: &PgPool, hours: i32) {
+    for sql in [
+        "UPDATE native_live_searches SET asked_at=asked_at-make_interval(hours=>$1)",
+        "UPDATE native_search_checks SET live_at=live_at-make_interval(hours=>$1),
+                checked_at=checked_at-make_interval(hours=>$1),
+                hold_until=hold_until-make_interval(hours=>$1)",
+    ] {
+        sqlx::query(sql).bind(hours).execute(pool).await.unwrap();
+    }
+}
+
+/// Nothing is searched for a library without a schedule, turned off, archived, or while the
+/// workspace waits after a restore.
+#[tokio::test]
+async fn nothing_is_searched_until_the_owner_turns_it_on() {
+    let Some(fx) = setup("scheduled_off").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    assert_eq!(pass_once(&fx).await, Passed::default());
+    let saved = plan(&fx, "films", "off", "prowlarr", 50).await;
+    assert_eq!(saved["revision"], 1, "{saved}");
+    assert_eq!(pass_once(&fx).await, Passed::default());
+
+    plan(&fx, "films", "on", "prowlarr", 50).await;
+    super::super::restore_hold::held_by_restore(pool, &fx.journal).await;
+    assert_eq!(pass_once(&fx).await, Passed::default());
+    sqlx::query("DELETE FROM workspace_holds")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE defined_libraries SET archived=true,revision=revision+1 WHERE id='films'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(pass_once(&fx).await, Passed::default());
+    assert_eq!((grabs(pool).await, asked_live(&fx)), (0, 0));
+    assert!(decided(pool).await.is_empty());
+
+    // Active again, it searches: the checks above held it, not a missing title.
+    sqlx::query("UPDATE defined_libraries SET archived=false,revision=revision+1 WHERE id='films'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let running = acts_runtime(&fx.st);
+    assert_eq!(pass_once(&fx).await.taken, 1);
+    running.stop().await;
+    assert_eq!(grabs(pool).await, 1);
+    fx.t.drop_db().await;
+}
+
+/// A trial makes the whole decision and leaves no act; turned on, the same choice is sent once,
+/// and neither the next pass nor two at once send it again.
+#[tokio::test]
+async fn a_trial_sends_nothing_and_on_sends_once() {
+    let Some(fx) = setup("scheduled_trial").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    plan(&fx, "films", "trial", "prowlarr", 50).await;
+    let first = pass_once(&fx).await;
+    assert_eq!((first.titles, first.collected, first.trial), (1, 1, 1));
+    assert_eq!(
+        results(&fx, "films").await[0].1,
+        "trial",
+        "{:?}",
+        results(&fx, "films").await
+    );
+    let page = get_ok(&fx.app, &format!("{SCHEDULES}/films/results?outcome=trial")).await;
+    assert_eq!(page["rows"][0]["title"], "Fixture Film", "{page}");
+    assert!(page["rows"][0]["release"].is_string(), "{page}");
+    // It rests for the schedule's 72 hours, the live source never asked.
+    let again: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(page["rows"][0]["liveAgain"].clone()).unwrap();
+    let hours = (again - chrono::Utc::now()).num_minutes();
+    assert!((72 * 60 - 5..=72 * 60).contains(&hours), "{page}");
+    assert!(page["rows"][0]["liveAt"].is_null(), "{page}");
+    // Chosen among the collected releases: the live source is not asked for it, as after a grab.
+    assert_eq!((first.live, asked_live(&fx)), (0, 0));
+    pass_once(&fx).await;
+    assert_eq!(asked_live(&fx), 0);
+    let acts: i64 = sqlx::query_scalar("SELECT count(*) FROM acts")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!((acts, adds(&fx.recorded)), (0, 0));
+    let journal = decided(pool).await;
+    assert!(
+        journal
+            .iter()
+            .all(|(who, b)| who == "user:scheduled-search" && b["not_sent"] == "Trial"),
+        "{journal:?}"
+    );
+
+    plan(&fx, "films", "on", "prowlarr", 50).await;
+    let running = acts_runtime(&fx.st);
+    let (one, two) = tokio::join!(pass_once(&fx), pass_once(&fx));
+    assert_eq!(one.taken + two.taken, 1, "{one:?} {two:?}");
+    assert_eq!(pass_once(&fx).await.taken, 0);
+    running.stop().await;
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (1, 1));
+    // Hours later the grab still holds it.
+    hours_pass(pool, 100).await;
+    let later = pass_once(&fx).await;
+    assert_eq!((later.taken, later.live), (0, 0));
+    assert_eq!(grabs(pool).await, 1);
+    fx.t.drop_db().await;
+}
+
+/// A held movie is searched for only when the schedule covers upgrades, and then only one below its
+/// target: not a finished one, one whose file is unread or a protected title.
+#[tokio::test]
+async fn upgrades_are_looked_for_only_when_asked() {
+    let Some(fx) = setup("scheduled_upgrades").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    auto::linked(pool).await;
+    auto::finished_at_100(&fx);
+    for (tmdb, name) in [
+        (4242, "Night Harbor"),
+        (4343, "Quiet Shore"),
+        (4444, "Kept Tide"),
+    ] {
+        movie_record(&fx.recorded, tmdb, name);
+        monitor(pool, "linked", "movie", tmdb, true).await;
+    }
+    sqlx::query("UPDATE copies SET release_name='Kept.Tide.2021.1080p.WEB-DL.x264-GRP' WHERE engine_file_id=3")
+        .execute(pool)
+        .await
+        .unwrap();
+    let better = "Kept.Tide.2021.1080p.BluRay.REMUX.x265-GRP";
+    found(
+        &fx,
+        vec![
+            offer("tide", better, Some(4444), None),
+            offer(
+                "harbor",
+                "Night.Harbor.2019.REPACK.1080p.BluRay.REMUX.x265-GRP",
+                Some(4242),
+                None,
+            ),
+        ],
+    )
+    .await;
+    let read_again = || async {
+        sqlx::query("UPDATE native_search_titles SET next_at=now()")
+            .execute(pool)
+            .await
+            .unwrap();
+        pass_once(&fx).await
+    };
+    plan(&fx, "linked", "trial", "none", 50).await;
+    assert_eq!(pass_once(&fx).await.collected, 0, "nothing is missing");
+
+    let now = get_ok(&fx.app, SCHEDULES).await;
+    let row = now["libraries"].as_array().unwrap().iter();
+    let revision = row.clone().find(|l| l["library"] == "linked").unwrap()["revision"].clone();
+    let body = json!({"revision": revision, "mode": "trial", "liveSource": "none",
+        "dailyLimit": 50, "repeatHours": 72, "upgrades": true});
+    let path = format!("{SCHEDULES}/linked");
+    let (status, _, saved) = call(&fx.app, "PUT", &path, &OWNER, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let first = pass_once(&fx).await;
+    assert_eq!((first.titles, first.collected), (3, 0), "{first:?}");
+
+    // Its tag gone, the title is no longer protected.
+    sqlx::query("UPDATE title_engines SET tags='{}'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let second = read_again().await;
+    assert_eq!((second.collected, second.trial), (1, 1), "{second:?}");
+    let page = get_ok(&fx.app, &format!("{SCHEDULES}/linked/results")).await;
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{page}");
+    assert_eq!(
+        (&rows[0]["release"], &rows[0]["upgrade"]),
+        (&json!(better), &json!(true))
+    );
+    let all = get_ok(&fx.app, SCHEDULES).await;
+    let linked = all["libraries"].as_array().unwrap().iter();
+    let counts = &linked.clone().find(|l| l["library"] == "linked").unwrap()["counts"];
+    assert_eq!(
+        (&counts["missing"], &counts["upgrades"]),
+        (&json!(0), &json!(1)),
+        "{counts}"
+    );
+
+    // Left out of a save, upgrades stay on.
+    plan(&fx, "linked", "on", "none", 50).await;
+    let running = acts_runtime(&fx.st);
+    assert_eq!(read_again().await.taken, 1);
+    running.stop().await;
+    assert_eq!(grabs(pool).await, 1);
+    fx.t.drop_db().await;
+}
+
+/// A release already taken for a movie whose import was refused is passed over from then on; the
+/// next best one is taken.
+#[tokio::test]
+async fn a_release_that_came_to_nothing_is_not_taken_again() {
+    let Some(fx) = setup("scheduled_again").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    plan(&fx, "films", "on", "none", 50).await;
+    let running = acts_runtime(&fx.st);
+    assert_eq!(pass_once(&fx).await.taken, 1);
+    sqlx::raw_sql(
+        "UPDATE acts SET created_at=created_at-interval '3 days',state='confirmed',settled_at=now();
+         UPDATE native_grabs SET download_id='GONE' WHERE download_id IS NULL;
+         DELETE FROM downloads;
+         INSERT INTO native_imports(grab_act_id,client,download_id,library_id,library_revision,kind,
+             tmdb_id,title,season,episodes,profile,release,protocol,state,closed_at,closed_why)
+         SELECT act_id,client,download_id,library_id,library_revision,kind,tmdb_id,title,season,
+             episodes,profile,release,protocol,'refused',now()-interval '3 days','Not a video'
+         FROM native_grabs;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let due = "UPDATE native_search_checks SET collected_due=true,hold_until=NULL";
+    sqlx::query(due).execute(pool).await.unwrap();
+    let again = pass_once(&fx).await;
+    assert_eq!((again.collected, again.taken), (1, 0), "{again:?}");
+    assert_eq!(results(&fx, "films").await[0].2, "Taken before");
+    // The same torrent name from elsewhere is the same release; another one is not.
+    let other = "Fixture.Film.1999.1080p.WEB-DL.x265-OTHER";
+    found(
+        &fx,
+        vec![
+            offer("rel-9", WEB_DL, Some(603), None),
+            offer("rel-2", other, Some(603), None),
+        ],
+    )
+    .await;
+    sqlx::query(due).execute(pool).await.unwrap();
+    assert_eq!(pass_once(&fx).await.taken, 1);
+    running.stop().await;
+    let last: String =
+        sqlx::query_scalar("SELECT release FROM native_grabs ORDER BY act_id DESC LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(last, other);
+    fx.t.drop_db().await;
+}
+
+/// Each aired episode with nothing held is taken once, one not aired is not looked for, and a
+/// release that comes in later is searched for its own episode alone.
+#[tokio::test]
+async fn aired_episodes_are_taken_as_their_releases_come_in() {
+    let Some(fx) = setup("scheduled_episodes").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    show_record(&fx);
+    monitor(pool, "series", "show", 1396, true).await;
+    let episode = |n: i32| {
+        offer(
+            &format!("ep-{n}"),
+            &format!("Breaking.Bad.S01E0{n}.1080p.WEB-DL.x265-GRP"),
+            None,
+            Some(auto::SHOW_TVDB),
+        )
+    };
+    found(&fx, vec![episode(1), episode(3)]).await;
+    plan(&fx, "series", "on", "none", 50).await;
+    let running = acts_runtime(&fx.st);
+    let first = pass_once(&fx).await;
+    assert_eq!((first.collected, first.taken), (2, 1), "{first:?}");
+    let quiet = pass_once(&fx).await;
+    assert_eq!((quiet.collected, quiet.taken), (0, 0), "{quiet:?}");
+    found(&fx, vec![episode(2)]).await;
+    let second = pass_once(&fx).await;
+    assert_eq!((second.collected, second.taken), (1, 1), "{second:?}");
+    running.stop().await;
+    let taken: Vec<i32> =
+        sqlx::query_scalar("SELECT unnest(episodes) FROM native_grabs ORDER BY act_id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(taken, [1, 2]);
+    assert_eq!(asked_live(&fx), 0);
+
+    // No longer monitored: nothing is missing, and the last results stay.
+    monitor(pool, "series", "show", 1396, false).await;
+    pass_once(&fx).await;
+    let row = get_ok(&fx.app, SCHEDULES).await;
+    assert_eq!(row["libraries"][1]["counts"]["missing"], 0, "{row}");
+    assert_eq!(results(&fx, "series").await.len(), 2);
+    fx.t.drop_db().await;
+}
+
+/// The live source is asked for one title at a time, spread over the day and never past its
+/// limit; a source that does not answer uses its turn and the next title goes on.
+#[tokio::test]
+async fn live_searches_keep_to_the_day_and_to_their_turn() {
+    let Some(fx) = setup("scheduled_live").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    for (tmdb, name) in [(603, "Fixture Film"), (604, "Second Film")] {
+        movie_record(&fx.recorded, tmdb, name);
+        monitor(pool, "films", "movie", tmdb, true).await;
+    }
+    plan(&fx, "films", "trial", "prowlarr", 2).await;
+    // The first title goes to a source that refuses.
+    let search = "http://192.0.2.63:9696/api/v1/search";
+    fx.recorded.answer(Method::Get, search, 503, "{}");
+    let first = pass_once(&fx).await;
+    assert_eq!((first.collected, first.live), (2, 1), "{first:?}");
+    let after = asked_live(&fx);
+    // Its time is not up, whatever restarts: the limit reads what was asked, not this process.
+    assert_eq!(pass_once(&fx).await.live, 0);
+    hours_pass(pool, 11).await;
+    assert_eq!(pass_once(&fx).await.live, 0);
+    assert_eq!(asked_live(&fx), after);
+    hours_pass(pool, 1).await;
+    assert_eq!(pass_once(&fx).await.live, 1);
+    let turns: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM native_search_checks WHERE live_at IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(turns, 2, "each title had its turn");
+    // Both asked today: the limit is used, and later neither is due before its time.
+    assert_eq!(pass_once(&fx).await.live, 0);
+    hours_pass(pool, 25).await;
+    assert_eq!(pass_once(&fx).await.live, 0);
+    let row = get_ok(&fx.app, SCHEDULES).await;
+    assert_eq!(row["libraries"][0]["counts"]["live"], 0, "{row}");
+    hours_pass(pool, 72).await;
+    assert_eq!(pass_once(&fx).await.live, 1);
+    assert_eq!(grabs(pool).await, 0);
+    fx.t.drop_db().await;
+}
+
+/// A schedule turned off, or a movie's monitoring taken off, while a search is on its way sends
+/// nothing.
+#[tokio::test]
+async fn a_change_during_the_search_stops_its_grab() {
+    let Some(fx) = setup("scheduled_change").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    plan(&fx, "films", "on", "prowlarr", 1000).await;
+    let off = |mode: &'static str| {
+        let (pool, journal) = (pool.clone(), fx.journal.clone());
+        hook(async move {
+            let mut tx = journal.begin(&pool).await.unwrap();
+            let now = schedule::read(tx.conn(), "films").await.unwrap().unwrap();
+            let to = Settings {
+                mode: mode.into(),
+                live_source: now.live_source,
+                daily_limit: now.daily_limit,
+                repeat_hours: now.repeat_hours,
+                upgrades: now.upgrades,
+                replace_mode: now.replace_mode,
+                replace_limit: now.replace_limit,
+                keep_days: now.keep_days,
+            };
+            schedule::save(
+                tx.conn(),
+                "films",
+                now.revision,
+                &to,
+                "user:owner@example.com",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            tx.commit().await.unwrap();
+        })
+    };
+    fx.hooked.on("/api/v1/search?", off("off"));
+    let first = pass_once(&fx).await;
+    assert_eq!((first.live, first.taken), (1, 0), "{first:?}");
+    assert_eq!(results(&fx, "films").await[0].2, "Schedule changed");
+    plan(&fx, "films", "on", "prowlarr", 1000).await;
+    hours_pass(pool, 100).await;
+    let quit = pool.clone();
+    fx.hooked.on(
+        "/api/v1/search?",
+        hook(async move { monitor(&quit, "films", "movie", 603, false).await }),
+    );
+    let second = pass_once(&fx).await;
+    assert_eq!((second.live, second.taken), (1, 0), "{second:?}");
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
+    fx.t.drop_db().await;
+}
+
+/// A request whose title no collected release fits asks the library's live source once, as the
+/// request, though the library's own searches are off. Without a live source it asks nobody.
+#[tokio::test]
+async fn a_request_asks_the_live_source_once() {
+    let Some(fx) = setup("scheduled_request").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    approve(&fx.app, id).await;
+    pass(&fx.st).await;
+    assert_eq!(asked_live(&fx), 0);
+    assert_eq!(decided_for(pool, id).await.len(), 1);
+
+    plan(&fx, "films", "off", "prowlarr", 1).await;
+    let (status, answer) = act(&fx.app, id, "search", None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let running = acts_runtime(&fx.st);
+    pass(&fx.st).await;
+    running.stop().await;
+    let decided = decided_for(pool, id).await;
+    assert_eq!(decided.len(), 3, "{decided:?}");
+    assert_eq!(decided[1]["source"], "collected");
+    assert_eq!(decided[2]["source"], "prowlarr");
+    assert!(asked_live(&fx) > 0);
+    let served: Vec<Option<i64>> = sqlx::query_scalar("SELECT intent_id FROM native_grabs")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(served, [Some(id)], "the grab carries its request");
+    // The day's one live search is used: another request keeps to the collected releases.
+    let used = asked_live(&fx);
+    movie_record(&fx.recorded, 604, "Second Film");
+    let next = portal.ask(&fx.st, &token, "movie", 604, &[], None).await;
+    approve(&fx.app, next).await;
+    pass(&fx.st).await;
+    assert_eq!(asked_live(&fx), used);
+    assert_eq!(decided_for(pool, next).await.len(), 1);
+    portal.close(fx.t).await;
+}
+
+/// The schedule is the owner's alone, takes only what it can hold, and a change over an older
+/// reading is refused.
+#[tokio::test]
+async fn the_schedule_is_the_owners_and_keeps_its_revision() {
+    let Some(fx) = setup("scheduled_routes").await else {
+        return;
+    };
+    let (key, _) = granted(&fx.st, "All", vec![Grant::whole(Area::Acquire)]).await;
+    let path = format!("{SCHEDULES}/films");
+    let body = |revision: i64, mode: &str, source: &str, limit: i32| {
+        json!({"revision": revision, "mode": mode, "liveSource": source, "dailyLimit": limit,
+            "repeatHours": 72})
+        .to_string()
+    };
+    let on = body(0, "on", "prowlarr", 10);
+    for (method, path, send) in [
+        ("GET", SCHEDULES.to_string(), None),
+        ("GET", format!("{path}/results"), None),
+        ("PUT", path.clone(), Some(on.as_str())),
+    ] {
+        let (status, _, answer) = call(
+            &fx.app,
+            method,
+            &path,
+            &[("authorization", key.as_str())],
+            send,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+    }
+    for bad in [
+        body(0, "auto", "none", 10),
+        body(0, "on", "collected", 10),
+        body(0, "on", "none", 0),
+    ] {
+        let (status, _, answer) = call(&fx.app, "PUT", &path, &OWNER, Some(&bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    }
+    let (status, _, _) = call(
+        &fx.app,
+        "PUT",
+        &format!("{SCHEDULES}/nothing"),
+        &OWNER,
+        Some(&on),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let first = get_ok(&fx.app, SCHEDULES).await;
+    assert_eq!(first["sources"], json!(["direct", "prowlarr"]), "{first}");
+    assert_eq!(first["libraries"][0]["mode"], "off");
+    let (status, _, saved) = call(&fx.app, "PUT", &path, &OWNER, Some(&on)).await;
+    assert_eq!((status, &saved["revision"]), (StatusCode::OK, &json!(1)));
+    let (status, _, stale) = call(&fx.app, "PUT", &path, &OWNER, Some(&on)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    let off = body(1, "off", "none", 10);
+    let (status, _, _) = call(&fx.app, "PUT", &path, &OWNER, Some(&off)).await;
+    assert_eq!(status, StatusCode::OK);
+    let events = bodies(&fx.t.pool, "search_schedule_changed").await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["before"], Value::Null);
+    assert_eq!(events[1]["before"]["mode"], "on");
+    fx.t.drop_db().await;
+}

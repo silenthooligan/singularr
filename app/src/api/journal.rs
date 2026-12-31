@@ -273,6 +273,13 @@ pub const KINDS: &[(&str, &str)] = &[
     ("title_added", "title.arrived"),
     ("title_removed", "title.removed"),
     ("monitoring_changed", "monitoring.changed"),
+    ("search_schedule_changed", "search.scheduled"),
+    ("original_returned", "file.returned"),
+    ("original_removed", "file.released"),
+    ("library_files_renamed", "file.renamed"),
+    ("library_files_deleted", "file.deleted"),
+    ("library_files_restored", "file.restored"),
+    ("library_files_removed", "file.purged"),
     ("copy_added", "file.added"),
     ("copy_replaced", "file.replaced"),
     ("copy_replaced", "file.upgraded"),
@@ -757,6 +764,57 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => {}
             }
             line
+        }
+        "search_schedule_changed" => {
+            let after = b.get("after").unwrap_or(&Value::Null);
+            let mode = match text(after, "mode") {
+                Some("on") => "on",
+                Some("trial") => "on trial",
+                _ => "off",
+            };
+            let mut line = format!("Automatic search {mode} in {}", library());
+            let before = b.get("before").unwrap_or(&Value::Null);
+            let auto = |v: &Value| text(v, "replace_mode") == Some("auto");
+            if auto(after) != auto(before) {
+                line.push_str(if auto(after) {
+                    ", replaces files by itself"
+                } else {
+                    ", asks before replacing files"
+                });
+            }
+            line
+        }
+        "original_returned" => "Original brought back, replacement kept aside".to_string(),
+        "original_removed" => match (text(b, "kept"), flag(b, "returned")) {
+            (Some(why), _) => format!("Replaced file not removed: {why}"),
+            (None, true) => "Replacement kept aside removed".to_string(),
+            (None, false) => "Replaced original removed".to_string(),
+        },
+        "library_files_renamed"
+        | "library_files_deleted"
+        | "library_files_restored"
+        | "library_files_removed" => {
+            let files = b.get("files").and_then(Value::as_array);
+            let count = files.map_or(0, Vec::len);
+            let one = files.filter(|f| f.len() == 1).and_then(|f| f.first());
+            let name = |key: &str| one.and_then(|f| text(f, key)).map(str::to_string);
+            let which =
+                name("name").unwrap_or_else(|| units::counted(count as i64, "file", "files"));
+            match e.kind.as_str() {
+                "library_files_renamed" => match name("to") {
+                    Some(to) => format!("Renamed to {to}"),
+                    None => format!("Renamed {which}"),
+                },
+                "library_files_deleted" => format!("Deleted {which}, kept for recovery"),
+                "library_files_restored" if text(b, "action") == Some("rename") => {
+                    format!("Earlier name back: {which}")
+                }
+                "library_files_restored" => format!("Restored {which}"),
+                _ => match text(b, "kept") {
+                    Some(why) => format!("Deleted {which} not removed: {why}"),
+                    None => format!("Deleted {which} removed for good"),
+                },
+            }
         }
         "title_removed" if text(b, "source") == Some("monitoring") => {
             if flag(b, "archived") {

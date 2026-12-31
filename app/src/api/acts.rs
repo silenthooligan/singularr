@@ -131,7 +131,7 @@ pub async fn attention(state: &AppState, caller: &Caller) -> AppResult<Vec<Atten
         .filter(|a| {
             recordings
                 || (a.subject_type.as_deref() != Some("recording_run")
-                    && a.action != crate::engines::access::REPLACE_IMPORT)
+                    && !crate::engines::access::replaces(&a.action))
         })
         .map(|a| {
             let name = state
@@ -251,7 +251,7 @@ impl ActPolicy for AppState {
 
     async fn check_subject(&self, caller: &Caller, act: &Act, change: bool) -> AppResult<Area> {
         trial_access(self, caller, act).await?;
-        if act.action == crate::engines::access::REPLACE_IMPORT {
+        if crate::engines::access::replaces(&act.action) {
             caller.owner_only("Native file replacements")?;
         }
         if act.kind == crate::requests::connected::KIND {
@@ -277,7 +277,7 @@ impl ActPolicy for AppState {
         act: &Act,
         change: Settlement,
     ) -> AppResult<Option<Problem>> {
-        if act.action == crate::engines::access::REPLACE_IMPORT && change != Settlement::Cancel {
+        if crate::engines::access::replaces(&act.action) && change != Settlement::Cancel {
             return Ok(Some(Problem::new(
                 StatusCode::CONFLICT,
                 "singularr.conflict",

@@ -1,0 +1,45 @@
+/* A finished download imported by hand: the dialog on the Downloads page. */
+@layer pages {
+  .mq-dialog:has(.mi) { inline-size: min(1200px, calc(100vw - 48px)); }
+  .mi { display: grid; gap: 14px; font-size: var(--fs-md); min-inline-size: 0; }
+  .mi small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
+  .mi [role="alert"] { margin: 0; color: var(--bad); }
+  .mi [role="alert"]:empty { display: none; }
+  .mi-release, .mi-title { margin: 0; overflow-wrap: anywhere; }
+  .mi-form { display: grid; grid-template-columns: minmax(0, 14rem) minmax(0, 1fr) minmax(0, 12rem); gap: 12px 16px; align-items: end; }
+  .mi-form [hidden] { display: none; }
+  .mi-titles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); gap: 4px 16px; border: 0; padding: 0; margin: 0; min-inline-size: 0; }
+  .mi-titles label { display: grid; grid-template-columns: auto 40px minmax(0, 1fr); align-items: center; gap: 12px; padding: 8px; border-radius: 6px; cursor: pointer; }
+  .mi-titles label:hover { background: var(--head); }
+  .mi-titles label:has(:checked) { background: var(--head); }
+  .mi-titles :is(img, .mq-noart) { inline-size: 40px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 3px; }
+  .mi-files { max-block-size: min(52dvh, 620px); overflow: auto; border-block: 1px solid var(--line); }
+  .mi table { inline-size: 100%; table-layout: fixed; border-collapse: collapse; }
+  .mi :is(th, td) { padding: 10px 12px; text-align: start; vertical-align: top; overflow-wrap: anywhere; border-block-end: 1px solid var(--line); }
+  .mi th { position: sticky; inset-block-start: 0; z-index: 1; background: var(--head); }
+  .mi :is(th, td):first-child { inline-size: 44px; }
+  .mi :is(th, td):nth-child(3) { inline-size: 24rem; }
+  .mi :is(th, td):last-child { inline-size: 30%; }
+  .mi tr:last-child td { border-block-end: 0; }
+  .mi td select { inline-size: 100%; }
+  .mi-span { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .mi-span select + select { inline-size: 7.5rem; }
+  .mi-accept { display: flex; align-items: center; gap: 8px; margin-block-start: 6px; inline-size: fit-content; }
+  .mi-name code { color: var(--text); }
+  @media (max-width: 900px) {
+    .mq-dialog:has(.mi) { inline-size: 100%; }
+    .mi-form { grid-template-columns: minmax(0, 1fr); }
+    .mi-form :is(select, input), .mi td select { block-size: 44px; }
+    .mq-dialog:has(.mi) .mq-spacer:not(:empty) { order: -1; flex-basis: 100%; }
+    [data-mi-go] { margin-inline-start: auto; }
+    .mi-files { max-block-size: none; overflow: visible; }
+    /* A row becomes a block beside its box: the file, what it is, what happens to it. */
+    .mi thead { display: none; }
+    .mi tbody tr { display: grid; grid-template-columns: 44px minmax(0, 1fr); border-block-end: 1px solid var(--line); padding-block: 10px; }
+    .mi tbody td { inline-size: auto; padding: 4px 0; border: 0; }
+    .mi tbody td:not(:first-child) { grid-column: 2; inline-size: auto; }
+    .mi tbody td:first-child { grid-row: 1 / span 3; padding-inline-start: 12px; inline-size: auto; }
+    .mi td:empty { display: none; }
+    .mi-accept { min-block-size: 44px; }
+  }
+}

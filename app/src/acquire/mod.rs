@@ -11,6 +11,8 @@
 //!   record of what it was grabbed for.
 //! - `wanted`: what a Native library's monitoring choices cover and the state each scope of a
 //!   title reads; what the library holds, and whether an episode has aired.
+//! - `schedule`: when a Native library searches by itself, what is wanted, and what each search
+//!   came to.
 //! - `failed`: a grab's download its client lists as Failed, recorded once; its release refused
 //!   for the title's scope.
 
@@ -25,6 +27,7 @@ pub mod model;
 pub mod native;
 pub mod readiness;
 pub mod refusal;
+pub mod schedule;
 pub mod service;
 pub mod verdict;
 pub mod wanted;

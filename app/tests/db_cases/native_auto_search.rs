@@ -41,16 +41,16 @@ pub(super) const HASH_1: &str = "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A";
 pub(super) const WEB_DL: &str = "Fixture.Film.1999.1080p.WEB-DL.x265-GRP";
 
 /// What a hook does when its call arrives: the call waits for it, then is answered.
-type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+pub(super) type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
-fn hook(work: impl std::future::Future<Output = ()> + Send + 'static) -> Hook {
+pub(super) fn hook(work: impl std::future::Future<Output = ()> + Send + 'static) -> Hook {
     let work = work.boxed();
     Box::new(move || work)
 }
 
 /// The recorded transport with one hook at a time: the first call whose address holds the
 /// hook's text runs the hook before it is answered.
-struct Hooked {
+pub(super) struct Hooked {
     recorded: Arc<Recorded>,
     hook: Mutex<Option<(String, Hook)>>,
 }
@@ -69,7 +69,7 @@ pub(super) fn with_hook(
 }
 
 impl Hooked {
-    fn on(&self, part: &str, hook: Hook) {
+    pub(super) fn on(&self, part: &str, hook: Hook) {
         *self.hook.lock().unwrap() = Some((part.to_string(), hook));
     }
 }
@@ -289,8 +289,8 @@ pub(super) struct Fx {
     pub(super) st: AppState,
     pub(super) app: axum::Router,
     pub(super) recorded: Arc<Recorded>,
-    hooked: Arc<Hooked>,
-    journal: Journal,
+    pub(super) hooked: Arc<Hooked>,
+    pub(super) journal: Journal,
     /// The feed's id in `native_indexers`.
     feed: String,
 }
@@ -551,7 +551,7 @@ fn pressing(
 }
 
 /// The adds qBittorrent was sent.
-fn adds(recorded: &Recorded) -> usize {
+pub(super) fn adds(recorded: &Recorded) -> usize {
     recorded
         .calls_sent()
         .iter()
@@ -570,7 +570,7 @@ fn part(recorded: &Recorded, name: &str) -> String {
 }
 
 /// The grabs of download clients made so far.
-async fn grabs(pool: &PgPool) -> i64 {
+pub(super) async fn grabs(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM acts WHERE kind = 'client' AND action = 'grab'")
         .fetch_one(pool)
         .await
@@ -578,7 +578,7 @@ async fn grabs(pool: &PgPool) -> i64 {
 }
 
 /// The decided searches the journal holds: who started each, and its body.
-async fn decided(pool: &PgPool) -> Vec<(String, Value)> {
+pub(super) async fn decided(pool: &PgPool) -> Vec<(String, Value)> {
     sqlx::query_as("SELECT actor, body FROM events WHERE kind = 'search_decided' ORDER BY id")
         .fetch_all(pool)
         .await
@@ -1041,7 +1041,7 @@ async fn an_episode_and_a_season_s_wanted_episodes_are_taken_and_sent() {
 /// The library the hold cases are read from: a Native movie library over the media server
 /// section `s1`, which holds `Night Harbor` as one remux, `Kept Tide` as one WEB-DL (tagged `keep`
 /// in its manager) and `Quiet Shore` with no file read.
-async fn linked(pool: &PgPool) {
+pub(super) async fn linked(pool: &PgPool) {
     let mut definition = native("movie", "Linked", "movies-hd", "movies");
     definition["plexSource"] = json!({"source": "plex-a", "machine": "m1", "section": "1",
         "kind": "movie"});
@@ -1082,17 +1082,8 @@ async fn linked(pool: &PgPool) {
     .unwrap();
 }
 
-/// Every hold of the decision sends nothing and says why in the decision's words: no release, none
-/// accepted, the first release's identity unconfirmed, the cutoff met, a protected file, a file the
-/// library holds and did not read. Each is journaled with the hold.
-#[tokio::test]
-async fn each_hold_of_the_decision_sends_nothing_and_says_why() {
-    let Some(fx) = setup("native_auto_holds").await else {
-        return;
-    };
-    let pool = &fx.t.pool;
-    linked(pool).await;
-    // The built-in policy with a cutoff score for movies and a protection for the tag `keep`.
+/// The built-in policy with a cutoff score for movies and a protection for the tag `keep`.
+pub(super) fn finished_at_100(fx: &Fx) {
     let text = format!(
         "{}\n[[protections]]\nid = \"keep\"\nlabel = \"a title tagged keep is left as it is\"\nwhy = \"Kept as it was imported.\"\ntags = [\"keep\"]\n",
         BUILTIN.replacen(
@@ -1104,6 +1095,19 @@ async fn each_hold_of_the_decision_sends_nothing_and_says_why() {
     fx.st
         .policy
         .replace(ActivePolicy::from_text(&text, PolicySource::Builtin).unwrap());
+}
+
+/// Every hold of the decision sends nothing and says why in the decision's words: no release, none
+/// accepted, the first release's identity unconfirmed, the cutoff met, a protected file, a file the
+/// library holds and did not read. Each is journaled with the hold.
+#[tokio::test]
+async fn each_hold_of_the_decision_sends_nothing_and_says_why() {
+    let Some(fx) = setup("native_auto_holds").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    linked(pool).await;
+    finished_at_100(&fx);
     found(
         &fx,
         vec![

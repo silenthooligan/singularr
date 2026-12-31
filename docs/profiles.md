@@ -41,10 +41,10 @@ For a real return plan, account for all work in flight, pause new decisions and 
 
 | Situation | Singularr behavior | Check next |
 | --- | --- | --- |
-| A movie releases or an episode airs | Saved choices and dated metadata feed Wanted and the calendar. Explicit overrides take precedence. | Check the exact episode and season, especially after delays or a numbering change. |
+| A movie releases or an episode airs | Saved choices and dated metadata feed Wanted and the calendar. [Automatic search](#search-for-missing-titles-automatically) looks for it when the library has it on. Explicit overrides take precedence. | Check the exact episode and season, especially after delays or a numbering change. |
 | A feed stops or a provider limits requests | Polling and searches share the configured provider budget. A missed window can leave a gap. | Check the account, wait for recovery and run a targeted search for missed titles. A feed entry alone proves no grab. |
 | Several offers describe the same work | A decision can reject an offer. Singularr checks existing work before submitting to the external client. | Inspect source, release, selected route, rejection and client evidence before retrying. |
-| A better copy appears | Replacement of held media stays subject to permissions, file protections and owner confirmation. | Review the same cut or exact episode. Verify the replacement and keep the original available for manual recovery. |
+| A better copy appears | It waits for your confirmation, or replaces the file when the library [replaces automatically](#replace-files-automatically). Permissions and file protections apply both ways. | Review the same cut or exact episode. Check **Replaced files** and bring an original back if the new one is wrong. |
 | A client response or Plex listing is late | Missing confirmation stays pending. Recovery rechecks recorded work after a restart. | Reconcile the client identity, import receipt, disk and readable Plex part. Avoid a second submission. |
 | A household member requested the title | Approval and fulfillment use the selected scope. A sibling episode cannot prove delivery. | Verify access and the viewer's own receipt. Prior request history is separate. |
 | A language is missing | [Subtitle inventory](native-subtitles.md) checks track evidence and previews sample matches. | Actual acquisition, alignment and placement are outside the preview. Keep any required subtitle workflow available. |
@@ -102,7 +102,7 @@ A profile has a one-line summary made from these answers. Its card shows the sum
 
 A **naming convention** has a template for each named thing: movie folder, movie file, series folder, season folder and episode file. A template is built from tokens picked from a list (title, year, edition, quality, dynamic range, audio, codec, release group, the ids), with literal text between them.
 
-- On a movie or show, open **Files** and choose **Preview names**. Select all files, one season or one file. The preview uses the saved local file rule. Without one, it identifies the Detailed preset as an example. It never reads a manager's settings. A rule that needs manager format settings shows why the file was skipped. Files found by a folder scan count toward conflicts and appear as Untracked.
+- On a movie or show, open **Files** and choose **Preview names**. Select all files, one season or one file. The preview uses the saved local file rule. Without one, it identifies the Detailed preset as an example. It never reads a manager's settings. A rule that needs manager format settings shows why the file was skipped. Files found by a folder scan count toward conflicts and appear as Untracked. The preview changes nothing. In a library Singularr manages, [Rename or delete](#rename-or-delete-files) applies the rule.
 - Each row shows a file's current and proposed names without its folder. Shared episode files appear once with all episode numbers. Movie editions and file extensions stay in the name. Conflicts include another catalog file in the same folder on that title or two files that would get the same name, even outside the selection.
 - **Copy name** copies a changed name. **Cancel** closes the preview. Neither action moves a file or saves a rule. The preview checks up to 2,000 catalog files for this title. If the list is incomplete, it marks changed names as skipped. Files outside the title or absent from the catalog are outside this check.
 - The preview in Rules is live and uses real files from the library. It shows the current name beside the template's name for a handful of titles. The titles can be changed.
@@ -163,6 +163,85 @@ On a title, choose **Search with Singularr**, select a Singularr library with a 
 
 API clients can manage sources at `/api/v1/indexers` and test a saved source at `/api/v1/indexers/{id}/capabilities`. Use the returned revision when updating or removing a source. Omit `apiKey` on an edit to keep the current key, or supply an empty value to clear it. Changing a credentialed endpoint requires an explicit key decision. Singularr release lookup defaults to `source=direct` and accepts `source=prowlarr` for connected installations.
 
+## Search for missing titles automatically
+
+Open **Downloads → Wanted**. **Automatic search** lists each library Singularr manages. Every library starts at **Off**.
+
+1. Choose **Trial**. Singularr looks for monitored movies that are out and monitored episodes that have aired, with no file in the library. It makes the full decision and records the release it would take. Nothing goes to a download client.
+2. Pick a **Live source** if one is set up: your direct indexers or Prowlarr. Set **Live searches per day** and **Hours between repeats**, then **Save**.
+3. Open **Results** after a day. **Trial choice** shows the release for each title. **No match** and **Held** give the reason.
+4. Choose **On** and **Save** when the choices are right. Later choices go to the library's download client.
+
+| Setting | What it does |
+| --- | --- |
+| Live source | Asked when no collected release fits. New releases from your feeds are always checked first and use no live search. Requests and failed downloads also use this source once, in every mode. |
+| Live searches per day | The limit in any 24 hours, spread over the day. A restart does not reset it. A source that does not answer uses a search. |
+| Hours between repeats | The shortest wait before the live source is asked for the same title again. Titles out for up to three days repeat after 6 hours, and up to two weeks after 24 hours, unless your setting is shorter. |
+| Search for | Missing titles alone, or upgrades too: held movies and episodes below the cutoff quality or the cutoff score of the library's quality profile. A profile with no cutoff looks for its best quality only. A file whose quality is not in the profile counts when its resolution is below every quality in it. Missing titles always go first. Protected titles are never searched for upgrades. |
+
+A search never replaces a file. A better file waits until you confirm it, or the library [replaces it automatically](#replace-files-automatically). A title already in the queue, sent within a day or just imported is skipped. So is a release that was taken before and refused, failed or removed at import. Searches stop while integration sync is off, after a restore until you resume the workspace, and for an archived library. Choosing **Off** also stops a search that is on its way before it sends anything.
+
+Scripts can read `GET /api/v1/acquire/schedules` and `GET /api/v1/acquire/schedules/{library}/results`, and save with `PUT /api/v1/acquire/schedules/{library}` and the revision last read. These need the owner's session. An API key cannot read or change them.
+
+## Replace files automatically
+
+A better file for a movie or episode you already hold waits as **Upgrade held** until you confirm it in the import's details. A library can also do this itself. Both ways need **place** and **replace-import** switched on for the placement worker, in **Settings → Integrations**.
+
+1. In **Downloads → Wanted**, find the library under **Automatic search**.
+2. Set **Better files** to **Replace automatically** and choose **Replacements per day**.
+3. Choose how long to **Keep replaced and deleted files**, then **Save** and confirm.
+
+| Setting | What it does |
+| --- | --- |
+| Better files | **Confirm each one** leaves each better file waiting for you. **Replace automatically** runs the same checks as your own confirmation: the same cut or the same single episode, a better result in the quality profile, unchanged files and no protection. A file that does not pass keeps waiting, and the import says why. |
+| Replacements per day | The limit in any 24 hours. The rest wait for room. A restart does not reset it. |
+| Keep replaced and deleted files | **No limit** removes nothing. With a number of days, a replaced original or a [deleted file](#rename-or-delete-files) is removed for good once they pass. A new number counts from the day you save it, for the files already kept too. |
+
+Each file is kept in `.singularr-recovery` below the library's folder, on the same disk, until it is removed. Check free space before choosing a long time or a high limit.
+
+**Replaced files** lists each replacement with its original. **Bring back** returns the original to its name and keeps the replacement in its place. That title is not replaced automatically again until you confirm a replacement yourself. An original that was already deleted cannot come back. If either file changed since, nothing is moved or deleted and the row says so.
+
+Setting the library back to **Confirm each one** also stops a replacement that has not reached the placement worker.
+
+Scripts can read `GET /api/v1/acquire/schedules/{library}/replacements` and bring an original back with `POST /api/v1/acquire/replacements/{act}/undo`, with the owner's session.
+
+## Rename or delete files
+
+In a library Singularr manages, open the title and choose **Rename or delete** beside **Files**. The placement worker makes the change. Switch on its **Rename a library's files** or **Delete a library's files** in **Settings → Integrations** first. Both are off until you do.
+
+1. Choose **Rename** or **Delete**. For a show, choose the season.
+2. Check the list and select the files. **Rename** starts with every file whose name differs from your saved file rule. **Delete** starts with none.
+3. When deleting, leave **Unmonitor this movie** or **Unmonitor these episodes** on unless you want them searched for again.
+4. Confirm with the button at the bottom. **Changes** shows when it is done.
+
+- Subtitles, artwork and other files that start with the video's name go with it. The list names them. Everything else in the folder stays.
+- A renamed file stays in its folder. A name already in use is a conflict and is not overwritten.
+- If a file changed after the list was read, nothing in its set moves. A change covers up to 40 files at a time, so a long season can take several.
+- A deleted file moves to `.singularr-recovery` and still takes up space. **Restore** brings it back, with its folder and its monitoring. It is removed for good after the days set for **Keep replaced and deleted files**. With **No limit** it stays.
+- A protected title cannot be deleted. Neither can a file with an import under way, or one whose replaced original is still kept.
+- Plex is asked to look at the folder when its scan action is on. Otherwise it notices at its own next scan.
+
+**Downloads → Wanted → Deleted files** lists every deletion a library still keeps.
+
+Scripts can read `GET /api/v1/acquire/libraries/{library}/files` and send the files with their `review` to `POST /api/v1/acquire/libraries/{library}/files/changes`, with the owner's session. `POST /api/v1/acquire/file-changes/{id}/undo` takes a change back.
+
+## Import a finished download by hand
+
+A download that Singularr did not start, or whose files it could not tell, can still go into a library Singularr manages. Open its menu or its details on **Downloads** and select **Import manually**, or **Match files** when the import waits for a match. Only the owner can.
+
+1. Choose the library, the title and, for a show, the season. **Read files** looks at the download and changes nothing.
+2. Check what each video is: its edition, or its episode. Choose the last episode too when one file holds several. Every file shows its new name, or why it cannot go in.
+3. **Import** places the selected files. The others stay in the download.
+
+- A file the quality profile refuses can go in with **Import anyway**, while the library holds no file in its place.
+- A file that is better than the one held is a replacement. It is imported by itself and reviewed like any other replacement.
+- A file that is no better than the one held stays out.
+- Executables, disc images and files that cannot be read are never imported.
+
+The download must be finished, in the download folder, and in no manager's queue. The placement worker copies the files, so a torrent keeps seeding.
+
+A download that holds only archives waits ten minutes for another tool to unpack them. A torrent unpacked in its own folder is imported from there.
+
 ## Following a series without Sonarr
 
 On desktop, open **Downloads → Wanted → Shows**. Pick the Singularr library, series and season. A series choice covers later regular seasons. Specials start off. A season choice overrides the series and an episode choice overrides both. Changing a broader choice replaces the narrower choices beneath it, so review exceptions before changing a whole season.
@@ -176,6 +255,6 @@ On desktop, open **Downloads → Wanted → Shows**. Pick the Singularr library,
 | Check Plex files | Read the library again. A show listing with incomplete file evidence cannot establish which episodes are missing. |
 | Review episode order | Compare the current episode and its original provider identity. Confirm the intended overrides again. A saved override stays on its numbered slot. Automatic episode search holds a conflicting order. |
 | Below target | A file is present. Review the individual release, score and protections. Season catch-up skips held files. |
-| Upgrade held | Review the exact episode in Imports. Replacement needs owner confirmation and permission. Keep the original and verify the new item in Plex. |
+| Upgrade held | Review the exact episode in Imports. Replacement needs permission and your confirmation, or a library that [replaces automatically](#replace-files-automatically). Verify the new item in Plex. |
 
-A file covering two episodes counts once for each named episode. The pack title alone proves no coverage. Review failures separately from successful siblings in Activity. A failed download can retry its own scope. An existing verified file prevents automatic failure recovery from replacing it. A shared file, ambiguous numbering and an absolute number without a verified season mapping need manual review. Singularr does not convert alternate numbering schemes. Restoring a retained original is a manual operation. Keep both files until readback is verified.
+A file covering two episodes counts once for each named episode. The pack title alone proves no coverage. Review failures separately from successful siblings in Activity. A failed download can retry its own scope. An existing verified file prevents automatic failure recovery from replacing it. A shared file, ambiguous numbering and an absolute number without a verified season mapping need manual review. Singularr does not convert alternate numbering schemes. To return to an original, use **Bring back** in **Replaced files**.

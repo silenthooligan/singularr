@@ -1,8 +1,10 @@
-//! Explicit approval of a better Native file. No retry or scheduled pass enters
-//! this path. Preview, confirmation and delivery all repeat the same checks.
+//! A better file for a Native library, approved by the owner, or by the library's own setting
+//! (`replacements::AUTOMATIC`). No retry enters this path. Preview, confirmation and delivery all
+//! repeat the same checks, whoever approves.
 use super::model::{Named, Replaced};
+use super::replacements::AUTOMATIC;
 use super::{
-    FileRow, Found, ImportDeps, ImportRow, Matched, Naming, Next, Verdict, Verified, commit,
+    FileRow, Found, ImportDeps, ImportRow, Matched, Naming, Next, Title, Verdict, Verified, commit,
     conventions, decide, examine, hold, mapped, matching, name, store, title_of, verify,
 };
 use crate::core::error::{AppError, AppResult};
@@ -48,8 +50,11 @@ pub struct UpgradeReview {
     pub queued: bool,
 }
 
+pub(super) const CHANGED: &str = "The file, library or decision changed. Review this import again.";
+pub(super) const NO_ACCESS: &str = "In Settings, open Integrations and enable placement and Native replacement for the placement worker.";
+
 fn changed() -> AppError {
-    AppError::bad_request("The file, library or decision changed. Review this import again.")
+    AppError::bad_request(CHANGED)
 }
 
 fn ambiguous() -> AppError {
@@ -63,7 +68,7 @@ async fn authority(deps: &ImportDeps, row: &ImportRow) -> AppResult<()> {
         || !access.allows(PLACEMENT, PLACE)
         || !access.allows(PLACEMENT, REPLACE_IMPORT)
     {
-        return Err(AppError::Forbidden("In Settings, open Integrations and enable placement and Native replacement for the placement worker.".into()));
+        return Err(AppError::Forbidden(NO_ACCESS.into()));
     }
     let mut tx = deps.pool.begin().await?;
     let held = crate::processing::protections::replacement_blocked(
@@ -127,6 +132,36 @@ impl AssessedTitle {
     }
 }
 
+/// Whether the file's match holds: the same one the names give now, or, for a file the owner
+/// matched by hand, episodes the season still lists.
+fn matches_still(deps: &ImportDeps, row: &ImportRow, file: &FileRow, title: &Title) -> bool {
+    if file.by_hand() {
+        return if row.show() {
+            file.season == row.season
+                && !file.episodes.is_empty()
+                && file.episodes.iter().all(|e| title.listed.contains(e))
+        } else {
+            file.cut.is_some()
+        };
+    }
+    let mut examined = file.clone();
+    examined.state = "examined".into();
+    examined.cut = None;
+    examined.episodes.clear();
+    examined.season = None;
+    let Matched::Files(rematched) =
+        matching::match_files(row, vec![examined], title, &deps.editions)
+    else {
+        return false;
+    };
+    rematched.first().is_some_and(|f| {
+        f.state == "matched"
+            && f.episodes == file.episodes
+            && f.season == file.season
+            && f.cut == file.cut
+    })
+}
+
 async fn check(
     deps: &ImportDeps,
     row: &ImportRow,
@@ -180,22 +215,7 @@ async fn check(
     let (title, record) = title_of(deps, &effective)
         .await?
         .map_err(|w| AppError::bad_request(w.reason))?;
-    let mut examined = file.clone();
-    examined.state = "examined".into();
-    examined.cut = None;
-    examined.episodes.clear();
-    examined.season = None;
-    let Matched::Files(rematched) =
-        matching::match_files(row, vec![examined], &title, &deps.editions)
-    else {
-        return Err(ambiguous());
-    };
-    if !rematched.first().is_some_and(|f| {
-        f.state == "matched"
-            && f.episodes == file.episodes
-            && f.season == file.season
-            && f.cut == file.cut
-    }) {
+    if !matches_still(deps, row, file, &title) {
         return Err(ambiguous());
     }
     let found =
@@ -366,9 +386,16 @@ pub async fn review(
     if deps.policy.current().hash != preview.policy {
         return Err(changed());
     }
-    let mut next = Next::of(&row, &files)
-        .to("placing")
-        .detail("Owner approved replacement with recovery".into());
+    let automatic = actor == AUTOMATIC;
+    let mut next = Next::of(&row, &files).to("placing").detail(
+        if automatic {
+            "Replacement within the library's daily limit, original kept"
+        } else {
+            "Owner approved replacement with recovery"
+        }
+        .into(),
+    );
+    next.within_limit = automatic;
     let target = next
         .files
         .iter_mut()
@@ -461,6 +488,7 @@ pub(super) async fn before_send(
     )
     .await?;
     if held
+        || (act.actor == AUTOMATIC && super::replacements::asks(&mut tx, &row.library_id).await?)
         || !assessed.unchanged(&mut tx, &row).await?
         || active != Some(row.library_revision)
         || deps.policy.current().hash != prior.policy

@@ -671,25 +671,10 @@ async fn the_history_cache_alone_is_discarded_on_rollback() {
         .execute(&db.pool)
         .await
         .unwrap();
-    sqlx::raw_sql(concat!(
-        include_str!("../../rollback/0127_request_watchlists.sql"),
-        include_str!("../../rollback/0126_request_issues.sql"),
-        include_str!("../../rollback/0125_request_availability.sql"),
-        include_str!("../../rollback/0124_viewer_withdrawals.sql"),
-        include_str!("../../rollback/0123_seerr_migration.sql"),
-        include_str!("../../rollback/0122_request_updates.sql"),
-        include_str!("../../rollback/0121_request_targets.sql"),
-        include_str!("../../rollback/0120_request_approvals.sql"),
-        include_str!("../../rollback/0119_monitoring_transfer.sql"),
-        include_str!("../../rollback/0118_plex_enrollment.sql"),
-        include_str!("../../rollback/0117_readable_episode_parts.sql"),
-        include_str!("../../rollback/0116_episode_identity.sql"),
-        include_str!("../../rollback/0115_section_evidence.sql"),
-        include_str!("../../rollback/0114_native_decisions.sql")
-    ))
-    .execute(&db.pool)
-    .await
-    .unwrap();
+    sqlx::raw_sql(crate::rollbacks::back_to(113))
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let dropped:bool=sqlx::query_scalar("SELECT to_regclass('native_decisions') IS NULL AND (SELECT max(version) FROM _sqlx_migrations)=113")
         .fetch_one(&db.pool).await.unwrap();
     assert!(dropped);
