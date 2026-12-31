@@ -366,6 +366,33 @@ fn the_portal_role_is_a_plain_name() {
         Config::from(&e).unwrap().portal_role.role.as_deref(),
         Some("portal_2")
     );
+    // Without a password the role is the site's own login, which keeps its grants too.
+    let mut e = env();
+    e.remove("SINGULARR_REQUESTS_DB_PASSWORD");
+    for (url, role) in [
+        (
+            "postgres://portal_3:a-secret@db:5432/singularr",
+            Some("portal_3"),
+        ),
+        (
+            "postgres://portal_3@db/singularr?sslmode=require",
+            Some("portal_3"),
+        ),
+        ("postgres://Por%20tal:a-secret@db/singularr", None),
+        ("postgres://db/singularr", None),
+    ] {
+        e.insert("SINGULARR_REQUESTS_DATABASE_URL", url);
+        assert_eq!(
+            Config::from(&e).unwrap().portal_role.role.as_deref(),
+            role,
+            "{url}"
+        );
+    }
+    e.insert("SINGULARR_REQUESTS_DB_ROLE", "portal_4");
+    assert_eq!(
+        Config::from(&e).unwrap().portal_role.role.as_deref(),
+        Some("portal_4")
+    );
     let long: &'static str = Box::leak("p".repeat(64).into_boxed_str());
     for bad in [
         "Portal",

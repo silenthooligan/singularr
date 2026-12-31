@@ -935,6 +935,32 @@ async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
         .execute(&t.pool)
         .await
         .unwrap();
+    // A held show whose network no stored answer has, under the name its catalog gives it; and the
+    // list of a genre whose one title in the rows shows its picture on another genre.
+    sqlx::query(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, network)
+         VALUES ('show:1399', 'show', 1399, 'Held show', 'held show', 'HBO (US)')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let thrones = fixture("tmdb_tv_1396.json")
+        .replacen("\"id\": 1396", "\"id\": 1399", 1)
+        .replace("\"AMC\"", "\"HBO\"")
+        .replace("\"id\": 174", "\"id\": 49");
+    recorded.answer(
+        Method::Get,
+        &tmdb("/tv/1399?append_to_response="),
+        200,
+        &thrones,
+    );
+    recorded.answer(
+        Method::Get,
+        &tmdb("/discover/movie?with_genres=878"),
+        200,
+        r#"{"page": 1, "results": [{"id": 603, "title": "The Matrix", "backdrop_path": "/matrix-bd.jpg"},
+            {"id": 157336, "title": "Interstellar", "backdrop_path": "/interstellar-bd.jpg"}]}"#,
+    );
     let (status, disc) = get("/api/v1/discover").await;
     assert_eq!(status, StatusCode::OK, "{disc}");
     let rows: Vec<&str> = disc["rows"]
@@ -969,7 +995,16 @@ async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
     assert_eq!(disc["genres"]["show"][0]["backdrop"], "/bb-bd.jpg");
     assert_eq!(disc["studios"][0]["key"], "studio-174", "{disc}");
     assert_eq!(disc["studios"][0]["logo"], "/wb.png");
-    assert!(disc["networks"].as_array().unwrap().is_empty());
+    // Learned at this visit from the held show.
+    assert_eq!(disc["networks"][0]["key"], "network-49", "{disc}");
+    assert_eq!(disc["networks"][0]["name"], "HBO");
+    let science = disc["genres"]["movie"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "genre-movie-878")
+        .unwrap();
+    assert_eq!(science["backdrop"], "/interstellar-bd.jpg", "{disc}");
     let recent = &disc["rows"][5]["items"][0];
     assert_eq!(
         (recent["id"].as_str(), recent["state"].as_str()),

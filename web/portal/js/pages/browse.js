@@ -22,7 +22,7 @@
       const kicker = key.startsWith('genre-') ? `${list.kind === 'show' ? 'Show' : 'Movie'} genre` : key.startsWith('studio-') ? 'Studio' : key.startsWith('network-') ? 'Network' : KIND[list.kind] || 'Movies and shows';
       const items = list.items || [];
       let lib = MQ.hash.get('lib', 'all');
-      root.innerHTML = String(html`<div class="pt-wrap"><header class="pt-head pt-browse-head">${brand?.logo ? html`<span class="pt-browse-logo"><img src="${MQ.img(brand.logo, 'w300')}" alt=""></span>` : ''}
+      root.innerHTML = String(html`<div class="pt-wrap"><header class="pt-head pt-browse-head">${brand?.logo ? html`<span class="pt-browse-logo"><img src="${MQ.logo(brand.logo)}" alt=""></span>` : ''}
           <div><div class="pt-bb-kicker">${kicker}</div><h1>${list.title}</h1></div></header>
         <div class="pt-bar" id="lib"></div><div id="grid"></div></div>`);
       const paint = () => {

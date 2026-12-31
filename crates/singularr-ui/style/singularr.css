@@ -98,6 +98,8 @@
     /* Which file of a brand mark shows: the one for a dark surface here; the light scheme shows the other. */
     --mark-dark: block;
     --mark-light: none;
+    /* A studio's logo comes in two light tones (MQ.logo); the light scheme turns them dark. */
+    --logo-tone: none;
 
     --font: "DM Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Noto Sans", Arial, sans-serif;
     --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", "JetBrains Mono", "SF Mono", Consolas, Menlo, monospace;

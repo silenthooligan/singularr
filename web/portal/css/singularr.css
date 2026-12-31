@@ -103,6 +103,8 @@
     /* Which file of a brand mark shows: the one for a dark surface here; the light scheme shows the other. */
     --mark-dark: block;
     --mark-light: none;
+    /* A studio's logo comes in two light tones (MQ.logo); the light scheme turns them dark. */
+    --logo-tone: none;
 
     --font: "DM Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Noto Sans", Arial, sans-serif;
     --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", "JetBrains Mono", "SF Mono", Consolas, Menlo, monospace;
@@ -134,7 +136,7 @@
      a pale wash. */
   :root[data-scheme="light"] {
     color-scheme: light;
-    --mark-dark: none; --mark-light: block;
+    --mark-dark: none; --mark-light: block; --logo-tone: invert(1);
     --sunk: #ebe5dc; --bg: #f3eee7; --panel: #fdfbf8; --head: #f7f2eb; --raised: #efe8de; --raised-2: #e5ddd1;
     --overlay: #fffdfa; --line: #e4dbcf; --line-2: #cfc4b5;
     --text: #1f1a15; --text-2: #584e44; --text-3: #7c7166; --mute: #73685d; --tip: #fffdfa;
@@ -807,7 +809,7 @@
   .mq-grid--people { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); }
 
   .mq-slider { position: relative; }
-  .mq-slider-track { display: flex; gap: var(--s4); overflow-x: auto; scroll-snap-type: x proximity; scrollbar-width: none; padding-block: 3px; margin-inline: -3px; padding-inline: 3px; }
+  .mq-slider-track { display: flex; gap: var(--s4); overflow-x: auto; scroll-snap-type: x proximity; scrollbar-width: none; padding-block: 3px; margin-inline: -3px; padding-inline: 3px; scroll-padding-inline: 3px; }
   .mq-slider-track::-webkit-scrollbar { display: none; }
   .mq-slider-track > * { flex: none; scroll-snap-align: start; }
   .mq-slider-nav { display: flex; gap: 4px; }
@@ -823,8 +825,8 @@
 
   .mq-tile { position: relative; display: grid; place-items: center; inline-size: 250px; aspect-ratio: 16 / 8; border-radius: var(--r-lg); overflow: hidden; background: var(--raised); font-weight: 650; font-size: var(--fs-lg); text-align: center; }
   .mq-tile img.mq-tile-bg { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; object-fit: cover; opacity: 0.38; }
-  .mq-tile span { position: relative; padding: 0 12px; text-shadow: 0 1px 2px rgb(0 0 0 / 0.6); }
-  .mq-tile img.mq-tile-logo { position: relative; max-inline-size: 58%; max-block-size: 46%; object-fit: contain; filter: brightness(0) invert(0.9); }
+  .mq-tile span { position: relative; padding: 0 12px; text-shadow: 0 1px 2px color-mix(in srgb, var(--bg) 60%, transparent); }
+  .mq-tile img.mq-tile-logo { position: relative; max-inline-size: 58%; max-block-size: 46%; object-fit: contain; filter: var(--logo-tone); }
   .mq-tile:hover { box-shadow: 0 0 0 2px var(--accent); color: var(--text); }
   .mq-grid .mq-tile { inline-size: auto; }
 

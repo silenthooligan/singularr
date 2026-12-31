@@ -210,7 +210,7 @@
 
   .pt-browse-head { display: flex; align-items: center; gap: var(--s5); }
   .pt-browse-logo { display: grid; place-items: center; inline-size: 132px; aspect-ratio: 16 / 9; border-radius: var(--r-lg); background: var(--raised); flex: none; }
-  .pt-browse-logo img { max-inline-size: 64%; max-block-size: 46%; object-fit: contain; filter: brightness(0) invert(0.9); }
+  .pt-browse-logo img { max-inline-size: 64%; max-block-size: 46%; object-fit: contain; filter: var(--logo-tone); }
   .pt-head .pt-bb-kicker { margin-block-end: 6px; }
 
   /* ------------------------------------------------------------------ sign in */

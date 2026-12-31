@@ -1,10 +1,9 @@
 -- The database role of Singularr Requests, the viewer portal (SINGULARR_FACE=requests).
 --
 -- Run connected to the `singularr` database as a role that may create roles and grant on its
--- objects (postgres, or the database owner), after the full Singularr process has started once
--- and applied its migrations, and again after every upgrade while the full process does not hold
--- the portal's password (SINGULARR_REQUESTS_DB_PASSWORD; with it, each start of the full process
--- runs this file itself):
+-- objects (postgres, or the database owner), once, after the full Singularr process has applied
+-- its migrations. From then on each start of the full process gives the role the grants of its
+-- version itself. With SINGULARR_REQUESTS_DB_PASSWORD it makes the role too:
 --
 --   psql -v ON_ERROR_STOP=1 -d singularr -f deploy/requests-role.sql
 --

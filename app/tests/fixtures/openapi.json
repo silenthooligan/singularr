@@ -4199,7 +4199,7 @@
         "tags": [
           "metadata"
         ],
-        "summary": "Discover: the billboard (trending titles with their backdrop, logo and facts), the rows\n(trending, popular movies, upcoming movies, popular shows, on the air, recent requests),\nthe genres with a backdrop each, and the studios and networks the library has most titles\nof. Every card and billboard title carries its library state. Without TMDB only the\nlibrary's parts are there.",
+        "summary": "Discover: the billboard (trending titles with their backdrop, logo and facts), the rows\n(trending, popular movies, upcoming movies, popular shows, on the air, recent requests),\nthe genres with a backdrop each, and the studios and networks the library has most titles\nof. The first visit waits a few seconds for what TMDB has not been asked yet. Every card and billboard title carries its library state. Without TMDB only the\nlibrary's parts are there.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "discover",
         "responses": {

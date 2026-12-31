@@ -50,7 +50,7 @@
       const albums = (music?.albums || []).filter(a => a.cover?.local || a.cover?.live).slice(0, 3);
       const artists = (music?.artists || []).filter(a => a.cover?.local || a.photo).slice(0, 2);
       const cast = (rec?.cast || []).filter(p => p.photo).slice(0, 3);
-      const tiles = [...(disc?.genres?.movie || []).slice(0, 2).map(g => html`<a class="mq-tile" href="browse.html?genre=${g.id}"><img class="mq-tile-bg" src="${MQ.img(g.backdrop, 'w780')}" alt="" loading="lazy"><span>${g.name}</span></a>`), ...(disc?.studios || []).filter(s => s.logo).slice(0, 2).map(s => html`<a class="mq-tile" href="browse.html?studio=${s.id}"><img class="mq-tile-logo" src="${MQ.img(s.logo, 'w300')}" alt="${s.name}" loading="lazy"></a>`)];
+      const tiles = [...(disc?.genres?.movie || []).slice(0, 2).map(g => html`<a class="mq-tile" href="browse.html?genre=${g.id}"><img class="mq-tile-bg" src="${MQ.img(g.backdrop, 'w780')}" alt="" loading="lazy"><span>${g.name}</span></a>`), ...(disc?.studios || []).filter(s => s.logo).slice(0, 2).map(s => html`<a class="mq-tile" href="browse.html?studio=${s.id}"><img class="mq-tile-logo" src="${MQ.logo(s.logo)}" alt="${s.name}" loading="lazy"></a>`)];
 
       root.innerHTML = String(html`<div class="mq-wrap cp">${MQ.head({
         title: 'Components', meta: 'Design system',

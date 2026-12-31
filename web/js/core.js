@@ -461,6 +461,8 @@
     if (/^(https?:|\.\.\/|\/)/.test(path) && !/^\/[A-Za-z0-9][A-Za-z0-9_.-]*\.(jpe?g|png|svg|webp)$/.test(path)) return path;
     return `https://image.tmdb.org/t/p/${size}${path}`;
   };
+  /** The logo of a studio or network in two tones, so a filled mark keeps its lines on either surface. */
+  MQ.logo = path => MQ.img(path, 'w300_filter(duotone,ffffff,bababa)');
   /** The address of a page of this client: MQ.to('title', {id}), MQ.to('activity', null, {kind: 'movie'}). */
   MQ.to = (page, query, hash) => {
     const enc = o => (o ? new URLSearchParams(Object.entries(o).filter(([, v]) => v != null && v !== '')).toString() : '');

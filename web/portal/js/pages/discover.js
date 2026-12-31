@@ -47,7 +47,7 @@
   function tiles(title, list, logos) {
     if (!list?.length) return '';
     return MQ.slider(title, list.map(t => html`<a class="mq-tile" href="browse.html?key=${encodeURIComponent(t.key)}">${logos
-      ? (t.logo ? html`<img class="mq-tile-logo" src="${MQ.img(t.logo, 'w300')}" alt="${t.name}" loading="lazy">` : html`<span>${t.name}</span>`)
+      ? (t.logo ? html`<img class="mq-tile-logo" src="${MQ.logo(t.logo)}" alt="${t.name}" loading="lazy">` : html`<span>${t.name}</span>`)
       : html`${t.backdrop ? html`<img class="mq-tile-bg" src="${MQ.img(t.backdrop, 'w500')}" alt="" loading="lazy" data-keep="1">` : ''}<span>${t.name}</span>`}</a>`), { cls: logos ? 'pt-logos' : 'pt-tiles' });
   }
   function draw(d, root) {

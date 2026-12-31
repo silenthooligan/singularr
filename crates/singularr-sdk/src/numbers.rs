@@ -5,6 +5,8 @@
 /// Where the numbers of TVDB's shows and of TVmaze's begin.
 const TVDB: i64 = 1_000_000_000_000;
 const TVMAZE: i64 = 2_000_000_000_000;
+/// The highest number that is TMDB's.
+pub const TMDB_LAST: i64 = TVDB;
 
 /// Where the record of a title is read, with its number there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

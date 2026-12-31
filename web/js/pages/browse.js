@@ -20,7 +20,7 @@
     return { group: 'Lists', kind: null, tile: null, others: [] };
   }
   const otherTile = o => html`<a class="mq-tile${o.logo ? ' br-logo-tile' : ''}" href="${MQ.to('browse', { key: o.key })}" aria-label="${o.name}">${o.logo
-    ? html`<img class="mq-tile-logo" src="${MQ.img(o.logo, 'w300')}" alt="${o.name}" loading="lazy" data-l="${o.name}">`
+    ? html`<img class="mq-tile-logo" src="${MQ.logo(o.logo)}" alt="${o.name}" loading="lazy" data-l="${o.name}">`
     : html`${o.backdrop ? html`<img class="mq-tile-bg" src="${MQ.img(o.backdrop, 'w780')}" alt="" loading="lazy">` : ''}<span>${o.name}</span>`}</a>`;
 
   MQ.page({
@@ -54,7 +54,7 @@
         <nav class="mq-crumbs" aria-label="Breadcrumb"><a href="${MQ.to('discover')}">Discover</a>${icon('right')}<a href="${discoverHref}">${p.group}</a></nav>
         <header class="br-banner${logo ? ' br-banner--logo' : ''}">${back ? html`<img class="br-banner-art" src="${MQ.img(back, 'w1280')}" alt="" data-keep="1">` : ''}
           <div class="br-banner-text"><h1>${list.title}</h1><div id="br-meta"></div></div>
-          ${logo ? html`<span class="br-logo"><img class="mq-tile-logo" src="${MQ.img(logo, 'w300')}" alt="${list.title}" data-l="${list.title}"></span>` : ''}</header>
+          ${logo ? html`<span class="br-logo"><img class="mq-tile-logo" src="${MQ.logo(logo)}" alt="${list.title}" data-l="${list.title}"></span>` : ''}</header>
         ${mixed ? html`<div class="mq-kindbar" id="br-kind"></div>` : ''}<div id="br-list"></div>
         ${p.others.length > 1 ? MQ.slider(`More ${p.group.toLowerCase()}`, p.others.filter(o => o.key && o.key !== key).map(otherTile), { cls: 'br-more' }) : ''}
       </div>`);

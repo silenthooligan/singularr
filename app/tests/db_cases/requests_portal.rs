@@ -661,6 +661,42 @@ async fn an_existing_portal_role_needs_no_createrole() {
     .unwrap();
     assert_eq!(portal_role::keep(&t.pool, &config).await, granted);
     assert_eq!(role_state(&superuser, &role).await, before);
+    // Without the password too: the installation signs the site in with an address of its own.
+    // The role serves the site already, so a start gives it what this version needs. Its
+    // password stays.
+    let unset = |name: &str| PortalRoleConfig {
+        role: Some(name.to_string()),
+        password: None,
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "REVOKE SELECT ON face_discover, face_request_letters FROM {role}"
+    )))
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert_ne!(role_state(&superuser, &role).await, before);
+    assert_eq!(portal_role::keep(&t.pool, &unset(&role)).await, granted);
+    assert_eq!(role_state(&superuser, &role).await, before);
+    // A role that never served the site, the database's owner and a superuser: left alone.
+    let stranger = format!("mq_face_{}", uuid_like());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE ROLE {stranger} LOGIN")))
+        .execute(&superuser)
+        .await
+        .unwrap();
+    for name in [
+        stranger.as_str(),
+        tenant.as_str(),
+        "postgres",
+        "no_such_role",
+    ] {
+        let as_it_was = role_state(&superuser, name).await;
+        assert_eq!(
+            portal_role::keep(&t.pool, &unset(name)).await,
+            Kept::NotAsked,
+            "{name}"
+        );
+        assert_eq!(role_state(&superuser, name).await, as_it_was, "{name}");
+    }
     let face = sign_in(&t.name, &role, &portal_password()).await;
     assert!(
         singularr::requests::store::face_discover(&face)
@@ -713,7 +749,7 @@ async fn an_existing_portal_role_needs_no_createrole() {
     superuser.close().await;
     let admin = t.admin.clone();
     t.drop_db().await;
-    drop_roles(&admin, &[role.as_str(), tenant.as_str()]).await;
+    drop_roles(&admin, &[role.as_str(), stranger.as_str(), tenant.as_str()]).await;
 }
 
 #[tokio::test]
