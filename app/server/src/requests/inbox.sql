@@ -91,4 +91,4 @@ WHERE id=$12 OR synced_id=$13
 SELECT result.*, (
     SELECT coalesce(jsonb_agg(to_jsonb(c)-'synced_id'),'[]'::jsonb)
     FROM connected c WHERE concat('connected-',c.id)=ANY(result.ids)
-) FROM result
+) FROM result ORDER BY kind,bucket
