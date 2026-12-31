@@ -311,6 +311,29 @@ fn a_library_looks_for_better_only_below_its_target() {
     assert!(!seeks(hd, "Movie.2019.1080p.x265-Tigole"));
 }
 
+/// What is worth a search of its own: a file below the cutoff quality, not one that only misses the
+/// target score.
+#[test]
+fn a_score_alone_is_not_worth_a_search() {
+    let policy = policy();
+    let below = |lane: &Lane, held: &str| {
+        lane.seeks_quality(&evaluate(&policy, lane, &parse(held), &ctx()))
+    };
+    let any = policy.lane("any").unwrap();
+    assert!(below(any, "Show.S01E01.1080p.WEBRip.x265.AAC.5.1-Tigole"));
+    let scored = "Show.S01E01.1080p.BluRay.x265.AAC.5.1-GRP";
+    assert!(!below(any, scored));
+    assert!(any.seeks_better(&evaluate(&policy, any, &parse(scored), &ctx())));
+    // Without a cutoff quality the ladder's best step stands in for it, up to the target score.
+    let hd = policy.lane("hd-1080p").unwrap();
+    assert!(below(hd, "Movie.2019.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX"));
+    assert!(!below(hd, "Movie.2019.1080p.WEB-DL.H.264-SHR"));
+    assert!(!below(hd, "Movie.2019.1080p.BluRay.REMUX.AVC-GRP"));
+    // From outside the lane, below all it takes.
+    assert!(below(hd, "Movie.2019.720p.BluRay.x264-Tigole"));
+    assert!(!below(hd, "Movie.2019.2160p.UHD.BluRay.x265-Tigole"));
+}
+
 #[test]
 fn a_copy_kept_whatever_comes_is_told_from_one_that_may_give_way() {
     let policy = policy();

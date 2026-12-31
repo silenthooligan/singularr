@@ -1,8 +1,8 @@
 -- A single unambiguous same-kind match may receive the observation. Different IDs for a
 -- provider disagree even when another provider happens to match. Never pick a row by order.
--- $18: the Native path, which alone introduces and refreshes titles. $22: a Plex row. A Plex
--- row holds its title on the Native path, and on any path while no manager links the title, so
--- a change of path never removes one.
+-- $18: the title is the catalog's own (any on the Native path, on the Connected one those of a
+-- Native library's section): it is introduced and refreshed, and its row holds it. $22: a Plex row. A Plex row holds its title on any path
+-- while no manager links the title, so a change of path never removes one.
 -- $23 (TMDB), $24 (TVDB), $25 (IMDb): the valid ids of a provider the server listed with two or
 -- more values for this item; that provider's single id ($13, $14 or $15) is then NULL. Any
 -- listed id finds a candidate, a candidate with an id for that provider must hold one of them,
@@ -49,7 +49,11 @@ WITH candidates AS MATERIALIZED (
 INSERT INTO title_server(server,rating_key,title_id,library_id,critic_rating,critic_image,
     audience_rating,audience_image,plays,last_played,edition,added_at,seen_at,server_kind,rating_sources,native_holding)
 SELECT $1,$2,id,$3,$4,$5,$6,$7,$8,$9,$10,$11,coalesce($26::timestamptz,clock_timestamp()),$16,$17,
-    $18 OR ($22 AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=resolved.id))
+    $18 OR ($22 AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=resolved.id)
+            -- Nor while the library this section is linked to holds the title by itself.
+            AND NOT EXISTS (SELECT 1 FROM linked_server_sections s
+                JOIN title_server o ON o.library_id=s.id AND o.server='singularr' AND o.native_holding
+                WHERE s.library=$3 AND o.title_id=resolved.id))
 FROM resolved
 ON CONFLICT (server,rating_key) DO UPDATE SET
     title_id=EXCLUDED.title_id, library_id=EXCLUDED.library_id, seen_at=EXCLUDED.seen_at,

@@ -1,0 +1,205 @@
+{
+ "Items": [
+  {
+   "Name": "Dracula",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "c002f0f88ee970cce7f138bbc925de64",
+   "DateCreated": "2025-02-22T17:39:47.0000000Z",
+   "Container": "mov,mp4,m4a,3gp,3g2,mj2",
+   "PremiereDate": "1931-02-12T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "1300a998343212b2a55b5b7c09cf783d",
+     "Path": "/media/Movies/Archive.org/Dracula (1931)/Dracula (1931) [Colourized].mp4",
+     "Type": "Default",
+     "Container": "mp4",
+     "Size": 717056635,
+     "Name": "[Colourized]",
+     "IsRemote": false,
+     "RunTimeTicks": 44678617100,
+     "VideoType": "VideoFile",
+     "MediaStreams": [
+      {
+       "Codec": "h264",
+       "Language": "und",
+       "DisplayTitle": "480p H264 SDR",
+       "BitRate": 1147435,
+       "IsDefault": true,
+       "IsForced": false,
+       "Height": 480,
+       "Width": 640,
+       "Profile": "High",
+       "Type": "Video",
+       "Index": 0,
+       "IsExternal": false
+      },
+      {
+       "Codec": "aac",
+       "Language": "und",
+       "DisplayTitle": "AAC - Stereo - Default",
+       "BitRate": 128371,
+       "Channels": 2,
+       "IsDefault": true,
+       "IsForced": false,
+       "Profile": "LC",
+       "Type": "Audio",
+       "Index": 1,
+       "IsExternal": false
+      }
+     ],
+     "Bitrate": 1283937
+    },
+    {
+     "Protocol": "File",
+     "Id": "c002f0f88ee970cce7f138bbc925de64",
+     "Path": "/media/Movies/Archive.org/Dracula (1931)/Dracula (1931) [B&W].mp4",
+     "Type": "Default",
+     "Container": "mp4",
+     "Size": 2459673631,
+     "Name": "[B&W]",
+     "IsRemote": false,
+     "RunTimeTicks": 44662997880,
+     "VideoType": "VideoFile",
+     "MediaStreams": [
+      {
+       "Codec": "h264",
+       "Language": "eng",
+       "DisplayTitle": "1080p H264 SDR",
+       "BitRate": 4333114,
+       "IsDefault": true,
+       "IsForced": false,
+       "Height": 1080,
+       "Width": 1920,
+       "Profile": "High",
+       "Type": "Video",
+       "Index": 0,
+       "IsExternal": false
+      },
+      {
+       "Codec": "aac",
+       "Language": "eng",
+       "DisplayTitle": "English - AAC - Stereo - Default",
+       "BitRate": 66922,
+       "Channels": 2,
+       "IsDefault": true,
+       "IsForced": false,
+       "Profile": "LC",
+       "Type": "Audio",
+       "Index": 1,
+       "IsExternal": false
+      }
+     ],
+     "Bitrate": 4405747
+    }
+   ],
+   "Path": "/media/Movies/Archive.org/Dracula (1931)/Dracula (1931) [B&W].mp4",
+   "RunTimeTicks": 44662997880,
+   "ProductionYear": 1931,
+   "ProviderIds": {
+    "Imdb": "tt0021814",
+    "Tmdb": "138",
+    "TmdbCollection": "221539"
+   },
+   "IsFolder": false,
+   "Type": "Movie",
+   "UserData": {
+    "Rating": 10,
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 26,
+    "IsFavorite": false,
+    "Likes": true,
+    "LastPlayedDate": "2026-12-29T05:39:35.0051745Z",
+    "Played": true,
+    "Key": "c002f0f8-8ee9-70cc-e7f1-38bbc925de64",
+    "ItemId": "c002f0f88ee970cce7f138bbc925de64"
+   },
+   "ImageTags": {
+    "Primary": "50267d2518c172701a0c3e2f80a10a33",
+    "Thumb": "2f1cae014a49fb27e4035d411633ec80",
+    "Logo": "7b8e65b5b145c8798e05ac7cc6876ddc"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Video"
+  },
+  {
+   "Name": "Jungle Book",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "e16725e2c1c4367ec596cf93c38bbe4f",
+   "DateCreated": "2019-11-04T02:59:27.0000000Z",
+   "Container": "mov,mp4,m4a,3gp,3g2,mj2",
+   "PremiereDate": "1942-04-03T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "e16725e2c1c4367ec596cf93c38bbe4f",
+     "Path": "/media/Movies/Archive.org/Jungle Book (1942)/Jungle Book (1942).mp4",
+     "Type": "Default",
+     "Container": "mp4",
+     "Size": 655601430,
+     "Name": "Jungle Book (1942)",
+     "IsRemote": false,
+     "RunTimeTicks": 62946739910,
+     "VideoType": "VideoFile",
+     "MediaStreams": [
+      {
+       "Codec": "h264",
+       "Language": "und",
+       "DisplayTitle": "480p H264 SDR",
+       "BitRate": 697467,
+       "IsDefault": true,
+       "IsForced": false,
+       "Height": 480,
+       "Width": 640,
+       "Profile": "Constrained Baseline",
+       "Type": "Video",
+       "Index": 0,
+       "IsExternal": false
+      },
+      {
+       "Codec": "aac",
+       "Language": "und",
+       "DisplayTitle": "AAC - Stereo - Default",
+       "BitRate": 129025,
+       "Channels": 2,
+       "IsDefault": true,
+       "IsForced": false,
+       "Profile": "LC",
+       "Type": "Audio",
+       "Index": 1,
+       "IsExternal": false
+      }
+     ],
+     "Bitrate": 833214
+    }
+   ],
+   "Path": "/media/Movies/Archive.org/Jungle Book (1942)/Jungle Book (1942).mp4",
+   "RunTimeTicks": 62946739910,
+   "ProductionYear": 1942,
+   "ProviderIds": {
+    "Imdb": "tt0034928",
+    "Tmdb": "23033"
+   },
+   "IsFolder": false,
+   "Type": "Movie",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 24,
+    "IsFavorite": true,
+    "LastPlayedDate": "2026-12-29T03:34:35.1733693Z",
+    "Played": true,
+    "Key": "e16725e2-c1c4-367e-c596-cf93c38bbe4f",
+    "ItemId": "e16725e2c1c4367ec596cf93c38bbe4f"
+   },
+   "ImageTags": {
+    "Logo": "93cec0bbafcd333d9d4a149ce4ad9071",
+    "Thumb": "1b497d86fdb1dee5449fd03ab39a165b",
+    "Primary": "c19befd73668e5e3a2445e1e8b0ef6b7"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Video"
+  }
+ ],
+ "TotalRecordCount": 2,
+ "StartIndex": 0
+}

@@ -23,9 +23,17 @@ pub(super) fn outbound_through(transport: Arc<dyn Transport>) -> Outbound {
 pub(super) fn test_allowlist() -> Allowlist {
     let mut allow = Allowlist::with_metadata_providers();
     allow.allow_subtitles();
-    allow.allow_engine("radarr", RADARR, &[]).unwrap();
-    allow.allow_engine("radarr-4k", RADARR4K, &[]).unwrap();
-    allow.allow_engine("sonarr", SONARR, &[]).unwrap();
+    // The managers take what their adapter declares and refuse what it bars, as in the program.
+    use singularr::engines::arr::{self, ArrKind};
+    for (label, address, kind) in [
+        ("radarr", RADARR, ArrKind::Radarr),
+        ("radarr-4k", RADARR4K, ArrKind::Radarr),
+        ("sonarr", SONARR, ArrKind::Sonarr),
+    ] {
+        allow
+            .allow_integration(label, address, arr::calls(kind))
+            .unwrap();
+    }
     allow
         .allow_engine("qbittorrent", QBIT, &["/api/v2/auth/login"])
         .unwrap();
@@ -33,6 +41,18 @@ pub(super) fn test_allowlist() -> Allowlist {
     // The Plex server takes the GETs its adapter declares and no other, as in the program.
     allow
         .allow_integration("plex", PLEX, singularr::engines::plex::calls())
+        .unwrap();
+    // So do the other two media servers, Emby's API at its own root.
+    use singularr::engines::jellyfin::{Dialect, calls};
+    allow
+        .allow_integration(
+            "jellyfin",
+            "http://10.0.0.40:8096",
+            calls(Dialect::Jellyfin),
+        )
+        .unwrap();
+    allow
+        .allow_integration("emby", "http://10.0.0.41:8096/emby", calls(Dialect::Emby))
         .unwrap();
     // The processing services, with the calls beyond GET their adapters declare.
     allow

@@ -44,8 +44,8 @@ use singularr_sdk::http::{
 };
 use singularr_sdk::kinds::{
     ArrNaming, CalendarEntry, CompanionFile, DownloadPathMapping, EngineError, EngineInfo,
-    EpisodeRef, FormatBook, FormatChanges, FoundRelease, GrabPage, HistoryEntry, ImportFile,
-    ImportMode, KnownFormats, LibraryEngine, ManagerAct, ManagerActed, ManagerCommand,
+    EpisodeRef, Excluded, FormatBook, FormatChanges, FoundRelease, GrabPage, HistoryEntry,
+    ImportFile, ImportMode, KnownFormats, LibraryEngine, ManagerAct, ManagerActed, ManagerCommand,
     ManagerEpisode, QueueEntry, QueueItem, ReleaseScope, ReportedFolder, WantedEntry, WantedPage,
 };
 use singularr_sdk::manifest::{Action, Manifest};

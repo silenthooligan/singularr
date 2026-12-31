@@ -8,8 +8,12 @@
   const { $, $$, html, icon, fmt } = MQ;
   const MODES = [['off', 'Off', 'No automatic searches'], ['trial', 'Trial', 'Records its choices, sends nothing'],
     ['on', 'On', 'Sends its choices to the download client']];
-  const SOURCES = [['none', 'None'], ['direct', 'Direct indexers'], ['prowlarr', 'Prowlarr']];
-  const SOURCE = { collected: 'Collected releases', direct: 'Direct indexers', prowlarr: 'Prowlarr' };
+  const MANAGERS = Object.entries(MQ.INDEXER_MANAGERS);
+  const SOURCES = [['none', 'None'], ['direct', 'Direct indexers'], ...MANAGERS];
+  const SOURCE = { collected: 'Collected releases', direct: 'Direct indexers', ...MQ.INDEXER_MANAGERS };
+  /* What a library can choose: a manager nobody set up is named only while there is none. */
+  const choices = (sources, now) => SOURCES.filter(([v]) => !MQ.INDEXER_MANAGERS[v] || v === now || sources.includes(v)
+    || !MANAGERS.some(([type]) => sources.includes(type)));
   const OUTCOMES = [['taken', 'Sent', 'ok'], ['trial', 'Trial choice', 'info'], ['nothing', 'No match', 'mute'],
     ['held', 'Held', 'warn'], ['notSent', 'Not sent', 'warn'], ['error', 'Failed', 'bad']];
   const OUTCOME = Object.fromEntries(OUTCOMES.map(([id, label, tone]) => [id, { label, tone }]));
@@ -68,7 +72,7 @@
           <small data-ss-says>${MODES.find(m => m[0] === l.mode)[2]}</small></div>
         <div class="ss-fields">
           <div class="mq-field"><label for="${id}-source">Live source</label>
-            <select class="mq-input" id="${id}-source" name="liveSource">${SOURCES.map(([v, label]) =>
+            <select class="mq-input" id="${id}-source" name="liveSource">${choices(data.sources, l.liveSource).map(([v, label]) =>
               html`<option value="${v}"${MQ.raw(v === l.liveSource ? ' selected' : '')}${MQ.raw(v === 'none' || v === l.liveSource || data.sources.includes(v) ? '' : ' disabled')}>${label}${v === 'none' || data.sources.includes(v) ? '' : ' · Not configured'}</option>`)}</select>
             <small>Also for requests and failed downloads</small></div>
           <div class="mq-field"><label for="${id}-limit">Live searches per day</label>
@@ -79,7 +83,7 @@
             <small>New releases repeat sooner</small></div>
           <div class="mq-field"><label for="${id}-upgrades">Search for</label>
             <select class="mq-input" id="${id}-upgrades" name="upgrades">${pick(false, l.upgrades, 'Missing titles')}${pick(true, l.upgrades, 'Missing titles and upgrades')}</select>
-            <small>Upgrades follow the quality profile</small></div>
+            <small>Better scores come from new releases</small></div>
         </div>
         <p class="ss-counts">${counts(l)}</p>
         <div class="ss-fields" role="group" aria-label="Replacements">
@@ -156,7 +160,7 @@
       const name = r.title || 'TMDB ' + r.tmdb;
       const at = MQ.to('title', { id: `${l.kind}-${r.tmdb}`, library: l.library }, { at: 'library', season: r.season == null ? null : String(r.season) });
       const state = html`<span class="mq-state" data-tone="${known.tone}"><span class="mq-dot"></span>${known.label}</span>`;
-      return html`<tr><td><a class="mq-link" href="${at}">${name}</a><small>${r.season == null ? r.year || '' : fmt.ep(r.season, r.episode)}</small></td>
+      return html`<tr><td><a class="mq-link" href="${at}">${name}</a><small>${r.season == null ? [r.year, r.edition].filter(Boolean).join(' · ') : fmt.ep(r.season, r.episode)}</small></td>
         <td>${r.act && MQ.delivery?.enabled() ? html`<a class="mq-link" href="${MQ.to('activity', null, { tab: 'history', delivery: r.act })}">${state}</a>` : state}
           ${r.wanted ? (r.upgrade ? html`<small>Upgrade</small>` : '') : html`<small>No longer wanted</small>`}</td>
         <td>${r.release || r.reason || ''}${r.release && r.reason && !['taken', 'trial'].includes(r.outcome) ? html`<small>${r.reason}</small>` : ''}</td>
@@ -201,11 +205,11 @@
         <td data-label="Replacement">${r.installed}<small>${fmt.size(r.bytes)} · ${r.reason}</small></td>
         <td data-label="Replaced original">${r.original}<small>${fmt.size(r.originalBytes)}</small></td>
         <td><span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${label}</span>
-          <small title="${fmt.datetime(r.replacedAt)}">${r.automatic ? 'Replaced automatically' : 'Replaced manually'} ${fmt.rel(r.replacedAt)}</small>
+          <small title="${fmt.datetime(r.replacedAt)}">${r.import == null ? 'Replaced' : r.automatic ? 'Replaced automatically' : 'Replaced manually'} ${fmt.rel(r.replacedAt)}</small>
           ${r.goesAt ? html`<small>${r.state === 'returned' ? 'Replacement' : 'Original'} kept until ${fmt.datetime(r.goesAt)}</small>` : ''}
           ${r.checkedAt && r.state !== 'lost' ? html`<small title="${fmt.datetime(r.checkedAt)}">Kept file checked ${fmt.rel(r.checkedAt)}</small>` : ''}
           ${r.problem ? html`<small>${r.problem}</small>` : ''}
-          ${r.state === 'kept' ? html`<button type="button" class="mq-btn mq-btn--sm" data-ss-back="${r.act}" data-name="${r.original}"${MQ.raw(data.canReplace ? '' : ' disabled')} aria-label="Bring back ${r.original}">Bring back</button>` : ''}</td></tr>`;
+          ${r.state === 'kept' ? html`<button type="button" class="mq-btn mq-btn--sm" data-ss-back="${r.act}" data-name="${r.original}"${MQ.raw(r.import == null ? ' data-processed' : data.canReplace ? '' : ' disabled')} aria-label="Bring back ${r.original}">Bring back</button>` : ''}</td></tr>`;
     }
     async function replacements() {
       const id = open.library, seq = ++resultsRead;
@@ -224,7 +228,7 @@
       }
     }
     async function back(button) {
-      if (!await MQ.ask('Bring this original back?', `“${button.dataset.name}” returns to the library. The file in its place is kept aside, and this title is not replaced automatically again.`, 'Bring back')) return;
+      if (!await MQ.ask('Bring this original back?', `“${button.dataset.name}” returns to the library. The file in its place is kept aside${'processed' in button.dataset ? '' : ', and this title is not replaced automatically again'}.`, 'Bring back')) return;
       button.disabled = true;
       const r = await MQ.send('POST', `/acquire/replacements/${button.dataset.ssBack}/undo`);
       MQ.toast(r.ok ? 'Bringing the original back' : r.data?.detail || r.data?.title || "Couldn't bring the original back", r.ok ? 'ok' : 'bad');

@@ -303,12 +303,15 @@ pub(super) async fn backlog(
     let mut previous = history(&s.pool, &library.id, &rows).await?;
     let now = Utc::now();
     let active = s.policy.current();
-    let lane = library
-        .definition
-        .choices
-        .profile
-        .as_deref()
-        .and_then(|p| active.policy.lane(p));
+    let own = {
+        let ids: Vec<_> = rows.iter().map(|r| r.tmdb).collect();
+        let mut conn = s.pool.acquire().await?;
+        own::of(&mut conn, &library.id, kind.as_str(), &ids).await?
+    };
+    let wants = {
+        let ids: Vec<_> = rows.iter().map(|r| r.tmdb).collect();
+        cuts::of_many(&s.pool, &library.id, &ids).await?
+    };
     let editions = edition_list(&s)?;
     for (r, key) in rows.into_iter().zip(keys) {
         let entry = entries.get(&key);
@@ -319,6 +322,12 @@ pub(super) async fn backlog(
             })
             .and_then(|c| c.body.as_ref())
             .filter(|raw| raw["id"].as_i64() == Some(r.tmdb));
+        let lane = own
+            .iter()
+            .find(|o| o.tmdb == r.tmdb)
+            .and_then(|o| o.profile.as_deref())
+            .or(library.definition.choices.profile.as_deref())
+            .and_then(|p| active.policy.lane(p));
         let mut row = BacklogTitle {
             tmdb: r.tmdb,
             name: r.name.map(label),
@@ -352,7 +361,8 @@ pub(super) async fn backlog(
             row.physical = dates.physical;
             out
         });
-        let reading = wanted::movie_state(r.monitored, out, &holding, &active.policy, lane);
+        let parts = wanted::parts(wants.get(&r.tmdb).map_or(&[][..], Vec::as_slice), &holding);
+        let reading = wanted::movie_overall(r.monitored, out, &parts, &active.policy, lane);
         row.state = Some(reading.state);
         row.reason = reading.reason;
         if r.monitored && fresh.is_none() && matches!(holding, Holding::Nothing) {

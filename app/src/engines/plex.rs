@@ -606,6 +606,69 @@ mod tests {
         );
     }
 
+    /// A listing leaves out the streams of its files; the items' own answer has them. They read in
+    /// a manager's words, and the audio is the track the version is listed with.
+    #[tokio::test]
+    async fn the_streams_of_a_file_read_in_a_manager_s_words() {
+        use serde_json::{Value, json};
+        let row = |video: Value| {
+            json!({"ratingKey":"1605","type":"movie","title":"Second","updatedAt":1765000200,
+                "Media":[{"width":3840,"height":1600,"videoCodec":"hevc","audioCodec":"eac3","audioChannels":6,
+                "Part":[{"id":26051,"file":"/m/Second.mkv","size":3,"Stream":[video,
+                    {"streamType":2,"codec":"ac3","channels":2,"audioChannelLayout":"stereo","language":"Spanish"},
+                    {"streamType":2,"codec":"eac3","channels":6,"audioChannelLayout":"5.1(side)",
+                     "profile":"dolby digital plus + dolby atmos","language":"English"},
+                    {"streamType":3,"codec":"srt","language":"English","index":4}]}]}]})
+        };
+        let one = |v: Value| file_streams(&[v]).remove(0);
+        let (id, read) = one(row(
+            json!({"streamType":1,"bitDepth":10,"colorTrc":"smpte2084",
+            "DOVIPresent":true,"DOVIProfile":8,"DOVIBLCompatID":1}),
+        ));
+        assert_eq!(
+            (id, read.bit_depth, read.range.as_deref()),
+            (26051, Some(10), Some("DV HDR10"))
+        );
+        assert_eq!(
+            (read.audio_layout.as_deref(), read.audio_profile.as_deref()),
+            (Some("5.1"), Some("dolby digital plus + dolby atmos"))
+        );
+        assert_eq!(read.audio_languages, ["Spanish", "English"]);
+        assert_eq!(read.subtitle_languages, ["English"]);
+        for (video, word) in [
+            (json!({"streamType":1,"bitDepth":8,"colorTrc":"bt709"}), ""),
+            (json!({"streamType":1}), ""),
+            (json!({"streamType":1,"colorTrc":"smpte2084"}), "HDR10"),
+            (
+                json!({"streamType":1,"colorTrc":"smpte2084","HDR10PlusPresent":true}),
+                "HDR10Plus",
+            ),
+            (json!({"streamType":1,"colorTrc":"arib-std-b67"}), "HLG"),
+            (
+                json!({"streamType":1,"DOVIPresent":true,"DOVIProfile":5,"DOVIBLCompatID":0}),
+                "DV",
+            ),
+            (
+                json!({"streamType":1,"DOVIPresent":true,"DOVIBLCompatID":2}),
+                "DV SDR",
+            ),
+        ] {
+            assert_eq!(one(row(video)).1.range.as_deref(), Some(word));
+        }
+        // An item's own answer needs no other read; a listed file names where its streams are.
+        let mut listed = row(json!({"streamType":1}));
+        assert_eq!(item(&listed).unwrap().files.unwrap()[0].streams_at, None);
+        listed["Media"][0]["Part"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("Stream");
+        let file = item(&listed).unwrap().files.unwrap().remove(0);
+        let at = file.streams_at.unwrap();
+        assert_eq!((at.key.as_str(), at.changed), ("1605", Some(1765000200)));
+        assert_eq!((file.range, file.bit_depth), (None, None));
+        assert!(file_streams(&[listed]).is_empty());
+    }
+
     /// The measure of the read (GitHub #20): 10,000 movies are read in the 20 calls the pass
     /// sends today, their files in the same answers; 50,000 episodes in 100 more calls, mapped
     /// page by page. The time is this adapter's own over recorded answers, in the build that

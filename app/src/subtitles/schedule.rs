@@ -1,6 +1,7 @@
 //! What the owner wants of each library's subtitles, which are missing, and what each search came to.
 use super::making::Maker;
 use super::video::{Known, Track, holds};
+use crate::catalog::defined::HERE;
 use crate::core::outbox;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -320,22 +321,28 @@ const VIDEO: &str =
     "v.id,v.library_id,v.kind,v.tmdb_id,v.title,v.season,v.episodes,v.edition,v.path,
     v.bytes,v.seconds,v.fps,v.hash,v.tracks,v.spoken";
 
-/// The files of a Native library as its media server lists them, by path. `$1` the library, `$2`
-/// one copy or NULL.
-const LISTED: &str = "SELECT DISTINCT ON (c.relative_path) p.id AS library_id,t.kind,t.tmdb_id,
-        t.title,c.season_number AS season,c.episode_numbers AS episodes,
-        coalesce(nullif(c.arr_edition,''),c.edition_label) AS edition,c.relative_path AS path,
-        c.size_bytes AS bytes,c.first_seen_at AS added_at
-    FROM defined_plex_sections p JOIN defined_libraries d ON d.id=p.id
-    JOIN copies c ON c.library_id=p.library AND c.engine=p.source
-    JOIN titles t ON t.id=c.title_id AND t.kind=p.kind
-    WHERE p.id=$1 AND d.definition->'choices'->>'mode'='native' AND t.tmdb_id IS NOT NULL
-      AND c.size_bytes>0 AND starts_with(c.relative_path,'/') AND ($2::bigint IS NULL OR c.id=$2)
-    ORDER BY c.relative_path,c.id";
+/// The files of a Native library as its media server lists them, each by its path on this host. `$1`
+/// the library, `$2` one copy or NULL.
+fn listed() -> String {
+    format!(
+        "SELECT DISTINCT ON (path) * FROM (
+            SELECT p.id AS library_id,t.kind,t.tmdb_id,t.title,c.season_number AS season,
+                c.episode_numbers AS episodes,
+                coalesce(nullif(c.arr_edition,''),c.edition_label) AS edition,{HERE} AS path,
+                c.size_bytes AS bytes,c.first_seen_at AS added_at,c.id
+            FROM defined_plex_sections p JOIN defined_libraries d ON d.id=p.id
+            JOIN copies c ON c.library_id=p.library AND c.engine=p.source
+            JOIN titles t ON t.id=c.title_id AND t.kind=p.kind
+            WHERE p.id=$1 AND d.definition->'choices'->>'mode'='native' AND t.tmdb_id IS NOT NULL
+              AND c.size_bytes>0 AND starts_with(c.relative_path,'/')
+              AND ($2::bigint IS NULL OR c.id=$2)) f
+         ORDER BY path,id"
+    )
+}
 
 const LIST: &str = "INSERT INTO subtitle_videos
         (library_id,kind,tmdb_id,title,season,episodes,edition,path,bytes,added_at)
-    SELECT * FROM listed
+    SELECT library_id,kind,tmdb_id,title,season,episodes,edition,path,bytes,added_at FROM listed
     ON CONFLICT (library_id,path) DO UPDATE SET kind=excluded.kind,tmdb_id=excluded.tmdb_id,
         title=excluded.title,season=excluded.season,episodes=excluded.episodes,
         edition=excluded.edition
@@ -359,8 +366,9 @@ pub async fn list(pool: &PgPool, library: &str) -> Result<(), sqlx::Error> {
     if due.is_none() {
         return Ok(());
     }
+    let listed = listed();
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "WITH listed AS MATERIALIZED ({LISTED})
+        "WITH listed AS MATERIALIZED ({listed})
          DELETE FROM subtitle_videos v WHERE v.library_id=$1
            AND NOT EXISTS (SELECT FROM listed l WHERE l.path=v.path AND l.bytes=v.bytes)"
     )))
@@ -369,7 +377,7 @@ pub async fn list(pool: &PgPool, library: &str) -> Result<(), sqlx::Error> {
     .execute(&mut *tx)
     .await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "WITH listed AS MATERIALIZED ({LISTED}) {LIST}"
+        "WITH listed AS MATERIALIZED ({listed}) {LIST}"
     )))
     .bind(library)
     .bind(None::<i64>)
@@ -384,9 +392,10 @@ pub async fn of_copy(
     library: &str,
     copy: i64,
 ) -> Result<Option<VideoRow>, sqlx::Error> {
+    let listed = listed();
     let mut tx = pool.begin().await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "WITH listed AS MATERIALIZED ({LISTED})
+        "WITH listed AS MATERIALIZED ({listed})
          DELETE FROM subtitle_videos v USING listed l
          WHERE v.library_id=$1 AND v.path=l.path AND v.bytes<>l.bytes"
     )))
@@ -395,15 +404,15 @@ pub async fn of_copy(
     .execute(&mut *tx)
     .await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "WITH listed AS MATERIALIZED ({LISTED}) {LIST}"
+        "WITH listed AS MATERIALIZED ({listed}) {LIST}"
     )))
     .bind(library)
     .bind(copy)
     .execute(&mut *tx)
     .await?;
     let row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {VIDEO} FROM subtitle_videos v JOIN copies c ON c.relative_path=v.path
-         WHERE v.library_id=$1 AND c.id=$2"
+        "WITH listed AS MATERIALIZED ({listed})
+         SELECT {VIDEO} FROM subtitle_videos v JOIN listed l ON l.path=v.path WHERE v.library_id=$1"
     )))
     .bind(library)
     .bind(copy)

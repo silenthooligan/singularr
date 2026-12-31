@@ -551,6 +551,14 @@ impl Lane {
     /// best step. A copy from outside the lane counts only where the lane [improves
     /// on](Self::improves_on) it. Narrower than what [`decide`] would take, never wider.
     pub fn seeks_better(&self, held: &Verdict) -> bool {
+        self.seeks_quality(held)
+            || (held.rank.is_some() && self.scored() && held.score < self.cutoff_score)
+    }
+
+    /// Whether a held copy is below the cutoff quality, or without one below the ladder's best
+    /// step and the target score. Worth a search of its own: a target score alone may be one no
+    /// release reaches, so a better score is only taken from what comes in.
+    pub fn seeks_quality(&self, held: &Verdict) -> bool {
         let Some(rank) = held.rank else {
             return held
                 .quality
@@ -558,12 +566,15 @@ impl Lane {
                 .and_then(Quality::from_label)
                 .is_some_and(|q| self.improves_on(q));
         };
-        let scored = self.cutoff_score != max_score();
-        let quality = match self.cutoff_rank() {
+        match self.cutoff_rank() {
             Some(cutoff) => rank > cutoff,
-            None => !scored && rank > 0,
-        };
-        quality || (scored && held.score < self.cutoff_score)
+            None => rank > 0 && (!self.scored() || held.score < self.cutoff_score),
+        }
+    }
+
+    /// Whether the lane names a target score.
+    fn scored(&self) -> bool {
+        self.cutoff_score != max_score()
     }
 }
 

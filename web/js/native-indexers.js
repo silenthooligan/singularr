@@ -285,7 +285,7 @@
     const desktop = MQ.acquisitionRoutes && MQ.live && matchMedia('(min-width: 901px)').matches;
     const editable = !desktop || MQ.permits('settings', 'singularr', 'indexers');
     host.innerHTML = String(html`<div class="mq-section-head ix-head"><h3>Direct indexers</h3><div class="mq-row">${desktop && editable && MQ.indexerCoverage ? html`<button type="button" class="mq-btn mq-btn--sm" data-coverage>Review coverage</button>` : ''}${!desktop || MQ.permits('acquire') ? html`<button class="mq-btn mq-btn--sm" type="button" data-browse>Collected releases</button>` : ''}${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-add disabled>Add indexer</button>` : 'Read-only'}</div></div>
-      <p class="mq-section-note">Connect providers for movie and episode searches. Check each source before retiring Prowlarr.</p>
+      <p class="mq-section-note">Connect providers for movie and episode searches. Check each source before retiring an indexer manager.</p>
       ${desktop ? html`<div data-sources></div>` : ''}<div data-table></div><p role="status" aria-live="polite"></p>`);
     const message = $('[role=status]',host);
     const refresh = () => mount(host, onRows);

@@ -590,7 +590,7 @@
               { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]), render: i => accessCell([i]) },
               { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${ago(i.lastSync)}</span><small data-next-sync="${i.id}"></small></div>` },
               { key: 'address', label: 'Host', value: addressHost, cls: 'c-dim' },
-              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${desktop ? html`<a class="mq-link" href="${roleHref(id)}&open=${encodeURIComponent(i.id)}" aria-label="Manage ${i.name}">Manage</a>` : ''}${(['prowlarr', 'placement'].includes(i.type) ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(action === 'sync' && !MQ.permits('library', 'singularr', 'jobs') ? ' disabled title="Sync requires permission to run jobs"' : !MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
+              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${desktop ? html`<a class="mq-link" href="${roleHref(id)}&open=${encodeURIComponent(i.id)}" aria-label="Manage ${i.name}">Manage</a>` : ''}${(['prowlarr', 'jackett', 'placement'].includes(i.type) ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(action === 'sync' && !MQ.permits('library', 'singularr', 'jobs') ? ' disabled title="Sync requires permission to run jobs"' : !MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
             ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(id); } });
         };
         section.addEventListener('click', e => {
@@ -615,7 +615,7 @@
         renderRole();
       };
       PANELS.integrations.place = 'top';
-      async function showIndexers(host, id) {
+      async function showIndexers(host, id, manager) {
         const list = host.querySelector('[data-indexer-list]');
         const refresh = host.querySelector('button');
         refresh.disabled = true;
@@ -638,10 +638,10 @@
           return [first && a, second && b].filter(Boolean).join(' · ') || 'None';
         };
         if (!inventory.indexers.length) {
-          list.textContent = 'No indexers configured in Prowlarr.';
+          list.textContent = `No indexers configured in ${manager}.`;
           return;
         }
-        /* The indexers whose newest releases are collected: chosen here, saved together. One no longer in Prowlarr
+        /* The indexers whose newest releases are collected: chosen here, saved together. One no longer in the manager
            stays listed until it is left out. */
         const collection = collected.ok && Array.isArray(collected.data?.indexers) ? collected.data : null;
         const reads = new Map((collection?.indexers || []).map(s => [s.indexer, s]));
@@ -652,7 +652,7 @@
           media: pair(row.movies, 'Movies', row.shows, 'TV'),
           episodeDetail: row.shows ? row.episodes === true ? 'Season and episode search' : row.episodes === false ? 'No episode parameters' : 'Episode parameters unknown' : '',
           modes: pair(row.interactive, 'Interactive', row.automatic, 'Automatic'),
-          availability: row.gone ? 'Not in Prowlarr' : !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
+          availability: row.gone ? `Not in ${manager}` : !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
         }));
         list.replaceChildren();
         const chosen = new Set(reads.keys());
@@ -690,7 +690,7 @@
             if (!host.isConnected) return;
             if (!reply.ok) { note.textContent = reply.data?.detail || 'Couldn’t save the choice.'; save.disabled = false; return; }
             MQ.toast('New releases saved', 'ok');
-            showIndexers(host, id);
+            showIndexers(host, id, manager);
           });
           table.addEventListener('change', e => {
             const box = e.target.closest('[data-collect]');
@@ -800,7 +800,7 @@
             ${i.error ? html`<div>${MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.detail || '', i.state === 'down' ? 'bad' : 'warn')}<details class="mq-why"><summary>Details</summary><code>${i.error}</code></details></div>` : ''}
             ${desktop ? connectionHelp(i, conn.fields, plexManage, locked) : ''}
             ${plexManage ? html`<a class="mq-btn" href="#tab=general&panel=plex" data-pc-manage>Manage Plex connection</a>` : ''}
-            ${i.type === 'prowlarr' && MQ.live && i.configured ? html`<section class="st-indexers" aria-label="Prowlarr indexers" data-indexers><header><h4>Indexers</h4><button type="button" class="mq-btn mq-btn--ghost">Refresh indexers</button></header><div data-indexer-list aria-live="polite"></div></section>` : ''}
+            ${MQ.INDEXER_MANAGERS[i.type] && MQ.live && i.configured ? html`<section class="st-indexers" aria-label="${MQ.INDEXER_MANAGERS[i.type]} indexers" data-indexers><header><h4>Indexers</h4><button type="button" class="mq-btn mq-btn--ghost">Refresh indexers</button></header><div data-indexer-list aria-live="polite"></div></section>` : ''}
             ${!local('access') && i.actions?.length ? html`<p class="st-fine">Your account cannot change action permissions.</p>` : ''}
             ${accessBlock(i)}
             ${locked && editor.length ? html`<p class="st-fine">Your account can view connection settings. Saving requires settings access.</p>` : ''}
@@ -812,7 +812,7 @@
             </div>`}
             <h4>Recent checks</h4><div data-log></div>
             <h4>Details</h4>${MQ.facts([['Type', i.typeLabel], ['ID', html`<code>${i.id}</code>`], ['Version', i.version], ['Items', countsText(i)], ['Last synced', i.lastSync ? ago(i.lastSync) : ''], ['Last checked', i.lastCheck ? ago(i.lastCheck) : ''], ['Latency', i.latencyMs != null ? html`<span class="st-lat">${spark(i.latency)}<span class="num">${fmt.num(i.latencyMs)} ms</span></span>` : '']], 'st-dfacts')}`,
-          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${['prowlarr', 'placement'].includes(i.type) ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${canSync ? checkAvailability : raw(' disabled title="Sync requires permission to run jobs"')}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
+          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${['prowlarr', 'jackett', 'placement'].includes(i.type) ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${canSync ? checkAvailability : raw(' disabled title="Sync requires permission to run jobs"')}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
           onClose,
         });
         dr.el.dataset.integration = id;
@@ -829,7 +829,7 @@
         });
         const indexers = dr.el.querySelector('[data-indexers]');
         if (indexers) {
-          const refresh = () => showIndexers(indexers, i.id);
+          const refresh = () => showIndexers(indexers, i.id, MQ.INDEXER_MANAGERS[i.type]);
           indexers.querySelector('button').addEventListener('click', refresh);
           refresh();
         }
@@ -843,7 +843,7 @@
         });
         const acc = accessOf(i);
         if (acc) {
-          const needsOwner = id => ['manage-folders', 'request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'replace-import', 'rename-files', 'delete-files', 'write-subtitles', 'download-subtitles', 'make-subtitles', 'translate-subtitles', 'remove-download', 'place'].includes(id);
+          const needsOwner = id => ['manage-folders', 'request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'replace-import', 'replace-processed', 'rename-files', 'delete-files', 'write-subtitles', 'download-subtitles', 'make-subtitles', 'translate-subtitles', 'remove-download', 'place'].includes(id);
           const ownerOnly = id => MQ.live && needsOwner(id) && MQ.caller?.kind !== 'owner';
           const set = async (action, v) => {
             if (!MQ.live || !local('access') || acc.fixed || (v === 'act' && ownerOnly(action.id))) return false;
@@ -1214,14 +1214,14 @@
           id: 'libs', rows: libs, toolbar: 'mini', title: overview ? 'All libraries' : 'Libraries', pageSize: 0, sticky: false, api: 'GET /api/v1/libraries',
           empty: { title: 'No libraries', text: '', icon: 'layers' },
           columns: [
-            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', td: 'c-wrap', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${overview && setup.media(l) ? html`<a class="mq-link" href="#tab=libraries&library=${encodeURIComponent(l.id)}" data-select-library>${l.name}</a>` : l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? (l.plexKey ? ` · Linked to Plex section ${l.plexKey}` : setup.media(l) ? '' : ' · Singularr library') : l.plexKey ? ` · Plex section ${l.plexKey}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
+            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', td: 'c-wrap', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${overview && setup.media(l) ? html`<a class="mq-link" href="#tab=libraries&library=${encodeURIComponent(l.id)}" data-select-library>${l.name}</a>` : l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? (l.plexKey ? ` · Linked to ${MQ.sectionName(l.plexKey).replace('Media', 'media')}` : setup.media(l) ? '' : ' · Singularr library') : l.plexKey ? ` · ${MQ.sectionName(l.plexKey)}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
             ...(setup.desktop() ? [
               { key:'owner', label:'Managed by', always:true, width:'25%', td:'c-wrap', render:l => html`<span class="mq-cell-two"><b>${labels.get(l.id)?.detail || setup.owner(l, intName)}</b>
                 <small>${l.profile ? profName(l.profile) : setup.media(l) ? 'No profile' : ''}</small>
                 <small>${l.canConfigure ? '' : l.manager && !l.plexKey ? 'External catalog' : 'Read-only'}</small>${MQ.librarySwitch.button(l,inventory)}</span>` },
               { key:'destination', label:'Library folder', sort:false, td:'c-wrap', render:l => html`<span class="st-paths">
                 ${l.manager && l.management !== 'native' ? html`<small>${!l.ownerDefined && l.roots?.length ? 'Manager roots' : 'Managed in ' + setup.owner(l,intName)}</small>` :
-                  html`<small>${l.ownerDefined ? (setup.media(l) ? 'Import destination' : 'Read from') : 'Plex catalog'}</small>`}
+                  html`<small>${l.ownerDefined ? (setup.media(l) ? 'Import destination' : 'Read from') : 'Media server catalog'}</small>`}
                 ${(l.manager && l.management !== 'native' ? (!l.ownerDefined && l.roots || []) : l.ownerDefined ? l.roots || [] : l.locations || []).map(p=>html`<code>${p}</code>`)}
                 ${!l.ownerDefined && !l.manager && setup.media(l) ? 'No destination assigned' : ''}</span>` },
               {key:'setup',label:'',always:true,sort:false,render:l=>html`<div class="st-folder-actions">
@@ -1235,7 +1235,7 @@
             { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-lg', value: l => (l.profile ? profName(l.profile) : ''), render: l => (l.profile ? profName(l.profile) : l.management === 'catalog' ? '' : html`<span class="faint">None</span>`) },
             { key: 'locations', label: 'Folders', m: 'hide', sort: false, td: 'c-wrap', cls: 'hide-md', render: l => html`<span class="st-paths">${((l.ownerDefined ? l.roots : l.locations) || []).map(p => html`<code>${p}</code>`)}</span>` },
             { key: 'titles', label: 'Titles', type: 'num', m: 'hide', render: l => fmt.num(l.titles) },
-            { key: 'have', label: 'In the library', type: 'num', m: 'side', render: l => l.have == null && l.tracks == null ? html`<span class="faint">—</span>` : html`<span class="mq-cell-two st-num"><b>${fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)}</b><small>${HELD[l.kind] || 'files'}</small></span>` },
+            { key: 'have', label: 'In the library', type: 'num', m: 'side', render: l => l.have == null && l.tracks == null ? html`<span class="faint">—</span>` : html`<span class="mq-cell-two st-num"><b>${fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)}</b><small>${l.unnamed ? html`<span class="tone-warn">${MQ.plural(l.unnamed, 'folder')} without a title</span>` : l.ownerDefined && l.management === 'native' ? 'files' : HELD[l.kind] || 'files'}</small></span>` },
             { key: 'size', label: 'Size', type: 'size', m: 'hide' },
             ]),
             ...(setup.desktop() ? [] : [{ key: 'configure', label: '', sort: false, render: l => MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--sm" data-configure-library="${l.id}" aria-label="${l.configured ? 'Edit' : 'Configure'} ${l.name}">${l.configured ? 'Edit' : 'Configure'}</button>` : '' }]),
@@ -1324,7 +1324,7 @@
           const current = result?.data || {};
           if (current.archived) { MQ.toast('This library was archived.', 'bad'); return; }
           // Capture the source now, including for ordinary Edit assignment. A
-          // later change to the Plex section does not bump the definition revision.
+          // later change to the media server section does not bump the definition revision.
           let assignmentCheck = guide;
           if (!guide && mediaEditor && owned && current.definition?.plexSource) {
             const linked = await setup.load(l, inventory, {result, options});
@@ -1354,15 +1354,15 @@
           let writing = false;
           const dlg = MQ.dialog({
             canClose: () => !writing,
-            wide: !!guide || desktop, title: switchTitle || (separate ? 'Create separate Singularr library' : guide ? setup.label(guide.source) + ' · ' + MQ.choiceName(guide.source,libs) : creating ? 'Add library' : 'Configure ' + MQ.choiceName(l, libs)), sub: owned ? (creating ? '' : mediaEditor ? KIND[kind] : KIND[kind] + ' · Singularr library') : (KIND[kind] || kind) + ' · Plex section ' + l.plexKey,
+            wide: !!guide || desktop, title: switchTitle || (separate ? 'Create separate Singularr library' : guide ? setup.label(guide.source) + ' · ' + MQ.choiceName(guide.source,libs) : creating ? 'Add library' : 'Configure ' + MQ.choiceName(l, libs)), sub: owned ? (creating ? '' : mediaEditor ? KIND[kind] : KIND[kind] + ' · Singularr library') : (KIND[kind] || kind) + ' · ' + MQ.sectionName(l.plexKey),
             body: html`<form class="mq-stack${guide ? ' st-native-form' : ''}" id="library-configuration">
               ${separate ? html`<p>New ${KIND[kind]} library · ${external} keeps its catalog and monitoring.</p>` : ''}
               ${forced && source ? html`<div class="lc-from"><span>Current manager · ${setup.owner(source,intName)}</span>
                 <button type="button" class="mq-link" data-change-choice>Switch manager</button></div>` : ''}
               ${creating && !forced ? html`<label class="mq-field"><span id="lc-kind-label">Media type</span><select name="kind" class="mq-input" aria-labelledby="lc-kind-label" aria-describedby="lc-kind-note">${Object.entries(TYPE_NOTE).map(([k]) => html`<option value="${k}">${KIND[k]}</option>`)}</select><small id="lc-kind-note" data-kind-note>${TYPE_NOTE[kind]}</small></label>` : ''}
-              <label class="mq-field">Display name<input class="mq-input" name="displayName" maxlength="160" value="${c.displayName || ''}" placeholder="${current.observedName || ''}">${owned ? '' : html`<small>Leave empty to use the Plex section name.</small>`}</label>
-              ${owned ? html`<label class="mq-field"><span id="lc-source-label">Plex source</span><select class="mq-input" name="plexSource" aria-labelledby="lc-source-label" aria-describedby="lc-source-help"></select>
-                <small id="lc-source-help">The Plex section this library stands for</small></label>` : ''}
+              <label class="mq-field">Display name<input class="mq-input" name="displayName" maxlength="160" value="${c.displayName || ''}" placeholder="${current.observedName || ''}">${owned ? '' : html`<small>Leave empty to use the media server section name.</small>`}</label>
+              ${owned ? html`<label class="mq-field"><span id="lc-source-label">Media server section</span><select class="mq-input" name="plexSource" aria-labelledby="lc-source-label" aria-describedby="lc-source-help"></select>
+                <small id="lc-source-help">The media server section this library stands for</small></label>` : ''}
               <label class="mq-field"${raw(forced ? ' hidden' : '')}><span id="lc-mode-label">Managed by</span><select class="mq-input" aria-labelledby="lc-mode-label" name="mode">${owned ? '' : html`<option value="discovery">Follow discovery</option>`}<option value="native">Singularr</option><option value="connected">${kind === 'movie' ? 'Radarr' : 'Sonarr'}</option><option value="catalog">Catalog only</option></select></label>
               <p class="st-fine" data-management-note></p>
               ${!owned && !forced && canGuide(l) ? html`<div class="st-folder-actions">${guideButton(l)}<small>Choose a profile and destination for this section.</small></div>` : ''}
@@ -1413,28 +1413,29 @@
           const sources = options?.data?.plexSources || [];
           const sourceKey = setup.key;
           const sourceSelect = form.elements.plexSource;
+          const sectionOf = b => (MQ.sectionNumber(b.section) ? ` · Section ${b.section}` : '');
           const populateSources = saved => {
             if (!sourceSelect) return;
             sourceSelect.replaceChildren(new Option('No linked section', ''));
             for (const {name, binding, linkedLibrary} of sources.filter(o => o.binding.kind === sectionKind(kind))) {
               const claimed = linkedLibrary && linkedLibrary !== l?.id;
-              const option = new Option(`${name} · ${intName(binding.source)} · Section ${binding.section}${claimed ? ' (already linked)' : ''}`, sourceKey(binding));
+              const option = new Option(`${name} · ${intName(binding.source)}${sectionOf(binding)}${claimed ? ' (already linked)' : ''}`, sourceKey(binding));
               option.disabled = !!claimed;
               sourceSelect.add(option);
             }
             if (saved) {
               const key = sourceKey(saved);
               if (![...sourceSelect.options].some(o => o.value === key))
-                sourceSelect.add(new Option(`Unavailable · ${intName(saved.source)} · Section ${saved.section}`, key));
+                sourceSelect.add(new Option(`Unavailable · ${intName(saved.source)}${sectionOf(saved)}`, key));
               sourceSelect.value = key;
             }
           };
           populateSources(savedSource);
           if (guide) {
             sourceSelect.disabled = true;
-            $('#lc-source-help', form).textContent = savedSource ? 'Catalog only. Choose the import destination below.' : 'Use Edit configuration to link a Plex section.';
+            $('#lc-source-help', form).textContent = savedSource ? 'Catalog only. Choose the import destination below.' : 'Use Edit configuration to link a media server section.';
           }
-          /* The linked section's folders as Plex sees them: each destination names its Plex folder among them. */
+          /* The linked section's folders as Plex sees them: each destination names its server folder among them. */
           const plexLocations = () => sources.find(o => sourceKey(o.binding) === sourceSelect?.value)?.locations || [];
           folderPicker?.setLocations(plexLocations());
           sourceSelect?.addEventListener('change', () => folderPicker?.setLocations(plexLocations()));
@@ -1542,7 +1543,7 @@
             const relinked = (sourceKey(savedSource) || '') !== (sourceSelect?.value || '');
             const destinations = retained ? (prior?.destinations || []) : folderPicker?.value();
             if (retained && relinked && destinations.some(d=>d.plexFolder)) {
-              box.textContent = 'Changing the Plex section would invalidate saved Singularr folder links. Keep the section or clear those links before switching managers.';
+              box.textContent = 'Changing the media server section would invalidate saved Singularr folder links. Keep the section or clear those links before switching managers.';
               save.disabled = false;
               return;
             }
@@ -1557,7 +1558,7 @@
               return;
             }
             if (change && relinked) {
-              box.textContent = 'Keep the same Plex source while switching managers.';
+              box.textContent = 'Keep the same media server section while switching managers.';
               save.disabled = false;
               return;
             }
@@ -1628,7 +1629,7 @@
           const route = '/libraries/' + encodeURIComponent(l.id);
           const response = await MQ.send('GET', route);
           if (!response.ok || response.data.archived) { MQ.toast('This library is unavailable. Reload Settings.', 'bad'); return; }
-          const kept = ['homevideo', 'video'].includes(response.data.definition.kind) ? 'Its files, folders and notes stay in place.' : 'Its media files and Plex sections stay in place.';
+          const kept = ['homevideo', 'video'].includes(response.data.definition.kind) ? 'Its files, folders and notes stay in place.' : 'Its media files and media server sections stay in place.';
           const dialog = MQ.dialog({title: 'Archive ' + response.data.definition.choices.displayName + '?',
             body: html`<p>Remove this library from Settings and the sidebar. ${kept}</p><div role="alert"></div>`,
             foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-confirm-archive>Archive library</button>`});
@@ -1649,6 +1650,7 @@
           const n = l.scanRefused.gone;
           const line = l.kind === 'music'
             ? (n === 1 ? '1 album is removed.' : `${fmt.num(n)} albums are removed.`)
+            : ['movie', 'show'].includes(l.kind) ? (n === 1 ? '1 file is removed from the library. The disk stays as it is.' : `${fmt.num(n)} files are removed from the library. The disk stays as it is.`)
             : (n === 1 ? '1 recording is marked missing; its notes are kept.' : `${fmt.num(n)} recordings are marked missing; their notes are kept.`);
           const dialog = MQ.dialog({title: 'Apply scan?', body: html`<p>${line}</p><div role="alert"></div>`,
             foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-confirm-apply>Apply scan</button>`});
@@ -1673,11 +1675,12 @@
           if (!l) { MQ.toast('Library unavailable. Reload Libraries.', 'warn'); return; }
           const roots = l.roots || [];
           const reads = l.ownerDefined && FOLDER_KINDS.includes(l.kind);
+          const own = l.ownerDefined && l.management === 'native' && ['movie', 'show'].includes(l.kind);
           const mount = l.ownerDefined ? mountOf(l.kind) : null;
           const scanMount = mountOf('movie', 'scan');
           const page = { movie: ['movies', { library: l.id }], show: ['shows', { library: l.id }], music: ['music'] }[l.kind] || ['library', { id: l.id }];
           const paths = list => html`<div class="st-paths">${list.map(p => html`<code>${p}</code>`)}</div>`;
-          const held = n => fmt.num(n) + ' ' + (l.kind === 'music' ? (n === 1 ? 'album' : 'albums') : (n === 1 ? 'recording' : 'recordings'));
+          const held = n => own ? MQ.plural(n, 'file') : fmt.num(n) + ' ' + (l.kind === 'music' ? (n === 1 ? 'album' : 'albums') : (n === 1 ? 'recording' : 'recordings'));
           const refusedScan = () => {
             const r = l.scanRefused;
             const action = MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--sm" data-apply-scan>Apply scan</button>` : '';
@@ -1685,23 +1688,24 @@
           };
           const facts = reads
             ? [['Type', KIND[l.kind] || l.kind], ['Management', 'Catalog only'], ...(l.kind === 'music' ? [['Albums', fmt.num(l.albums)], ['Tracks', fmt.num(l.tracks)]] : [[fmt.cap(HELD[l.kind]), fmt.num(l.have)]]), ['Size', fmt.size(l.size)], ['Last scanned', l.scanned ? ago(l.scanned) : '']]
-            : [['Type', KIND[l.kind] || l.kind], ['Manager', setup.media(l) && !l.manager ? setup.owner(l, intName) : l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : 'None'], ['Quality profile', l.profile ? profName(l.profile) : ''], ['Allowed profiles', (l.profiles || []).map(profName).join(', ')], ['Titles', fmt.num(l.titles)], [fmt.cap(HELD[l.kind] || 'files'), fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)], ['Size', fmt.size(l.size)], ['Last scanned', l.scanned ? ago(l.scanned) : '']];
+            : [['Type', KIND[l.kind] || l.kind], ['Manager', setup.media(l) && !l.manager ? setup.owner(l, intName) : l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : 'None'], ['Quality profile', l.profile ? profName(l.profile) : ''], ['Allowed profiles', (l.profiles || []).map(profName).join(', ')], ['Titles', fmt.num(l.titles)], [own ? 'Files' : fmt.cap(HELD[l.kind] || 'files'), fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)], ['Size', fmt.size(l.size)], ['Last scanned', l.scanned ? ago(l.scanned) : '']];
           const drawer = MQ.drawer({
-            title: l.name, sub: `${KIND[l.kind] || humanize(l.kind)}${l.plexKey ? ` · Section ${l.plexKey}` : ''}`, wide: true, cls: 'st-drawer',
+            title: l.name, sub: `${KIND[l.kind] || humanize(l.kind)}${MQ.sectionNumber(l.plexKey) ? ` · Section ${l.plexKey}` : ''}`, wide: true, cls: 'st-drawer',
             art: html`<span class="st-mono st-mono--lg">${icon(l.kind)}</span>`,
             body: html`${setup.media(l) ? html`<div class="st-folder-actions"><b>${labels.get(l.id)?.detail || setup.owner(l, intName)}</b>
                 ${MQ.librarySwitch.button(l,inventory)}${foldersLink(l)}${guideButton(l)}</div>
               <div class="st-library-checks" data-library-checks aria-live="polite"></div>` : ''}
-              <h4 data-folder-title tabindex="-1">${!l.ownerDefined ? 'Plex folders' : reads ? 'Folders' : l.manager ? 'Saved Singularr folders · Inactive' : 'Destination folders'}</h4>
+              <h4 data-folder-title tabindex="-1">${!l.ownerDefined ? 'Server folders' : reads ? 'Folders' : l.manager ? 'Saved Singularr folders · Inactive' : 'Destination folders'}</h4>
               ${l.ownerDefined && l.manager ? html`<p class="st-fine">${setup.owner(l,intName)} manages imports. Review its root folders in All libraries.</p>` : ''}
-              ${!l.manager && l.wholeSectionScan && l.canConfigure ? html`<p class="st-fine" data-whole-section>At least one destination has no Plex folder. Imports there ask Plex to scan the whole section. Choose Edit configuration to set its Plex folder.</p>` : ''}
-              ${l.ownerDefined && !reads && !l.plexKey && !l.wholeSectionScan ? html`<p class="st-fine">This library has no linked catalog source. For titles already in Plex, open the discovered Plex section.</p>` : ''}
+              ${!l.manager && l.wholeSectionScan && l.canConfigure ? html`<p class="st-fine" data-whole-section>At least one destination has no server folder. Imports there ask the media server to scan the whole section. Choose Edit configuration to set its server folder.</p>` : ''}
+              ${l.ownerDefined && !reads && !own && !l.plexKey && !l.wholeSectionScan ? html`<p class="st-fine">This library has no linked catalog source. For titles already on the server, open the discovered media server section.</p>` : ''}
               ${l.ownerDefined ? (roots.length ? paths(roots) : html`<div class="st-paths">${reads ? 'No folder' : 'No destination assigned'}</div>`) : (l.locations || []).length ? paths(l.locations) : html`<div class="st-paths">No folders reported</div>`}
               ${mount?.paths?.length ? html`<p class="st-fine">Mount <code>${mount.paths[0]}</code> ${sourceOf(mount)}</p>` : ''}
-              ${reads && l.scanRefused ? refusedScan() : reads && l.scanError ? html`<div class="st-scan">${MQ.callout('Scan failed', '', 'warn')}<details class="mq-why"><summary>Details</summary><code>${l.scanError}</code></details></div>` : ''}
+              ${(reads || own) && l.scanRefused ? refusedScan() : (reads || own) && l.scanError ? html`<div class="st-scan">${MQ.callout('Scan failed', '', 'warn')}<details class="mq-why"><summary>Details</summary><code>${l.scanError}</code></details></div>` : ''}
               ${l.manager && !l.ownerDefined ? html`<h4>${intName(l.manager)} root folders</h4>${roots.length ? paths(roots) : html`<div class="st-paths">No folders reported</div>`}
               <p class="st-fine">${l.management === 'connected' ? 'Manager selected in Singularr' : 'Manager matched by discovery'}</p>` : ''}
               ${(l.scanFolders || []).length ? html`<h4>Folders scanned for untracked files</h4>${paths(l.scanFolders)}<p class="st-fine">${sourceOf(scanMount)}</p>` : ''}
+              ${own ? raw('<div data-title-folders></div>') : ''}
               <h4>Details</h4>${MQ.facts(facts, 'mq-facts--wide')}
               ${MQ.live && matchMedia('(min-width: 901px)').matches && ['movie', 'show'].includes(l.kind) ? html`<a class="mq-link" href="#tab=integrations&view=paths&check=${encodeURIComponent(l.id)}">Check library</a>` : ''}`,
             foot: html`${MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--primary" data-edit-library>${l.configured ? 'Edit configuration' : 'Configure library'}</button>` : ''}<a class="mq-btn" href="${MQ.to(page[0], page[1])}">${icon(l.kind, 'mq-icon--sm')}Open ${l.name}</a>${l.ownerDefined && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--ghost" data-archive-library>Archive library</button>` : ''}${l.profile ? html`<a class="mq-btn" href="${MQ.to('rules', null, { tab: 'profiles', profile: l.profile })}">${icon('rules', 'mq-icon--sm')}Quality profile</a>` : ''}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
@@ -1714,6 +1718,7 @@
           });
           $('[data-archive-library]', drawer.el)?.addEventListener('click', () => archiveLibrary(l));
           $('[data-apply-scan]', drawer.el)?.addEventListener('click', () => applyScan(l));
+          if (own && MQ.live) MQ.titleFolders.show($('[data-title-folders]', drawer.el), l);
           $('[data-edit-library]', drawer.el)?.addEventListener('click', () => configure(l));
           $('[data-native-library]', drawer.el)?.addEventListener('click', () => startNative(l.id));
           $('[data-switch-library]', drawer.el)?.addEventListener('click', () => switchManager(l.id));

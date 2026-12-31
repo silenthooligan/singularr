@@ -74,7 +74,7 @@
     if (!answer.ok || !lib) {
       root.innerHTML=String(html`<div class="mq-wrap">${MQ.head({title:'Subtitles'})}
         ${MQ.empty(!answer.ok ? 'Could not open this inventory' : 'No libraries managed by Singularr',
-        !answer.ok ? 'This file may have changed. Check your access or choose the file again from the inventory.' : 'Connect a movie or series library to its Plex section to review tracks.',
+        !answer.ok ? 'This file may have changed. Check your access or choose the file again from the inventory.' : 'Connect a movie or series library to its media server section to review tracks.',
         'subtitles',html`<a class="mq-btn" href="${!answer.ok?link(null):MQ.to('settings',null,{tab:'libraries'})}">${!answer.ok?'All libraries':'Library settings'}</a>`)}</div>`);
       return;
     }
@@ -87,7 +87,7 @@
     root.innerHTML=String(html`<div class="mq-wrap sub-work">${MQ.head({title:'Subtitles'})}
       <div class="sub-bar"><label>Singularr library <select class="mq-select" data-library>
         ${data.libraries.map(l=>html`<option value="${l.id}">${l.name.toLowerCase()===(l.kind==='show'?'series':'movies')?l.name:l.name+' · '+(l.kind==='show'?'Series':'Movies')}</option>`)}</select></label>
-        <span class="muted">Last Plex listing and matching files on disk</span></div>
+        <span class="muted">Last media server listing and matching files on disk</span></div>
       <div data-tabs></div><section data-body></section></div>`);
     const choice=$('[data-library]',root), body=$('[data-body]',root);
     choice.value=lib.id;
@@ -103,7 +103,7 @@
       {tab:lib.kind==='movie'?'files':'episodes',season:f.season,copy:f.copy,stamp:f.stamp,episode:f.episodes[0]});
     function inventory(){
       if (!lib.linked) {
-        body.innerHTML=String(MQ.empty('Plex section required','Link this Singularr library to the matching Plex section before checking its files.','plug'));
+        body.innerHTML=String(MQ.empty('Media server section required','Link this Singularr library to the matching media server section before checking its files.','plug'));
         return;
       }
       const rows=data.files.map(f=>({f,...assess(f,prefs)}));
@@ -146,7 +146,7 @@
         <button class="mq-btn mq-btn--primary">Preview inventory</button></form>
         <div class="mq-panel mq-stack"><h2>Match rules</h2>
         <p>Standard dialogue excludes forced-only tracks. A language accepts its regional dialects. A specific dialect needs the same region. When both flags are checked, one track must meet both.</p>
-        <p>Embedded tracks come from Plex. Separate files come from a matching video and folder on disk. An unconfirmed report stays visible in Details.</p>
+        <p>Embedded tracks come from the media server. Separate files come from a matching video and folder on disk. An unconfirmed report stays visible in Details.</p>
         <p data-estimate role="status"></p></div></div>`);
       const form=$('form',body),fields=form.elements;
       fields.lang.value=prefs.lang; fields.forced.checked=prefs.forced; fields.sdh.checked=prefs.sdh;
@@ -177,7 +177,7 @@
             <h3>Track evidence</h3>
             ${r.all.map(t=>html`<div class="sub-evidence"><strong>${language(t.language)} · ${t.codec||'Format unknown'} ${flags(t).join(' · ')}</strong>
               <small>${kindOf(t)}${t.sdh==null?' · SDH unknown':''}${t.forced==null?' · Forced status unknown':''}</small></div>`)}
-            <p class="muted">${!file.readable?'Plex has not confirmed a readable video. Server tracks are unverified.':r.reported?'Plex supplied a track list.':'Plex did not report tracks.'}
+            <p class="muted">${!file.readable?'The media server has not confirmed a readable video. Its tracks are unverified.':r.reported?'The media server supplied a track list.':'The media server did not report tracks.'}
               ${r.checked?'Checked the video folder.':file.folder?'Could not verify the video or its folder.':'No local root configured.'}
               ${r.unconfirmed?'A reported external track could not be matched on disk.':''}</p>
             <section class="mq-stack" data-written aria-label="Written by Singularr"></section>

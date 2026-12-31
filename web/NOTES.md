@@ -127,8 +127,8 @@ One list, one tone each, through `MQ.state(key)`:
 | `missing` | Missing | mute, outlined |
 | `unaired` | Not aired (episodes) | mute |
 | `unreleased` | Not released (movies) | mute |
-| `inPlex` | In Plex (a movie Plex holds, its file not read) | ok |
-| `unverified` | Unverified (an episode Plex holds, its file not read) | mute, outlined |
+| `inPlex` | In the library (a movie a library holds, its file not read) | ok |
+| `unverified` | Unverified (an episode a library holds, its file not read) | mute, outlined |
 | `upgrade` | Can be upgraded (below the quality profile's cutoff) | warn |
 | `unmonitored` | Unmonitored | mute, outlined |
 | `attention` | Needs attention | bad (red) |

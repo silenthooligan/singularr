@@ -1,5 +1,6 @@
 //! A bounded read of one Native library. No client-supplied paths or provider calls.
 use super::{ApiQuery, AppError, AppResult, AppState, ProblemDoc, subtitles};
+use crate::catalog::defined::HERE;
 use crate::import::subtitles::{LibrarySubtitle, beside_videos};
 use crate::metadata::record::SidecarScan;
 use axum::{
@@ -72,6 +73,7 @@ struct CopyRow {
     title: String,
     tmdb_id: Option<i64>,
     relative_path: String,
+    here: String,
     edition: Option<String>,
     season_number: Option<i32>,
     episode_numbers: Vec<i32>,
@@ -134,15 +136,15 @@ pub(super) async fn inventory(
     let mut files = Vec::new();
     let mut more = false;
     if let Some(library) = selected.filter(|l| l.linked) {
-        let mut rows: Vec<CopyRow> = sqlx::query_as(
-            "SELECT c.id,t.title,t.tmdb_id,c.relative_path,
+        let mut rows: Vec<CopyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT c.id,t.title,t.tmdb_id,c.relative_path,{HERE} AS here,
                    encode(sha256(convert_to(jsonb_build_array(d.id,d.revision,c.id,c.library_id,c.title_id,t.tmdb_id,
                      c.engine,c.engine_title_id,c.engine_file_id,c.season_number,c.episode_numbers,c.relative_path,
                      c.size_bytes,c.edition_key,c.edition_label,c.arr_edition,c.facts_hash,extract(epoch FROM c.first_seen_at))::text,'UTF8')),'hex') AS stamp,
                    coalesce(nullif(c.arr_edition,''),c.edition_label) AS edition,
                    c.season_number,c.episode_numbers,c.size_bytes,c.media_info,
                    EXISTS (SELECT 1 FROM title_server ts WHERE ts.server=c.engine AND ts.library_id=c.library_id
-                             AND ts.title_id=c.title_id AND ts.rating_key=c.engine_title_id::text
+                             AND ts.title_id=c.title_id AND ts.item_number=c.engine_title_id
                              AND CASE WHEN t.kind='movie' THEN c.engine_file_id=ANY(ts.readable_movie_parts)
                                       ELSE c.engine_file_id=ANY(ts.readable_episode_parts) END) AS readable
              FROM defined_plex_sections p JOIN defined_libraries d ON d.id=p.id
@@ -151,8 +153,8 @@ pub(super) async fn inventory(
             WHERE p.id=$1 AND p.kind=$2 AND d.definition->'choices'->>'mode'='native'
               AND ($3::bigint IS NULL OR c.id=$3)
               AND ($4='' OR strpos(lower(t.title),lower($4))>0)
-            ORDER BY t.sort_title,t.id,c.season_number,c.episode_numbers,c.id LIMIT 26 OFFSET $5",
-        )
+            ORDER BY t.sort_title,t.id,c.season_number,c.episode_numbers,c.id LIMIT 26 OFFSET $5"
+        )))
         .bind(&library.id)
         .bind(&library.kind)
         .bind(filter.copy)
@@ -169,34 +171,29 @@ pub(super) async fn inventory(
         }
         more = rows.len() > 25;
         rows.truncate(25);
-        let storage = &state.config.native_storage;
-        let root = if library.kind == "movie" {
-            &storage.movies
+        let roots = state.config.native_storage.of(&library.kind);
+        let scans = if roots.is_empty() {
+            Default::default()
         } else {
-            &storage.shows
-        };
-        let scans = if let Some(root) = root {
             let videos = rows
                 .iter()
                 .filter_map(|row| {
                     Some(subtitles::Video {
-                        path: super::server_path(&row.relative_path)?,
+                        path: super::server_path(&row.here)?,
                         size: row.size_bytes,
                         print: None,
                     })
                 })
                 .collect();
-            subtitles::inspect(root, videos).await
-        } else {
-            Default::default()
+            subtitles::inspect(roots, videos).await
         };
         let videos: Vec<String> = rows
             .iter()
-            .filter_map(|row| super::server_path(&row.relative_path))
+            .filter_map(|row| super::server_path(&row.here))
             .collect();
         let mut written = beside_videos(&state.pool, &videos).await?;
         for row in rows {
-            let path = super::server_path(&row.relative_path);
+            let path = super::server_path(&row.here);
             let mut written = path
                 .as_ref()
                 .and_then(|key| written.remove(key))
@@ -208,7 +205,7 @@ pub(super) async fn inventory(
                     }
                 }
             }
-            let folder = root.as_ref().map(|_| {
+            let folder = (!roots.is_empty()).then(|| {
                 path.as_ref()
                     .and_then(|key| scans.get(key))
                     .cloned()

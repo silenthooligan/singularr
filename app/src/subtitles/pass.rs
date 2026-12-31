@@ -35,7 +35,7 @@ const AGAIN: i64 = 1000;
 /// Videos searched for in one pass of one library.
 const SEARCHES: i64 = 5;
 
-const NOT_LINKED: &str = "No linked Plex library";
+const NOT_LINKED: &str = "No linked media server library";
 const SYNC_OFF: &str = "Integration sync is off";
 
 #[derive(Debug, Default, PartialEq, Eq)]

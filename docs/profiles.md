@@ -59,7 +59,7 @@ For an owner-defined Singularr movie or show library, open a title and choose **
 
 Scripts can make the same read with `GET /api/v1/titles/{id}/native-releases`. Supply `library` and its `nativeSearchRevision` from `GET /api/v1/workspace` as `revision`. Include `season` and `episode` for a show, or optionally `edition` for a movie. A changed library requires a new revision. Use **Grab** to submit an eligible release to a supported external download client when its permissions allow it.
 
-The answer carries each offer's `accepted`, `reasons`, `parts` and `outcome`, the library's `current` file, and the automatic `decision`: `take` with the offer's place in `results.offers`, or `hold` with its reason. Among the accepted releases the automatic search takes the one the profile ranks first: its quality step, then its score with the penalties its name leaves open counted against it, then the source's priority and the seeders. It takes none while the quality profile is unavailable or was edited since the search, the library or its current file changed, the current file was not read, a protection keeps the current file (the title's tags in its managers apply, as for a library managed by Radarr or Sonarr), or the first release's episode, cut or title is not confirmed. A release matched by name needs its year, a show's too; a provider ID from another source that offers the same release confirms it. A fact a release name does not state, such as its codec or size, earns no points, and a rule that refuses a codec, a source or a size refuses such a release; small penalties a name leaves open count together, against the minimum and against the margin over the current file. A name that states no language is read as no dub, and one with no HDR word as SDR.
+The answer carries each offer's `accepted`, `reasons`, `parts` and `outcome`, the library's `current` file, and the automatic `decision`: `take` with the offer's place in `results.offers`, or `hold` with its reason. Among the accepted releases the automatic search takes the one the profile ranks first: its quality step, then its score with the penalties its name leaves open counted against it, then the source's priority and the seeders. It takes none while the quality profile is unavailable or was edited since the search, the library or its current file changed, the current file was not read, a protection keeps the current file (the title's tags in its managers apply, as for a library managed by Radarr or Sonarr), or the first release's episode, cut or title is not confirmed. A release matched by name is compared with every name TMDB lists for the title, without accents, apostrophes, `and` and `the`. A movie's release needs a year of its own: that of the title or of one of its releases, or one beside it when no other known movie of the name came out then. An episode's needs none, unless TMDB lists another show of that name with at least a tenth of its votes; then the year or the country must stand in the name. A provider ID from another source that offers the same release confirms it. Without an answer from TMDB both need the year. A fact a release name does not state, such as its codec or size, earns no points, and a rule that refuses a codec, a source or a size refuses such a release; small penalties a name leaves open count together, against the minimum and against the margin over the current file. A name that states no language is read as no dub, and one with no HDR word as SDR.
 
 **FreeLeech** and **P2P Internal** use the flags reported by the indexer. The movie format **126811** also checks the group and release name. In **Interactive search**, open a release to see its flags or filter the list by a flag name. A missing report earns no flag points. Existing library copies use the flags supplied during manager sync.
 
@@ -168,13 +168,13 @@ API clients can manage sources at `/api/v1/indexers` and test a saved source at 
 Open **Downloads → Wanted**. **Automatic search** lists each library Singularr manages. Every library starts at **Off**.
 
 1. Choose **Trial**. Singularr looks for monitored movies that are out and monitored episodes that have aired, with no file in the library. It makes the full decision and records the release it would take. Nothing goes to a download client.
-2. Pick a **Live source** if one is set up: your direct indexers or Prowlarr. Set **Live searches per day** and **Hours between repeats**, then **Save**.
+2. Pick a **Live source** if one is set up: your direct indexers, Prowlarr or Jackett. Set **Live searches per day** and **Hours between repeats**, then **Save**.
 3. Open **Results** after a day. **Trial choice** shows the release for each title. **No match** and **Held** give the reason.
 4. Choose **On** and **Save** when the choices are right. Later choices go to the library's download client.
 
 | Setting | What it does |
 | --- | --- |
-| Live source | Asked when no collected release fits. New releases from your feeds and from the indexers chosen in Prowlarr are always checked first and use no live search. An episode's is taken from the start of its air date. Requests and failed downloads also use this source once, in every mode. |
+| Live source | Asked when no collected release fits. New releases from your feeds and from the indexers chosen in Prowlarr or Jackett are always checked first and use no live search. An episode's is taken from the start of its air date. Requests and failed downloads also use this source once, in every mode. |
 | Live searches per day | The limit in any 24 hours, spread over the day. A restart does not reset it. A source that does not answer uses a search. |
 | Hours between repeats | The shortest wait before the live source is asked for the same title again. Titles out for up to three days repeat after 6 hours, and up to two weeks after 24 hours, unless your setting is shorter. |
 | Search for | Missing titles alone, or upgrades too: held movies and episodes below the cutoff quality or the cutoff score of the library's quality profile. A profile with no cutoff looks for its best quality only. A file whose quality is not in the profile counts when its resolution is below every quality in it. Missing titles always go first. Protected titles are never searched for upgrades. |
@@ -223,7 +223,7 @@ In a library Singularr manages, open the title and choose **Rename or delete** b
 - If a file changed after the list was read, nothing in its set moves. A change covers up to 40 files at a time, so a long season can take several.
 - A deleted file moves to `.singularr-recovery` and still takes up space. **Restore** brings it back, with its folder and its monitoring. It is removed for good after the days set for **Keep replaced and deleted files**. With **No limit** it stays.
 - A protected title cannot be deleted. Neither can a file with an import under way, or one whose replaced original is still kept.
-- Plex is asked to look at the folder when its scan action is on. Otherwise it notices at its own next scan.
+- The media server is asked to look at the folder when its scan action is on. Otherwise it notices at its own next scan.
 
 **Downloads → Wanted → Deleted files** lists every deletion a library still keeps.
 
@@ -256,7 +256,7 @@ On desktop, open **Downloads → Wanted → Shows**. Pick the Singularr library,
 | --- | --- |
 | Missing | An aired episode has no known file here. After a feed gap, review direct search on the exact episode or search the season's missing episodes. Automatic search can send a release to the external client. |
 | Upcoming or unscheduled | Wait for an air date and refresh. A delay or hiatus leaves your saved choices in place. |
-| Check Plex files | Read the library again. A show listing with incomplete file evidence cannot establish which episodes are missing. |
+| Check server files | Read the library again. A show listing with incomplete file evidence cannot establish which episodes are missing. |
 | Review episode order | Compare the current episode and its original provider identity. Confirm the intended overrides again. A saved override stays on its numbered slot. Automatic episode search holds a conflicting order. |
 | Below target | A file is present. Review the individual release, score and protections. Season catch-up skips held files. |
 | Upgrade held | Review the exact episode in Imports. Replacement needs permission and your confirmation, or a library that [replaces automatically](#replace-files-automatically). Verify the new item in Plex. |

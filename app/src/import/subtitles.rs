@@ -10,7 +10,7 @@
 //! - **With the video**: a renamed video's subtitles take its new name and a deleted one's go aside
 //!   with it ([`moved`]). A replaced one's are taken away, and those the new file's download does
 //!   not bring go beside the new file ([`follow`]); the original's return with it.
-mod names;
+pub(crate) mod names;
 
 use self::names::{Named, UNCLEAR, Video, beside, named, video_of};
 use super::model::{FileRow, ImportRow, kept};
@@ -725,6 +725,26 @@ async fn returned(
         .execute(&mut *tx)
         .await?;
     }
+    Ok(())
+}
+
+/// A processed file took a video's place, or the original came back: the subtitles beside it stay
+/// where they are and belong to the file that is there now.
+pub(super) async fn taken_on(
+    conn: &mut PgConnection,
+    library: &str,
+    (from, to, bytes): (&str, &str, i64),
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE library_subtitles SET video=$3,video_bytes=$4
+         WHERE library_id=$1 AND video=$2 AND state IN ('waiting','written','removing')",
+    )
+    .bind(library)
+    .bind(from)
+    .bind(to)
+    .bind(bytes)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

@@ -394,6 +394,12 @@ pub const EVENTS: &[EventSpec] = &[
         Tone::Bad,
     ),
     ev(
+        "download.failed",
+        "downloads",
+        "Download failed",
+        Tone::Warn,
+    ),
+    ev(
         "download.orphaned",
         "downloads",
         "Download orphaned",

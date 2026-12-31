@@ -81,12 +81,28 @@ fn env() -> BTreeMap<&'static str, &'static str> {
 #[test]
 fn native_storage_assignments_are_explicit_container_paths() {
     let mut env = BTreeMap::from([("DATABASE_URL", "postgres://singularr@db/singularr")]);
-    assert_eq!(Config::from(&env).unwrap().native_storage.movies, None);
+    let movies = |env: &BTreeMap<&str, &str>| Config::from(env).map(|c| c.native_storage.movies);
+    assert!(movies(&env).unwrap().is_empty());
     env.insert("SINGULARR_NATIVE_MOVIE_ROOT", "/library/movies/");
-    assert_eq!(
-        Config::from(&env).unwrap().native_storage.movies.as_deref(),
-        Some("/library/movies")
+    assert_eq!(movies(&env).unwrap(), ["/library/movies"]);
+    env.insert(
+        "SINGULARR_NATIVE_MOVIE_ROOT",
+        "/library/movies, /library/4k/,",
     );
+    assert_eq!(movies(&env).unwrap(), ["/library/movies", "/library/4k"]);
+    for invalid in [
+        "/library/movies,4k",
+        "/library/movies,/library/movies/",
+        "/library/movies/4k,/library/movies",
+    ] {
+        env.insert("SINGULARR_NATIVE_MOVIE_ROOT", invalid);
+        assert!(movies(&env).is_err(), "{invalid}");
+    }
+    env.insert(
+        "SINGULARR_NATIVE_MOVIE_ROOT",
+        "/library/movies,/library/movies-4k",
+    );
+    assert_eq!(movies(&env).unwrap().len(), 2);
     for invalid in [
         "/",
         "downloads",

@@ -153,6 +153,17 @@ def report_and_resolve(identity):
     assert both("movie", identity, "available")
 
 
+def sidecars(node):
+    """The subtitle files found beside each file of a title, wherever its answer lists the file."""
+    if isinstance(node, list):
+        return [s for item in node for s in sidecars(item)]
+    if not isinstance(node, dict):
+        return []
+    scan = node.get("sidecars")
+    own = [scan["tracks"]] if isinstance(scan, dict) else []
+    return own + [s for key, value in node.items() if key != "sidecars" for s in sidecars(value)]
+
+
 def exercise(action, kind=None, identity=None, state=None):
     if action in ("submit", "read", "notices", "recovery", "exercise-rules", "report"):
         os.environ["VIEWER"] = (STATE / "viewer-session").read_text()
@@ -175,7 +186,7 @@ def exercise(action, kind=None, identity=None, state=None):
         def observed():
             rows = owner("/libraries/options")["plexSources"]
             return {row["binding"]["section"] for row in rows} == {"1", "2"}
-        eventually("both discovered Plex sections", observed)
+        eventually("both discovered media server sections", observed)
         for definition in definitions():
             if definition["kind"] == "movie":
                 failure = owner("/libraries", "POST", dict(definition, downloadCategory="unlisted"), 400,
@@ -280,17 +291,14 @@ def exercise(action, kind=None, identity=None, state=None):
         assert historical["decision"]["offer"] >= 0
         assert comparison["preview"] is None and not comparison["unavailable"]
     elif action == "subtitles":
-        placed, = owner(f"/metadata/titles/{kind}/{TITLES[kind]}")["placedFiles"]
-        assert placed["library"] == ("Films" if kind == "movie" else "Series")
-        row, = owner(f"/activity/deliveries?act={placed['deliveryAct']}")["items"]
-        assert row["intent"] == int(identity) and row["placedAt"] and not row["availableAt"]
+        # The library holds the file, so nothing is left waiting beside it.
+        title = owner(f"/metadata/titles/{kind}/{TITLES[kind]}")
+        assert not title.get("placedFiles"), "A delivered file still waits for confirmation"
+        row, = owner(f"/activity/deliveries?act={int(state)}")["items"]
+        assert row["intent"] == int(identity) and row["placedAt"] and row["availableAt"]
         assert row["kind"] == kind and not row["conflict"]
-        if kind == "show":
-            assert placed["season"] == 1 and placed["episodes"] == [1]
-        track, = placed["sidecars"]["tracks"]
-        assert track == dict(language="en", codec="srt", forced=True, sdh=True)
-    elif action == "match":
-        (STATE / "match-edition").touch()
+        scans = sidecars(title if kind == "movie" else owner(f"/metadata/shows/{TITLES[kind]}/seasons/1"))
+        assert [dict(language="en", codec="srt", forced=True, sdh=True)] in scans, scans
     elif action == "list":
         (STATE / f"list-{kind}").touch()
     else:
@@ -343,9 +351,10 @@ def identity_check(sql, kind, identity, library):
       AND (SELECT count(*)=1 FROM events WHERE kind='request_status_changed'
            AND body->>'intent_id'='{identity}' AND body->>'to'='available');""")
     assert result == "t", f"Lost {kind} request identity or duplicate transition"
-    # Join the decision evidence, both acts, real client id, file receipt and
-    # listing. Selecting a count keeps provider and download identifiers private.
-    key, item, part = ("2", "60", "601") if kind == "movie" else ("3", "91", "801")
+    # Join the decision evidence, both acts, real client id, file receipt and the
+    # file as it was read in the library's folder. Selecting a count keeps provider and
+    # download identifiers private.
+    key = "2" if kind == "movie" else "3"
     chain = sql(f"""SELECT count(*)=1
         FROM native_requests r
         JOIN native_grabs g ON g.intent_id=r.intent_id AND g.tmdb_id={tmdb}
@@ -358,9 +367,11 @@ def identity_check(sql, kind, identity, library):
             AND i.client=g.client AND i.download_id=g.download_id
         JOIN native_import_files f ON f.import_id=i.id AND f.kind='video'
         JOIN acts placement ON placement.id=f.act_id AND placement.state='confirmed'
+        JOIN library_files l ON l.library_id=g.library_id AND l.path=f.destination
+            AND l.id::text=f.plex_part AND l.facts IS NOT NULL
         WHERE r.intent_id={identity} AND f.receipt IS NOT NULL
             AND f.placed_at IS NOT NULL AND f.in_server_at>=f.placed_at
-            AND g.download_id='{key * 40}' AND f.plex_item='{item}' AND f.plex_part='{part}'""")
+            AND g.download_id='{key * 40}' AND f.plex_item='singularr'""")
     assert chain == "t", f"Broken {kind} decision, delivery or listing chain"
     if kind == "movie":
         edition = sql(f"""SELECT
@@ -409,23 +420,30 @@ def run(image, folder):
     def sql(query):
         return docker("exec", "-i", pg, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "singularr", source=query)
 
-    def receipt_identity(identity, listed):
-        condition = "IS NOT NULL" if listed else "IS NULL"
+    def receipt_identity(identity):
         return sql(f"""SELECT i.id, f.ordinal, f.act_id, md5(f.receipt::text), f.placed_at
             FROM native_imports i JOIN native_import_files f ON f.import_id=i.id
             WHERE i.intent_id={int(identity)} AND f.kind='video' AND f.receipt IS NOT NULL
-              AND f.placed_at IS NOT NULL AND f.in_server_at {condition}""")
+              AND f.placed_at IS NOT NULL""")
+
+    def listed_by_plex(tmdb):
+        """The title as the media server lists it, and any file taken from its listing."""
+        return sql(f"""SELECT
+            (SELECT count(*) FROM title_server s JOIN titles t ON t.id=s.title_id
+              WHERE s.server='plex' AND t.tmdb_id={tmdb}),
+            (SELECT count(*) FROM copies c JOIN titles t ON t.id=c.title_id
+              WHERE c.engine='plex' AND t.tmdb_id={tmdb})""")
 
     def phase(*args):
         docker("exec", services, "python", SERVICE, "--exercise", *args)
 
     browser = None if UHD else os.environ.get("SMOKE_BROWSER_IMAGE")
 
-    def desktop(action):
+    def desktop(action, *args):
         script = Path(__file__).with_name("smoke_delivery_desktop.py")
         output = docker("run", "--rm", "-i", "--name", label + "-desktop", "--network", "container:" + services,
                         "-e", "OWNER_EDGE=" + credentials["OWNER_EDGE"], "--entrypoint", "python", browser,
-                        "-", action, source=script.read_text())
+                        "-", action, *args, source=script.read_text())
         print(output, flush=True)
 
     def receipt(kind, identity, status):
@@ -541,7 +559,7 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
                    STATE / ("library-" + kind), source=library)
         phase("verify")
         phase("protocols", "torrent")
-        print("Verified owner choices for both Plex sections and refused a wrong category.", flush=True)
+        print("Verified owner choices for both media server sections and refused a wrong category.", flush=True)
         # Let the server pass start with a linked section. A show that was
         # never indexed would turn a partial season into an empty library.
         docker("restart", "--time", "20", app)
@@ -552,7 +570,11 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
                 JOIN titles t ON t.id=c.title_id
                 JOIN title_server s ON s.title_id=t.id AND s.server=d.source AND s.library_id=d.library
                 WHERE d.id='{libraries["show"]}' AND t.kind='show' AND t.tmdb_id=42""") == "t"
-        eventually("Verified Plex inventory of only episode 2 before viewer intake", partial)
+        eventually("an inventory of only episode 2 before viewer intake", partial)
+        # From here on the folders say what each library holds.
+        eventually("both libraries read from their folders", lambda: sql(
+            "SELECT count(*) FROM defined_plex_sections WHERE source='singularr'") == "2", seconds=120)
+        eventually("the same inventory from the folder", partial)
         # Both owner choices were made before restart. Do not repeat the
         # writes here: startup must retain them for the scheduled import.
         assert sql("""SELECT count(*) FROM integration_access WHERE access='act'
@@ -583,16 +605,21 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
             assert identity.isdigit(), "Expected one request"
             seen[kind] = identity
             receipt(kind, identity, "requested")
+            if UHD and kind == "show":
+                phase("season")
+                season = eventually("a season waiting on a partial library", lambda: sql(
+                    """SELECT i.id FROM request_intents i JOIN native_request_states n USING(id)
+                       WHERE i.plex_account_id=55003 AND n.status='requested' AND i.state<>'new'"""))
+                assert season.isdigit()
             phase("approve", kind, identity)
             if kind == "movie":
                 receipt(kind, identity, "failed")
                 # Use the owner's Search again action on the failed receipt.
                 phase("search", kind, identity)
-            # Require an actual file and a negative Plex read before making
-            # a listing available. Waiting only for Importing can pass early.
             previous = None
 
-            def placed():
+            def delivery():
+                """How far the import is, its steps printed as they pass."""
                 nonlocal previous
                 # Log only transitions, counts and state codes. No client
                 # responses, credentials, file names or request contents.
@@ -613,27 +640,28 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
                           f"import={state} wait={wait} files={files}",
                           flush=True)
                     previous = progress
-                if state in ("imported", "in_server", "failed", "cancelled", "refused", "not_needed"):
-                    raise AssertionError(f"Unexpected {kind} import before Plex listing: {state}")
-                return state == "placed" and docker(
-                    "exec", services, "sh", "-c", f"test -f /tmp/absent-{kind} && echo yes", check=False) == "yes"
-            eventually(f"placed {kind} awaiting its Plex listing", placed, seconds=180)
-            # Stop this disposable process while its durable receipt exists but
-            # the server has no item. A new process must pick up the same act.
-            saved = receipt_identity(identity, False)
+                if state in ("failed", "cancelled", "refused", "not_needed"):
+                    raise AssertionError(f"Unexpected {kind} import: {state}")
+                return state
+
+            eventually(f"placed {kind}", lambda: delivery() in ("placed", "in_server", "imported"), seconds=180)
+            # Stop this disposable process as soon as its durable receipt exists. A new
+            # process must pick up the same act.
+            saved = receipt_identity(identity)
             assert len(saved.split("|")) == 5 and all(saved.split("|"))
             receipts[kind] = saved
             docker("stop", "--time", "20", app)
-            docker("exec", services, "python", "-c",
-                   f"from pathlib import Path; Path('/tmp/absent-{kind}').unlink()")
             docker("start", app)
-            eventually(f"recovered {kind} awaiting listing", placed, seconds=120)
-            assert saved == receipt_identity(identity, False), "Placement changed over restart"
-            receipt(kind, identity, "importing")
-            assert sql(f"""SELECT count(*) FROM events WHERE kind='request_status_changed'
-                           AND body->>'intent_id'='{identity}' AND body->>'to'='available'""") == "0"
+            # The folder is what counts: the media server lists neither file until the end.
+            eventually(f"{kind} read in its library", lambda: delivery() == "imported", seconds=120)
+            assert saved == receipt_identity(identity), "Placement changed over restart"
+            receipt(kind, identity, "available")
+            unlisted = docker("exec", services, "sh", "-c", f"test -f /tmp/list-{kind} || echo yes")
+            assert unlisted == "yes", "The media server listed the file too early"
+            assert listed_by_plex(tmdb) == ("0|0" if kind == "movie" else "1|0")
+            print(f"Delivered {kind} with no listing by the media server.", flush=True)
             # Add just the test subtitles to the disposable volume. The workspace
-            # still has a read-only mount and the server has not listed the file.
+            # still has a read-only mount.
             docker("run", "--rm", "--network", "none", "--cap-drop", "ALL", "--user", "12001:12001",
                    "--read-only", "-v", storage + ":/library", PYTHON, "python", "-c", """
 from pathlib import Path
@@ -642,37 +670,22 @@ video, = [p for p in Path("/library", sys.argv[1]).rglob("*.mkv") if p != Path(s
 video.with_suffix(".en.forced.sdh.srt").write_text("1\\n00:00:00,000 --> 00:00:01,000\\nFixture\\n")
 video.with_name("Another cut.en.srt").write_text("other")
 """, kind + "s", NEIGHBOR)
-            phase("subtitles", kind, identity)
+            act = sql(f"SELECT grab_act_id FROM native_imports WHERE intent_id={identity}")
+            phase("subtitles", kind, identity, act)
             if browser:
-                desktop(kind)
-            receipt(kind, identity, "importing")
-            if UHD and kind == "show":
-                phase("season")
-                season = eventually("a season waiting on a partial library", lambda: sql(
-                    """SELECT i.id FROM request_intents i JOIN native_request_states n USING(id)
-                       WHERE i.plex_account_id=55003 AND n.status='requested' AND i.state<>'new'"""))
-                assert season.isdigit()
+                desktop(kind, act)
+            # The media server now lists the file, a movie even under another cut. What the
+            # library holds and what it is stays as the folder said.
             phase("list", kind)
+            phase("sync")
+            eventually(f"{kind} listed by the media server", lambda: listed_by_plex(tmdb) == "1|0", seconds=120)
             if kind == "movie":
-                # Plex can list the exact file under a different cut. Wait for
-                # the importer to reject that listing before correcting it.
-                eventually("Plex reports the wrong edition", lambda: sql(
-                    f"SELECT wait_class FROM native_imports WHERE intent_id={identity}") == "plex_other_edition",
-                    seconds=120)
-                receipt(kind, identity, "importing")
-                assert sql(f"""SELECT count(*) FROM events WHERE kind='request_status_changed'
-                               AND body->>'intent_id'='{identity}' AND body->>'to'='available'""") == "0"
-                phase("match")
-            if UHD:
-                # A bound quality needs a fresh, readable catalog part.
-                # Wait for the importer to verify the right edition first.
-                eventually("the matching import", lambda: sql(
-                    f"SELECT state FROM native_imports WHERE intent_id={identity}") == "imported",
-                    seconds=120)
-                phase("sync")
+                assert sql(f"""SELECT count(*)=1 AND bool_and(c.engine='singularr' AND c.edition_key='extended')
+                    FROM copies c JOIN titles t ON t.id=c.title_id WHERE t.tmdb_id={tmdb}""") == "t", (
+                    "The media server's cut changed the file")
             receipt(kind, identity, "available")
             identity_check(sql, kind, identity, libraries[kind])
-            assert receipts[kind] == receipt_identity(identity, True), "Original placement changed"
+            assert receipts[kind] == receipt_identity(identity), "Original placement changed"
         assert sql("SELECT count(*) FROM title_engines") == "0"
         assert sql("SELECT count(*) FROM engine_state WHERE kind IN ('radarr','sonarr')") == "0"
         assert sql("SELECT count(*) FROM request_intents") == ("5" if UHD else "2")
@@ -700,7 +713,7 @@ video.with_name("Another cut.en.srt").write_text("other")
         for kind, identity in seen.items():
             receipt(kind, identity, "available")
             identity_check(sql, kind, identity, libraries[kind])
-            assert receipts[kind] == receipt_identity(identity, True), "Original placement changed"
+            assert receipts[kind] == receipt_identity(identity), "Original placement changed"
             keys = sql(f"""SELECT i.id,e.body->'explanation'->>'id'
                 FROM native_imports i JOIN events e ON e.kind='search_decided'
                   AND e.body->>'act'=i.grab_act_id::text WHERE i.intent_id={identity}""")

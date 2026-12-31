@@ -104,13 +104,16 @@ pub(super) fn title_filters(
         // A Plex series observation alone gives no evidence about episode completeness.
         qb.push(" AND NOT (t.kind = 'show'
                       AND EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding)
-                      AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id))");
+                      AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id)
+                      AND NOT EXISTS (SELECT 1 FROM own_episodes o WHERE o.title_id = t.id))");
         qb.push(if missing { " AND (" } else { " AND NOT (" });
         qb.push(
             "(NOT EXISTS (SELECT 1 FROM copies c WHERE c.title_id = t.id)
               AND NOT EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding))
              OR EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id
-                        AND te.episode_count IS NOT NULL AND te.file_count < te.episode_count))",
+                        AND te.episode_count IS NOT NULL AND te.file_count < te.episode_count)
+             OR EXISTS (SELECT 1 FROM own_episodes o WHERE t.kind = 'show' AND o.title_id = t.id
+                        AND o.have < o.episodes))",
         );
     }
     if let Some(status) = q.status.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
@@ -158,12 +161,13 @@ pub(super) const TITLE_SUMMARY: &str = "SELECT t.id, t.kind, t.title, t.year, t.
         t.overview, t.genres, t.runtime_minutes, t.certification, t.studio, t.network, t.collection,
         t.collection_tmdb_id, t.original_title, t.rating, t.imdb_rating, t.fanart_url, t.banner_url, t.first_aired, t.next_airing,
         t.in_cinemas, t.digital_release,
-        CASE WHEN t.kind = 'show' AND (NOT native.held OR EXISTS
+        CASE WHEN t.kind = 'show' AND (NOT native.held OR own.have IS NOT NULL OR EXISTS
                   (SELECT 1 FROM title_engines te WHERE te.title_id = t.id)) THEN (SELECT count(*) FROM seasons se
                   WHERE se.title_id = t.id AND se.season_number > 0)::int END AS season_count,
-        (SELECT max(te.episode_count) FROM title_engines te WHERE te.title_id = t.id) AS episode_count,
-        CASE WHEN t.kind = 'show' THEN (SELECT max(te.file_count) FROM title_engines te
-                  WHERE te.title_id = t.id) END AS episode_file_count,
+        COALESCE((SELECT max(te.episode_count) FROM title_engines te WHERE te.title_id = t.id),
+                 own.episodes) AS episode_count,
+        CASE WHEN t.kind = 'show' THEN COALESCE((SELECT max(te.file_count) FROM title_engines te
+                  WHERE te.title_id = t.id), own.have) END AS episode_file_count,
         ARRAY(SELECT library_id FROM title_engines WHERE title_id = t.id
               UNION SELECT library_id FROM title_server WHERE title_id = t.id AND native_holding
                   AND library_id IS NOT NULL ORDER BY library_id) AS libraries,
@@ -178,12 +182,15 @@ pub(super) const TITLE_SUMMARY: &str = "SELECT t.id, t.kind, t.title, t.year, t.
         SELECT count(*) AS copies, COALESCE(sum(c.size_bytes), 0)::bigint AS size_bytes,
                COALESCE(bool_or(cardinality(c.protections) > 0), false) AS protected,
                max(c.mq_score) AS best_score, max(c.date_added) AS newest_copy_at
-        FROM copies c WHERE c.title_id = t.id
+        FROM counted_copies c WHERE c.title_id = t.id
      ) s ON true
      LEFT JOIN LATERAL (
         SELECT count(*) > 0 AS held, min(ts.added_at) AS added
         FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding
-     ) native ON true";
+     ) native ON true
+     LEFT JOIN LATERAL (
+        SELECT o.episodes, o.have FROM own_episodes o WHERE t.kind = 'show' AND o.title_id = t.id
+     ) own ON true";
 
 /// The sorts of the title list: the column, and whether its natural order is descending.
 /// The column comes from this table, never from the request text.
@@ -233,18 +240,21 @@ pub async fn kind_totals(
     sqlx::query_as::<_, super::model::KindTotals>(
         "SELECT count(*)::bigint AS titles,
                 (count(*) FILTER (WHERE s.copies > 0))::bigint AS with_file,
-                COALESCE(sum(e.episodes), 0)::bigint AS episodes,
-                COALESCE(sum(e.files), 0)::bigint AS episode_files,
+                COALESCE(sum(COALESCE(e.episodes, own.episodes)), 0)::bigint AS episodes,
+                COALESCE(sum(COALESCE(e.files, own.have)), 0)::bigint AS episode_files,
                 COALESCE(sum(s.size), 0)::bigint AS size_bytes
          FROM titles t
          LEFT JOIN LATERAL (
             SELECT count(*) AS copies, COALESCE(sum(c.size_bytes), 0) AS size
-            FROM copies c WHERE c.title_id = t.id
+            FROM counted_copies c WHERE c.title_id = t.id
          ) s ON true
          LEFT JOIN LATERAL (
             SELECT max(te.episode_count) AS episodes, max(te.file_count) AS files
             FROM title_engines te WHERE te.title_id = t.id
          ) e ON true
+         LEFT JOIN LATERAL (
+            SELECT o.episodes, o.have FROM own_episodes o WHERE t.kind = 'show' AND o.title_id = t.id
+         ) own ON true
          WHERE t.kind = $1",
     )
     .bind(kind)
@@ -318,10 +328,26 @@ pub async fn protection_title_counts(pool: &PgPool) -> Result<Vec<(String, i64)>
     .await
 }
 
-/// Titles per lane (a profile in the interface), as the engines place them.
+/// Titles per lane (a profile in the interface): as the managers place them, and a title without a
+/// manager as its files are and as a library here monitors it.
 pub async fn lane_title_counts(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
     sqlx::query_as::<_, (String, i64)>(
-        "SELECT lane, count(DISTINCT title_id)::bigint FROM title_engines
+        "SELECT lane, count(DISTINCT title_id)::bigint FROM (
+             SELECT lane, title_id FROM title_engines
+             UNION ALL
+             SELECT own.lane, own.title_id FROM (
+                 SELECT c.lane, c.title_id FROM copies c
+                 UNION ALL
+                 SELECT COALESCE(p.profile, d.definition->'choices'->>'profile'), t.id
+                   FROM native_monitoring m
+                   JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
+                        AND d.definition->>'kind' = m.kind
+                        AND d.definition->'choices'->>'mode' = 'native'
+                   JOIN titles t ON t.kind = m.kind AND t.tmdb_id = m.tmdb_id
+                   LEFT JOIN native_title_profiles p ON p.library_id = m.library_id
+                        AND p.kind = m.kind AND p.tmdb_id = m.tmdb_id
+                  WHERE m.monitored) own
+              WHERE NOT EXISTS (SELECT FROM title_engines e WHERE e.title_id = own.title_id)) placed
          WHERE lane IS NOT NULL GROUP BY lane ORDER BY lane",
     )
     .fetch_all(pool)
@@ -499,7 +525,8 @@ pub async fn title(pool: &PgPool, id: i64) -> Result<Option<TitleRow>, sqlx::Err
                 collection_tmdb_id, original_title, rating, imdb_rating, fanart_url, banner_url,
                 first_aired, next_airing, in_cinemas, digital_release,
                 ARRAY(SELECT DISTINCT library_id FROM title_server WHERE title_id = titles.id
-                      AND library_id IS NOT NULL ORDER BY library_id) AS server_libraries,
+                      AND library_id IS NOT NULL AND server <> 'singularr'
+                      ORDER BY library_id) AS server_libraries,
                 COALESCE((SELECT jsonb_agg(to_jsonb(h) ORDER BY h.library, h.library_id, h.edition)
                     FROM (SELECT DISTINCT l.id AS library_id, l.name AS library, ts.edition
                           FROM title_server ts JOIN libraries l ON l.id = ts.library_id

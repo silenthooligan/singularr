@@ -130,8 +130,8 @@ pub struct WorkspaceCounts {
     pub queue: i64,
     /// Requests waiting for a decision.
     pub requests_pending: i64,
-    /// Entries of the managers' wanted lists (missing and below the cutoff). Absent when the
-    /// managers did not answer in time.
+    /// What is wanted (missing and below the cutoff), by the managers and the libraries Singularr
+    /// manages. Absent when the managers did not answer in time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wanted: Option<i64>,
 }

@@ -30,3 +30,9 @@
   .mq-placed-files > div { display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
   .mq-placed-files .mq-copy-filename { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }
+
+/* The tags of a title, in its dialog. */
+@layer pages {
+  .tl-tag { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 8px; padding-block: 5px; cursor: pointer; overflow-wrap: anywhere; }
+  .tl-tag small { grid-column: 2; color: var(--text-2); font-size: var(--fs-sm); }
+}

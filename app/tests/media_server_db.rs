@@ -260,8 +260,9 @@ async fn a_jellyfin_server_stands_in_for_plex_from_its_libraries_to_its_statisti
         policy_event: None,
     };
 
-    // The server pass: its libraries, its three movies and one show with the movie the catalog
-    // holds matched by its ids, its music.
+    // The server pass: its libraries, its three movies and one show, its music. The movie the
+    // catalog holds is matched by its ids. With no Plex and no manager configured the server's
+    // titles are the catalog's own, so the other three join it.
     let ok = server_pass(&sync, &server).await.unwrap();
     assert_eq!(ok.version.as_deref(), Some("12.4.0"));
     assert_eq!(
@@ -270,8 +271,13 @@ async fn a_jellyfin_server_stands_in_for_plex_from_its_libraries_to_its_statisti
             ok.counts["items"].clone(),
             ok.counts["titles_matched"].clone()
         ),
-        (json!(3), json!(4), json!(1))
+        (json!(3), json!(4), json!(4))
     );
+    let known: Vec<i64> = sqlx::query_scalar("SELECT id FROM titles WHERE tmdb_id = 253777")
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(known, vec![title_id]);
     assert_eq!(
         (ok.counts["albums"].clone(), ok.counts["tracks"].clone()),
         (json!(2), json!(1))
@@ -444,6 +450,8 @@ async fn a_jellyfin_server_stands_in_for_plex_from_its_libraries_to_its_statisti
             json!("home")
         )
     );
+    // Not in the history yet: no start is made up.
+    assert!(playing.get("startedAt").is_none(), "{playing}");
     assert_eq!(playing["delivery"]["stream"]["resolution"], "720p");
     assert_eq!(playing["delivery"]["source"]["resolution"], "1080p");
     let stats = owner_get(&app, "/api/v1/stats/overview?days=all").await;
@@ -891,6 +899,16 @@ async fn plex_and_jellyfin_play_side_by_side() {
             ("jellyfin", "admin", "Caminandes: Llama Drama")
         ]
     );
+    // Each says when it started, as the history keeps it.
+    for playing in now["sessions"].as_array().unwrap() {
+        let kept: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT started_at FROM plays WHERE server=$1")
+                .bind(playing["server"].as_str().unwrap())
+                .fetch_one(&t.pool)
+                .await
+                .unwrap();
+        assert_eq!(playing["startedAt"], json!(kept), "{playing}");
+    }
     let total = async |of: &str| {
         let path = format!("/api/v1/stats/overview?days=all{of}");
         owner_get(&app, &path).await["totals"]["plays"].clone()

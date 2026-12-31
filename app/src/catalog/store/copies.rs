@@ -1,5 +1,6 @@
 //! Reads for the API: copies, the differences with the managers, counts and rule files.
 use super::*;
+use crate::catalog::defined::own_file;
 
 /// The catalog identity to look up again after a trial. A replacement has a new
 /// file id, but still belongs to this title, edition and set of episodes.
@@ -368,7 +369,7 @@ pub async fn counts(pool: &PgPool) -> Result<CatalogCounts, sqlx::Error> {
          FROM (SELECT count(*) AS copies,
                       count(*) FILTER (WHERE cardinality(protections) > 0) AS protected_copies,
                       COALESCE(sum(size_bytes), 0)::bigint AS size_bytes
-               FROM copies) c",
+               FROM counted_copies) c",
     )
     .fetch_one(pool)
     .await
@@ -396,7 +397,7 @@ pub async fn sim_rows(pool: &PgPool) -> Result<Vec<SimRow>, sqlx::Error> {
     sqlx::query_as::<_, SimRow>(
         "SELECT c.id, c.title_id, t.title, c.library_id, c.lane, c.release_name, c.size_bytes,
                 c.held, c.indexer_flags, c.media_info, c.languages, t.original_language,
-                COALESCE(te.tags, '{}') AS tags
+                COALESCE(te.tags, title_tags_of(c.title_id)) AS tags
          FROM copies c
          JOIN titles t ON t.id = c.title_id
          LEFT JOIN title_engines te
@@ -428,7 +429,7 @@ pub async fn lock_rule_demand(
     if copies.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as(
+    let mut rows: Vec<RuleFileRow> = sqlx::query_as(
         "SELECT 0::bigint AS demand, c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
                 jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id) AS import_identity,
                 te.path AS folder, c.relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
@@ -440,9 +441,29 @@ pub async fn lock_rule_demand(
          WHERE c.id=ANY($1) ORDER BY c.id FOR SHARE OF c,t,te"
     )
     .bind(copies)
-    .fetch_all(conn)
-    .await
+    .fetch_all(&mut *conn)
+    .await?;
+    // The files of the libraries Singularr manages have no manager's record to hold.
+    rows.extend(
+        sqlx::query_as::<_, RuleFileRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT 0::bigint AS demand, {OWN_COLUMNS} FROM copies c
+             JOIN titles t ON t.id = c.title_id CROSS JOIN LATERAL ({}) own
+             WHERE c.id=ANY($1) ORDER BY c.id FOR SHARE OF c,t",
+            own_file()
+        )))
+        .bind(copies)
+        .fetch_all(conn)
+        .await?,
+    );
+    Ok(rows)
 }
+
+/// What a rule reads of a file in a library Singularr manages (`own`, [`own_file`]): its place on
+/// this host, and every tag of its title.
+const OWN_COLUMNS: &str = "c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
+    jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id) AS import_identity,
+    own.folder, own.name AS relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
+    c.languages, t.original_language, title_tags_of(t.id) AS tags";
 
 /// The eligibility window starts when this statement runs, after any lock wait.
 pub async fn current_rule_demand(
@@ -527,7 +548,7 @@ pub async fn lock_rule_copy(
     copy: i64,
     include_demand: bool,
 ) -> Result<Option<ImportCopy>, sqlx::Error> {
-    sqlx::query_as::<_,ImportCopy>(
+    let managed = sqlx::query_as::<_,ImportCopy>(
         // The planner can fill the probe cache on the first read of a restored mount.
         // Keep the actual title tag and assessed edition in the comparison.
         concat!("SELECT CASE WHEN $2 THEN ",recent_demand!()," ELSE 0 END AS demand, to_jsonb(c) - 'edition_probe_path' - 'edition_probe_mtime' AS copy_facts,
@@ -540,7 +561,22 @@ pub async fn lock_rule_copy(
          JOIN title_engines te ON te.engine=c.engine AND te.engine_title_id=c.engine_title_id
               AND te.title_id=c.title_id
          WHERE c.id=$1 FOR SHARE OF c,t,te")
-    ).bind(copy).bind(include_demand).fetch_optional(conn).await
+    ).bind(copy).bind(include_demand).fetch_optional(&mut *conn).await?;
+    if managed.is_some() {
+        return Ok(managed);
+    }
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT CASE WHEN $2 THEN {} ELSE 0 END AS demand,
+                to_jsonb(c) - 'edition_probe_path' - 'edition_probe_mtime' AS copy_facts, {OWN_COLUMNS}
+         FROM copies c JOIN titles t ON t.id = c.title_id CROSS JOIN LATERAL ({}) own
+         WHERE c.id=$1 FOR SHARE OF c,t",
+        recent_demand!(),
+        own_file()
+    )))
+    .bind(copy)
+    .bind(include_demand)
+    .fetch_optional(conn)
+    .await
 }
 
 /// Yield copies in catalog order from a single PostgreSQL snapshot.
@@ -552,11 +588,11 @@ pub fn rule_file_rows<'p>(
     limit: Option<i64>,
     include_demand: bool,
 ) -> futures::stream::BoxStream<'p, Result<RuleFileRow, sqlx::Error>> {
-    sqlx::query_as::<_, RuleFileRow>(
+    sqlx::query_as::<_, RuleFileRow>(sqlx::AssertSqlSafe(format!(
         // Count once per distinct title in this page, in the same snapshot.
         // The false branch never reads the events or scans candidate copies.
-        concat!("WITH demand AS MATERIALIZED (
-            SELECT t.id, ",recent_demand!()," AS reports
+        "WITH demand AS MATERIALIZED (
+            SELECT t.id, {demand} AS reports
             FROM titles t JOIN (
                 SELECT DISTINCT title_id FROM (
                     SELECT title_id FROM copies
@@ -567,16 +603,21 @@ pub fn rule_file_rows<'p>(
          )
          SELECT COALESCE(d.reports,0) AS demand, c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
                 jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id) AS import_identity,
-                te.path AS folder, c.relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
-                c.languages, t.original_language, COALESCE(te.tags, '{}') AS tags
+                COALESCE(own.folder, te.path) AS folder,
+                COALESCE(own.name, c.relative_path) AS relative_path,
+                c.size_bytes, c.held, c.indexer_flags, c.media_info,
+                c.languages, t.original_language, COALESCE(te.tags, title_tags_of(c.title_id)) AS tags
          FROM copies c
          JOIN titles t ON t.id = c.title_id
          LEFT JOIN demand d ON d.id=t.id
+         LEFT JOIN LATERAL ({own}) own ON true
          LEFT JOIN title_engines te
                 ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
          WHERE ($1::bigint[] IS NULL OR c.id = ANY($1)) AND c.id > $2 AND c.id <= $3
-         ORDER BY c.id LIMIT $4"),
-    )
+         ORDER BY c.id LIMIT $4",
+        demand = recent_demand!(),
+        own = own_file(),
+    )))
     .bind(copies.map(<[i64]>::to_vec))
     .bind(after)
     .bind(through)

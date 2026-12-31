@@ -41,6 +41,7 @@ TYPES = [
     ("deluge", "Deluge", "downloads", "Torrents, progress and unassigned downloads", None, True, "http://deluge:8112", "password", "Password", []),
     ("sabnzbd", "SABnzbd", "downloads", "Usenet downloads, progress and unassigned downloads", None, True, "http://sabnzbd:8080", "apiKey", "API key", GRAB),
     ("prowlarr", "Prowlarr", "indexers", "Indexers", None, True, "http://prowlarr:9696", "apiKey", "API key", []),
+    ("jackett", "Jackett", "indexers", "Indexers", None, True, "http://jackett:9117", "apiKey", "API key", []),
     ("tdarr", "Tdarr", "processing", "Worker nodes, queues, active workers, libraries and flows", None, True, "http://tdarr:8265", "apiKey", "API key", WORKER_ACTIONS),
     ("seerr", "Seerr", "requests", "Requests made in Seerr", 1, True, "http://seerr:5055", "apiKey", "API key", []),
     ("tmdb", "TMDB", "metadata", "Titles, people, collections, artwork, trailers, ratings and where to watch", 1, True, None, "token", "Read access token", []),

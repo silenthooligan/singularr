@@ -336,6 +336,8 @@ pub struct ImportLibrary {
     pub archived: bool,
     /// The library is Native now.
     pub native: bool,
+    /// The kind of media server the library is on: `plex`, `jellyfin`, `emby`.
+    pub server: Option<String>,
 }
 
 /// One file of an import as the API shows it.
@@ -376,8 +378,8 @@ pub struct ImportFileView {
     pub probe: Option<Probed>,
     /// How the placement worker puts it there: `Copy` (a clone where the filesystem can).
     pub mode: Option<String>,
-    /// Its placement in words: `Placing`, `Placed`, `In Plex`, or why the installed file was not
-    /// recorded.
+    /// Its placement in words: `Placing`, `Placed`, `In Plex` (or the server's name), or why the
+    /// installed file was not recorded.
     pub result: Option<String>,
     /// The worker's receipt of the installed file.
     pub receipt: Option<ImportReceipt>,
@@ -546,7 +548,8 @@ impl ImportFileView {
         self.receipt = file.receipt.as_ref().and_then(ImportReceipt::of);
     }
 
-    pub fn of(f: &FileRow) -> ImportFileView {
+    /// `server`: the kind of media server its library is on.
+    pub fn of(f: &FileRow, server: Option<&str>) -> ImportFileView {
         let named = f.named();
         ImportFileView {
             ordinal: f.ordinal,
@@ -580,7 +583,7 @@ impl ImportFileView {
             result: match f.state.as_str() {
                 "placing" => Some(f.reason.clone().unwrap_or_else(|| "Placing".to_string())),
                 "placed" => Some("Placed".to_string()),
-                "in_server" => Some(super::server::IN_PLEX.to_string()),
+                "in_server" => Some(super::server::words_of(server).shown.to_string()),
                 _ => None,
             },
             recovery_folder: None,
@@ -641,6 +644,10 @@ impl ImportView {
                 }
                 out
             },
+            files: files
+                .iter()
+                .map(|f| ImportFileView::of(f, library.server.as_deref()))
+                .collect(),
             library,
             client: row.client.clone(),
             download_id: row.download_id.clone(),
@@ -649,7 +656,6 @@ impl ImportView {
             created_at: row.created_at,
             updated_at: row.updated_at,
             closed_at: row.closed_at,
-            files: files.iter().map(ImportFileView::of).collect(),
             subtitles: Vec::new(),
         }
     }

@@ -8,11 +8,15 @@
 //! the title leaves the catalog only when nothing else holds it. No file is ever touched.
 
 mod backlog;
+mod editions;
 mod files;
+mod profile;
 mod retention;
 mod schedule;
 mod series;
 mod subtitle_search;
+mod tags;
+mod title_lists;
 mod transfer;
 use super::config::conflict_of;
 use super::native_search::title_tags;
@@ -20,8 +24,10 @@ use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::acquire::wanted::{self, ARCHIVED, Chosen, NO_PROFILE, Reading, Wanted};
 use crate::catalog::configuration::Mode;
+use crate::catalog::cuts;
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::model::TitleKind;
+use crate::catalog::own::{self, Own};
 use crate::catalog::store::{self, Choice, Introduced, NewTitle, ServerTitleChange};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
@@ -37,9 +43,11 @@ use axum::routing::get;
 use axum::{Extension, Json, Router};
 use backlog::NativeBacklog;
 use chrono::{DateTime, Utc};
+use editions::{EditionMonitoring, EditionOption};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use series::SeriesCalendar;
+use singularr_core::decision::Holding;
 use singularr_core::edition::EditionList;
 use sqlx::PgPool;
 use std::collections::btree_map::Entry;
@@ -103,6 +111,19 @@ pub(super) struct TitleMonitoring {
     /// The title's number in the catalog; null while the catalog does not hold it.
     title_id: Option<i64>,
     libraries: Vec<LibraryMonitoring>,
+    /// The quality profiles a title of its kind can have of its own.
+    profiles: Vec<ProfileChoice>,
+    /// The editions a movie can be asked in. A library can want others, by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editions: Option<Vec<EditionOption>>,
+}
+
+/// A quality profile, by id and name.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProfileChoice {
+    id: String,
+    label: String,
 }
 
 /// The choices of one library for a title, and the state of each scope.
@@ -112,8 +133,19 @@ pub(super) struct LibraryMonitoring {
     id: String,
     name: String,
     revision: i64,
-    /// The library's quality profile.
+    /// The quality profile the title is judged by: its own in this library, else the library's.
     profile: Option<String>,
+    /// The library's quality profile.
+    library_profile: Option<String>,
+    /// Whether `profile` is the title's own.
+    own_profile: bool,
+    /// The folder the title's new folder is made in, of its own; null for the library's first with
+    /// room. Only the owner reads folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    own_folder: Option<String>,
+    /// The library's folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folders: Option<Vec<String>>,
     /// Why the library's states read as they do: `Library archived`, `Quality profile
     /// unavailable`; or why the choices read without states: `TMDB record unavailable`, `Edition
     /// list unavailable` (a removal's answer).
@@ -131,6 +163,10 @@ pub(super) struct LibraryMonitoring {
     /// Null when it cannot be read: a season's record that TMDB does not give.
     state: Option<Wanted>,
     state_reason: Option<String>,
+    /// A movie's editions there: those wanted, each with its state, and those held beside them.
+    /// With none wanted, any edition will do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editions: Option<Vec<EditionMonitoring>>,
     /// A show's seasons as its record lists them, the specials (0) first.
     #[serde(skip_serializing_if = "Option::is_none")]
     seasons: Option<Vec<SeasonMonitoring>>,
@@ -250,6 +286,11 @@ fn shape(kind: TitleKind, changes: &[MonitoringChange]) -> Option<Response> {
     None
 }
 
+/// Whether the owner asks, not a key.
+fn owner(caller: &Caller) -> bool {
+    caller.owner_only("A title's folder").is_ok()
+}
+
 /// A library's name: its display name, else its id.
 fn library_name(library: &DefinedLibrary) -> String {
     library
@@ -324,11 +365,45 @@ const NO_RECORD: &str = "TMDB record unavailable";
 const NO_EDITIONS: &str = "Edition list unavailable";
 
 /// What a view reads besides the libraries: the title's record and the edition list, else why
-/// they were not read; and the seasons named, with the records of those already read.
+/// they were not read; the seasons named, with the records of those already read; and whether the
+/// caller is the owner, who reads the folders too.
 struct Reads<'a> {
+    owner: bool,
     read: Result<(&'a TitleRecord, &'a EditionList), &'static str>,
     named: &'a BTreeSet<i32>,
     seasons: &'a mut SeasonRecords,
+}
+
+/// A title's profile and folder in one library as the answer gives them.
+struct Settings {
+    profile: Option<String>,
+    library_profile: Option<String>,
+    own_profile: bool,
+    own_folder: Option<String>,
+    folders: Option<Vec<String>>,
+}
+
+impl Settings {
+    fn of(library: &DefinedLibrary, own: Option<&Own>, owner: bool) -> Settings {
+        let definition = &library.definition;
+        let mine = own.and_then(|o| o.profile.clone());
+        Settings {
+            own_profile: mine.is_some(),
+            profile: mine.or_else(|| definition.choices.profile.clone()),
+            library_profile: definition.choices.profile.clone(),
+            own_folder: own
+                .filter(|_| owner)
+                .and_then(|o| o.folder(&definition.destinations))
+                .map(crate::import::destination_path),
+            folders: owner.then(|| {
+                definition
+                    .destinations
+                    .iter()
+                    .map(crate::import::destination_path)
+                    .collect()
+            }),
+        }
+    }
 }
 
 /// The title's choices and states in each library given, with the episodes of the seasons named.
@@ -340,15 +415,22 @@ async fn view(
     reads: Reads<'_>,
 ) -> AppResult<TitleMonitoring> {
     let Reads {
+        owner,
         read,
         named,
         seasons,
     } = reads;
     let pool = &s.pool;
+    let mut own: BTreeMap<String, Own> = BTreeMap::new();
     let ids = {
         let mut conn = pool.acquire().await?;
+        for library in &libraries {
+            let kept = own::of(&mut conn, &library.id, kind.as_str(), &[tmdb]).await?;
+            own.extend(kept.into_iter().map(|o| (library.id.clone(), o)));
+        }
         store::titles_by_tmdb(&mut conn, kind.as_str(), tmdb).await?
     };
+    let settings = |library: &DefinedLibrary| Settings::of(library, own.get(&library.id), owner);
     let title_id = match ids.as_slice() {
         [id] => Some(*id),
         _ => None,
@@ -357,6 +439,11 @@ async fn view(
         title: format!("{}-{tmdb}", kind.as_str()),
         title_id,
         libraries: Vec::with_capacity(libraries.len()),
+        profiles: profile::choices(s, kind),
+        editions: match (kind, &read) {
+            (TitleKind::Movie, Ok((_, list))) => Some(editions::options(list)),
+            _ => None,
+        },
     };
     if libraries.is_empty() {
         return Ok(answer);
@@ -371,9 +458,14 @@ async fn view(
                     rows.iter().filter(|r| r.library_id == library.id).collect();
                 let chosen = Chosen::of(own.iter().copied());
                 let title_row = own.iter().find(|r| r.season.is_none());
+                let set = settings(&library);
                 answer.libraries.push(LibraryMonitoring {
                     name: library_name(&library),
-                    profile: library.definition.choices.profile.clone(),
+                    profile: set.profile,
+                    library_profile: set.library_profile,
+                    own_profile: set.own_profile,
+                    own_folder: set.own_folder,
+                    folders: set.folders,
                     reason: Some(if library.archived { ARCHIVED } else { why }.to_string()),
                     monitored: chosen.title == Some(true),
                     in_library: !library.archived && !own.is_empty(),
@@ -381,6 +473,7 @@ async fn view(
                     set_at: title_row.map(|r| r.set_at),
                     state: None,
                     state_reason: None,
+                    editions: None,
                     seasons: None,
                     id: library.id,
                     revision: library.revision,
@@ -401,11 +494,8 @@ async fn view(
             rows.iter().filter(|r| r.library_id == library.id).collect();
         let chosen = Chosen::of(own.iter().copied());
         let title_row = own.iter().find(|r| r.season.is_none());
-        let choices = &library.definition.choices;
-        let lane = choices
-            .profile
-            .as_deref()
-            .and_then(|p| active.policy.lane(p));
+        let set = settings(&library);
+        let lane = set.profile.as_deref().and_then(|p| active.policy.lane(p));
         let reason = if library.archived {
             Some(ARCHIVED)
         } else if lane.is_none() {
@@ -424,17 +514,18 @@ async fn view(
                 r
             }
         };
+        let mut cuts_there = None;
         let (state, season_views) = match kind {
             TitleKind::Movie => {
                 let held = wanted::holding(pool, &library, title_id, None, editions, &tags).await?;
                 let out = wanted::released(&record.dates, now);
-                let r = wanted::movie_state(
-                    chosen.title == Some(true),
-                    out,
-                    &held,
-                    &active.policy,
-                    lane,
-                );
+                let on = chosen.title == Some(true);
+                let wants = cuts::of(pool, &library.id, tmdb).await?;
+                cuts_there = Some(editions::listed(&wants, &held, editions, |mine| {
+                    mark(wanted::movie_state(on, out, mine, &active.policy, lane))
+                }));
+                let parts = wanted::parts(&wants, &held);
+                let r = wanted::movie_overall(on, out, &parts, &active.policy, lane);
                 (Some(mark(r)), None)
             }
             TitleKind::Show => {
@@ -533,7 +624,11 @@ async fn view(
             name: library_name(&library),
             id: library.id,
             revision: library.revision,
-            profile: choices.profile.clone(),
+            profile: set.profile,
+            library_profile: set.library_profile,
+            own_profile: set.own_profile,
+            own_folder: set.own_folder,
+            folders: set.folders,
             reason: reason.map(str::to_string),
             monitored: chosen.title == Some(true),
             in_library: !library.archived && !own.is_empty(),
@@ -541,6 +636,7 @@ async fn view(
             set_at: title_row.map(|r| r.set_at),
             state: state.map(|r| r.state),
             state_reason: state.and_then(|r| r.reason).map(str::to_string),
+            editions: cuts_there,
             seasons: season_views,
         });
     }
@@ -561,6 +657,7 @@ async fn view(
         (status = 422, description = "A season the title's record does not list", body = ProblemDoc)))]
 async fn monitoring_get(
     State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<MonitoringQuery>,
 ) -> AppResult<Response> {
@@ -601,6 +698,7 @@ async fn monitoring_get(
     let editions = record.as_ref().map(|_| edition_list(&s)).transpose()?;
     let named: BTreeSet<i32> = q.season.into_iter().collect();
     let reads = Reads {
+        owner: owner(&caller),
         read: record.as_ref().zip(editions.as_ref()).ok_or(NO_RECORD),
         named: &named,
         seasons: &mut SeasonRecords::new(),
@@ -801,6 +899,7 @@ async fn monitoring_put(
     tx.commit().await?;
     let named: BTreeSet<i32> = body.changes.iter().filter_map(|c| c.season).collect();
     let reads = Reads {
+        owner: owner(&caller),
         read: Ok((&record, &editions)),
         named: &named,
         seasons: &mut seasons,
@@ -895,10 +994,31 @@ async fn monitoring_delete(
         for gone in store::remove_unheld_titles(tx.conn(), &ids).await? {
             events.push(title_left(&gone, &library, &actor, false));
         }
+        // A list of the library must not bring back what was removed by hand.
+        if crate::title_lists::store::in_use(tx.conn(), &library.id).await?
+            && crate::title_lists::store::exclude(
+                tx.conn(),
+                kind.as_str(),
+                tmdb,
+                &title,
+                record.as_ref().and_then(|r| r.year),
+                &actor,
+            )
+            .await?
+        {
+            events.push(title_lists::decided(
+                "title_excluded",
+                kind,
+                tmdb,
+                &title,
+                &actor,
+            ));
+        }
         tx.append(events).await?;
     }
     tx.commit().await?;
     let reads = Reads {
+        owner: owner(&caller),
         read: match (&record, &editions) {
             (Some(record), Some(editions)) => Ok((record, editions)),
             (None, _) => Err(NO_RECORD),
@@ -992,6 +1112,39 @@ pub fn router() -> Router<AppState> {
             "/acquire/retention/{library}/release",
             axum::routing::post(retention::release),
         )
+        .route("/acquire/title-lists", get(title_lists::title_lists))
+        .route(
+            "/acquire/title-lists/{library}",
+            axum::routing::put(title_lists::title_lists_put),
+        )
+        .route(
+            "/acquire/title-lists/{library}/titles",
+            get(title_lists::title_list_titles),
+        )
+        .route(
+            "/acquire/title-exclusions",
+            get(title_lists::title_exclusions),
+        )
+        .route(
+            "/acquire/title-exclusions/import",
+            axum::routing::post(title_lists::title_exclusions_import),
+        )
+        .route(
+            "/acquire/title-exclusions/{id}",
+            axum::routing::put(title_lists::title_exclude).delete(title_lists::title_allow),
+        )
+        .route(
+            "/titles/{id}/profile",
+            axum::routing::put(profile::title_profile_put),
+        )
+        .route(
+            "/titles/{id}/monitoring/editions",
+            axum::routing::put(editions::title_editions_put),
+        )
+        .route(
+            "/titles/{id}/tags",
+            get(tags::title_tags_get).put(tags::title_tags_put),
+        )
         .route(
             "/titles/{id}/monitoring",
             get(monitoring_get)
@@ -1028,6 +1181,17 @@ pub fn router() -> Router<AppState> {
         retention::list,
         retention::keep,
         retention::release,
+        title_lists::title_lists,
+        title_lists::title_lists_put,
+        title_lists::title_list_titles,
+        title_lists::title_exclusions,
+        title_lists::title_exclude,
+        title_lists::title_allow,
+        title_lists::title_exclusions_import,
+        profile::title_profile_put,
+        editions::title_editions_put,
+        tags::title_tags_get,
+        tags::title_tags_put,
         monitoring_get,
         monitoring_put,
         monitoring_delete
@@ -1054,6 +1218,12 @@ pub fn router() -> Router<AppState> {
         retention::RetentionRequest,
         retention::RetentionTitles,
         retention::RetentionScope,
+        title_lists::TitleLists,
+        title_lists::TitleListsRequest,
+        title_lists::ListTitles,
+        title_lists::TitleExclusions,
+        title_lists::ExclusionsImport,
+        title_lists::ExclusionsImported,
         SeriesCalendar,
         TitleMonitoring,
         LibraryMonitoring,

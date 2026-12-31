@@ -1705,17 +1705,16 @@ pub async fn options_of(state: &AppState) -> AppResult<StatsOptions> {
 }
 
 /// A title's plays for its record: null when the installation reads no media server and no
-/// play history; the newest plays for the owner and the keys granted `stats`.
+/// play history and kept no play of it; the newest plays for the owner and the keys granted
+/// `stats`.
 pub async fn title_plays(
     state: &AppState,
     caller: &Caller,
     title_id: Option<i64>,
 ) -> AppResult<Option<TitlePlays>> {
-    if state.engines.media_servers.is_empty() && state.engines.play_history.is_none() {
-        return Ok(None);
-    }
+    let read = !state.engines.media_servers.is_empty() || state.engines.play_history.is_some();
     let Some(id) = title_id else {
-        return Ok(Some(TitlePlays {
+        return Ok(read.then(|| TitlePlays {
             count: 0,
             people: 0,
             hours: 0.0,
@@ -1724,6 +1723,9 @@ pub async fn title_plays(
         }));
     };
     let totals = store::title_totals(&state.pool, id).await?;
+    if !read && totals.plays == 0 {
+        return Ok(None);
+    }
     let recent = if caller.allows(Need::read(Area::Stats)) && totals.plays > 0 {
         let f = Filter {
             title_id: Some(id),

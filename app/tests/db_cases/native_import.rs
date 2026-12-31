@@ -382,6 +382,30 @@ pub(super) async fn kinds_after(pool: &PgPool, kind: &str) -> i64 {
         .unwrap()
 }
 
+/// What the channels are told of downloads and files: each event with its facts, sizes left out.
+pub(super) async fn told(pool: &PgPool) -> Vec<(&'static str, Vec<String>)> {
+    let events: Vec<(String, Value)> = sqlx::query_as("SELECT kind, body FROM events ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    events
+        .iter()
+        .filter_map(|(kind, body)| {
+            let event = singularr::notify::model::event_of(kind, body)?;
+            let own = event.starts_with("file.")
+                || ["download.attention", "download.failed", "act.failed"].contains(&event);
+            own.then(|| {
+                let facts = singularr::notify::model::facts(kind, body);
+                let facts = facts.iter().filter(|f| f.label != "Size");
+                (
+                    event,
+                    facts.map(|f| format!("{}: {}", f.label, f.value)).collect(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// The import of a grab's act, if one started.
 pub(super) async fn import_of(pool: &PgPool, act: i64) -> Option<ImportRow> {
     let id: Option<i64> =
@@ -785,6 +809,14 @@ async fn two_feature_files_of_one_cut_need_a_match() {
                 && f.reason.as_deref() == Some("Two feature-length files"))
     );
     assert_eq!(kinds_after(fx.pool(), "import_unmatched").await, 1);
+    let release = format!("Release: {FILM}");
+    assert_eq!(
+        told(fx.pool()).await,
+        [(
+            "download.attention",
+            vec!["Reason: Needs a match".to_string(), release]
+        )]
+    );
     fx.db.drop_db().await;
 }
 
@@ -971,7 +1003,7 @@ async fn a_library_edited_since_the_grab_goes_on_under_the_grab_s_until_the_owne
 }
 
 #[tokio::test]
-async fn a_library_without_a_plex_section_holds_the_import() {
+async fn a_library_without_a_media_server_takes_the_import() {
     let Some(fx) = fixture("import_noplex").await else {
         return;
     };
@@ -981,18 +1013,7 @@ async fn a_library_without_a_plex_section_holds_the_import() {
     download(&fx, "NNNN1", &fx.content(FILM), 1.0).await;
     settle(&fx.deps).await;
     let (row, _) = only(fx.pool()).await;
-    assert_eq!(
-        (
-            row.state.as_str(),
-            row.wait_class.as_deref(),
-            row.wait_reason.as_deref()
-        ),
-        (
-            "found",
-            Some("no_plex_section"),
-            Some("Needs a Plex section")
-        )
-    );
+    assert_eq!(row.state, "named", "{:?}", wait_of(&row));
     fx.db.drop_db().await;
 }
 
@@ -2116,15 +2137,56 @@ async fn a_stop_the_owner_can_act_on_needs_attention() {
     library(&fx, "films", "movie", "Films", false).await;
     video(&fx.downloads.join(FILM).join(format!("{FILM}.mkv")));
     grab(&fx, &film("films", "ADAD1"), "confirmed", true).await;
-    download(&fx, "ADAD1", &fx.content(FILM), 1.0).await;
+    download(&fx, "ADAD1", "/elsewhere/Fixture", 1.0).await;
     settle(&fx.deps).await;
     let app = routes::router(fx.st.clone());
     let row = queue_row(&app, "ADAD1").await;
-    assert_eq!(row["attention"]["reason"], "Needs a Plex section", "{row}");
+    assert_eq!(
+        row["attention"]["reason"], "Download folder not mapped",
+        "{row}"
+    );
     assert_eq!(row["import"]["expected"], false, "{row}");
     assert!(stages(&row).iter().any(|s| s == "attention"), "{row}");
     let (status, _, summary) = call(&app, "GET", "/api/v1/summary", OWNER, None).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(summary["imports_attention"], 1, "{summary}");
+    fx.db.drop_db().await;
+}
+
+/// A movie with a folder of its own among the library's gets its new folder there; one without
+/// goes to the first with room.
+#[tokio::test]
+async fn a_title_with_its_own_folder_is_named_there() {
+    let Some(fx) = fixture("import_own_folder").await else {
+        return;
+    };
+    let root = fx.movies.display().to_string();
+    std::fs::create_dir_all(fx.movies.join("Films 4K")).unwrap();
+    let mut both = definition(&fx, "films", "movie", "Films", true);
+    both["destinations"] =
+        json!([{"root": root, "relative": "Films"}, {"root": root, "relative": "Films 4K"}]);
+    sqlx::query(
+        "INSERT INTO defined_libraries(id,creation_key,definition) VALUES('films','films',$1)",
+    )
+    .bind(both)
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    video(&fx.downloads.join(FILM).join(format!("{FILM}.mkv")));
+    grab(&fx, &film("films", "OWNF1"), "confirmed", true).await;
+    download(&fx, "OWNF1", &fx.content(FILM), 1.0).await;
+    sqlx::query(
+        "INSERT INTO native_title_profiles(library_id,kind,tmdb_id,folder_root,folder_relative,set_by)
+         VALUES('films','movie',4242,$1,'Films 4K','owner')",
+    )
+    .bind(&root)
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    settle(&fx.deps).await;
+    let (row, files) = only(fx.pool()).await;
+    assert_eq!(row.state, "named", "{files:?}");
+    let at = files.iter().find_map(|f| f.destination.clone()).unwrap();
+    assert!(at.starts_with(&format!("{root}/Films 4K/")), "{at}");
     fx.db.drop_db().await;
 }

@@ -170,7 +170,8 @@ pub async fn of_ids(
 }
 
 /// Remove the claims, the format rows and the markers of every arr but these: at start, before
-/// the jobs run. An arr that comes back reads its whole history again.
+/// the jobs run. An arr that comes back reads its whole history again. What was kept of its history
+/// stays ([`super::history`]).
 pub async fn keep_managers(pool: &PgPool, managers: &[String]) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let claims = sqlx::query("DELETE FROM download_claims WHERE NOT (manager = ANY($1))")
@@ -180,7 +181,14 @@ pub async fn keep_managers(pool: &PgPool, managers: &[String]) -> Result<u64, sq
         .rows_affected();
     super::formats::keep_managers(&mut tx, managers).await?;
     sqlx::query("DELETE FROM markers WHERE name = ANY($1) AND NOT (scope = ANY($2))")
-        .bind(&[HISTORY_LOADED, FILES_FULL_AT, super::formats::REFRESHED_AT][..])
+        .bind(
+            &[
+                HISTORY_LOADED,
+                FILES_FULL_AT,
+                super::formats::REFRESHED_AT,
+                super::history::KEPT,
+            ][..],
+        )
         .bind(managers)
         .execute(&mut *tx)
         .await?;

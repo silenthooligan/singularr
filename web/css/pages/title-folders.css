@@ -1,0 +1,17 @@
+/* The folders of a library whose title is not known: a list in the library's drawer, and the dialog that finds one. */
+@layer pages {
+  .tf-list { list-style: none; margin: 10px 0 0; padding: 0; border-block-start: 1px solid var(--line); }
+  .tf-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-block: 10px; border-block-end: 1px solid var(--line); }
+  .tf-name { flex: 1 1 18rem; min-inline-size: 0; overflow-wrap: anywhere; }
+  .tf-name :is(b, small) { display: block; }
+  .tf-name small { color: var(--text-2); font-size: var(--fs-sm); }
+  .tf-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tf-path { margin: 0 0 12px; overflow-wrap: anywhere; }
+  [data-tf-alert], [data-tf-said] { color: var(--bad); }
+  :is([data-tf-alert], [data-tf-said]):empty { display: none; }
+  .tf-titles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr)); gap: 4px 16px; border: 0; padding: 0; margin: 12px 0 0; min-inline-size: 0; }
+  .tf-titles label { display: grid; grid-template-columns: auto 40px minmax(0, 1fr); align-items: center; gap: 12px; padding: 8px; border-radius: 6px; cursor: pointer; }
+  .tf-titles label:is(:hover, :has(:checked)) { background: var(--head); }
+  .tf-titles :is(img, .mq-noart) { inline-size: 40px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 3px; }
+  .tf-titles small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
+}

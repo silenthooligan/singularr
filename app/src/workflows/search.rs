@@ -1,6 +1,7 @@
 //! Resolve the title, judge the offers and retain the exact evidence used by a grab.
 use super::{Runtime, grab};
 use crate::core::auth::Caller;
+use crate::core::config::IntegrationType;
 use crate::core::model::{Area, Need};
 use crate::{
     acquire::{
@@ -9,11 +10,7 @@ use crate::{
         native::{self, DecisionView, Judge, ResultsView, Target},
         wanted::holding,
     },
-    catalog::{
-        defined::{self, DefinedLibrary},
-        model::TitleKind,
-        store,
-    },
+    catalog::{defined::DefinedLibrary, model::TitleKind, own, store},
     core::error::{AppError, AppResult},
     policy::ActivePolicy,
 };
@@ -97,11 +94,15 @@ pub(super) struct Found {
     pub results: native::Results,
 }
 
+/// What a search names as its source.
+pub(super) const SOURCES: &str =
+    "Choose collected, direct, prowlarr or jackett as the indexer source.";
+
 /// One Native search: the title and what the library holds, then every offer of the source
 /// judged by the policy in force with the library's quality profile, a release that failed for
 /// the scope refused (`acquire::failed::refuse`). The interactive list and the automatic search
-/// (`native_auto`) both search through it. `source`: `collected`, `direct`
-/// or `prowlarr`; `asked`: which of Prowlarr's indexers, those set for interactive search (the
+/// (`native_auto`) both search through it. `source`: `collected`, `direct` or the type of an
+/// indexer manager; `asked`: which of a manager's indexers, those set for interactive search (the
 /// list) or for automatic search.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn discover(
@@ -116,7 +117,9 @@ pub(super) async fn discover(
     source: &str,
     asked: native::Asked,
 ) -> AppResult<Found> {
-    let (wanted, title_id) = target(s, kind, tmdb, episode, edition).await?;
+    let (mut wanted, title_id) = target(s, kind, tmdb, episode, edition).await?;
+    let records = s.metadata().records(s.pool());
+    wanted.known = records.names(kind, tmdb, &wanted.title, wanted.year).await;
     let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
     let editions = editions.list;
@@ -146,11 +149,12 @@ pub(super) async fn discover(
                     .active(s.pool(), s.config(), wanted.episode.is_none())
                     .await?
             }
-            // Prowlarr's results keep their links, sealed, for a grab.
-            "prowlarr" => (
+            // What a manager's indexers answer keeps its links, sealed, for a grab.
+            manager if IntegrationType::live_source(manager) => (
                 s.engines()
                     .indexers
                     .iter()
+                    .filter(|i| i.manager() == Some(manager))
                     .map(|i| {
                         crate::acquire::grabs::Linking::wrap(
                             s.pool(),
@@ -162,9 +166,7 @@ pub(super) async fn discover(
                 Vec::new(),
             ),
             _ => {
-                return Err(AppError::bad_request(
-                    "Choose collected, direct or prowlarr as the indexer source.",
-                ));
+                return Err(AppError::bad_request(SOURCES));
             }
         };
         let mut results = if source == "collected" {
@@ -177,9 +179,25 @@ pub(super) async fn discover(
         }
         results
     };
+    // A release under another of the title's names: who else goes by it decides.
+    let mut results = results;
+    let asks = results.asks();
+    if !asks.is_empty()
+        && let Some(known) = wanted.known.as_mut()
+    {
+        records.ask_names(kind, tmdb, known, &asks).await;
+        let judge = Judge {
+            wanted: &wanted,
+            policy: &policy.policy,
+            policy_hash: &policy.hash,
+            lane,
+            editions: &editions,
+            holding: &held,
+        };
+        native::judge_again(&mut results, &judge);
+    }
     // A release that failed in its download client for this scope is refused for it
     // (`acquire::failed`), here and so in the automatic search.
-    let mut results = results;
     let (season, episodes) = match episode {
         Some((season, number)) => (Some(season), vec![number]),
         None => (None, Vec::new()),
@@ -260,6 +278,7 @@ pub(crate) async fn target(
     Ok((
         Target {
             namesake_years,
+            known: None,
             title,
             year,
             tmdb: Some(tmdb),
@@ -274,18 +293,9 @@ pub(crate) async fn target(
     ))
 }
 
-/// The title's tags in its managers: the tags the Connected decision applies the policy's
-/// protections by (`hush-keep` and the like), from every manager that holds the title.
+/// The title's tags, its own and its managers': what the policy's protections go by.
 pub(crate) async fn title_tags(pool: &PgPool, title_id: i64) -> AppResult<Vec<String>> {
-    let mut tags: Vec<String> = Vec::new();
-    for engine in store::title_engines(pool, title_id).await? {
-        for tag in engine.tags {
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-                tags.push(tag);
-            }
-        }
-    }
-    Ok(tags)
+    Ok(crate::catalog::tags::of(pool, title_id).await?)
 }
 
 fn current(holding: &Holding, policy: &Policy, lane: &Lane) -> Current {
@@ -361,7 +371,7 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
     }
     let read = || async {
         let mut c = s.pool().acquire().await?;
-        defined::read(&mut c, &q.library).await
+        own::library(&mut c, &q.library, kind.as_str(), tmdb).await
     };
     let library = read()
         .await?
@@ -398,8 +408,10 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
     )
     .await?;
     let now = read().await?.filter(|l| !l.archived);
-    if now.as_ref().is_none_or(|l| l.revision != q.revision)
-        || policy.hash != s.policy().current().hash
+    if now.as_ref().is_none_or(|l| {
+        l.revision != q.revision
+            || l.definition.choices.profile != library.definition.choices.profile
+    }) || policy.hash != s.policy().current().hash
     {
         return Ok(Discovery::Changed);
     }

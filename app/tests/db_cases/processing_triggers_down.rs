@@ -38,6 +38,11 @@ const TAGGED: &str = r#"
         FROM titles WHERE tmdb_id = 604;
 "#;
 
+/// The reader of the tags asks a function of a later migration (0148). On the schema of 0085 it
+/// answers what it would have then: the tags the managers name.
+const TAGS_OF: &str = "CREATE FUNCTION title_tags_of(bigint) RETURNS text[] LANGUAGE sql STABLE AS
+    'SELECT ARRAY(SELECT DISTINCT unnest(tags) FROM title_engines WHERE title_id = $1)'";
+
 /// The catalog's id of the tagged title.
 async fn tagged(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT id FROM titles WHERE tmdb_id = 604")
@@ -114,10 +119,15 @@ async fn the_down_script_of_0085_gives_back_the_schema_before_it_and_the_upgrade
     sqlx::raw_sql(RULES).execute(p).await.unwrap();
     sqlx::raw_sql(TAGGED).execute(p).await.unwrap();
     let tags = vec!["keep".to_string()];
+    sqlx::raw_sql(TAGS_OF).execute(p).await.unwrap();
     assert_eq!(protections::read_tags(p, &tags).await.unwrap(), 1);
     assert!(tags_marked(p).await);
     let title = tagged(p).await;
     assert!(protections::protected(p, title, &[]).await.unwrap());
+    sqlx::raw_sql("DROP FUNCTION title_tags_of(bigint)")
+        .execute(p)
+        .await
+        .unwrap();
 
     roll_back(p).await.expect("the down script applies");
     let after = schema(p).await;

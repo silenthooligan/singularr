@@ -100,7 +100,8 @@ fn every_dynamic_range_reads_as_one_name() {
     let dv = read(&json!({"videoCodec": "x265", "videoDynamicRangeType": "DV HDR10"}))
         .with_dolby_vision_profile(8);
     assert_eq!(dv.names().range.as_deref(), Some("DV P8 HDR10"));
-    let sdr = read(&json!({"videoCodec": "x265"})).with_dolby_vision_profile(8);
+    let sdr =
+        read(&json!({"videoCodec": "x265", "videoDynamicRange": ""})).with_dolby_vision_profile(8);
     assert_eq!(sdr.names().range.as_deref(), Some("SDR"));
     assert!(dv.range.unwrap().is_hdr() && !Range::Sdr.is_hdr());
 }

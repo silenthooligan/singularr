@@ -287,6 +287,7 @@ async fn write_files(
                         file: &file,
                         assessment: &a,
                         facts_hash: &hash,
+                        edition_tag: None,
                         stamp,
                     },
                 )
@@ -319,6 +320,7 @@ async fn write_files(
                         file: &file,
                         assessment: &a,
                         facts_hash: &hash,
+                        edition_tag: None,
                         stamp,
                     },
                 )
@@ -356,6 +358,7 @@ async fn write_files(
                         file: &file,
                         assessment: &a,
                         facts_hash: &hash,
+                        edition_tag: None,
                         stamp,
                     },
                 )
@@ -826,13 +829,19 @@ pub async fn reassess(
     let stamp = assess.stamp();
     let default_edition = assess.default_edition();
     let mut report = ReassessReport::default();
+    let managers: HashSet<String> = sqlx::query_scalar("SELECT DISTINCT engine FROM title_engines")
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+    let managers = Arc::new(managers);
     let mut after = 0;
     loop {
         let rows = store::stale_copies(pool, &stamp, after, 1000).await?;
         let Some(last) = rows.last() else { break };
         after = last.0.id;
         report.examined += rows.len();
-        let assessor = assess.clone();
+        let (assessor, managers) = (assess.clone(), managers.clone());
         let assessed: Vec<(CopyRow, Assessment)> = tokio::task::spawn_blocking(move || {
             rows.into_iter()
                 .map(|(row, tags)| {
@@ -842,11 +851,14 @@ pub async fn reassess(
                         tags: &tags,
                         original_language: row.original_language.as_deref(),
                     };
-                    let a = assessor.assess_with_tag(
+                    let mut a = assessor.assess_with_tag(
                         &row.file_facts(),
                         &title,
                         row.edition_tag.as_deref(),
                     );
+                    if !managers.contains(&row.engine) {
+                        a.compared_with_nothing();
+                    }
                     (row, a)
                 })
                 .collect()

@@ -200,7 +200,7 @@
      server's to say: the drawer shows them. */
   function nativeAuto(anchor, t, scope) {
     if (anchor.getAttribute('aria-disabled') === 'true') return;
-    const libraries = MQ.releases.nativeLibraries(t);
+    const libraries = MQ.releases.nativeLibraries(t).filter(l => !scope.library || l.id === scope.library);
     if (!libraries.length) return;
     const season = scope.season != null && scope.episode == null;
     const run = async (library, source) => {
@@ -249,6 +249,84 @@
     const why = monitorTip();
     return html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost mq-monitor-remove" data-mon-remove="${l.id}" aria-describedby="mq-mon-lib-${l.id}"${raw(why ? ` aria-disabled="true" data-tip="${MQ.esc(why)}"` : '')}>${icon('trash', 'mq-icon--sm')}Remove from library</button>`;
   }
+  /** The title's quality profile and folder in a library: its own, or the library's. Shown where there is a choice. */
+  function monitorOwn(l) {
+    const profiles = mon.view.profiles || [], folders = l.folders || [], why = monitorTip();
+    const pick = (what, name, options, value, tip) => html`<label class="mq-monitor-own"${raw(why ? ` data-tip="${MQ.esc(why)}"` : tip ? ` data-tip="${tip}"` : '')}><span>${name}</span>
+      <select class="mq-input" data-mon-${what}="${l.id}" aria-label="${name} in ${l.name}"${raw(why ? ' disabled' : '')}>${options.map(([v, text]) => html`<option value="${v}"${raw(v === value ? ' selected' : '')}>${text}</option>`)}</select></label>`;
+    const label = p => profiles.find(x => x.id === p)?.label || p || 'None';
+    const standard = l.libraryProfile, own = l.ownProfile ? l.profile : '';
+    const others = profiles.filter(p => p.id !== standard || p.id === own).map(p => [p.id, p.label]);
+    if (own && !others.some(([v]) => v === own)) others.push([own, own + ' · Unavailable']);
+    return html`${others.length ? pick('profile', 'Profile', [['', label(standard) + ' · Library'], ...others], own) : ''}${folders.length > 1
+      ? pick('folder', 'Folder', [['', 'First with room'], ...folders.map(f => [f, f])], l.ownFolder || '', 'Where new files of this title go') : ''}`;
+  }
+  /** A movie's editions in a library that keeps it: those wanted, each with its own state, and those held beside
+      them. None wanted: any will do. */
+  function monitorCuts(l) {
+    if (show || !l.inLibrary || !l.editions) return '';
+    const why = monitorTip(), off = tip => raw(tip ? ` aria-disabled="true" data-tip="${MQ.esc(tip)}"` : '');
+    const any = !l.editions.some(e => e.wanted);
+    const one = e => {
+      const stop = MQ.releases.autoUnavailable();
+      const find = e.wanted && !e.held && l.monitored && MQ.releases.nativeLibraries({ kind: 'movie' }).some(x => x.id === l.id);
+      return html`<li class="mq-cut"><b>${e.label}</b>${e.state ? monitorState(e, true) : html`<small data-tip="The file stays. No better one is searched for.">Not chosen</small>`}
+        ${find ? html`<button type="button" class="mq-cut-btn" data-native-auto data-library="${l.id}" data-edition="${e.label}" aria-label="${AUTO} for ${e.label}"${raw(stop ? '' : ` data-tip="${AUTO}"`)}${off(stop)}>${icon('search', 'mq-icon--sm')}</button>` : ''}
+        ${e.wanted ? html`<button type="button" class="mq-cut-btn" data-cut-drop="${e.key}" data-library="${l.id}" aria-label="Stop looking for ${e.label} in ${l.name}"${raw(why ? '' : ' data-tip="Stop looking for this edition"')}${off(why)}>${icon('x', 'mq-icon--sm')}</button>` : ''}</li>`;
+    };
+    return html`<div class="mq-monitor-cuts"><span class="mq-monitor-cuts-name" id="mq-cuts-${l.id}">Editions</span>
+      ${any ? html`<span>Any edition</span>` : ''}
+      ${any && l.editions.length < 2 ? '' : html`<ul aria-labelledby="mq-cuts-${l.id}">${l.editions.map(one)}</ul>`}
+      <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-cut-add="${l.id}" aria-label="Add edition in ${l.name}"${raw(why ? '' : ' data-tip="Each edition is searched for and kept separately"')}${off(why)}>${icon('plus', 'mq-icon--sm')}Add edition</button></div>`;
+  }
+  /** The editions a library wants of the movie sent, and the row drawn from the answer. */
+  async function cutsSend(l, editions) {
+    if (mon.busy) return false;
+    mon.busy = true;
+    const r = await MQ.send('PUT', `/titles/${encodeURIComponent(id)}/monitoring/editions`, { library: l.id, editions });
+    mon.busy = false;
+    if (r.ok && Array.isArray(r.data?.libraries)) {
+      monitorTake(r.data, {});
+      monitorPaint();
+      mon.root?.querySelector(`[data-cut-add="${CSS.escape(l.id)}"]`)?.focus({ preventScroll: true });
+      return true;
+    }
+    const word = 'Couldn’t change editions';
+    MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">${word}</span>` : word, 'bad');
+    return false;
+  }
+  const cutLibrary = key => (mon.view?.libraries || []).find(l => l.id === key);
+  /** An edition added to those wanted. A movie that wanted any keeps the ones it holds. */
+  function cutAdd(anchor) {
+    if (anchor.getAttribute('aria-disabled') === 'true') return;
+    const l = cutLibrary(anchor.dataset.cutAdd); if (!l) return;
+    const wanted = l.editions.filter(e => e.wanted), kept = (wanted.length ? wanted : l.editions).map(e => e.key);
+    const add = name => cutsSend(l, [...kept, name]);
+    const rows = new Map(l.editions.filter(e => !e.wanted).map(e => [e.key, { name: e.label, detail: 'In the library', run: () => add(e.key) }]));
+    for (const e of mon.view.editions || []) if (!l.editions.some(x => x.key === e.key)) rows.set(e.key, { name: e.label, run: () => add(e.key) });
+    choiceMenu(anchor, 'Add edition', [...rows.values(), { name: 'Another edition', detail: 'By name', run: () => cutName(anchor, add) }]);
+  }
+  /** An edition the list does not know, by name, in place of the button. */
+  function cutName(anchor, add) {
+    const form = MQ.el(html`<form class="mq-cut-form"><input class="mq-input" name="edition" maxlength="60" required aria-label="Edition name" placeholder="Edition name" autocomplete="off">
+      <button type="submit" class="mq-btn mq-btn--sm">Add</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-cancel>Cancel</button></form>`);
+    const back = () => { form.replaceWith(anchor); anchor.focus({ preventScroll: true }); };
+    anchor.replaceWith(form);
+    form.elements.edition.focus({ preventScroll: true });
+    form.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); back(); } });
+    form.querySelector('[data-cancel]').addEventListener('click', back);
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      const name = form.elements.edition.value.trim();
+      if (name) await add(name);
+    });
+  }
+  /** One edition no longer wanted. A file of it stays. */
+  function cutDrop(button) {
+    if (button.getAttribute('aria-disabled') === 'true') return;
+    const l = cutLibrary(button.dataset.library); if (!l) return;
+    cutsSend(l, l.editions.filter(e => e.wanted && e.key !== button.dataset.cutDrop).map(e => e.key));
+  }
   /** The movie's or the whole show's choice in each Native library, and its state there. */
   function monitorBlock() {
     if (mon.failed) return html`<p class="mq-monitor-failed">Couldn’t load monitoring <button type="button" data-mon-retry>Retry</button></p>`;
@@ -256,7 +334,7 @@
     return libraries.length ? html`<div class="mq-monitoring">${libraries.map(l => html`<div class="mq-monitor">
       <label class="mq-monitor-switch">${monitorSwitch(l.id, {}, l.monitored, `Monitored in ${MQ.choiceName(l, libraries)}`)}<span>Monitored</span></label>
       <span class="mq-monitor-library" id="mq-mon-lib-${l.id}">${MQ.choiceName(l, libraries)}</span>
-      <span class="mq-monitor-state">${monitorState(l)}${l.reason && l.reason !== l.stateReason ? html`<small class="mq-monitor-why">${l.reason}</small>` : ''}</span>${monitorRemoveButton(l)}</div>`)}</div>` : '';
+      <span class="mq-monitor-state">${monitorState(l)}${l.reason && l.reason !== l.stateReason ? html`<small class="mq-monitor-why">${l.reason}</small>` : ''}</span>${monitorOwn(l)}${monitorRemoveButton(l)}</div>${monitorCuts(l)}`)}</div>` : '';
   }
   /** Monitor: a title the catalog lacks, brought in by a Native library's choice. */
   function monitorButton() {
@@ -278,6 +356,8 @@
     if (slot) slot.innerHTML = String(monitorButton());
     const block = $('[data-monitoring]', root);
     if (block) block.innerHTML = String(monitorBlock());
+    // The block lists the editions wanted, with their states: the page's own list of missing ones would say them twice.
+    if (mon.view?.libraries?.some(l => l.inLibrary && l.editions)) $$('.mq-copy-missing', root).forEach(el => el.remove());
     const flags = $('.mq-hero-flags', root);
     const flag = $('[data-unmonitored]', flags);
     if (flags && !selectedNative() && mon.view?.titleId != null) {
@@ -337,16 +417,47 @@
     if (input.isConnected) return;
     (mon.root?.querySelector(where) || document.querySelector(where))?.focus({ preventScroll: true });
   }
-  /** Monitor pressed: the title monitored in the one library, or in the one chosen; the page is drawn again. */
+  /** The title's own profile and folder in a library sent: the answer is that library's view now, null when it failed. */
+  async function ownSend(library, own) {
+    const r = await MQ.send('PUT', `/titles/${encodeURIComponent(id)}/profile`, { library, ...own });
+    if (r.ok && Array.isArray(r.data?.libraries)) return r.data;
+    const word = 'Couldn’t change the profile';
+    MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">${word}</span>` : word, 'bad');
+    return null;
+  }
+  /** A profile or folder chosen for the title in a library; the choice goes back when it was not saved. */
+  async function ownChange(select) {
+    const what = select.hasAttribute('data-mon-profile') ? 'profile' : 'folder';
+    const library = (mon.view?.libraries || []).find(l => l.id === select.getAttribute('data-mon-' + what));
+    if (!library || mon.busy) { monitorPaint(); return; }
+    const own = { profile: library.ownProfile ? library.profile : null, folder: library.ownFolder || null, [what]: select.value || null };
+    mon.busy = true; select.disabled = true;
+    const answer = await ownSend(library.id, own);
+    mon.busy = false;
+    if (answer) monitorTake(answer, {});
+    monitorPaint();
+    mon.root?.querySelector(`[data-mon-${what}="${CSS.escape(library.id)}"]`)?.focus({ preventScroll: true });
+  }
+  /** Monitor pressed: the title monitored in the one library, or in the one chosen, with the quality profile chosen
+      where there are several; the page is drawn again. */
   function monitorTitle(anchor) {
     if (anchor.getAttribute('aria-disabled') === 'true' || mon.busy) return;
     const libraries = mon.view?.libraries || [];
-    const run = async library => {
+    const run = async (library, profile) => {
       mon.busy = true; anchor.setAttribute('aria-busy', 'true');
-      const answer = await monitorSend(library.id, { monitored: true });
+      // The profile first: a search may start as soon as the title is monitored.
+      const ready = !profile || await ownSend(library.id, { profile, folder: library.ownFolder || null });
+      const answer = ready && await monitorSend(library.id, { monitored: true });
       mon.busy = false; anchor.removeAttribute('aria-busy');
       if (answer) location.reload();
     };
+    const profiles = mon.view.profiles || [];
+    if (profiles.length > 1) {
+      const choices = l => [...profiles].sort((a, b) => (b.id === l.libraryProfile) - (a.id === l.libraryProfile))
+        .map(p => ({ name: p.label, detail: p.id === l.libraryProfile ? 'Library profile' : '', run: () => run(l, p.id === l.libraryProfile ? '' : p.id) }));
+      choiceMenu(anchor, 'Monitor in', libraries.flatMap(l => [{ heading: MQ.choiceName(l, libraries) }, ...choices(l)]));
+      return;
+    }
     if (libraries.length === 1) { run(libraries[0]); return; }
     choiceMenu(anchor, 'Monitor in', libraries.map(l => ({ name: MQ.choiceName(l, libraries), run: () => run(l) })));
   }
@@ -523,7 +634,7 @@
           MQ.join((t.genres || []).slice(0, 4), ', '),
           show ? fmt.cap(t.status) : '',
         ])}
-        ${lib ? html`<dl class="mq-library-strip">${[['Quality profile', lib.profile], ['File size', lib.size ? fileSize(lib.size) : ''], ['Original language', fmt.lang(t.language)]].filter(([, value]) => value).map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>` : ''}
+        ${lib ? html`<dl class="mq-library-strip">${[['Quality profile', lib.profile], ['File size', lib.size ? fileSize(lib.size) : ''], ['Original language', fmt.lang(t.language)], ['Tags', (lib.tags || []).join(', ')]].filter(([, value]) => value).map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>` : ''}
         ${t.tagline ? html`<p class="mq-hero-tagline">${t.tagline}</p>` : ''}
         <div class="mq-hero-actions">${actions}</div>
       </div></div></div>`;
@@ -739,6 +850,34 @@
     MQ.toast('Protection cleared', 'ok');
     location.reload();
   }
+  /* The title's own tags. A tag the rules go by protects its files from replacement. */
+  async function editTags(t) {
+    const path = `/titles/${encodeURIComponent(id)}/tags`;
+    let state;
+    try { state = await MQ.api(path); } catch { state = null; }
+    if (!state) { MQ.toast('Couldn’t read the tags', 'bad'); return; }
+    const given = new Map(state.tags.filter(x => x.manager).map(x => [x.tag, x.manager]));
+    const own = state.tags.filter(x => x.own).map(x => x.tag);
+    const known = new Set(state.protecting.map(x => x.tag));
+    const others = [...given.keys()].filter(x => !known.has(x));
+    const nameOf = x => (MQ.workspace?.integrations || []).find(i => i.id === x)?.name || fmt.cap(x);
+    const d = MQ.dialog({ title: `Tags of ${t.title}`, body: html`<div class="mq-stack">
+        ${state.protecting.length ? html`<fieldset class="mq-fgroup"><legend>Protect from replacement</legend>${state.protecting.map(p => html`<label class="tl-tag"><input type="checkbox" class="mq-check" data-protecting value="${p.tag}"${raw(own.includes(p.tag) || given.has(p.tag) ? ' checked' : '')}${raw(given.has(p.tag) ? ' disabled' : '')}><span>${p.tag}</span><small>${given.has(p.tag) ? `Set in ${nameOf(given.get(p.tag))}` : fmt.cap(p.label)}</small></label>`)}</fieldset>` : ''}
+        <label class="mq-field"><span>Other tags</span><input class="mq-input" data-tags maxlength="600" value="${own.filter(x => !known.has(x)).join(', ')}"><small>Separated by commas</small></label>
+        ${others.length ? html`<p class="c-dim">Set in the manager: ${others.join(', ')}</p>` : ''}</div>`,
+      foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Save</button>` });
+    $('[data-yes]', d.el).addEventListener('click', async e => {
+      const tags = [...$$('[data-protecting]:checked:not(:disabled)', d.el).map(x => x.value),
+        ...$('[data-tags]', d.el).value.split(',').map(x => x.trim()).filter(Boolean)];
+      e.target.disabled = true;
+      const r = await MQ.send('PUT', path, { tags });
+      e.target.disabled = false;
+      if (!r.ok) { MQ.toast(r.data?.detail || 'Couldn’t save the tags', 'bad'); return; }
+      d.close();
+      MQ.toast('Tags saved', 'ok');
+      location.reload();
+    });
+  }
   const fileSize = bytes => fmt.size(bytes).replace(/([KMGT])B$/, '$1iB');
   const qualityName = f => [resolutionWord(f), f.source].filter(Boolean).join(' ') || fmt.quality(f.quality);
   const soundLanguages = f => fmt.langs(f.media?.languages?.length ? f.media.languages : f.audioLangs, 99);
@@ -823,8 +962,8 @@
   function placedFiles(t) {
     if (!t.placedFiles?.length || !matchMedia('(min-width: 901px)').matches) return '';
     return html`<section class="mq-panel mq-placed-files" aria-label="Placed files">
-      <h3>On disk · Awaiting server confirmation</h3>
-      <p class="muted">The file is in its library folder. Plex must confirm the same file before Singularr marks it available.</p>
+      <h3>On disk · Awaiting confirmation</h3>
+      <p class="muted">The file is in its library folder. It counts as available once it was read there.</p>
       ${t.placedFiles.map(file => {
         const episodes = file.season == null ? '' : (file.episodes || []).map(n => 'S' + String(file.season).padStart(2,'0') + 'E' + String(n).padStart(2,'0')).join(', ');
         const tracks = file.sidecars?.tracks;
@@ -992,7 +1131,7 @@
         !Number.isSafeInteger(Number(id.slice(6)))) return null;
     const matches = (MQ.workspace?.libraries || []).filter(l => l.kind === 'movie' && l.id === chosen);
     const lib = matches[0];
-    // The workspace omits management for a discovered Plex section.
+    // The workspace omits management for a discovered media server section.
     const discovered = lib?.plexKey && !lib.ownerDefined && (lib.management == null || lib.management === 'discovery');
     if (matches.length !== 1 || !(lib.management === 'connected' || discovered) ||
         !lib.manager || lib.manager !== t.library?.manager || Number.isSafeInteger(lib.nativeSearchRevision)) return null;
@@ -1660,7 +1799,8 @@
       fitCast(root);
       const go = sectionBar(root);
       const m = /^(movie|show)-(\d+)$/.exec(id);
-      root.addEventListener('change', e => { const input = e.target.closest('[data-mon]'); if (input) monitorFlip(input); });
+      root.addEventListener('change', e => { const input = e.target.closest('[data-mon]'); if (input) monitorFlip(input);
+        const own = e.target.closest('[data-mon-profile],[data-mon-folder]'); if (own) ownChange(own); });
       root.addEventListener('click', e => {
         const monitor = e.target.closest('[data-monitor]');
         if (monitor) { monitorTitle(monitor); return; }
@@ -1677,7 +1817,11 @@
         const native = e.target.closest('[data-native-search]');
         if (native) { MQ.releases.openNative(t, native.dataset); return; }
         const auto = e.target.closest('[data-native-auto]');
-        if (auto) { nativeAuto(auto, t, { label: t.title }); return; }
+        if (auto) { nativeAuto(auto, t, { label: t.title, edition: auto.dataset.edition, library: auto.dataset.library }); return; }
+        const adds = e.target.closest('[data-cut-add]');
+        if (adds) { cutAdd(adds); return; }
+        const drops = e.target.closest('[data-cut-drop]');
+        if (drops) { cutDrop(drops); return; }
         const search = e.target.closest('[data-title-search="title"]');
         if (search) { runSearch(search, t, titleScope(t)); return; }
         const all = e.target.closest('[data-castall]');
@@ -1689,7 +1833,7 @@
           MQ.menu(more, [
             plexOnly(t) ? null : { label: 'Refresh metadata', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', kind) },
             inLibrary(t) && !plexOnly(t) ? { label: 'Edit quality profile and monitoring', icon: 'edit', disabled: true, tip: MQ.needTip('manager', kind) } : null,
-            inLibrary(t) && !plexOnly(t) ? { label: 'Protect from replacement', icon: 'shield', disabled: true, tip: MQ.needTip('manager', kind) } : null,
+            MQ.live && inLibrary(t) && m ? { label: 'Edit tags', icon: 'tag', onClick: () => editTags(t) } : null,
             t.processing && MQ.live ? (t.processing.protection
               ? { label: 'Clear processing protection', icon: 'shield', onClick: () => unprotect() }
               : { label: 'Protect from processing', icon: 'shield', onClick: () => protect(t) }) : null,

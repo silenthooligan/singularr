@@ -149,7 +149,7 @@
         ${fact('Torrent client',state(s.submission?.torrent))}
         ${fact('Usenet client',state(s.submission?.usenet))}
         ${fact('Import',state(s.import))}
-        ${fact('Plex discovery',state(s.discovery))}
+        ${fact('Media server',state(s.discovery))}
         ${fact('Playback',state(s.playback))}
         ${fact('Requests','Review pending and approved requests separately. Requester access needs a fresh check.')}
         ${fact('Subtitles','Inventory and examples only. Keep any existing subtitle service until placement is verified.')}

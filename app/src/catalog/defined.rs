@@ -2,6 +2,7 @@
 use super::configuration::{Binding, Choices};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, types::Json};
+use std::collections::HashMap;
 use utoipa::ToSchema;
 
 /// The kinds of library the owner adds, in the order Add library offers them: movies, shows,
@@ -76,7 +77,7 @@ pub async fn active(pool: &PgPool) -> Result<Vec<ActiveLibrary>, sqlx::Error> {
     sqlx::query_as(
         "SELECT d.id,d.revision,d.definition,s.library AS section_library,s.section AS section_key,
         (SELECT count(*) FROM defined_plex_titles t WHERE t.id=d.id) AS titles
-        FROM defined_libraries d LEFT JOIN defined_plex_sections s ON s.id=d.id
+        FROM defined_libraries d LEFT JOIN linked_server_sections s ON s.id=d.id
         WHERE NOT d.archived ORDER BY lower(d.definition->'choices'->>'displayName'),d.id",
     )
     .fetch_all(pool)
@@ -100,7 +101,7 @@ pub async fn source_options(pool: &PgPool) -> Result<Vec<PlexSourceOption>, sqlx
         "SELECT s.observed_name AS name, jsonb_build_object('source',s.source,
         'machine',s.machine,'section',s.section,'kind',s.kind) AS binding, d.id AS linked_library,
         coalesce(l.locations, '{}') AS locations
-        FROM linkable_plex_sections s LEFT JOIN defined_plex_sections d ON d.library=s.library
+        FROM linkable_plex_sections s LEFT JOIN linked_server_sections d ON d.library=s.library
         LEFT JOIN libraries l ON l.id=s.library
         ORDER BY lower(s.observed_name),s.source,s.section",
     )
@@ -139,6 +140,64 @@ pub async fn observed(conn: &mut PgConnection, binding: &Binding) -> Result<bool
     .bind(&binding.kind)
     .fetch_one(conn)
     .await
+}
+
+/// Where a file its media server lists is on this host: the copy `c` of the library `d`. The server
+/// may see a destination's folder under another name, which the destination says. A path below none
+/// of those folders is the same on both. A file Singularr read itself is where it says.
+pub const HERE: &str = "CASE WHEN c.engine='singularr' THEN c.relative_path ELSE coalesce((
+    SELECT concat_ws('/',rtrim(x->>'root','/'),nullif(trim(BOTH '/' FROM x->>'relative'),''))
+        ||substr(c.relative_path,length(rtrim(x->>'plexFolder','/'))+1)
+    FROM jsonb_array_elements(d.definition->'destinations') x
+    WHERE starts_with(c.relative_path,rtrim(x->>'plexFolder','/')||'/')
+    ORDER BY length(rtrim(x->>'plexFolder','/')) DESC LIMIT 1),c.relative_path) END";
+
+/// The library Singularr manages that holds the copy `c` its media server lists, and the file on
+/// this host ([`HERE`]): `own.library`, `own.folder` and `own.name`. No row for any other copy.
+pub fn own_file() -> String {
+    format!(
+        "SELECT o.library,regexp_replace(o.path,'/[^/]*$','') AS folder,
+            regexp_replace(o.path,'^.*/','') AS name
+         FROM (SELECT d.id AS library,{HERE} AS path
+               FROM defined_plex_sections p
+               JOIN defined_libraries d ON d.id=p.id AND NOT d.archived
+                    AND d.definition->'choices'->>'mode'='native'
+               WHERE p.library=c.library_id AND p.source=c.engine) o"
+    )
+}
+
+/// The library Singularr manages that holds a copy now: its id and its name.
+pub async fn holder(
+    conn: &mut PgConnection,
+    copy: i64,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id,d.definition->'choices'->>'displayName' FROM copies c
+         JOIN defined_plex_sections p ON p.library=c.library_id AND p.source=c.engine
+         JOIN defined_libraries d ON d.id=p.id AND NOT d.archived
+              AND d.definition->'choices'->>'mode'='native'
+         WHERE c.id=$1",
+    )
+    .bind(copy)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The paths on this host ([`HERE`]) of those copies that media servers list for owner-defined
+/// libraries, by copy.
+pub async fn here(pool: &PgPool, copies: &[i64]) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if copies.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let found: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT c.id,{HERE} FROM copies c
+         JOIN defined_plex_sections p ON p.library=c.library_id AND p.source=c.engine
+         JOIN defined_libraries d ON d.id=p.id WHERE c.id=ANY($1)"
+    )))
+    .bind(copies)
+    .fetch_all(pool)
+    .await?;
+    Ok(found.into_iter().collect())
 }
 
 pub async fn read(
@@ -256,6 +315,7 @@ pub(crate) async fn inventory_in(conn: &mut PgConnection) -> Result<Inventory, s
         "WITH seen AS (
             SELECT l.*,max(l.updated_at) OVER (PARTITION BY l.integration) AS last_listing
             FROM libraries l WHERE l.section_key IS NOT NULL
+              AND l.integration IS DISTINCT FROM 'singularr'
         )
         SELECT l.id AS library,l.name AS observed_name,coalesce(l.integration,'') AS source,
                coalesce(l.machine_id,'') AS machine,l.section_key AS section,l.kind,

@@ -31,6 +31,7 @@ pub mod read;
 pub mod subtitles;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+pub mod title_lists;
 pub mod whisper;
 
 /// Types appearing in the public connector ports and their asynchronous implementations.

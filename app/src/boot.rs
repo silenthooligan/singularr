@@ -421,6 +421,8 @@ struct Generation {
     subtitles: Option<tokio::task::JoinHandle<()>>,
     /// The removal of what the owner's rules let go, with the jobs (#677).
     retention: Option<tokio::task::JoinHandle<()>>,
+    /// The titles added from lists, with the jobs (#712).
+    title_lists: Option<tokio::task::JoinHandle<()>>,
     jobs: Option<singularr::lifecycle::jobs::Jobs>,
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
@@ -469,6 +471,10 @@ impl Generation {
         if let Some(retention) = self.retention {
             retention.abort();
             let _ = retention.await;
+        }
+        if let Some(lists) = self.title_lists {
+            lists.abort();
+            let _ = lists.await;
         }
         if let Some(sync) = &self.sync {
             sync.stop();
@@ -969,7 +975,7 @@ async fn owner_generation(
                 processing: processing_deps,
                 // The imports with the sync: they read the grabs' downloads and the libraries.
                 imports: config.sync.enabled.then(|| {
-                    singularr::import::ImportDeps::of(
+                    let imports = singularr::import::ImportDeps::of(
                         &config,
                         pool.clone(),
                         journal.clone(),
@@ -977,7 +983,11 @@ async fn owner_generation(
                         Arc::new(editions.list.clone()),
                         metadata.clone(),
                     )
-                    .with_media(engines.clone())
+                    .with_media(engines.clone());
+                    match &sync {
+                        Some(s) => imports.with_reading(&config, s.jobs().deps.assess.clone()),
+                        None => imports,
+                    }
                 }),
                 plays: plays_deps,
                 locations: location_deps,
@@ -1063,6 +1073,10 @@ async fn owner_generation(
     let retention = jobs
         .is_some()
         .then(|| singularr::retention::spawn(state.clone()));
+    // And the titles the lists name.
+    let title_lists = jobs
+        .is_some()
+        .then(|| singularr::title_lists::spawn(state.clone()));
     let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,
@@ -1072,6 +1086,7 @@ async fn owner_generation(
         scheduled,
         subtitles,
         retention,
+        title_lists,
         jobs,
         sync,
         lease,
@@ -1095,6 +1110,7 @@ mod tests {
             scheduled: None,
             subtitles: None,
             retention: None,
+            title_lists: None,
             sync: None,
             lease: None,
             fenced: Some(fenced),

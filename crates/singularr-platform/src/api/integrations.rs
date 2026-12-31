@@ -50,8 +50,8 @@ pub trait Integrations: Clone + Send + Sync + 'static {
 pub struct IntegrationPanel {
     pub id: String,
     /// `plex`, `radarr`, `sonarr`, the download clients `qbittorrent`,
-    /// `transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `tdarr`, `hush`, `seerr`,
-    /// `tautulli`, and the metadata providers `tmdb`, `tvdb`.
+    /// `transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `jackett`, `tdarr`, `hush`,
+    /// `seerr`, `tautulli`, and the metadata providers `tmdb`, `tvdb`.
     #[serde(rename = "type")]
     pub kind: String,
     /// The group of its type: `server`, `managers`, `downloads`, `indexers`, `processing`,
@@ -363,8 +363,8 @@ async fn integration_indexers<S: Integrations>(
 
 /// Choose the actions Singularr may take on this integration.
 /// Only an owner may enable `place` or the actions reserved for requests, imports and recordings.
-/// Each of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,
-/// `delete-files`, `write-subtitles`, `download-subtitles`, `make-subtitles`,
+/// Each of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`,
+/// `replace-processed`, `rename-files`, `delete-files`, `write-subtitles`, `download-subtitles`, `make-subtitles`,
 /// `translate-subtitles`, `remove-download`, `export-recording` and `replace-recording` requires an explicit entry in `actions`.
 /// A blanket `act` leaves them unchanged. A blanket `read` revokes every action.
 /// Changes take effect immediately and each creates an `integration_access_changed` event.

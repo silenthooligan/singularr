@@ -1,6 +1,6 @@
 # Subtitles in Singularr
 
-On desktop open **Subtitles** in the sidebar. Choose a movie or show library managed by Singularr with a linked Plex section. This view lists server catalog copies, including separate editions, episode files and multi-episode files. It does not inventory an unlinked folder, an unmanaged section, or a download awaiting catalog discovery. The title page can show pending placement evidence separately.
+On desktop open **Subtitles** in the sidebar. Choose a movie or show library managed by Singularr with a linked media server section. This view lists server catalog copies, including separate editions, episode files and multi-episode files. It does not inventory an unlinked folder, an unmanaged section, or a download awaiting catalog discovery. The title page can show pending placement evidence separately.
 
 Search by title, then use the filters on each page of up to 25 files. Use **Details** to keep a link to that library and copy. The episode numbers and edition travel with the file. A changed edition, reassigned episode or retired file requires a fresh selection. **Open title** opens the corresponding season or movie. When title details also contain that copy, its file drawer opens. If the title page shows a different version, use **Review subtitles for copy** to return to the selected file.
 
@@ -8,7 +8,7 @@ Search by title, then use the filters on each page of up to 25 files. Use **Deta
 | --- | --- |
 | Preferred | A track on this copy matches the language and selected flags. No timing check is implied. |
 | Present | Other tracks are present. Review the language and flags. |
-| Missing | Plex explicitly reported an empty track list and the folder check found no matching files. |
+| Missing | The media server explicitly reported an empty track list and the folder check found no matching files. |
 | Unknown | A server report, language, origin or accessibility flag is incomplete or unverified. |
 | Unreadable | The configured folder or video could not be checked safely. Review the path, access, file size and possible name collisions. |
 

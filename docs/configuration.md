@@ -40,11 +40,13 @@ A connection defined in the environment or instance file stays under the deploym
 
 ### Browse a Plex library managed by Singularr
 
-After connecting Plex to Singularr, open **Movies** or **Shows**. Titles with a TMDB identity appear after the first full library sync. Use the library filter to select a Plex section. A title held in two sections appears once and lists both locations.
+After connecting Plex to Singularr, open **Movies** or **Shows**. Titles with a TMDB identity appear after the first full library sync. Use the library filter to select a section. The same holds for a Jellyfin or Emby server when no Plex server is connected. A title held in two sections appears once and lists both locations.
 
-A Plex holding records what the server reported. A series may be present while individual episodes still need verification. Viewers can open the episode picker and request a specific episode. Connected installations continue to use their configured managers for monitoring and file information.
+A Plex holding records what the server reported. A series may be present while individual episodes still need verification. Viewers can open the episode picker and request a specific episode. A library that Radarr or Sonarr manages keeps using that manager for monitoring and file information, also when Singularr manages another library beside it.
 
 When Singularr manages your media, each library keeps its own monitoring for a movie, a whole show, a season or an episode. The owner sets it on the title page: **Monitor** for a title outside the catalog, then the **Monitored** switch beside each library, season and episode. A choice for a show covers its regular seasons, and a choice for a season covers its episodes, until a narrower choice replaces it. Specials stay unmonitored until you choose them. Each scope reads one state: Unmonitored, Not released or Not aired, Missing, In Plex or Unverified when Plex holds it and its file has not been read, Can be upgraded, or Available. A change records the choice in the journal and starts no search or download. The owner API exposes `GET` and `PUT` on `/api/v1/titles/{id}/monitoring`, where `{id}` is `movie-<tmdb>` or `show-<tmdb>`. Choose **Unmonitored** on Movies or Shows to list the titles no library monitors.
+
+A title can have its own quality profile in a library. Choose it under **Profile** beside its switch, or together with the library when you press **Monitor**. Searches, upgrades and imports of that title then use it, and every other title keeps the library's. A library with several folders also offers **Folder**: where a new folder for the title is made. An existing title folder stays where it is, and changing either setting moves and downloads nothing. This is how one media server library holds an HD and a 4K folder. The owner API takes both on `PUT /api/v1/titles/{id}/profile`. An API key can change the profile but not the folder.
 
 ### Back up a saved connection
 
@@ -63,21 +65,30 @@ Open **Settings → Libraries** to verify the manager of each library. Movies ca
 **Singularr** is the built-in manager. Earlier versions called it Native. Choose **Settings → Libraries → Switch manager** under the current manager, or expand a library in the sidebar and choose **Manage library → Switch manager**. This choice applies to one movie or show library.
 
 1. Back up both setups. Check downloads and imports in both apps. For a linked section, use **Compare** to review available inventory and monitoring differences. Pause competing automation before enabling a second importer.
-2. Choose **Use Singularr** to pick a local quality profile, download category and destination. Confirm the Plex folder mapping. Check **Indexers**, **Download clients** and the placement worker before starting any work.
+2. Choose **Use Singularr** to pick a local quality profile, download category and destination. Confirm the server folder mapping. Check **Indexers**, **Download clients** and the placement worker before starting any work.
 3. For the reverse direction, choose **Use Radarr** for movies or **Use Sonarr** for shows. Connect the service if prompted, then return to the same library. Choose the exact instance and its mapped profile. If no matching profile is available, open **Rules → Quality profiles**, edit the matching profile and find **Target → Manager profiles**. Saved Singularr destinations and download category stay inactive while the external manager handles imports.
 4. Choose **Review switch** and verify the library, manager, profile and destination. Confirm the switch, then check **Managed by**. To reverse it, repeat the steps with the previous manager and profile.
 
-The assignment changes inside Singularr. Files and existing title records stay in place. A search for a title or file from another manager is unavailable in the selected library. Check the destination manager's catalog before relying on it. Switching managers alone leaves rules, monitoring, history, permissions and automation unchanged. Verify monitoring and folder ownership before resuming automation. Keep the previous manager available for recovery.
+The assignment changes inside Singularr. Files and existing title records stay in place. From the next media server sync on, Singularr reads the files of a library it manages from the media server, whatever the workspace default is. It knows then what the library holds, what is missing and what can be upgraded. While the previous manager still lists the same files, the totals count each file once. Wait for that sync before turning on scheduled search. A search for a title or file from another manager is unavailable in the selected library. Check the destination manager's catalog before relying on it. Switching managers alone leaves rules, monitoring, history, permissions and automation unchanged. Verify monitoring and folder ownership before resuming automation. Keep the previous manager available for recovery.
 
-**Set up Singularr** on an external catalog creates a separate library. If the matching Plex section already appears in Libraries, switch that section instead. A separate library does not transfer the catalog.
+**Set up Singularr** on an external catalog creates a separate library. If the matching media server section already appears in Libraries, switch that section instead. A separate library does not transfer the catalog.
 
 ### Move monitoring to Singularr
 
-1. Keep the manager connected for read access. Back up first, finish pending work and pause competing importers and automation. Switch one library to Singularr, or create a separate Singularr library for this trial.
-2. Under **Settings → Libraries**, select the Singularr library and choose **Move monitoring**. Pick the source instance and library. Filter by title or TMDB ID. Review up to 500 movies or 10 shows together. A smaller batch makes it easier to isolate incomplete records.
-3. Choose **Review choices**. Check the destination, quality profile and each change. Singularr verifies the current Radarr movie switches or the Sonarr series, seasons and episodes. A disabled series stays off. Future regular seasons turn on only when Sonarr explicitly monitors all new items. For mixed settings each episode needs matching TMDB and TVDB identities. Resolve missing and ambiguous matches before retrying.
-4. Once both queues are clear and competing automation is paused, confirm **Apply monitoring**. Only monitoring in the selected Singularr library changes. Review lists, exclusions, profiles, naming rules, cutoffs, files, requests and history separately. A switch or transfer does not copy those.
-5. Check **Recovery → Review recovery** before editing the batch. Restore returns to the previous Singularr choices, including the absence of a choice. Later edits prevent a restore from overwriting newer decisions. Choose **End recovery** and confirm **Keep current choices** to retire an obsolete batch and allow another transfer. This permanently removes its undo option. Recovery can run without the old manager. It cannot undo downloads or file changes.
+1. Keep the manager connected for read access. Back up first and pause competing importers and automation. Switch one library to Singularr, or create a separate Singularr library for a trial. Link it to its library on the media server and wait for its files to appear under **Libraries**.
+2. Under **Settings → Libraries**, select the Singularr library and choose **Move monitoring**. Pick the source instance and library.
+3. Choose **Review the whole library**. Singularr reads every title from the manager in batches of 500 movies or 10 shows and changes nothing. The review shows how many titles can move, how many of them are monitored, and three lists:
+   - **Without a file here:** monitored titles the new library has no file for. They count as missing once automatic searches are on. If most titles are listed, the library reads another folder than the manager does: correct that first.
+   - **Staying with the manager:** titles that cannot move now, each with the reason. A title that is still downloading or importing stays. A finished torrent that only seeds does not hold anything up.
+   - **Changes to know about:** for example specials that stay off because the two databases number them differently.
+   Under **Quality profiles**, each profile of the manager is matched with one here. Titles whose profile differs from the library's get it as their own, and titles outside the library's first folder keep their folder. A profile left at the library's follows the library.
+4. Once competing automation is paused, confirm **Move**. Each batch is saved on its own. You can stop after a batch, and a lost connection does no harm: what moved stays moved, and the next review takes the rest. A title that changed since the review stays and is counted.
+5. To move only some titles, filter by title or TMDB ID under **Or choose titles** and use **Review choices**, up to 500 movies or 10 shows together.
+6. Only monitoring, profiles and folders of titles in the selected Singularr library change. Review lists, exclusions, custom formats, naming rules, cutoffs, files, requests and history separately. Then turn off automatic searches in the manager before you turn them on in Singularr, so that one of the two downloads and not both.
+
+A disabled series stays off. Future regular seasons turn on only when Sonarr explicitly monitors all new items. Sonarr counts episodes by TVDB and Singularr by TMDB. The numbers have to match only where they decide something: a season switched differently from its show, or episodes switched one by one. Those episodes each need matching TMDB and TVDB identities. A show monitored as a whole moves without them.
+
+**Recovery** lists every saved batch. **Review recovery** returns one batch to the previous Singularr choices, profiles and folders, including the absence of a choice, and **Restore every batch** does so for everything moved from the selected manager. Later edits prevent a restore from overwriting newer decisions. Choose **End recovery** and confirm **Keep current choices** to retire an obsolete batch and allow another transfer. This permanently removes its undo option. Recovery can run without the old manager. It cannot undo downloads or file changes.
 
 ### Browse and change a folder
 
@@ -87,7 +98,7 @@ The assignment changes inside Singularr. Files and existing title records stay i
 
 For a missing movie, open the title from the specific Radarr library and choose **Change movie folder**. Select another accessible root. This also requires `edit`. Singularr checks identity, occupancy and the movie record before saving and reads the result back. The action changes the future import path for that movie only. It does not move files, rename an existing root or migrate a collection. If confirmation fails, refresh the manager before attempting another change.
 
-Before disconnecting Prowlarr, open **Indexers → Review coverage** on desktop. Choose **Compare Prowlarr** to read enabled sources. Pair each one with a replacement using the same protocol. Name matches alone do not choose a replacement. Use **Check** on each direct provider to read its advertised movie and episode modes. These checks consume provider allowance. Custom Torznab and Newznab endpoints require separate verification because the address may forward to another service.
+Before disconnecting Prowlarr or Jackett, open **Indexers → Review coverage** on desktop. Choose **Compare** at the manager to read enabled sources. Pair each one with a replacement using the same protocol. Name matches alone do not choose a replacement. Use **Check** on each direct provider to read its advertised movie and episode modes. These checks consume provider allowance. Custom Torznab and Newznab endpoints require separate verification because the address may forward to another service.
 
 The built-in provider adapters supply search results only. Keep a working source for downloads until you verify a grab through a direct endpoint. Try a movie and an individual episode in each library. Check automated searches, collection limits, category filters and the external download client separately. Closing the comparison discards the temporary matches. It never changes a provider, manager or library.
 
@@ -96,6 +107,8 @@ Both paths include Plex playback statistics. Choose **Integrations → Playback 
 ### Check storage before an import
 
 Open **Settings → Libraries** or **Downloads → Storage** to check folder visibility. For a Singularr-managed library, set the movie and show mounts and the source of completed downloads in `.env`, then choose each library's destination folders under its mount in **Settings → Libraries**. The completed downloads folder shows on each download client. Each value is an absolute path as seen by the Singularr workspace container.
+
+A kind with several folders on different mounts lists them all, separated by commas. For example, `SINGULARR_NATIVE_MOVIE_ROOT=/library/movies,/library/movies-4k` lets one movie library take folders from both. No folder in the list may lie inside another. Mount each one as below and add it to the worker's `roots.json`.
 
 ```dotenv
 SINGULARR_NATIVE_MOVIE_ROOT=/library/movies
@@ -223,9 +236,21 @@ Then open **Settings → Integrations → Placement worker** and select **Test**
 - A grab asked for with an API key is placed only while the key's **Acquire** grant includes the placement worker's `place` action. A key that lacks it leaves the import waiting with **Not in the key's grants**. A key's Retry of an import needs that action too, unless the import is already placed, and so does a key's **Use current settings** while the import is Decided or Named.
 - Remote path mapping between the download client, the worker and Singularr is not supported: mount each folder at the same path in every container.
 
-Once each file is placed, Singularr reads the library's Plex section until Plex lists the file under the right title, episode and edition: after 10 seconds, every 30 seconds for 10 minutes, every 5 minutes for 2 hours, then every hour. The import then closes as In Plex and its request is Available. Until then Activity shows why it waits, with **Scan again** and **Check again**. To have Plex look at once, switch the Plex integration's action **Scan a library folder** to write access in **Settings → Integrations → Plex**. Singularr then asks Plex to scan the placed file's folder at the start, after 10 minutes and after an hour.
+Once each file is placed, Singularr reads it in the library's folder: what is in it, which title it is and the subtitle files beside it. The import then closes as **In the library** and its request is Available. No media server is needed for that. When the library is linked to one (Plex, Jellyfin or Emby), Singularr asks it to scan the new file's folder, once the integration's action **Scan a library folder** has write access in **Settings → Integrations**. Jellyfin and Emby do not know the folder of a library that never held a title: for its first files, all of the server's libraries are scanned.
 
-Plex often sees the library under another path than Singularr does, for example when it runs in its own container. So each destination folder of a movie or show library names its **Plex folder**: the same folder as Plex sees it. In **Settings → Libraries**, open the library, link its Plex section and choose each destination's Plex folder from the section's folders. The list holds the destination's own path when Plex lists it, and that is the default. A scan then asks Plex for the folder below the Plex folder, such as `/data/movies/Film (1999)` for a file Singularr placed in `/library/movies/Film (1999)`. A Plex folder outside the section's folders is refused when you save. A destination without a Plex folder (**Whole section**) has Plex scan the whole section. An API key's **Scan again** needs its **Acquire** grant to include Plex's `scan` action.
+### How a library is read
+
+Singularr reads the folders of every movie and show library it manages itself: when a library is saved, after its own changes, and every hour (`SINGULARR_LIBRARY_SCAN_SECS`, 600 seconds or more). Each video is opened once, and again only when it changes. The first reading of a large library takes a while. Until it is complete, the library shows what Radarr, Sonarr or the linked media server reported.
+
+- **Which title a folder is** comes from an ID in its name such as `{tmdb-603}`, from Radarr or Sonarr where one lists the same file, from its name and year, and at last from TMDB. A folder that stays without a title is listed at the library in **Settings → Libraries**. Choose its title there, or leave the folder out. The files are not touched.
+- **A file that cannot be read**, because it is damaged or its permissions do not allow it, is listed at the library with the reason.
+- **Extras** in folders such as `Featurettes`, `Trailers` or `Extras`, samples and hidden folders are left out.
+- **A folder that is suddenly empty**, as when its disk is not mounted, takes nothing away. The library then shows **Scan not applied** with the counts. Choose **Apply scan** when the files are really gone.
+- **A linked media server** plays the files and says what was watched. It does not decide what a file is.
+
+The media server often sees the library under another path than Singularr does, for example when it runs in its own container. So each destination folder of a movie or show library names its **server folder**: the same folder as the media server sees it. In **Settings → Libraries**, open the library, link its media server section if it has one, and choose each destination's server folder from the section's folders. The list holds the destination's own path when the server lists it, and that is the default. A scan then asks for the folder below the server folder, such as `/data/movies/Film (1999)` for a file Singularr placed in `/library/movies/Film (1999)`. A server folder outside the section's folders is refused when you save. A destination without a server folder (**Whole section**) has the server scan the whole section. An API key's **Scan again** needs its **Acquire** grant to include the server's `scan` action.
+
+A library on Jellyfin or Emby differs in two points. A server that only plays files another server's library already holds brings in no titles of its own: with Plex connected, link a library to the Jellyfin or Emby section to have it read. Posters and the household's sign-in to Requests come from Plex only.
 
 ### Connect an external download client
 
@@ -486,13 +511,13 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 - Radarr requires `manage-folders` to register a root. Changing the destination of one missing movie also needs `edit`. Neither folder action moves files.
 - Radarr import rules require `import-edit` and `edit` to change a movie, `delete-file` to recycle its file, or `mark-failed` to mark a grab failed. Recycling can remove media permanently. Check the manager's recycling settings and your backup first.
 - qBittorrent requires `remove-download` to delete a torrent Singularr added, with its files, by the rules of [Download cleanup](#download-cleanup).
-- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `write-subtitles` writes [a download's text subtitles](native-subtitles.md#subtitles-from-a-download) beside its video, and [those Singularr finds](native-subtitles.md#find-missing-subtitles), and lets the owner remove them. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
+- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `write-subtitles` writes [a download's text subtitles](native-subtitles.md#subtitles-from-a-download) beside its video, and [those Singularr finds](native-subtitles.md#find-missing-subtitles), and lets the owner remove them. `replace-processed` with `place` puts a file Tdarr processed in the place of the original in a library Singularr manages, and keeps the original. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
 
 | Setting | Meaning |
 |---|---|
 | `PLEX_URL`, `PLEX_TOKEN` | the Plex server (id `plex`): libraries, ratings, plays, music, sessions and images. An optional scan can refresh a library after import. |
-| `JELLYFIN_URL`, `JELLYFIN_API_KEY` | a Jellyfin server (id `jellyfin`): libraries, ratings, music, sessions, users and images. The key comes from the server's dashboard. Read only |
-| `EMBY_URL`, `EMBY_API_KEY` | an Emby server (id `emby`), read the same way. Read only. Tested with answers made from Emby's API reference, not with a real server |
+| `JELLYFIN_URL`, `JELLYFIN_API_KEY` | a Jellyfin server (id `jellyfin`): libraries, ratings, music, sessions, users and images. The key comes from the server's dashboard. Its one action, **Scan a library folder**, starts read-only |
+| `EMBY_URL`, `EMBY_API_KEY` | an Emby server (id `emby`), read the same way, with the same action. Tested with answers made from Emby's API reference, not with a real server |
 | `JELLYFIN_WEB_URL`, `EMBY_WEB_URL` | where people open that server in a browser, for the links to its titles, when it is not the address Singularr reads. Default: the server's address |
 | `TDARR_WEB_URL` | Tdarr's own screen, where a processing flow's Open in Tdarr goes, when Singularr reads Tdarr at another address (its server port). Default: Tdarr's address |
 | `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download, import a processed file and the Radarr actions below |
@@ -502,10 +527,11 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 | `DELUGE_URL`, `DELUGE_PASS` | Deluge (id `deluge`): its torrents through its Web UI, signed in with the web password. The Web UI must be connected to its daemon. The category is the Label plugin's label |
 | `SABNZBD_URL`, `SABNZBD_API_KEY` | SABnzbd (id `sabnzbd`): its queue and the jobs of its history that finished in the last 7 days, at most 100 |
 | `NZBGET_URL`, `NZBGET_USER`, `NZBGET_PASS` | NZBGet (id `nzbget`): its queue, the jobs of its history that finished in the last 7 days (at most 100) and its download rate |
-| `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`) supplies requests, accounts, discovery lists and publisher ratings |
+| `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`) supplies requests, accounts, discovery lists and publisher ratings. Without it the lists on Singularr Requests come from TMDB |
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
 | `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | Prowlarr indexers, search capabilities, sync profiles and current availability. Open Settings → Integrations → Indexers and select the connection. |
+| `JACKETT_URL`, `JACKETT_API_KEY` | Jackett's configured indexers and what each can search. Every configured indexer is searched, on request and by schedule: Jackett has no such setting of its own. A tracker that answers with an error page counts as one without releases, because Jackett reports it so. The key is at the top of Jackett's page |
 | `SINGULARR_PLACEMENT_ACCESS`, `SINGULARR_OPENSUBTITLES_ACCESS`, `SINGULARR_WHISPER_ACCESS` | the same for the placement worker, OpenSubtitles.com and Whisper. Unset: read-only until the owner allows an action in Settings, Integrations |
 | `<TYPE>_ACCESS` | with the prefix of the address (`RADARR_ACCESS`, `QBIT_ACCESS`): `read`, `act` (except the explicit opt-ins above) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
 
@@ -523,7 +549,7 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
 | OpenSubtitles.com (id `opensubtitles`) | `download-subtitles` Download subtitles within the account's daily allowance. Only the owner or the environment can allow it. |
 | Whisper (id `whisper`) | `make-subtitles` Make subtitles from a video's sound. Only the owner or the environment can allow it. |
-| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `rename-files`, `delete-files`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, changes to library files, subtitles and recording outputs as described above. |
+| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `replace-processed`, `rename-files`, `delete-files`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, processed files, changes to library files, subtitles and recording outputs as described above. |
 
 ### Download cleanup
 
@@ -708,6 +734,7 @@ at `GET /api/v1/search/status`.
 | `SINGULARR_FLOWS` | unset | the folder that pins the processing flows: one file per flow, beside the controller's `_controller.toml` and the library template it names. The queue roots and library template the controller file names pin those settings (Settings, Integrations, Processing); unset, or where the file names none, the settings are in force. No queue root lies inside the folder on its own volume or holds it; a volume mounted below it is apart |
 | `SINGULARR_FLOWS_SOURCE` | `file` when `SINGULARR_FLOWS` is set, else `saved` | the source of the processing flows in force: the folder (read only, with Import) or the saved flows |
 | `SINGULARR_EDITIONS` | `/app/rules/editions.toml` | the list of editions |
+| `SINGULARR_LIBRARY_SCAN_SECS` | 3600 | how often the folders of the movie and show libraries Singularr manages are read for new, changed and removed files. An import, a rename and a change of a library are read at once. At least 600 |
 | `SINGULARR_MOVIE_ROOTS`, `SINGULARR_MOVIE_SCAN_SECS` | unset, 21600 | movie folders mounted read only at Radarr's paths. Singularr scans them for files Radarr does not track |
 
 ## Requests

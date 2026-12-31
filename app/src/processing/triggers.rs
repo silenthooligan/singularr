@@ -184,11 +184,7 @@ pub async fn key_held(
         Need::change(Area::Processing, "runs"),
         Need::act(Area::Processing, &p.worker, ENQUEUE),
     ];
-    needs.extend(
-        handback
-            .into_iter()
-            .map(|(integration, action)| Need::act(Area::Processing, integration, action)),
-    );
+    needs.extend(handback);
     Ok(Outbox::first_key_hold(pool, actor, &needs)
         .await?
         .map(|(need, held)| match need.does {

@@ -102,6 +102,8 @@ mod library_configuration;
 mod library_folders;
 #[path = "db_cases/library_readiness.rs"]
 mod library_readiness;
+#[path = "db_cases/library_reading.rs"]
+mod library_reading;
 #[path = "db_cases/library_routes.rs"]
 mod library_routes;
 #[path = "db_cases/library_types.rs"]
@@ -110,6 +112,8 @@ mod library_types;
 mod manager_acts;
 #[path = "db_cases/manager_connection.rs"]
 mod manager_connection;
+#[path = "db_cases/manager_history.rs"]
+mod manager_history;
 #[path = "db_cases/manager_imports.rs"]
 mod manager_imports;
 #[path = "db_cases/managers.rs"]
@@ -146,6 +150,8 @@ mod native_fulfillments_down;
 mod native_grab;
 #[path = "db_cases/native_import.rs"]
 mod native_import;
+#[path = "db_cases/native_jellyfin.rs"]
+mod native_jellyfin;
 #[path = "db_cases/native_monitoring.rs"]
 mod native_monitoring;
 #[path = "db_cases/native_monitoring_down.rs"]
@@ -226,8 +232,12 @@ mod show_browse;
 mod subtitle_library;
 #[path = "db_cases/support.rs"]
 mod support;
+#[path = "db_cases/title_facts.rs"]
+mod title_facts;
 #[path = "db_cases/title_history.rs"]
 mod title_history;
+#[path = "db_cases/title_lists.rs"]
+mod title_lists;
 #[path = "db_cases/viewer_access.rs"]
 mod viewer_access;
 

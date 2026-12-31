@@ -41,6 +41,30 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
         "download_completed" => "download.completed",
         "download_stuck" => "download.attention",
         "download_orphaned" => "download.orphaned",
+        // Singularr's own download that ended without a file: failed or stalled in its client,
+        // or refused for what it held.
+        "download_failed" => "download.failed",
+        // Singularr's own import, once per download: its files are in the library.
+        "import_moved" if text("to") == Some("placed") => {
+            if body["placed"]["upgrade"].as_bool() == Some(true) {
+                "file.upgraded"
+            } else {
+                "file.added"
+            }
+        }
+        // An import only the owner can move on.
+        "import_waiting" if text("class").is_some_and(crate::import::needs_owner) => {
+            "download.attention"
+        }
+        // A grab refused for what it held is told as the failed download it becomes.
+        "import_refused"
+            if body.get("grab").is_some_and(Value::is_i64)
+                && flag("kept") != Some(true)
+                && text("reason").is_some_and(crate::acquire::failed::takes_over) =>
+        {
+            return None;
+        }
+        "import_unmatched" | "import_refused" | "import_failed" => "download.attention",
         // A title one more integration lists is no new title, and one a monitoring choice
         // brought into the catalog is wanted, not in a library; once the media server lists
         // that wanted title for the first time (`arrived`), it is a new title.
@@ -60,7 +84,7 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
         {
             "file.upgraded"
         }
-        "copy_removed" => "file.removed",
+        "copy_removed" | "library_files_deleted" => "file.removed",
         "demand_reported" => "demand.reported",
         "processing_sent" => "processing.sent",
         "processing_finished" => "processing.finished",
@@ -80,10 +104,11 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
         "act_unknown" => "act.unconfirmed",
         // The owner who marks an act not sent knows it. An act of a processing controller's run
         // (its events name the run) is told by the run: the run's closing event is the one
-        // notification a failed run sends.
+        // notification a failed run sends. An import's act is told by its import the same way.
         "act_failed"
             if text("error_class") != Some(crate::core::outbox::BY_HAND)
-                && text("run").is_none() =>
+                && text("run").is_none()
+                && body.get("import").is_none_or(Value::is_null) =>
         {
             "act.failed"
         }
@@ -150,6 +175,47 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
     };
     match kind {
         "copy_added" | "copy_removed" => file(&mut out, body),
+        // What an import of Singularr's put in the library.
+        "import_moved" => {
+            let placed = &body["placed"];
+            file(&mut out, placed);
+            if let Some(q) = text(placed, "replaced") {
+                out.push(Fact::new("Replaced", q));
+            }
+            if let Some(n) = int(placed, "files").filter(|n| *n > 1) {
+                out.push(Fact::new("Files", n.to_string()));
+            }
+        }
+        "library_files_deleted" => {
+            let names = body.get("files").and_then(Value::as_array);
+            match names.map(Vec::as_slice).unwrap_or_default() {
+                [] => {}
+                [one] => out.extend(text(one, "name").map(|n| Fact::new("File", n))),
+                many => out.push(Fact::new("Files", many.len().to_string())),
+            }
+            if let Some(bytes) = int(body, "bytes").filter(|b| *b > 0) {
+                out.push(Fact::new("Size", units::size(bytes)));
+            }
+            if let Some(library) = text(body, "library_name") {
+                out.push(Fact::new("Library", library));
+            }
+        }
+        // Why the download came to nothing, in the words of the journal.
+        "download_failed" => {
+            let client = text(body, "client_name").unwrap_or_else(|| "its client".to_string());
+            let why = match (int(body, "stuck_hours"), text(body, "message")) {
+                (_, Some(held)) if body["refused"].as_bool() == Some(true) => held,
+                (Some(hours), _) => format!("No progress for {}", span(hours * 3600)),
+                _ => format!("Failed in {client}"),
+            };
+            out.push(Fact::new("Reason", why));
+            if let Some(name) = text(body, "release") {
+                out.push(Fact::new("Release", name));
+            }
+            if let Some(indexer) = text(body, "indexer") {
+                out.push(Fact::new("Indexer", indexer));
+            }
+        }
         "copy_replaced" => {
             let new = body.get("new").cloned().unwrap_or(Value::Null);
             file(&mut out, &new);
@@ -185,7 +251,8 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
                 out.push(Fact::new("Reason", reason));
             }
         }
-        "download_added" | "download_completed" | "download_stuck" | "download_orphaned" => {
+        "download_added" | "download_completed" | "download_stuck" | "download_orphaned"
+        | "import_waiting" | "import_unmatched" | "import_refused" | "import_failed" => {
             if let Some(reason) = text(body, "reason") {
                 out.push(Fact::new("Reason", reason));
             }

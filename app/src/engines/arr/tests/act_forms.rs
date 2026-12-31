@@ -411,7 +411,7 @@ fn acting_never_reaches_what_shuts_down_deletes_or_configures() {
         let never = calls(kind).never;
         assert_eq!(
             never.len(),
-            NEVER.len() + if kind == ArrKind::Radarr { 3 } else { 6 }
+            NEVER.len() + if kind == ArrKind::Radarr { 3 } else { 5 }
         );
         for declared in &never {
             let path = declared.replace("{id}", "7").replace("{any}", "naming");

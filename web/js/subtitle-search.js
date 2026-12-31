@@ -149,7 +149,7 @@
     }
     function problems(l) {
       const p = data.provider, stop = (state, text, link) => html`<p class="ss-problem" role="status">${MQ.stateDot('failed', state)} ${text} ${link ? settings : ''}</p>`;
-      return html`${!l.linked ? html`<p class="ss-problem" role="status">${MQ.stateDot('failed', 'Not searching')} No linked Plex library
+      return html`${!l.linked ? html`<p class="ss-problem" role="status">${MQ.stateDot('failed', 'Not searching')} No linked media server library
           <a class="mq-link" href="${MQ.to('settings', null, { tab: 'libraries' })}">Library settings</a></p>` : ''}
         ${p.needs ? stop('Not configured', html`${PROVIDER} needs <code>${p.needs}</code>`) : ''}
         ${!p.needs && !data.canDownload ? stop('Not downloading', `Downloads from ${PROVIDER} are read-only.`, true) : ''}

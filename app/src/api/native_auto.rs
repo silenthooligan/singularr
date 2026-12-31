@@ -32,7 +32,7 @@ pub(super) struct NativeAutoRequest {
     /// A movie's edition.
     edition: Option<String>,
     /// Where the offers come from, as in the interactive list: `collected` (the default), or
-    /// `direct` or `prowlarr`, which spend upstream queries.
+    /// `direct`, `prowlarr` or `jackett`, which spend upstream queries.
     source: Option<String>,
 }
 
@@ -52,7 +52,7 @@ fn busy() -> Response {
 /// Search a Native movie, one episode, or a season's wanted episodes, and send what the decision
 /// takes. Answered at once with the run, which goes on: `GET
 /// /api/v1/titles/{id}/native-search/{run}` reads it as it goes. The search is the interactive
-/// list's (`source` as there, `collected` by default; Prowlarr's indexers set for automatic
+/// list's (`source` as there, `collected` by default; a manager's indexers set for automatic
 /// search); an episode not aired yet, and a scope a grab holds (open, or its download in its
 /// client), are not searched; the decision is made with the library, its quality profile and its
 /// files as they are once the search ends; the release taken goes through the grab's checks and

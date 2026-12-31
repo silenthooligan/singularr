@@ -145,7 +145,7 @@ impl Videos for Disk {
             size: bytes,
             print: None,
         };
-        let files = beside::inspect(root, vec![listed])
+        let files = beside::inspect(&[root.to_string()], vec![listed])
             .await
             .remove(path)
             .and_then(|scan| scan.tracks)

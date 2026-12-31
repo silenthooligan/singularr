@@ -292,3 +292,332 @@ async fn empty_destination_cannot_replay_a_restored_transfer_or_commit_over_a_ne
     submit(&app, &undo, StatusCode::OK).await;
     submit(&app, &body, StatusCode::CONFLICT).await;
 }
+
+/// Why each title of a review stays, by its id at the manager.
+fn left(plan: &Value) -> Vec<(i64, String)> {
+    plan["left"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["source"].as_i64().unwrap(),
+                l["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A review of what can move names each title that stays and goes on with the rest. A torrent
+/// that only seeds is no work of the manager; a title in its queue stays, alone. The confirmation
+/// names the titles that move and nothing else. A title without a file in the library is named too.
+#[tokio::test]
+async fn a_review_goes_on_without_the_titles_that_cannot_move() {
+    let Some(db) = TestDb::new("watch_partial").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    transport.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/movie"),
+        200,
+        r#"[{"id":10,"tmdbId":510,"monitored":true},{"id":20,"tmdbId":511,"monitored":true}]"#,
+    );
+    sqlx::raw_sql(
+        "INSERT INTO downloads(hash,client,name,state,owner,title_id,progress) VALUES
+           ('SEED','qbittorrent','First','stalledUP','radarr',1,1),
+           ('LOAD','qbittorrent','Second','stalledDL','radarr',2,0.4);",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // The library stands for a section that holds the second movie alone.
+    sqlx::raw_sql(
+        "INSERT INTO engine_state(engine,kind) VALUES ('plex','plex');
+         INSERT INTO libraries(id,name,kind,integration,machine_id,section_key)
+           VALUES ('films-here','Films','movie','plex','machine','1');
+         UPDATE defined_libraries SET revision=revision+1,definition=definition || '{\"plexSource\":
+           {\"source\":\"plex\",\"machine\":\"machine\",\"section\":\"1\",\"kind\":\"movie\"}}' WHERE id='films';
+         INSERT INTO title_server(server,rating_key,title_id,library_id) VALUES ('plex','20',2,'films-here');",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let every = json!({"target":"films","manager":"radarr","titles":[10,20,30],"partial":true});
+    let busy = "Still downloading or importing".to_string();
+    let twice = "Another title has the same TMDB ID".to_string();
+    let plan = submit(&app, &every, StatusCode::OK).await;
+    assert_eq!(left(&plan), [(20, busy), (30, twice.clone())]);
+    assert_eq!(
+        (&plan["sources"], &plan["titles"]),
+        (&json!([10]), &json!([510]))
+    );
+    assert_eq!(plan["absent"], json!([510]));
+    let mut body = json!({"target":"films","manager":"radarr","titles":plan["sources"],
+        "confirm":plan["revision"],"importerPaused":true});
+    let mut loose = body.clone();
+    loose["partial"] = json!(true);
+    submit(&app, &loose, StatusCode::BAD_REQUEST).await;
+    submit(&app, &body, StatusCode::OK).await;
+    // Picked up again: what moved is named as moved, the finished download no longer holds back.
+    sqlx::query("UPDATE downloads SET progress=1, state='uploading'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let plan = submit(&app, &every, StatusCode::OK).await;
+    assert_eq!(
+        left(&plan),
+        [(10, "Already moved".to_string()), (30, twice)]
+    );
+    assert_eq!(plan["absent"], json!([]));
+    body["titles"] = plan["sources"].clone();
+    body["confirm"] = plan["revision"].clone();
+    submit(&app, &body, StatusCode::OK).await;
+    // A movie Radarr stopped listing: nothing is left to confirm.
+    transport.answer(Method::Get, &format!("{RADARR}/api/v3/movie"), 200, "[]");
+    sqlx::query("DELETE FROM monitoring_transfers")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let plan = submit(
+        &app,
+        &json!({"target":"films","manager":"radarr","titles":[10],"partial":true}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(plan["sources"], json!([]));
+    assert!(plan.get("revision").is_none());
+    assert_eq!(left(&plan).len(), 1);
+    let state: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT tmdb_id,monitored FROM native_monitoring ORDER BY 1")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, vec![(510, true), (511, true)]);
+}
+
+/// Sonarr counts by TVDB, the catalog by TMDB. A show monitored whole moves when the two count its
+/// episodes differently, and a season switched unlike the show when both list the same seasons. A
+/// season of its own that TMDB does not have holds the show back, by name; so do single episodes
+/// that are not the same ones. Specials switched one by one that cannot be matched stay off, and
+/// the review says so.
+#[tokio::test]
+async fn numbers_have_to_match_only_where_they_decide_something() {
+    let Some(db) = TestDb::new("watch_numbers").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    let answer = |url: &str, v: Value| transport.answer(Method::Get, url, 200, &v.to_string());
+    // Each season: its number, its switch, and its episodes' switches.
+    let sonarr = |seasons: &[(i64, bool, &[bool])]| {
+        let mut listed = Vec::new();
+        for (n, _, episodes) in seasons {
+            for (i, on) in episodes.iter().enumerate() {
+                let id = n * 100 + i as i64 + 1;
+                listed.push(
+                    json!({"id":id,"seriesId":50,"seasonNumber":n,"episodeNumber":i + 1,
+                    "tvdbId":7000 + id,"monitored":on}),
+                );
+            }
+        }
+        let seasons: Vec<Value> = seasons
+            .iter()
+            .map(|(n, on, _)| json!({"seasonNumber":n,"monitored":on}))
+            .collect();
+        answer(
+            &format!("{SONARR}/api/v3/series/50"),
+            json!({"id":50,"tmdbId":513,"tvdbId":700,"monitored":true,"monitorNewItems":"all",
+                "seasons":seasons}),
+        );
+        answer(
+            &format!("{SONARR}/api/v3/episode?seriesId=50"),
+            json!(listed),
+        );
+    };
+    let tmdb = |tvdb: Value, seasons: &[(i64, i64)]| {
+        let seasons: Vec<Value> = seasons
+            .iter()
+            .map(|(n, count)| json!({"season_number":n,"episode_count":count}))
+            .collect();
+        answer(
+            &format!("{TMDB}/tv/513?"),
+            json!({"id":513,"external_ids":{"tvdb_id":tvdb},"seasons":seasons}),
+        );
+    };
+    let app = &app;
+    let review = move || async move {
+        let body = json!({"target":"tv","manager":"sonarr","titles":[50],"partial":true});
+        submit(app, &body, StatusCode::OK).await
+    };
+    let choices = |plan: &Value| {
+        plan["after"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| (r["season"].as_i64(), r["monitored"].as_bool().unwrap()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    // Monitored whole; TMDB counts otherwise, names no TVDB series and has a season more.
+    sonarr(&[(0, false, &[false]), (1, true, &[true, true])]);
+    tmdb(json!(null), &[(0, 4), (1, 3), (2, 1)]);
+    let plan = review().await;
+    assert_eq!(
+        choices(&plan),
+        [(None, true), (Some(0), false), (Some(1), true)]
+    );
+    assert_eq!((left(&plan).len(), plan["notes"].clone()), (0, json!([])));
+    // The first season is off, the second on: the same seasons in both.
+    sonarr(&[(1, false, &[false, false]), (2, true, &[true])]);
+    tmdb(json!(700), &[(1, 3), (2, 1)]);
+    let plan = review().await;
+    assert_eq!(
+        choices(&plan),
+        [(None, true), (Some(1), false), (Some(2), true)]
+    );
+    // TMDB keeps both as one season.
+    tmdb(json!(700), &[(1, 4)]);
+    assert_eq!(
+        left(&review().await),
+        [(50, "Season 1 differs between TVDB and TMDB".to_string())]
+    );
+    // One episode of the season is off, and the seasons count differently.
+    sonarr(&[(1, true, &[true, false])]);
+    tmdb(json!(700), &[(1, 3)]);
+    assert_eq!(
+        left(&review().await),
+        [(
+            50,
+            "Episodes of season 1 differ between TVDB and TMDB".to_string()
+        )]
+    );
+    // Specials chosen one by one.
+    sonarr(&[(0, false, &[true, false]), (1, true, &[true])]);
+    tmdb(json!(700), &[(0, 9), (1, 1)]);
+    let plan = review().await;
+    assert_eq!(
+        choices(&plan),
+        [(None, true), (Some(0), false), (Some(1), true)]
+    );
+    assert_eq!(plan["notes"][0]["source"], 50);
+    assert_eq!(left(&plan).len(), 0);
+    // Another series altogether.
+    tmdb(json!(999), &[(0, 2), (1, 1)]);
+    assert_eq!(
+        left(&review().await),
+        [(50, "TMDB links another TVDB series".to_string())]
+    );
+
+    // One series without an answer stays for the next review, and the others move. Without an
+    // answer for any of them the review names the service.
+    tmdb(json!(700), &[(0, 9), (1, 1)]);
+    sqlx::raw_sql(
+        "INSERT INTO titles(id,ext_key,kind,title,sort_title,tmdb_id,tvdb_id)
+           VALUES (6,'fixture-f','show','Silent','f',514,701);
+         INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,monitored)
+           VALUES ('sonarr',60,6,'sonarr',true);",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    transport.answer(
+        Method::Get,
+        &format!("{SONARR}/api/v3/series/60"),
+        500,
+        "{}",
+    );
+    let mut body = json!({"target":"tv","manager":"sonarr","titles":[50,60],"partial":true});
+    let plan = submit(app, &body, StatusCode::OK).await;
+    assert_eq!(plan["sources"], json!([50]));
+    assert_eq!(
+        left(&plan),
+        [(60, "Sonarr gave no complete answer".to_string())]
+    );
+    body["titles"] = json!([60]);
+    let said = submit(app, &body, StatusCode::BAD_GATEWAY).await;
+    assert!(
+        said["detail"].as_str().unwrap().starts_with("Sonarr gave"),
+        "{said}"
+    );
+}
+
+/// Titles of another quality profile or library folder of their manager keep both here, and
+/// Restore gives back what they had. Their paths are never answered.
+#[tokio::test]
+async fn a_move_carries_the_profile_and_the_folder_and_restore_returns_them() {
+    let Some(db) = TestDb::new("watch_own").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    let folders =
+        json!([{"root":"/media/movies","relative":""},{"root":"/media/4k","relative":""}]);
+    sqlx::query("UPDATE defined_libraries SET revision=revision+1,definition=jsonb_set(definition,'{destinations}',$1) WHERE id='films'")
+        .bind(folders)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE title_engines SET profile='HD-1080p',path='/media/movies/First (2001)' WHERE title_id=1;
+         UPDATE title_engines SET profile='UHD-4K',path='/media/4k/Second (2002)' WHERE title_id=2;
+         INSERT INTO native_title_profiles(library_id,kind,tmdb_id,profile,set_by)
+         VALUES('films','movie',510,'movies-uhd','owner');",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    transport.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/movie"),
+        200,
+        &json!([{"id":10,"tmdbId":510,"monitored":true},{"id":20,"tmdbId":511,"monitored":true}])
+            .to_string(),
+    );
+    let inspected = submit(
+        &app,
+        &json!({"target":"films","manager":"radarr"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(inspected["profile"], "movies-hd");
+    let named: Vec<_> = inspected["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p["suggested"].as_str()))
+        .collect();
+    assert!(
+        named.contains(&("UHD-4K", Some("movies-uhd"))),
+        "{inspected}"
+    );
+    let mut body = json!({"target":"films","manager":"radarr","titles":[10,20],
+        "profiles":{"UHD-4K":"movies-uhd","HD-1080p":"movies-hd"}});
+    let mut wrong = body.clone();
+    wrong["profiles"]["UHD-4K"] = json!("shows-hd");
+    submit(&app, &wrong, StatusCode::BAD_REQUEST).await;
+    let plan = submit(&app, &body, StatusCode::OK).await;
+    assert_eq!(
+        plan["own"],
+        json!([{"tmdb":511,"profile":"movies-uhd","folder":"/media/4k"}])
+    );
+    assert!(!plan.to_string().contains("Second (2002)"), "{plan}");
+    body["confirm"] = plan["revision"].clone();
+    body["importerPaused"] = json!(true);
+    let received = submit(&app, &body, StatusCode::OK).await;
+    let own = || async {
+        sqlx::query_as::<_, (i64, Option<String>, Option<String>)>(
+            "SELECT tmdb_id,profile,folder_root FROM native_title_profiles ORDER BY tmdb_id",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    };
+    let uhd = || Some("movies-uhd".to_string());
+    assert_eq!(own().await, [(511, uhd(), Some("/media/4k".to_string()))]);
+    let mut undo = json!({"target":"films","restore":received["receipt"]});
+    let recovery = submit(&app, &undo, StatusCode::OK).await;
+    undo["confirm"] = recovery["revision"].clone();
+    undo["importerPaused"] = json!(true);
+    submit(&app, &undo, StatusCode::OK).await;
+    assert_eq!(own().await, [(510, uhd(), None)]);
+}

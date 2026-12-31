@@ -16,9 +16,11 @@ use super::model::{CLOSED, FileRow, ImportRow, Probed};
 use super::name::{self, Record};
 use super::place::{self, call, wire};
 use super::{ACTOR, ImportDeps, conventions, examine, replacements, server, subtitles, title_of};
+use crate::acquire::schedule;
 use crate::acquire::wanted::Chosen;
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, DefinedLibrary};
+use crate::catalog::file_releases;
 use crate::catalog::model::TitleKind;
 use crate::catalog::store::{self as catalog, Choice};
 use crate::core::error::{AppError, AppResult};
@@ -487,6 +489,7 @@ async fn look(
                 .and_then(|i| i.trim_start_matches("tt").parse().ok()),
             tvdb: record.as_ref().and_then(|r| r.tvdb).or(known.tvdb_id),
             namesake_years: Vec::new(),
+            known: None,
             episode: None,
             edition: None,
             language: None,
@@ -1382,6 +1385,13 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
         || format!("{}-{}", row.kind, row.tmdb_id),
         |id| id.to_string(),
     );
+    if let Some(title) = title_id {
+        for f in &row.files {
+            let Some(to) = &f.to else { continue };
+            let (from, to) = if undo { (to, &f.name) } else { (&f.name, to) };
+            file_releases::renamed(tx.conn(), title, from, to).await?;
+        }
+    }
     let library_name = library.as_ref().map(|l| {
         let name = l.definition.choices.display_name.clone();
         name.unwrap_or_else(|| l.id.clone())
@@ -1402,11 +1412,7 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
             }),
         ));
     }
-    sqlx::query("UPDATE native_search_titles SET next_at=now() WHERE library_id=$1 AND tmdb_id=$2")
-        .bind(&row.library_id)
-        .bind(row.tmdb_id)
-        .execute(tx.conn())
-        .await?;
+    schedule::title_due(tx.conn(), &row.library_id, row.tmdb_id).await?;
     if let Some(library) = &library {
         let key = format!("files:{}{}", row.id, if undo { ":undo" } else { "" });
         server::look_in(deps, &mut tx, library, (&key, &row.title, title_id), &look).await?;

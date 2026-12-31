@@ -67,7 +67,11 @@ pub struct LibraryRow {
     /// holds and no manager tracks, whose files were not read.
     pub files_known: bool,
     pub native_libraries: Vec<String>,
+    /// The manager's profile, by its name.
     pub profile: Option<String>,
+    /// Without a manager: the id of the title's own profile in the Native library that monitors
+    /// it, else of the library's.
+    pub own_profile: Option<String>,
     /// The server's section that holds the title, else the section its engine manages, else
     /// the engine's own library, else the Native library that monitors it.
     pub library: Option<String>,
@@ -200,14 +204,14 @@ pub async fn library_rows_for(
                      ELSE false END AS monitored,
                 NOT (COALESCE(cardinality(srv.native_libraries), 0) > 0 AND e.monitored IS NULL)
                     AS files_known,
-                e.profile,
+                e.profile, nm.profile AS own_profile,
                 COALESCE(srv.native_libraries, '{}') AS native_libraries,
                 COALESCE(srv.library, e.section, e.library, nm.library) AS library,
                 e.added AS engine_added, srv.added AS server_added,
                 COALESCE(srv.plays, 0)::bigint AS plays, srv.critics,
                 (SELECT count(*) FROM seasons se
                  WHERE se.title_id = t.id AND se.season_number > 0)::int AS seasons,
-                e.episodes, e.have,
+                COALESCE(e.episodes, own.episodes) AS episodes, COALESCE(e.have, own.have) AS have,
                 (f.copies + f.untracked)::bigint AS files,
                 (f.copy_size + f.untracked_size)::bigint AS size_bytes,
                 COALESCE((SELECT array_agg(x.label ORDER BY x.rank, x.key) FROM title_editions x
@@ -237,7 +241,8 @@ pub async fn library_rows_for(
              SELECT sum(ts.plays)::bigint AS plays, min(ts.added_at) AS added,
                     array_agg(DISTINCT ts.library_id ORDER BY ts.library_id)
                         FILTER (WHERE ts.native_holding AND ts.library_id IS NOT NULL) AS native_libraries,
-                    (array_agg(sl.name ORDER BY ts.plays DESC, ts.rating_key)
+                    (array_agg(sl.name ORDER BY ts.server = 'singularr' DESC, ts.plays DESC,
+                               ts.rating_key)
                          FILTER (WHERE sl.name IS NOT NULL))[1] AS library,
                     max(CASE WHEN ts.server_kind = 'plex' AND ts.critic_image IN ('rottentomatoes://image.rating.ripe','rottentomatoes://image.rating.rotten','rottentomatoes://image.rating.certified') AND ts.critic_rating BETWEEN 0 AND 10
                              THEN round(ts.critic_rating * 10)::int END) AS critics,
@@ -250,16 +255,24 @@ pub async fn library_rows_for(
          LEFT JOIN LATERAL (
              SELECT bool_or(m.monitored) AS monitored,
                     (array_agg(d.definition->'choices'->>'displayName'
-                               ORDER BY m.monitored DESC, d.id))[1] AS library
+                               ORDER BY m.monitored DESC, d.id))[1] AS library,
+                    (array_agg(COALESCE(p.profile, d.definition->'choices'->>'profile')
+                               ORDER BY m.monitored DESC, d.id))[1] AS profile
              FROM native_monitoring m
              JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
                   AND d.definition->>'kind' = m.kind
                   AND d.definition->'choices'->>'mode' = 'native'
+             LEFT JOIN native_title_profiles p ON p.library_id = m.library_id
+                  AND p.kind = m.kind AND p.tmdb_id = m.tmdb_id
              WHERE m.kind = t.kind AND m.tmdb_id = t.tmdb_id
          ) nm ON true
          LEFT JOIN LATERAL (
-             SELECT (SELECT count(*) FROM copies c WHERE c.title_id = t.id) AS copies,
-                    (SELECT COALESCE(sum(c.size_bytes), 0) FROM copies c
+             SELECT o.episodes, o.have FROM own_episodes o
+             WHERE t.kind = 'show' AND o.title_id = t.id
+         ) own ON true
+         LEFT JOIN LATERAL (
+             SELECT (SELECT count(*) FROM counted_copies c WHERE c.title_id = t.id) AS copies,
+                    (SELECT COALESCE(sum(c.size_bytes), 0) FROM counted_copies c
                      WHERE c.title_id = t.id) AS copy_size,
                     (SELECT count(*) FROM untracked_files u WHERE u.title_id = t.id) AS untracked,
                     (SELECT COALESCE(sum(u.size_bytes), 0) FROM untracked_files u
@@ -342,9 +355,13 @@ pub struct CardRow {
 pub(super) const CARD_SELECT: &str = "SELECT t.id, t.kind, t.tmdb_id, t.title, t.year, t.poster_url, t.rating,
         t.status,
         EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding) AS native_holding,
-        (SELECT count(*) FROM copies c WHERE c.title_id = t.id) AS copies,
-        (SELECT max(te.episode_count) FROM title_engines te WHERE te.title_id = t.id) AS episodes,
-        (SELECT max(te.file_count) FROM title_engines te WHERE te.title_id = t.id) AS have,
+        (SELECT count(*) FROM counted_copies c WHERE c.title_id = t.id) AS copies,
+        COALESCE((SELECT max(te.episode_count) FROM title_engines te WHERE te.title_id = t.id),
+                 (SELECT o.episodes FROM own_episodes o
+                  WHERE t.kind = 'show' AND o.title_id = t.id)) AS episodes,
+        COALESCE((SELECT max(te.file_count) FROM title_engines te WHERE te.title_id = t.id),
+                 (SELECT o.have FROM own_episodes o
+                  WHERE t.kind = 'show' AND o.title_id = t.id)) AS have,
         COALESCE((SELECT jsonb_agg(jsonb_build_object(
                       'engine', te.engine, 'engine_title_id', te.engine_title_id,
                       'profile', te.profile, 'lane', te.lane, 'monitored', te.monitored)
@@ -673,7 +690,7 @@ pub async fn title_server(
     sqlx::query_as::<_, TitleServerRow>(
         "SELECT server, rating_key, library_id, critic_rating, critic_image, audience_rating,
                 audience_image, plays, last_played, edition
-         FROM title_server WHERE title_id = $1
+         FROM title_server WHERE title_id = $1 AND server <> 'singularr'
          ORDER BY server_kind IS DISTINCT FROM 'plex', plays DESC, rating_key",
     )
     .bind(title_id)
@@ -725,13 +742,15 @@ pub async fn title_files_named(
     title_id: i64,
     name: &str,
 ) -> Result<Vec<TitleFile>, sqlx::Error> {
-    sqlx::query_as::<_, TitleFile>(
+    sqlx::query_as::<_, TitleFile>(sqlx::AssertSqlSafe(format!(
         r"SELECT copy_id, folder, path, size_bytes, resolution, tags
           FROM (
-              SELECT c.id AS copy_id, te.path AS folder, c.relative_path AS path, c.size_bytes,
-                     NULL::text AS resolution, COALESCE(te.tags, '{}'::text[]) AS tags,
+              SELECT c.id AS copy_id, COALESCE(own.folder, te.path) AS folder,
+                     COALESCE(own.name, c.relative_path) AS path, c.size_bytes,
+                     NULL::text AS resolution, COALESCE(te.tags, title_tags_of(c.title_id)) AS tags,
                      0 AS untracked, c.id AS ord
               FROM copies c
+              LEFT JOIN LATERAL ({own}) own ON true
               LEFT JOIN title_engines te
                      ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
                     AND te.title_id = c.title_id AND te.library_id = c.library_id
@@ -741,13 +760,14 @@ pub async fn title_files_named(
                      COALESCE((SELECT array_agg(DISTINCT tag)
                                FROM title_engines tu, unnest(tu.tags) AS tag
                                WHERE tu.title_id = u.title_id AND tu.engine = u.engine),
-                              '{}'::text[]),
+                              '{{}}'::text[]),
                      1, u.id
               FROM untracked_files u WHERE u.title_id = $1
           ) f
           WHERE regexp_replace(f.path, '^.*[/\\]', '') = $2
           ORDER BY untracked, ord",
-    )
+        own = crate::catalog::defined::own_file(),
+    )))
     .bind(title_id)
     .bind(name)
     .fetch_all(pool)
@@ -951,7 +971,7 @@ async fn scoped_files(
                 t.imdb_id, c.season_number, c.episode_numbers, c.relative_path,
                 te.path AS folder, e.name AS episode_title, c.size_bytes,
                 c.edition_label, c.edition_marked, c.held, c.indexer_flags, c.media_info, c.languages,
-                t.original_language, COALESCE(te.tags, '{}') AS tags, c.arr_quality,
+                t.original_language, COALESCE(te.tags, title_tags_of(c.title_id)) AS tags, c.arr_quality,
                 c.arr_proper, c.arr_repack, c.arr_group, c.arr_edition, c.arr_custom_formats
          FROM copies c
          JOIN titles t ON t.id = c.title_id
@@ -988,7 +1008,7 @@ pub async fn held_files_sample(
                 t.imdb_id, c.season_number, c.episode_numbers, c.relative_path,
                 te.path AS folder, e.name AS episode_title, c.size_bytes,
                 c.edition_label, c.edition_marked, c.held, c.indexer_flags, c.media_info, c.languages,
-                t.original_language, COALESCE(te.tags, '{}') AS tags, c.arr_quality,
+                t.original_language, COALESCE(te.tags, title_tags_of(c.title_id)) AS tags, c.arr_quality,
                 c.arr_proper, c.arr_repack, c.arr_group, c.arr_edition, c.arr_custom_formats
          FROM copies c
          JOIN titles t ON t.id = c.title_id
@@ -1114,7 +1134,7 @@ pub async fn named_files(
                 t.imdb_id, c.season_number, c.episode_numbers, c.relative_path,
                 te.path AS folder, e.name AS episode_title, c.size_bytes,
                 c.edition_label, c.edition_marked, c.held, c.indexer_flags, c.media_info, c.languages,
-                t.original_language, COALESCE(te.tags, '{{}}') AS tags, c.arr_quality,
+                t.original_language, COALESCE(te.tags, title_tags_of(c.title_id)) AS tags, c.arr_quality,
                 c.arr_proper, c.arr_repack, c.arr_group, c.arr_edition, c.arr_custom_formats
          FROM pick
          JOIN copies c ON c.id = pick.id

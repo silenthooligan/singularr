@@ -12,10 +12,13 @@ pub use singularr_platform::model::{
 };
 
 /// The kinds of event the journal holds, for filters and for stream listeners.
-pub const EVENT_KINDS: [&str; 36] = [
+pub const EVENT_KINDS: [&str; 39] = [
     "title_added",
     "title_removed",
     "monitoring_changed",
+    "title_profile_changed",
+    "title_editions_changed",
+    "title_tags_changed",
     "copy_added",
     "copy_replaced",
     "copy_removed",
@@ -81,16 +84,17 @@ pub struct FolderScan {
     pub counts: serde_json::Value,
 }
 
-/// What one scan of the music libraries, or of the home video and other video libraries, did.
+/// What one scan of the music libraries, of the home video and other video libraries, or of a
+/// movie or show library's folders did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct ScanReport {
-    /// `music` or `home_movies`.
+    /// `music`, `home_movies` or `library_files`.
     pub folder: String,
-    /// Albums or recordings in the libraries' folders.
+    /// Albums, recordings or files in the libraries' folders.
     pub found: i64,
     pub added: i64,
-    /// Albums deleted from the catalog, or tapes marked missing.
+    /// Albums or files deleted from the catalog, or tapes marked missing.
     pub removed: i64,
     /// Items whose files changed, or tapes that were moved or renamed.
     pub changed: i64,

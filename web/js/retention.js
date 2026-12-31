@@ -34,7 +34,7 @@
     const recovery = l => (l.keepDays ? `Restorable for ${days(l.keepDays)}` : 'Restorable until cleared by hand');
     function problems(l) {
       const stop = (state, text, tab) => html`<p class="ss-problem" role="status">${MQ.stateDot('failed', state)} ${text} ${tab ? settings(tab) : ''}</p>`;
-      return html`${!l.linked ? stop('Not running', 'No linked Plex library', 'libraries') : ''}
+      return html`${!l.linked ? stop('Not running', 'No linked media server library', 'libraries') : ''}
         ${!data.canDelete ? stop('Not removing', NOT_ALLOWED, 'integrations') : ''}
         ${l.problem && l.mode !== 'off' && l.linked && (data.canDelete || l.problem !== NOT_ALLOWED) ? stop('Paused', l.problem) : ''}`;
     }

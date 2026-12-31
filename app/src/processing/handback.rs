@@ -61,7 +61,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod library;
 mod recording;
+pub(crate) use library::{FOLDER as LIBRARY_FOLDER, NEED as LIBRARY_NEED, not_allowed};
+pub(crate) use library::{LIBRARY, LibraryFile, is_processed, library_refused};
 pub(crate) use recording::{is_recording, recording_action, recording_allowed};
 
 /// The kind of integration these acts are for: the managers'.
@@ -1188,6 +1191,9 @@ async fn hand_back(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
     }
     if p.frame.get("recording").is_some() {
         return Box::pin(recording::place(deps, run, &mut p)).await;
+    }
+    if let Some(file) = LibraryFile::of(&p.frame) {
+        return Box::pin(library::place(deps, run, &mut p, &file)).await;
     }
     to_manager(deps, run, &mut p).await
 }
@@ -2721,7 +2727,7 @@ async fn read_again(deps: &RunsDeps, run: &Run, act_id: i64) -> Result<bool, Str
     // An earlier hand-back's import is read at every pass, sent or unknown: it is withdrawn at
     // the first pass after the upgrade, not at the end of its reads.
     let earlier = act.action == IMPORT_FILE && act.request.get("phase").is_none();
-    if !(ACTIONS.contains(&act.action.as_str()) || is_recording(&act))
+    if !(ACTIONS.contains(&act.action.as_str()) || is_recording(&act) || is_processed(&act))
         || !(act.state == outbox::UNKNOWN || (earlier && act.state == outbox::SENT))
         || act.request["run"].as_str() != Some(run.id.as_str())
     {
@@ -2959,6 +2965,11 @@ async fn release_one(
     {
         return Ok(Release::Held(INCOMPLETE.into()));
     }
+    if is_processed(&act) {
+        return Ok(Release::Held(
+            "The library decides how long this original is kept".into(),
+        ));
+    }
     if is_recording(&act) {
         return Ok(Release::Held(
             "A recording keeps its original for recovery".into(),
@@ -3053,6 +3064,12 @@ pub async fn retry(deps: &RunsDeps, run: &Run, actor: &str) -> Result<Run, runs:
     {
         return Err(runs::Refused::ReadOnly(format!("Needs write access to {}", ids.name)).into());
     }
+    if needs.is_some()
+        && LibraryFile::of(&frame).is_some()
+        && let Some(why) = not_allowed(&deps.engines)
+    {
+        return Err(runs::Refused::ReadOnly(why.to_string()).into());
+    }
     // The output a failed verification kept goes on to its place if it passes now.
     if run.failure.as_deref() == Some(VERIFY) {
         hb.kept = None;
@@ -3111,8 +3128,11 @@ pub fn with(outbox: Outbox, pool: &PgPool, engines: &Arc<EngineSet>, sync: bool)
         engines: engines.clone(),
         sync,
     });
-    use crate::engines::access::{EXPORT_RECORDING, PLACEMENT, REPLACE_RECORDING};
+    use crate::engines::access::{
+        EXPORT_RECORDING, PLACEMENT, REPLACE_PROCESSED, REPLACE_RECORDING,
+    };
     let outbox = outbox
+        .deliver(PLACEMENT, REPLACE_PROCESSED, delivery.clone())
         .deliver(PLACEMENT, EXPORT_RECORDING, delivery.clone())
         .deliver(PLACEMENT, REPLACE_RECORDING, delivery.clone());
     ACTIONS.iter().fold(outbox, |outbox, action| {
@@ -3316,6 +3336,29 @@ impl HandbackActs {
             Err(Error::other(
                 "Library placement requires a Linux worker socket",
             ))
+        }
+    }
+
+    /// Ask the worker to do an act's placement, and say what its answer means.
+    async fn submit(&self, act: &Act) -> Delivered {
+        match self.writer(act, true).await {
+            Ok(Some(receipt)) => Delivered::Answered(json!({"writer":receipt})),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => no(&e.to_string(), REFUSED),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                no(
+                    "The placement worker is offline. Reconnect it and retry.",
+                    super::worker_acts::UNREACHABLE,
+                )
+            }
+            Ok(None) | Err(_) => Delivered::Unknown {
+                error: "Waiting for the placement worker receipt".into(),
+                result: None,
+            },
         }
     }
 
@@ -3702,11 +3745,24 @@ impl Deliver for HandbackActs {
     /// A hand-back import is settled by its reads alone: the file's size and fingerprint on the
     /// title, or a command that ended. A person's word settles neither way.
     fn accepts_manual_confirmation(&self, act: &Act) -> bool {
-        act.action != IMPORT_FILE && !is_recording(act)
+        act.action != IMPORT_FILE && !is_recording(act) && !is_processed(act)
     }
 
     fn accepts_manual_failure(&self, act: &Act) -> bool {
-        act.action != IMPORT_FILE && !is_recording(act)
+        act.action != IMPORT_FILE && !is_recording(act) && !is_processed(act)
+    }
+
+    fn area(&self, act: &Act) -> crate::core::model::Area {
+        crate::acquire::acts::area_of_act(&act.kind, &act.action)
+    }
+
+    /// A library's file changes under the grant every change of its files needs.
+    fn need<'a>(&self, act: &'a Act) -> crate::core::model::Need<'a> {
+        if is_processed(act) {
+            LIBRARY_NEED
+        } else {
+            crate::core::model::Need::act(self.area(act), &act.integration, &act.action)
+        }
     }
 
     /// A profile change waits for its own reads before a person settles it.
@@ -3717,6 +3773,9 @@ impl Deliver for HandbackActs {
     async fn send(&self, act: &Act) -> Delivered {
         if is_recording(act) {
             return self.send_recording(act).await;
+        }
+        if is_processed(act) {
+            return self.send_processed(act).await;
         }
         let Some(engine) = self.engines.arr(&act.integration).cloned() else {
             return no("Not configured", UNAVAILABLE);
@@ -3735,27 +3794,7 @@ impl Deliver for HandbackActs {
                 }
                 return stop;
             }
-            return match self.writer(act, true).await {
-                Ok(Some(receipt)) => Delivered::Answered(json!({"writer":receipt})),
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    no(&e.to_string(), REFUSED)
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    no(
-                        "The placement worker is offline. Reconnect it and retry.",
-                        super::worker_acts::UNREACHABLE,
-                    )
-                }
-                Ok(None) | Err(_) => Delivered::Unknown {
-                    error: "Waiting for the placement worker receipt".into(),
-                    result: None,
-                },
-            };
+            return self.submit(act).await;
         } else if act.request["phase"] == "rescan" {
             if let Err(e) = self.run_of(act).await {
                 return e;
@@ -3845,7 +3884,7 @@ impl Deliver for HandbackActs {
     }
 
     fn not_done(&self, act: &Act) -> String {
-        if is_recording(act) {
+        if is_recording(act) || is_processed(act) {
             "Not placed"
         } else if act.action == EDIT {
             "Not changed"
@@ -3870,6 +3909,9 @@ pub fn label(act: &Act) -> String {
         };
     }
     let r = &act.request;
+    if is_processed(act) {
+        return format!("Replace {}", r["name"].as_str().unwrap_or("a file"));
+    }
     if act.action == EDIT {
         format!(
             "Profile change to {}",
@@ -3932,12 +3974,14 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
             hb.writer_act = Some(act.id);
             // The worker keeps a verified copy of the original a replacement or a move displaced.
             let writer = &act.request["writer"];
+            // A library that Singularr manages counts and releases its own.
             if writer["mode"] != "copy_to_folder"
+                && !is_processed(act)
                 && let Some(bytes) = writer["expected"]["bytes"].as_u64()
             {
                 hb.retained = Some(json!({"bytes": bytes}));
             }
-            if is_recording(act) {
+            if is_recording(act) || is_processed(act) {
                 let receipt = &found["writer"];
                 hb.placed = Some(
                     json!({"path":receipt["path"],"size":receipt["output"]["bytes"],"by":"placement-worker","name":act.request["name"]}),

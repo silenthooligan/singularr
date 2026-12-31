@@ -236,6 +236,11 @@ pub trait IndexerSource: Send + Sync {
     fn preferences(&self) -> IndexerPreferences {
         IndexerPreferences::default()
     }
+    /// The type of an indexer manager: a service with indexers of its own, which it sets for
+    /// interactive and for automatic search. None: one direct source.
+    fn manager(&self) -> Option<&'static str> {
+        None
+    }
     /// One provider page, in its advertised delivery order.
     async fn recent(&self, _offset: usize, _limit: usize) -> Result<IndexerPage, EngineError> {
         Err(EngineError::Decode {

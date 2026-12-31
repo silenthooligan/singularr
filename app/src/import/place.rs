@@ -20,7 +20,7 @@
 //!   copy differs fails alone; a placed file and its receipt stay whatever its siblings do. The
 //!   import moves on (examined again, or failed) only once no sibling's placement is in hand.
 
-use super::model::{FileRow, ImportRow};
+use super::model::{Decided, FileRow, ImportRow};
 use super::{
     ACTOR, CHANGED, ImportDeps, NO_WORKER, NOT_MAPPED, Next, READ_ONLY, UNREADABLE, Wait, changes,
     ev, examine, name, replacements, subtitles,
@@ -36,6 +36,7 @@ use crate::engines::service::EngineSet;
 use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
+use singularr_core::release;
 use singularr_platform::placement::{
     Content, Destination, FOLDERS, JOURNAL_MISMATCH, MOUNT_MISMATCH, Placement,
 };
@@ -434,6 +435,49 @@ fn replacing(f: &FileRow) -> bool {
     f.placement
         .as_ref()
         .is_some_and(|p| p["expected"].is_object())
+}
+
+/// The one value all of `values` have.
+fn same<T: PartialEq>(mut values: impl Iterator<Item = Option<T>>) -> Option<T> {
+    let first = values.next()??;
+    values.all(|v| v.as_ref() == Some(&first)).then_some(first)
+}
+
+/// What an import put in the library, for the message of its download: how many files, how many
+/// of them in place of one, their size, and what all of them share (quality, group, cut, and the
+/// quality of what they replaced). `upgrade`: each took the place of a file its profile rates
+/// lower.
+pub(super) fn placed_facts(row: &ImportRow, files: &[FileRow]) -> Value {
+    let placed: Vec<&FileRow> = files
+        .iter()
+        .filter(|f| f.to_import() && super::model::kept(&f.state))
+        .collect();
+    let decided: Vec<Option<Decided>> = placed.iter().map(|f| f.decided()).collect();
+    let read: Vec<_> = placed
+        .iter()
+        .map(|f| super::decide::read_name(f, row).0)
+        .collect();
+    let replaced = placed.iter().filter(|f| replacing(f)).count();
+    let old = |d: &Option<Decided>| {
+        let path = &d.as_ref()?.replaced.as_ref()?.path;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        release::parse(name).quality().map(|q| q.label())
+    };
+    json!({
+        "files": placed.len(),
+        "replaced_files": replaced,
+        "upgrade": !placed.is_empty()
+            && replaced == placed.len()
+            && decided.iter().flatten().all(|d| d.accepted),
+        "size_bytes": placed.iter().filter_map(|f| f.size_bytes).sum::<i64>(),
+        "quality": same(decided.iter().map(|d| d.as_ref()?.quality.clone())),
+        "group": same(read.iter().map(|r| r.group.clone())),
+        // A cut the name does not state is the usual one: no word on it.
+        "edition": same(placed.iter().zip(&read).map(|(f, r)| {
+            f.cut_label.clone().filter(|_| !r.editions.is_empty())
+        })),
+        "replaced": (replaced > 0).then(|| same(decided.iter().map(old))).flatten(),
+    })
 }
 
 /// Why a confirmed placement is not recorded yet.

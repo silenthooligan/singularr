@@ -144,6 +144,54 @@ fn journal_kinds_map_to_events() {
         ("download_stuck", none.clone(), Some("download.attention")),
         ("download_orphaned", none.clone(), Some("download.orphaned")),
         ("download_removed", none.clone(), None),
+        ("download_failed", none.clone(), Some("download.failed")),
+        // Singularr's own import, once its files are in the library.
+        (
+            "import_moved",
+            json!({"to": "placed", "placed": {"files": 1, "upgrade": false}}),
+            Some("file.added"),
+        ),
+        (
+            "import_moved",
+            json!({"to": "placed", "placed": {"files": 1, "upgrade": true}}),
+            Some("file.upgraded"),
+        ),
+        ("import_moved", json!({"to": "named"}), None),
+        ("import_started", none.clone(), None),
+        ("import_closed", json!({"to": "imported"}), None),
+        ("file_imported", none.clone(), None),
+        // What only the owner can end, and what ends by itself.
+        (
+            "import_waiting",
+            json!({"class": "occupied"}),
+            Some("download.attention"),
+        ),
+        ("import_waiting", json!({"class": "worker_offline"}), None),
+        ("import_waiting", json!({"class": "no_episode_list"}), None),
+        ("import_waiting", json!({"class": "upgrade_held"}), None),
+        ("import_unmatched", none.clone(), Some("download.attention")),
+        ("import_failed", none.clone(), Some("download.attention")),
+        // A grab refused for what it held is told as the failed download it becomes.
+        (
+            "import_refused",
+            json!({"grab": 7, "reason": "Executable in download"}),
+            None,
+        ),
+        (
+            "import_refused",
+            json!({"grab": 7, "kept": true, "reason": "Executable in download"}),
+            Some("download.attention"),
+        ),
+        (
+            "import_refused",
+            json!({"grab": null, "reason": "Executable in download"}),
+            Some("download.attention"),
+        ),
+        (
+            "import_refused",
+            json!({"grab": 7, "reason": "Resolution not accepted"}),
+            Some("download.attention"),
+        ),
         (
             "title_added",
             json!({"new_to_catalog": true}),
@@ -182,6 +230,8 @@ fn journal_kinds_map_to_events() {
         ("copy_replaced", json!({"score_delta": -5}), None),
         ("copy_replaced", none.clone(), None),
         ("copy_removed", none.clone(), Some("file.removed")),
+        ("library_files_deleted", none.clone(), Some("file.removed")),
+        ("library_files_renamed", none.clone(), None),
         ("processing_sent", none.clone(), Some("processing.sent")),
         (
             "processing_finished",
@@ -217,6 +267,12 @@ fn journal_kinds_map_to_events() {
         (
             "act_failed",
             json!({"error_class": "refused", "run": "tdarr:20261128T120000Z-0a1b2c3d"}),
+            None,
+        ),
+        // An import's placement: its import tells it.
+        (
+            "act_failed",
+            json!({"error_class": "refused", "action": "place", "import": 12}),
             None,
         ),
         (
@@ -869,4 +925,73 @@ fn a_server_s_address_holds_no_user_or_password() {
             "{kind:?}"
         );
     }
+}
+
+#[test]
+fn what_singularr_did_to_its_own_files_is_told_in_facts() {
+    let pack = json!({
+        "to": "placed", "name": "Fixture.Show.S01.1080p.WEB-DL.H.264-GRP", "season": 1,
+        "episodes": [1, 2, 3],
+        "placed": {"files": 3, "replaced_files": 3, "upgrade": true, "size_bytes": 3_221_225_472_i64,
+                   "quality": "WEBDL-1080p", "group": "GRP", "edition": null,
+                   "replaced": "WEBDL-720p"},
+    });
+    assert_eq!(
+        facts_of("import_moved", pack),
+        pairs(&[
+            ("Episodes", "S01E01-E03"),
+            ("Quality", "WEBDL-1080p"),
+            ("Size", &units::size(3_221_225_472)),
+            ("Release group", "GRP"),
+            ("Replaced", "WEBDL-720p"),
+            ("Files", "3"),
+        ])
+    );
+    let film = json!({
+        "to": "placed",
+        "placed": {"files": 1, "replaced_files": 0, "upgrade": false, "size_bytes": 0,
+                   "quality": "WEBDL-1080p", "group": null, "edition": "Theatrical",
+                   "replaced": null},
+    });
+    assert_eq!(
+        facts_of("import_moved", film),
+        pairs(&[("Quality", "WEBDL-1080p"), ("Edition", "Theatrical")])
+    );
+    assert_eq!(
+        facts_of(
+            "import_waiting",
+            json!({"class": "occupied", "reason": "Name in use", "name": "Fixture.Film.1999-GRP"}),
+        ),
+        pairs(&[
+            ("Reason", "Name in use"),
+            ("Release", "Fixture.Film.1999-GRP")
+        ])
+    );
+    let failed = |more: Value| {
+        let mut body = json!({"client_name": "Downloads", "release": "Fixture.Film.1999-GRP",
+                              "indexer": "Fixture Index", "message": "error"});
+        body.as_object_mut().unwrap().extend(map(more));
+        facts_of("download_failed", body)[0].1.clone()
+    };
+    assert_eq!(failed(json!({})), "Failed in Downloads");
+    assert_eq!(failed(json!({"stuck_hours": 8})), "No progress for 8 h");
+    assert_eq!(
+        failed(json!({"refused": true, "message": "No video file"})),
+        "No video file"
+    );
+    assert_eq!(
+        facts_of(
+            "library_files_deleted",
+            json!({"files": [{"name": "Fixture Film (1999).mkv"}], "bytes": 0,
+                   "library_name": "Films"}),
+        ),
+        pairs(&[("File", "Fixture Film (1999).mkv"), ("Library", "Films")])
+    );
+    assert_eq!(
+        facts_of(
+            "library_files_deleted",
+            json!({"files": [{"name": "a"}, {"name": "b"}]}),
+        ),
+        pairs(&[("Files", "2")])
+    );
 }

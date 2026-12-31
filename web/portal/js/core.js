@@ -436,7 +436,7 @@
     if (MQ.live) { const a = await api(`/music/albums/${encodeURIComponent(id)}`); if (a && Array.isArray(a.tracks)) return a; noteSampled('albums'); }
     return (await fromSample(`albums/${bucket(id, 16)}.json`).catch(() => null))?.[id] || null;
   };
-  // A title can belong to several Plex sections. Older rows name one library by ID or name.
+  // A title can belong to several media server sections. Older rows name one library by ID or name.
   MQ.heldState = state => ['available', 'partial', 'inPlex'].includes(state);
   MQ.libraryKeys = row => row.nativeLibraries?.length ? row.nativeLibraries : row.library ? [row.library] : [];
   MQ.inSection = (row, section) => row.nativeLibraries?.length
@@ -476,7 +476,7 @@
 
   /* ---------------------------------------------------------------------- states */
   const STATES = {
-    inPlex: ['In Plex', 'ok'], unverified: ['Unverified', 'mute', 1],
+    inPlex: ['In the library', 'ok'], unverified: ['Unverified', 'mute', 1],
     available: ['Available', 'ok'], partial: ['Partial', 'ok', 1], requested: ['Requested', 'warn'], pending: ['Pending', 'warn'],
     approved: ['Approved', 'info'], searching: ['Searching', 'info'], downloading: ['Downloading', 'info'], importing: ['Importing', 'info'],
     processing: ['Processing', 'proc'], seeding: ['Seeding', 'mute'], completed: ['Completed', 'mute'], missing: ['Missing', 'mute', 1], unaired: ['Not aired', 'mute'],
@@ -489,7 +489,12 @@
   STATES.unreleased = ['Not released', 'mute'];
   STATES.upgrade = ['Can be upgraded', 'warn'];
   if (MQ.face === 'portal') STATES.processing = ['In progress', 'info'];
-  MQ.state = key => { const s = STATES[key] || [key ? String(key)[0].toUpperCase() + String(key).slice(1) : '', 'mute']; return { key, label: s[0], tone: s[1], outline: !!s[2] }; };
+  /* What a media server holds is named after the server, where the workspace has exactly one. */
+  MQ.inServer = () => {
+    const names = [...new Set((MQ.workspace?.integrations || []).filter(i => i && MQ.MEDIA_SERVERS.includes(i.type) && i.configured !== false).map(i => i.name))];
+    return names.length === 1 ? `In ${names[0]}` : 'In the library';
+  };
+  MQ.state = key => { const s = key === 'inPlex' ? [MQ.inServer(), 'ok'] : STATES[key] || [key ? String(key)[0].toUpperCase() + String(key).slice(1) : '', 'mute']; return { key, label: s[0], tone: s[1], outline: !!s[2] }; };
   /** A dot and a word: the status form for tables and text. */
   MQ.stateDot = (key, label) => { const s = MQ.state(key); return html`<span class="mq-state" data-tone="${s.tone}"${raw(s.outline ? ' data-outline="1"' : '')}><span class="mq-dot"></span>${label || s.label}</span>`; };
   /** A small solid badge: the status form on artwork and in headers. */
@@ -1076,11 +1081,23 @@
   const MEDIA_SERVERS = (MQ.MEDIA_SERVERS = ['plex', 'jellyfin', 'emby']);
   /** The first media server among integrations (Plex, Jellyfin or Emby), or undefined. */
   MQ.mediaServer = list => (list || []).find(i => i && MEDIA_SERVERS.includes(i.type));
+  /** The indexer managers, by type: each searches its indexers live. */
+  MQ.INDEXER_MANAGERS = { prowlarr: 'Prowlarr', jackett: 'Jackett' };
+  /** The configured ones, by type, each once. */
+  MQ.indexerManagers = () => Object.keys(MQ.INDEXER_MANAGERS)
+    .filter(type => (MQ.workspace?.integrations || []).some(i => i.type === type && i.configured !== false));
+  /** The name of the workspace's media server, for a sentence about it. */
+  MQ.serverName = () => MQ.mediaServer(MQ.workspace?.integrations)?.name || 'The media server';
+  /** The number of a library on its media server. Plex counts them; the long id of a Jellyfin or Emby library says nothing
+      to a reader and stays out. */
+  MQ.sectionNumber = key => (/^\d{1,6}$/.test(String(key ?? '')) ? String(key) : '');
+  /** A library's section in words, with its number where it has one. */
+  MQ.sectionName = key => (MQ.sectionNumber(key) ? `Media server section ${key}` : 'Media server section');
   /* What a control needs before it can act: the integration of a group, found by the type of its record (or by its
      group, where the record carries one). The order is the one a name is taken in. */
-  const NEED = { manager: ['radarr', 'sonarr'], requests: ['seerr'], downloads: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'], server: MEDIA_SERVERS, processing: ['hush', 'tdarr'], plex: ['plex'] };
+  const NEED = { manager: ['radarr', 'sonarr'], requests: ['seerr'], downloads: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'], server: MEDIA_SERVERS, processing: ['hush', 'tdarr'], mediaServer: MEDIA_SERVERS };
   /** The tooltip of a control that cannot act. needs: 'manager' (kind 'movie' or 'show' picks the manager of that kind;
-      without a kind every manager is named), 'requests', 'downloads', 'server' or 'processing'. action: the id of the
+      without a kind every manager is named), 'requests', 'downloads', 'server', 'mediaServer' or 'processing'. action: the id of the
       act the control sends (grab, search, import, remove). It reads "Needs write access to Radarr" when an integration
       of that group is configured and that action of it is read-only, and "Not available" otherwise: nothing is named,
       no such integration is configured, it declares no such action, or the action has write access and the control is
@@ -1226,6 +1243,7 @@
       }),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.permits('library') ? [{ id:'subtitles', label:'Subtitles', icon:'subtitles', page:'library', query:{workspace:'subtitles',library:MQ.param('workspace')==='subtitles'?MQ.param('library'):null},
         children:[sub('Inventory'),...(MQ.caller?.kind==='owner'?[sub('Automatic search',{tab:'search'})]:[]),sub('Preferences',{tab:'preferences'}),sub('File details',{tab:'preview'})] }] : []),
+      ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'lists', label:'Import lists', icon:'layers', page:'library', query:{workspace:'lists',library:MQ.param('workspace')==='lists'?MQ.param('library'):null} }] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'cleanup', label:'Cleanup', icon:'trash', page:'library', query:{workspace:'cleanup',library:MQ.param('workspace')==='cleanup'?MQ.param('library'):null} }] : []),
       ...(desktop ? watching : []),
       { group: desktop ? 'Acquire' : 'Manage' },

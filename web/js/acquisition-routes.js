@@ -86,7 +86,7 @@
 
   function decisions(data, report, samples, sources, l) {
     const n = report.native, library = report.library;
-    if (!n) return html`<p>Singularr route unavailable. Review the library and its Plex section.</p>`;
+    if (!n) return html`<p>Singularr route unavailable. Review the library settings.</p>`;
     const folders = link('Library folders', {tab:'folders', library:l.id});
     const next = sources ? link('Download clients', {tab:'integrations', role:'downloads', library:l.id}) :
       link('Indexers', {tab:'indexers', library:l.id});
@@ -103,7 +103,7 @@
   MQ.acquisitionRoutes = (host, mode, data, choices = '') => {
     const sources = mode === 'sources';
     host.innerHTML = String(html`<div class="ar">
-      ${sources ? html`<p>Test checks the endpoint or login. Live search asks for a specific title. Collected releases are saved from earlier checks. Sources sharing an account draw from the same allowance. Prowlarr is optional.</p>` : guide(data, choices)}
+      ${sources ? html`<p>Test checks the endpoint or login. Live search asks for a specific title. Collected releases are saved from earlier checks. Sources sharing an account draw from the same allowance. Prowlarr and Jackett are optional.</p>` : guide(data, choices)}
       ${sources ? '' : html`<h3 class="ar-library-heading">Who handles downloads?</h3>`}
       <div class="ar-pick"><label class="mq-field">Library<select data-ar-library class="mq-input"></select></label>
         <button class="mq-btn mq-btn--sm" type="button" data-ar-refresh>Refresh route</button></div>

@@ -85,3 +85,22 @@
   .rt-table--kept table { max-inline-size: 52rem; }
   .rt-table .rt-acts { text-align: end; }
 }
+
+/* Import lists: the lists of a library, and what they add. */
+@layer pages {
+  .il-lists table { max-inline-size: 72rem; }
+  .il-lists :is(th, td):nth-child(n) { inline-size: 9rem; }
+  .il-lists :is(th, td):nth-child(1) { inline-size: auto; }
+  .il-lists :is(th, td):nth-child(4) { inline-size: 14rem; }
+  .il-lists td strong { display: block; font-weight: 600; }
+  .il-lists .mq-input { inline-size: 7rem; appearance: auto; }
+  .il-lists .rt-acts { text-align: end; }
+  .il-add { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-block-start: 12px; }
+  .il-add .mq-btn { block-size: 34px; margin-inline-end: 16px; }
+  .il-address .mq-input { inline-size: 20rem; max-inline-size: 100%; }
+  .il-limit { inline-size: 9.5rem; }
+  .il-from { margin-block-end: var(--s3); }
+  .il-table.rt-table :is(th, td):nth-child(3) { inline-size: auto; }
+  .il-table.rt-table :is(th, td):last-child { inline-size: 9rem; }
+  .il-table table { max-inline-size: 72rem; }
+}

@@ -169,6 +169,9 @@ pub(super) async fn calendar(
     report.show = Some(tmdb);
     let mut conn = s.pool.acquire().await?;
     let choices = store::show_choices(&mut conn, &lib.id, tmdb).await?;
+    let own = own::of(&mut conn, &lib.id, kind.as_str(), &[tmdb])
+        .await?
+        .pop();
     drop(conn);
     if choices.is_empty() {
         return Err(AppError::bad_request(
@@ -262,11 +265,10 @@ pub(super) async fn calendar(
                     .filter_map(|(s, e)| (*s == n).then_some(*e)),
             )
             .collect();
-        let lane = lib
-            .definition
-            .choices
-            .profile
-            .as_deref()
+        let lane = own
+            .as_ref()
+            .and_then(|o| o.profile.as_deref())
+            .or(lib.definition.choices.profile.as_deref())
             .and_then(|p| active.policy.lane(p));
         let holding = if let Some(id) = show.id
             && report.reason.is_none()

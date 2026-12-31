@@ -19,6 +19,8 @@ struct WireOffer {
     imdb_id: Option<i64>,
     indexer_flags: Option<Vec<String>>,
     protocol: Option<String>,
+    /// How many share a torrent.
+    seeders: Option<i64>,
     download_url: Option<String>,
     magnet_url: Option<String>,
     info_hash: Option<String>,
@@ -73,7 +75,12 @@ fn decode(body: &[u8], indexer: i64, limit: usize) -> Result<IndexerPage, Engine
             published: row
                 .publish_date
                 .filter(|d| d.len() <= 40 && d.is_ascii() && d.contains('T')),
-            attributes: Default::default(),
+            attributes: row
+                .seeders
+                .filter(|n| torrent && *n >= 0)
+                .map(|n| ("seeders".to_string(), n.to_string()))
+                .into_iter()
+                .collect(),
             name,
             size: row.size.filter(|n| *n > 0),
             tmdb: row.tmdb_id.filter(|n| *n > 0),
@@ -210,9 +217,9 @@ mod tests {
     fn each_offer_keeps_its_link_beside_it() {
         let hash = "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A";
         let rows = serde_json::json!([
-            {"indexerId":1,"guid":"t","title":"Torrent","protocol":"torrent","infoHash":hash,
+            {"indexerId":1,"guid":"t","title":"Torrent","protocol":"torrent","infoHash":hash,"seeders":0,
              "downloadUrl":"http://prowlarr.example/1/download?apikey=K3Y","magnetUrl":""},
-            {"indexerId":1,"guid":"u","title":"Usenet","protocol":"usenet",
+            {"indexerId":1,"guid":"u","title":"Usenet","protocol":"usenet","seeders":0,
              "downloadUrl":"http://prowlarr.example/1/download?apikey=K3Y&file=u"},
             {"indexerId":1,"guid":"x","title":"Unknown","downloadUrl":"http://prowlarr.example/x"}
         ]);
@@ -228,6 +235,12 @@ mod tests {
             ("usenet", None)
         );
         assert!(page.offers[2].link.is_none());
+        // Who shares it is said of a torrent alone.
+        let seeders = |n: usize| page.offers[n].attributes.get("seeders").map(String::as_str);
+        assert_eq!(
+            (seeders(0), seeders(1), seeders(2)),
+            (Some("0"), None, None)
+        );
         let evidence = serde_json::to_string(&page.offers).unwrap();
         assert!(!evidence.contains("K3Y"), "{evidence}");
     }

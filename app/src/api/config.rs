@@ -337,15 +337,15 @@ impl integrations::Integrations for AppState {
     }
 
     async fn indexers(&self, id: &str) -> AppResult<IndexerInventory> {
-        if !self
+        let Some(manager) = self
             .config
             .integration(id)
-            .is_some_and(|i| i.kind == IntegrationType::Prowlarr)
-        {
+            .filter(|i| i.kind.manages_indexers())
+        else {
             return Err(AppError::not_found(
                 "There is no indexer connector with this ID.",
             ));
-        }
+        };
         let source = self
             .engines
             .indexers
@@ -357,7 +357,7 @@ impl integrations::Integrations for AppState {
         source
             .inventory()
             .await
-            .map_err(|error| AppError::Upstream(indexer_failure(&error).into()))
+            .map_err(|error| AppError::Upstream(indexer_failure(manager.kind, &error)))
     }
 
     async fn test_integration(&self, id: &str) -> AppResult<IntegrationTest> {
@@ -636,14 +636,18 @@ fn access_field(id: &str, access: &AccessState, may: bool) -> FieldView {
     f
 }
 
-fn indexer_failure(error: &singularr_sdk::kinds::EngineError) -> &'static str {
+fn indexer_failure(kind: IntegrationType, error: &singularr_sdk::kinds::EngineError) -> String {
     use singularr_sdk::{error::OutboundError, kinds::EngineError};
+    let name = kind.label();
     match error {
-        EngineError::Outbound(OutboundError::Status {
+        EngineError::Login { .. }
+        | EngineError::Outbound(OutboundError::Status {
             status: 401 | 403, ..
-        }) => "Prowlarr refused the API key.",
-        EngineError::Decode { .. } => "Prowlarr returned an unreadable indexer inventory.",
-        _ => "The Prowlarr indexer inventory is unavailable.",
+        }) => format!("{name} refused the API key."),
+        EngineError::Decode { .. } => {
+            format!("{name} returned an unreadable indexer inventory.")
+        }
+        _ => format!("The {name} indexer inventory is unavailable."),
     }
 }
 
@@ -908,7 +912,7 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
                                 units::counted(v.indexers.len() as i64, "indexer", "indexers"),
                             )
                         })
-                        .map_err(|e| indexer_failure(&e).to_owned()),
+                        .map_err(|e| indexer_failure(i.kind, &e)),
                     None => Err("Not configured".into()),
                 },
                 Some(Kind::PlayHistory) => match &state.engines.play_history {
@@ -1101,6 +1105,7 @@ async fn libraries(
     let music_totals = crate::music::store::library_totals(&state.pool).await?;
     let recordings = crate::homemovies::store::library_totals(&state.pool).await?;
     let scans = folders::scans(&state.pool).await?;
+    let read = crate::catalog::reading::owner::totals(&state.pool).await?;
     for record in crate::catalog::defined::active(&state.pool).await? {
         if let Some(source) = &record.section_library {
             libraries.retain(|row| row.id != *source);
@@ -1112,9 +1117,12 @@ async fn libraries(
             .iter()
             .map(|p| folders::folder_path(&p.root, &p.relative))
             .collect();
-        let scan = folders::reads_folders(&d.kind)
+        // A library a manager holds is not read; what its last reading said is old.
+        let own = c.mode == crate::catalog::configuration::Mode::Native;
+        let scan = (own || folders::reads_folders(&d.kind))
             .then(|| scans.iter().find(|s| s.library_id == record.id))
             .flatten();
+        let files = read.get(&record.id).filter(|_| own);
         let (titles, albums, tracks, size) = match d.kind.as_str() {
             "music" => {
                 let t = music_totals.get(&record.id).copied().unwrap_or_default();
@@ -1124,7 +1132,7 @@ async fn libraries(
                 let (n, bytes) = recordings.get(&record.id).copied().unwrap_or((0, 0));
                 (n, None, None, Some(bytes))
             }
-            _ => (record.titles, None, None, None),
+            _ => (record.titles, None, None, files.map(|f| f.bytes)),
         };
         libraries.push(super::panels::LibraryPanel {
             source_library: record.section_library,
@@ -1161,7 +1169,9 @@ async fn libraries(
             locations: vec![],
             plex_key: record.section_key,
             titles: Some(titles),
-            have: albums.or(size.map(|_| titles)),
+            have: files.map(|f| f.files).or(albums).or(size.map(|_| titles)),
+            unnamed: files.map(|f| f.unnamed).filter(|n| *n > 0),
+            unread: files.map(|f| f.unread).filter(|n| *n > 0),
             episodes: None,
             albums,
             tracks,
@@ -1655,6 +1665,10 @@ pub fn router() -> Router<AppState> {
             "/libraries/{id}/apply-scan",
             post(super::defined_libraries::apply_scan),
         )
+        .route(
+            "/libraries/{id}/title-folders",
+            get(super::title_folders::title_folders).put(super::title_folders::name_title_folder),
+        )
         .route("/people", get(people))
 }
 
@@ -1667,6 +1681,8 @@ pub fn router() -> Router<AppState> {
     super::defined_libraries::update_defined_library,
     super::defined_libraries::archive_library,
     super::defined_libraries::apply_scan,
+    super::title_folders::title_folders,
+    super::title_folders::name_title_folder,
     super::defined_libraries::library_editor_options,
     super::defined_libraries::library_folders,
     super::library_readiness::library_readiness,

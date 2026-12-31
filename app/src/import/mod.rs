@@ -52,9 +52,13 @@ use self::examine::Exam;
 use self::matching::{Matched, Title};
 use self::model::{FileRow, ImportLibrary, ImportRow, ImportView};
 use self::name::Naming;
+use crate::acquire::schedule;
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, LibraryDefinition};
+use crate::catalog::ingest::Assess;
 use crate::catalog::model::TitleKind;
+use crate::catalog::own;
+use crate::catalog::reading::ReadingDeps;
 use crate::core::config::Config;
 use crate::core::error::AppError;
 use crate::core::journal::{Journal, NewEvent, event};
@@ -94,7 +98,7 @@ pub const ACTOR: &str = "imports";
 pub const NO_WORKER: &str = "Needs the library placement worker";
 pub const READ_ONLY: &str = "Read-only";
 pub const ARCHIVED: &str = "Library archived";
-pub const NO_SECTION: &str = "Needs a Plex section";
+pub const NO_SECTION: &str = "Needs a media server library";
 pub const NOT_MAPPED: &str = "Download folder not mapped";
 pub const INCOMPLETE: &str = "Download incomplete";
 pub const CHANGED: &str = "Download changed";
@@ -140,6 +144,26 @@ pub const EXPECTED: [&str; 7] = [
 /// Whether a wait of this class needs nothing of the owner.
 pub fn expected(class: &str) -> bool {
     EXPECTED.contains(&class)
+}
+
+/// The wait classes that mostly clear by themselves: a record a service gives later, a worker or
+/// a media server that comes back. Activity shows them as needing attention; no channel is told.
+const PASSING: [&str; 10] = [
+    "no_running_time",
+    "no_episode_list",
+    "placement_check",
+    "worker_offline",
+    "sync_off",
+    "plex_unavailable",
+    "plex_scan_refused",
+    "plex_file_unopened",
+    "not_in_plex",
+    server::UNREAD,
+];
+
+/// Whether only the owner can end a wait of this class: the channels are told.
+pub fn needs_owner(class: &str) -> bool {
+    !expected(class) && !PASSING.contains(&class)
 }
 
 /// When a pass looks again at an import that waits so, in seconds: later for a wait that seldom
@@ -207,9 +231,12 @@ pub struct ImportDeps {
     pub access: Arc<crate::engines::access::AccessBook>,
     /// The outbox the placements' acts are enqueued in.
     pub outbox: crate::core::outbox::Outbox,
-    /// The media server's part (part 3): the Plex servers the read-back reads and scans. `None`:
+    /// The media server's part (part 3): the servers the read-back reads and scans. `None`:
     /// an import stands at `placed` as part 2 left it.
     pub media: Option<Arc<crate::engines::service::EngineSet>>,
+    /// Singularr's own reading of the libraries' folders, which ends an import: no media server has
+    /// to list its files. `None`: the media server's listing ends it.
+    pub reading: Option<ReadingDeps>,
 }
 
 impl ImportDeps {
@@ -257,15 +284,36 @@ impl ImportDeps {
             access,
             outbox,
             media: None,
+            reading: None,
         };
         deps.outbox = place::with_upgrade(deps.outbox.clone(), &deps, config.sync.enabled);
         deps
     }
 
-    /// The same, with the media server's part: the engines' Plex servers.
+    /// The same, with the media server's part: the engines' media servers.
     pub fn with_media(mut self, engines: Arc<crate::engines::service::EngineSet>) -> ImportDeps {
         self.media = Some(engines);
         self
+    }
+
+    /// The same, with Singularr's own reading of the libraries' folders.
+    pub fn with_reading(mut self, config: &Config, assess: Arc<dyn Assess>) -> ImportDeps {
+        self.reading = Some(ReadingDeps {
+            pool: self.pool.clone(),
+            journal: self.journal.clone(),
+            assess,
+            metadata: self.metadata.clone(),
+            roots: config.native_storage.clone(),
+        });
+        self
+    }
+
+    /// The reading, its writes fenced as the import's are.
+    fn reader(&self) -> Option<ReadingDeps> {
+        self.reading.clone().map(|r| ReadingDeps {
+            journal: self.journal.clone(),
+            ..r
+        })
     }
 }
 
@@ -273,6 +321,7 @@ impl ImportDeps {
 fn ev(kind: &str, row: &ImportRow, actor: &str, extra: Value) -> NewEvent {
     let mut body = json!({
         "import": row.id,
+        "grab": row.grab_act_id,
         "name": row.release,
         "client": row.client,
         "title": row.title,
@@ -376,6 +425,12 @@ async fn over(deps: &ImportDeps, steps: usize) -> Result<Report, sqlx::Error> {
     // After the steps: a file they placed gets its subtitles now.
     if let Err(e) = subtitles::pass(deps).await {
         tracing::warn!(error = %e, "the pass over subtitles did not finish");
+    }
+    if let Err(e) = server::listed(deps).await {
+        tracing::warn!(error = %e, "the imported files were not announced");
+    }
+    if let Err(e) = server::read_soon(deps).await {
+        tracing::warn!(error = %e, "the media server was not asked for a new read");
     }
     Ok(report)
 }
@@ -484,7 +539,12 @@ async fn commit(
     // reads at 10 s and 30 s); without it, an import at `placed` is looked at seldom.
     let look = next.look.or(match wait {
         Some((class, _)) => next_look(class, waited),
-        None if next.state == "placed" && row.state != "placed" && deps.media.is_some() => Some(0),
+        None if next.state == "placed"
+            && row.state != "placed"
+            && (deps.media.is_some() || deps.reading.is_some()) =>
+        {
+            Some(0)
+        }
         None if next.state == "placed" => Some(15 * 60),
         None => None,
     });
@@ -560,6 +620,8 @@ async fn commit(
         store::in_server(tx.conn(), row.id, &next.files).await?;
     }
     if next.fulfill {
+        // The library holds it now: the scheduled search reads the title again.
+        schedule::title_due(tx.conn(), &row.library_id, row.tmdb_id).await?;
         let (written, gone) = fulfill(&mut tx, row, &next.files).await?;
         next.events.extend(written);
         if gone {
@@ -573,7 +635,7 @@ async fn commit(
             "import_moved",
             row,
             actor,
-            json!({"from": "placed", "to": "in_server", "detail": server::IN_PLEX}),
+            json!({"from": "placed", "to": "in_server", "detail": next.closed_why}),
         ));
     }
     let unmatched = next.state == "unmatched" && row.state != "unmatched";
@@ -591,12 +653,15 @@ async fn commit(
                 .map(|w| w.reason.clone())
                 .filter(|_| unmatched)
         });
-        events.push(ev(
-            kind,
-            row,
-            actor,
-            json!({"from": row.state, "to": next.state, "detail": next.detail, "reason": reason}),
-        ));
+        let mut body =
+            json!({"from": row.state, "to": next.state, "detail": next.detail, "reason": reason});
+        match next.state.as_str() {
+            "placed" => body["placed"] = place::placed_facts(row, &next.files),
+            // A refusal beside a placed file is recorded as no failed release.
+            "refused" => body["kept"] = json!(next.files.iter().any(|f| model::kept(&f.state))),
+            _ => {}
+        }
+        events.push(ev(kind, row, actor, body));
     }
     if let Some((class, reason)) = wait
         && wait != had
@@ -748,9 +813,6 @@ async fn route_hold(
         return Ok(Err(Wait::of("library_archived", ARCHIVED)));
     };
     drop(conn);
-    if at.definition.plex_source.is_none() {
-        return Ok(Err(Wait::of("no_plex_section", NO_SECTION)));
-    }
     if let Some(l) = listed {
         if let Some(owner) = &l.owner {
             let name = names.get(owner).unwrap_or(owner);
@@ -1109,7 +1171,7 @@ async fn title_of(
         crate::catalog::store::namesake_years(&deps.pool, kind.as_str(), row.tmdb_id, &row.title)
             .await?;
     let tags = match row.title_id {
-        Some(id) => store::title_tags(&deps.pool, id).await?,
+        Some(id) => crate::catalog::tags::of(&deps.pool, id).await?,
         None => Vec::new(),
     };
     let imdb = record.as_ref().and_then(|r| r.imdb.clone());
@@ -1125,6 +1187,7 @@ async fn title_of(
                     .and_then(|i| i.trim_start_matches("tt").parse().ok()),
                 tvdb,
                 namesake_years,
+                known: None,
                 episode: None,
                 edition: row.edition.clone(),
                 language: record.as_ref().and_then(|r| r.language.clone()),
@@ -1346,13 +1409,21 @@ async fn name_step(
         };
         let found = decide::find_folder(&library.destinations, &title, listings).await;
         let conventions = conventions(&deps.pool).await?;
+        // A title with a folder of its own gets its new folder there and nowhere else.
+        let own = {
+            let mut conn = deps.pool.acquire().await?;
+            own::of(&mut conn, &row.library_id, &row.kind, &[row.tmdb_id])
+                .await?
+                .pop()
+        };
+        let chosen = own.as_ref().and_then(|o| o.folder(&library.destinations));
         let ctx = name::Context {
             row,
             title: &title,
             record: &record,
             conventions: &conventions,
             editions: &deps.editions,
-            destinations: &library.destinations,
+            destinations: chosen.map_or(&library.destinations[..], std::slice::from_ref),
             found: &found,
         };
         let mut files = next.files.clone();
@@ -1749,6 +1820,7 @@ pub async fn views(pool: &PgPool, rows: &[ImportRow]) -> Result<Vec<ImportView>,
                 current: l.and_then(|l| l.current),
                 archived: l.and_then(|l| l.archived).unwrap_or(false),
                 native: l.and_then(|l| l.native).unwrap_or(false),
+                server: l.and_then(|l| l.server.clone()),
             };
             ImportView {
                 subtitles: subtitles.remove(&r.id).unwrap_or_default(),

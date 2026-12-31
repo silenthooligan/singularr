@@ -315,7 +315,7 @@ pub(crate) async fn compare(
     let listing_complete:bool=sqlx::query_scalar("SELECT EXISTS(
         SELECT FROM section_evidence x JOIN libraries l ON l.id=x.library AND x.observed_at=l.updated_at
         WHERE l.id=$1 AND l.integration=$2 AND x.total=jsonb_array_length(x.unmatched)+
-           (SELECT count(*) FROM title_server t WHERE t.server=$2 AND t.library_id=$1 AND t.server_kind='plex')
+           (SELECT count(*) FROM title_server t WHERE t.server=$2 AND t.library_id=$1)
         AND NOT EXISTS (SELECT FROM jsonb_array_elements(x.unmatched) u WHERE coalesce((u->>'tmdb')::bigint,0)<=0
              OR coalesce((u->>'conflict')::bool,false)
              OR EXISTS(SELECT FROM titles t WHERE t.kind=l.kind AND (t.tmdb_id=(u->>'tmdb')::bigint

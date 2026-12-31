@@ -4,7 +4,7 @@
 //! every library entry of these tests is the worker's.
 use super::native_import::{
     FILM, Fx, Grab, OWNER, SHOW, deps_of, download, feature_download, file, film, fixture_with,
-    grab, kinds_after, library, only, queue_row, settle, stages, video,
+    grab, kinds_after, library, only, queue_row, settle, stages, told, video,
 };
 use super::{Area, Folder, Grant, SINGULARR, StatusCode, call, granted, routes};
 use serde_json::{Value, json};
@@ -393,6 +393,18 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
         "the neighbor and the new episode"
     );
     assert_eq!(kinds_after(fx.pool(), "file_imported").await, 2);
+    let mut said = told(fx.pool()).await;
+    said.sort();
+    let shared = ["Quality: WEBDL-1080p", "Release group: GRP"].map(String::from);
+    let with = |first: &str| [vec![first.to_string()], shared.to_vec()].concat();
+    assert_eq!(
+        said,
+        [
+            ("file.added", with("Episode: S01E02")),
+            ("file.added", shared.to_vec())
+        ],
+        "one message for each download"
+    );
     let states: Vec<String> = sqlx::query_scalar("SELECT state FROM native_imports ORDER BY id")
         .fetch_all(fx.pool())
         .await
@@ -976,6 +988,10 @@ async fn a_changed_episode_marks_only_itself_while_its_siblings_are_placed() {
     let placed_bytes = std::fs::read(third.destination.as_deref().unwrap()).unwrap();
     assert_eq!(placed_bytes, grown);
     assert_eq!(kinds_after(fx.pool(), "file_imported").await, 3);
+    let said = told(fx.pool()).await;
+    assert_eq!(said.len(), 1, "one message for the pack: {said:?}");
+    assert_eq!(said[0].0, "file.added");
+    assert!(said[0].1.iter().any(|f| f == "Files: 3"), "{said:?}");
     fx.db.drop_db().await;
 }
 
@@ -1968,6 +1984,16 @@ async fn closes_the_same_after_a_retry(
     assert_eq!(
         details_of(&fx, kind).await,
         [details[0].clone(), details[0].clone()]
+    );
+    // Each closing is told, and the placement that failed is not told beside it.
+    let said = told(fx.pool()).await;
+    let reason = format!("Reason: {why}");
+    assert!(
+        said.len() == 2
+            && said
+                .iter()
+                .all(|(event, facts)| *event == "download.attention" && facts.contains(&reason)),
+        "{said:?}"
     );
     let kept = file(&files, &episode_name(1));
     assert_eq!(

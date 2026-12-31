@@ -308,6 +308,16 @@ def check(browser, base, width):
     answers[api_path]["indexers"] = []
     region.get_by_role("button", name="Refresh indexers").press("Enter")
     expect(region.get_by_text("No indexers configured in Prowlarr.")).to_be_visible()
+    # Jackett beside it says its own name.
+    other = dict(source, id="jackett", type="jackett", name="Jackett", reads=["Configured indexers"])
+    answers["integrations"]["integrations"].append(other)
+    answers["integrations/jackett"] = dict(other, settings=[], log=[])
+    answers["integrations/jackett/indexers"] = dict(answers[api_path], connectorId="jackett")
+    answers["integrations/jackett/collection"] = {"intervalMinutes": 15, "indexers": []}
+    page.goto("about:blank")
+    page.goto(base + "/settings#tab=integrations&role=indexers&open=jackett")
+    region = page.get_by_role("region", name="Jackett indexers")
+    expect(region.get_by_text("No indexers configured in Jackett.")).to_be_visible()
     if width > 900:
         page.goto(base + f"/settings?return=queue#tab=integrations&service={ident}&back=queue&filter=attention&media=movie&search=Fixture")
         back = page.get_by_role("link", name="Back to queue", exact=True)

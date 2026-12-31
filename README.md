@@ -29,10 +29,10 @@ Open **Settings → Libraries**. The **Managed by** column and the label below e
 
 | Task | Singularr manages the library | Keep Radarr or Sonarr |
 |---|---|---|
-| Choose a library | Add a library or select a Plex section and choose **Use Singularr**. | Use **Switch manager** on an existing library to review its manager and profile. |
+| Choose a library | Add a library or select a media server section and choose **Use Singularr**. | Use **Switch manager** on an existing library to review its manager and profile. |
 | Quality and upgrades | Pick a profile. In **Rules → Quality profiles**, test a release name and see which rules add points, which subtract them and whether the file would change. | The manager keeps its profiles and cutoffs. A mapping lets you compare the Singularr score. |
 | Search and import | Connect an indexer and an external download client. Configure the [placement worker](docs/placement-worker.md) for imports. | The assigned manager searches and imports. Singularr can send the actions you explicitly allow. |
-| Folders | Browse a configured mount and pick the destination. A Plex folder describes what Plex sees. | Inspect manager roots. An owner can register an existing Radarr folder and change the next import for a missing movie. Sonarr folder browsing is read-only. |
+| Folders | Browse a configured mount and pick the destination. A server folder describes what the media server sees. | Inspect manager roots. An owner can register an existing Radarr folder and change the next import for a missing movie. Sonarr folder browsing is read-only. |
 
 ## Status
 
@@ -188,10 +188,10 @@ uses, or the owner's changes are refused.
 
 ### Check your first library
 
-1. Open **Settings → Libraries**. Choose **Add library** or select a Plex movie or show section. Review **Managed by** before saving.
-2. For Singularr, choose a default profile, browse the destination and confirm the Plex folder. Check **Indexers** and **Download clients** for the same library. Check the completed downloads mount and placement worker before importing.
+1. Open **Settings → Libraries**. Choose **Add library** or select a movie or show section of the media server. Review **Managed by** before saving.
+2. For Singularr, choose a default profile, browse the destination and confirm the server folder. Check **Indexers** and **Download clients** for the same library. Check the completed downloads mount and placement worker before importing.
 3. For Radarr or Sonarr, verify the service name and access. **Save in Singularr** changes the assignment. **Save to Radarr** sends the reviewed folder change to that Radarr instance.
-4. Open a title and check its file score and subtitles. Follow a test delivery in **Downloads** and confirm playback in Plex.
+4. Open a title and check its file score and subtitles. Follow a test delivery in **Downloads** and confirm playback on the media server.
 
 Processing is optional. If you want it, open **Processing** and choose **Setup and guide**. Provide your own Tdarr server and node. Leave automation off until a disposable file passes verification.
 

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Managed libraries · Singularr guide</title><link rel="stylesheet" href="../css/singularr.css">
+<style>body{margin:0;background:var(--bg,#111018);color:var(--text,#eee);font:1rem/1.6 system-ui,sans-serif}main{max-width:52rem;margin:auto;padding:2rem clamp(1rem,5vw,3rem) 5rem}a{color:var(--accent,#c8b0ff)}h1,h2{line-height:1.2}h2{margin-top:2rem}ol{list-style:decimal;padding-left:1.5rem}li{margin:.4rem 0}dt{font-weight:650}dd{margin:0 0 .7rem}code{overflow-wrap:anywhere}</style></head>
+<body><main><nav><a href="../settings#tab=libraries">Back to library settings</a></nav>
+<!-- ANCHOR: chapter -->
+<h1>Run a library without Radarr or Sonarr</h1>
+<p>Singularr can search, download, import, rename, replace and remove the files of a library itself. Move one library at a time, and keep Radarr or Sonarr connected until you have seen it work. Singularr changes nothing in Radarr or Sonarr on the way, so you can <a href="#back">go back</a>.</p>
+<h2>What stays beside Singularr</h2>
+<p>Bring your own indexers through Prowlarr or Jackett, and your download client. A media server plays the files. Tdarr, Whisper and an AI service are optional and connect as they are.</p>
+<h2>1. Prepare the folders</h2>
+<ol><li>Back up PostgreSQL, the connection key and your files.</li>
+<li>Mount the library folders and the folder of completed downloads, and add the placement worker. It is the only part that writes to your library. <a href="https://github.com/silenthooligan/singularr/blob/main/docs/configuration.md#place-a-native-import">Place an import with Singularr</a> has the compose files.</li>
+<li>Open <strong>Settings → Integrations → Placement worker</strong> and allow what it may do. Each kind of change has its own switch: placing a download, replacing a file, renaming, deleting, writing subtitles and taking processed files.</li></ol>
+<h2>2. Hand the library over</h2>
+<ol><li>Open <strong>Settings → Libraries</strong>, choose <strong>Switch manager</strong> at the library, then <strong>Use Singularr</strong>.</li>
+<li>Choose a <strong>Default quality profile</strong>, the destination folders and a <strong>Download category</strong> of its own. Radarr and Sonarr must not use the same category, or both would import the same download.</li>
+<li>A library can hold several folders, for example HD and 4K. A title can have its own profile and folder. Its page shows them.</li>
+<li>Singularr then reads the folders itself and opens every file once. A large library takes a while. Its place in <strong>Settings → Libraries</strong> lists the folders whose title it could not tell. Choose their titles there, or leave them out.</li></ol>
+<h2>3. Look at what it would do</h2>
+<ol><li>Open <strong>Downloads → Wanted</strong>. Under <strong>Automatic search</strong>, choose a <strong>Live source</strong> and a number of searches per day, then <strong>Trial</strong>. A trial records what it would take and sends nothing.</li>
+<li>Under <strong>Settings → Integrations → Indexers</strong>, mark the indexers whose new releases Singularr should read. Most movies and episodes come in this way without a search.</li>
+<li>A trial looks only for titles the library monitors. Monitor a few by hand first, or move them in the next step.</li></ol>
+<h2>4. Move the monitoring</h2>
+<ol><li>In Radarr or Sonarr, stop what works by itself. Set <strong>RSS Sync Interval</strong> to 0, turn off automatic add in its lists and clear <strong>Completed Download Handling</strong>. Let running downloads finish.</li>
+<li>In Singularr, open the library and choose <strong>Move monitoring</strong>, then <strong>Review the whole library</strong>. The review lists what moves, with each title’s profile, and what stays with the reason.</li>
+<li>Confirm. <strong>Restore every batch</strong> brings the choices back while they are unchanged.</li>
+<li>On desktop, open <strong>Import lists</strong> to take over exclusions and to add titles from lists. A list can run as a trial too.</li></ol>
+<h2 id="editions">Several editions of a movie</h2>
+<p>A library can keep a movie in several editions, such as Theatrical and Director’s Cut. On the movie’s page, under <strong>Files</strong>, choose <strong>Add edition</strong>. Each edition is searched for, kept and upgraded by itself, and none replaces another.</p>
+<p>Without a choice any edition will do. A file whose name says nothing about an edition counts as Theatrical. An edition you remove from the choice keeps its file.</p>
+<h2>5. Turn it on</h2>
+<ol><li>Read the results of the trial under <strong>Results</strong>. Then choose <strong>On</strong>. What the trial chose is asked for at once, within the daily limit.</li>
+<li><strong>Better files</strong> starts with <strong>Confirm each one</strong>. Choose <strong>Replace automatically</strong> when you trust the choices, and set <strong>Replacements per day</strong>.</li>
+<li>Set <strong>Keep replaced and deleted files</strong>. Until then every original stays and takes space. After the days you set it is removed for good.</li></ol>
+<h2>6. Watch it</h2>
+<dl><dt>Replaced files</dt><dd>Under the library’s automatic search. Lists each original and brings it back.</dd>
+<dt>Deleted files</dt><dd>In the same place, for files deleted from a title’s page or by Cleanup.</dd>
+<dt>History</dt><dd>Every search, download, import and change, and who or what asked for it.</dd>
+<dt>Notifications</dt><dd>A channel can tell what was added, upgraded or deleted, and which download needs you.</dd>
+<dt><code>/metrics</code></dt><dd>Counts of changed, kept and failed files for Prometheus.</dd></dl>
+<h2>7. Disconnect the manager</h2>
+<p>Wait until the library has imported and replaced a few files, and you have brought one back. Then remove Radarr or Sonarr from Singularr’s integrations. Tags, release names, exclusions you took over, the monitoring and the manager’s history stay. Other tools that react to Radarr’s or Sonarr’s own webhooks need Singularr’s <a href="https://github.com/silenthooligan/singularr/blob/main/docs/src/webhooks.md">signed webhooks</a> instead.</p>
+<h2 id="back">Go back</h2>
+<p>Turn <strong>Automatic search</strong> off, restore the batches, and choose <strong>Switch manager</strong> again. Start the automation in Radarr or Sonarr and let it rescan its folders. Files Singularr imported are found there under the names your file rule gave them.</p>
+<!-- ANCHOR_END: chapter -->
+</main></body></html>

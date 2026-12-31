@@ -101,6 +101,14 @@ fn every_kind() -> Vec<Event> {
             ),
         ),
         ev(
+            "copy_imported",
+            "copy",
+            "5",
+            "imports",
+            json!({"copy_id": 5, "title_id": 7, "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad", "library": "library-1",
+                   "file": "Breaking Bad - S01E03.mkv", "size_bytes": 3_221_225_472_i64}),
+        ),
+        ev(
             "copy_replaced",
             "copy",
             "4",
@@ -835,6 +843,30 @@ fn every_kind() -> Vec<Event> {
             json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396, "library": "series", "library_name": "Television", "season": 1, "episode": null, "episodes": [], "before": null, "after": true, "replaced": [{"season": 1, "episode": 3, "monitored": false}]}),
         ),
         ev(
+            "title_profile_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396, "library": "series", "library_name": "Television",
+                   "before": {"profile": null, "label": null, "folder": null},
+                   "after": {"profile": "uhd", "label": "UHD 4K", "folder": "/library/shows-4k"}}),
+        ),
+        ev(
+            "title_editions_changed",
+            "title",
+            "9",
+            "user:owner@example.com",
+            json!({"title_id": 9, "title": "Fixture Film", "kind": "movie", "tmdb_id": 603, "library": "films", "library_name": "Films", "before": [],
+                   "after": [{"key": "directors-cut", "label": "Director's Cut"}, {"key": "theatrical", "label": "Theatrical"}]}),
+        ),
+        ev(
+            "title_tags_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396, "before": [], "after": ["keep", "open-matte"]}),
+        ),
+        ev(
             "search_schedule_changed",
             "library",
             "series",
@@ -868,6 +900,34 @@ fn every_kind() -> Vec<Event> {
             "series",
             "user:owner@example.com",
             json!({"library": "series", "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad", "season": null}),
+        ),
+        ev(
+            "title_lists_changed",
+            "library",
+            "films",
+            "user:owner@example.com",
+            json!({"library": "films", "library_name": "Films", "before": null, "after": {"mode": "on", "daily_limit": 5, "lists": [{"source": "collections", "name": "Missing parts of collections"}]}}),
+        ),
+        ev(
+            "title_excluded",
+            "title",
+            "movie-603",
+            "user:owner@example.com",
+            json!({"kind": "movie", "tmdb_id": 603, "title": "The Matrix"}),
+        ),
+        ev(
+            "title_allowed",
+            "title",
+            "movie-603",
+            "user:owner@example.com",
+            json!({"kind": "movie", "tmdb_id": 603, "title": "The Matrix"}),
+        ),
+        ev(
+            "title_exclusions_imported",
+            "integration",
+            "radarr",
+            "user:owner@example.com",
+            json!({"manager": "radarr", "kind": "movie", "added": 12}),
         ),
         ev(
             "subtitle_schedule_changed",
@@ -1445,6 +1505,45 @@ fn a_monitoring_change_reads_as_the_choice_in_its_library() {
     );
 }
 
+/// A title given a profile of its own names it with its library; one that follows the library again,
+/// or whose folder alone changed, says that.
+#[test]
+fn a_title_s_own_profile_reads_with_its_library() {
+    let names = names();
+    let side = |label: Option<&str>, folder: Option<&str>| json!({"profile": label.map(str::to_lowercase), "label": label, "folder": folder});
+    for (before, after, words) in [
+        (
+            side(None, None),
+            side(Some("UHD 4K"), None),
+            "Profile UHD 4K in Television",
+        ),
+        (
+            side(Some("UHD 4K"), None),
+            side(None, None),
+            "Profile of the library in Television",
+        ),
+        (
+            side(Some("UHD 4K"), None),
+            side(Some("UHD 4K"), Some("/library/shows-4k")),
+            "Folder changed in Television",
+        ),
+    ] {
+        let e = ev(
+            "title_profile_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"title_id": 7, "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad",
+                "library": "series", "library_name": "Television", "before": before, "after": after}),
+        );
+        let j = journal_event(&e, &names);
+        assert_eq!(
+            (j.kind.as_str(), j.summary.as_str()),
+            ("title.profile", words)
+        );
+    }
+}
+
 /// A wanted title the media server lists for the first time reads as arrived, by the server that
 /// listed it, and the kind's filter word finds it. A title only monitoring held reads as removed
 /// from its library, or by its library's archiving; Remove from library reads the same as a
@@ -1470,6 +1569,23 @@ fn a_wanted_title_arrives_and_leaves_in_monitoring_words() {
         ("title.arrived", "Listed by Plex")
     );
     assert!(KINDS.contains(&("title_added", "title.arrived")));
+    // Singularr's own reading of the library's folders names no service.
+    for (kind, arrived, words) in [
+        ("title_added", true, "In the library"),
+        ("title_added", false, "Found in the library folders"),
+        ("title_removed", false, "Gone from the library folders"),
+    ] {
+        let read = ev(
+            kind,
+            "title",
+            "7",
+            "sync:singularr",
+            json!({"title_id": 7, "kind": "show", "title": "Breaking Bad", "tmdb_id": 1396,
+                "engine": "singularr", "new_to_catalog": !arrived, "arrived": arrived,
+                "gone_from_catalog": kind == "title_removed"}),
+        );
+        assert_eq!(journal_event(&read, &names).summary, words);
+    }
     let removed = json!({"title_id": 7, "kind": "show", "title": "Breaking Bad", "tmdb_id": 1396,
         "library": "series", "library_name": "Television", "source": "monitoring",
         "gone_from_catalog": true});

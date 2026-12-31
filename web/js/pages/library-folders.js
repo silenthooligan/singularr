@@ -1,8 +1,8 @@
 /* The folders of an owner-defined library: destinations of a movie or show library, the folders Singularr reads for
-   music, home videos and other videos. Only the mount the installation declares for the kind is browsable; the mount
+   music, home videos and other videos. Only the mounts the installation declares for the kind are browsable; each
    says where it comes from, as settings do. A folder that is read is read once: it may not be, hold or lie in another
    folder of the library or of another library of a read kind (`others`: their names and folders). A destination of a
-   movie or show library linked to a Plex section names its Plex folder: the folder as Plex sees it, one of the section's
+   movie or show library linked to a media server section names its server folder: the folder as Plex sees it, one of the section's
    locations or a folder below one (the destination's own path by default when Plex lists it). Without one, Plex is
    asked to scan the whole section. */
 (() => {
@@ -21,7 +21,7 @@
     return a === b || a === '/' || b === '/' || b.startsWith(a + '/') || a.startsWith(b + '/');
   };
   MQ.libraryFolders = (host, mediaKind, initial, others = [], required = false) => {
-    let kind = mediaKind, chosen = initial.map(d => ({...d})), folder = null, seq = 0, mountRoot = null, locations = [];
+    let kind = mediaKind, chosen = initial.map(d => ({...d})), folder = null, seq = 0, mounts = null, locations = [];
     const selections = new Map();
     const pathOf = d => d.relative ? d.root.replace(/\/$/, '') + '/' + d.relative : d.root;
     /* Why the folder in view cannot be added: it overlaps a chosen folder, or a folder of another library. */
@@ -32,14 +32,14 @@
       const other = others.find(o => (o.folders || []).some(f => overlaps(f, path)));
       return other ? 'Choose a folder that does not overlap ' + other.name + '.' : '';
     };
-    /* A saved folder outside the mount the kind takes its folders from now is not read. */
-    const outside = d => mountRoot != null && trimmed(d.root) !== trimmed(mountRoot);
+    /* A saved folder outside the mounts the kind takes its folders from now is not read. */
+    const outside = d => mounts != null && !mounts.some(m => trimmed(m) === trimmed(d.root));
     /* A folder Plex lists: one of the section's locations, or a folder below one. */
     const listed = path => locations.some(l => { const t = trimmed(l); return trimmed(path) === t || trimmed(path).startsWith(t === '/' ? '/' : t + '/'); });
-    /* The Plex folders a destination may name: the section's locations, its own path when Plex lists it, and the one
+    /* The server folders a destination may name: the section's locations, its own path when Plex lists it, and the one
        it names. */
     const plexChoices = d => [...new Set([...locations.map(trimmed), ...(listed(pathOf(d)) ? [trimmed(pathOf(d))] : []), ...(d.plexFolder ? [d.plexFolder] : [])])];
-    /* A destination without a Plex folder takes its own path when Plex lists it; one that names a folder the section
+    /* A destination without a server folder takes its own path when Plex lists it; one that names a folder the section
        no longer lists takes that default again. */
     const settle = d => {
       if (d.plexFolder && !listed(d.plexFolder)) d.plexFolder = undefined;
@@ -49,6 +49,7 @@
       <ol data-destinations aria-label="Folder order"></ol><span data-order-note class="sr" aria-live="polite" aria-atomic="true"></span>
       <div data-folder-status class="st-fine" role="status"></div>
       <p class="st-fine" data-mount hidden></p>
+      <label class="mq-field" data-mounts hidden>Mount<select class="mq-input" data-mount-pick aria-label="Mount"></select></label>
       <div data-browser hidden>
         <code data-current></code>
         <p class="st-fine tone-warn" data-clash role="alert"></p>
@@ -61,6 +62,7 @@
     </fieldset>`);
     const selected = $('[data-destinations]', host), status = $('[data-folder-status]', host);
     const browser = $('[data-browser]', host), child = $('[data-child]', host), filter = $('[data-filter]', host);
+    const mountPick = $('[data-mount-pick]', host);
     const prefix = $('[data-prefix]', host), pick = $('[data-pick]', host), retry = $('[data-retry]', host);
     const orderNote = $('[data-order-note]', host);
     function updatePick() {
@@ -71,7 +73,7 @@
     function drawSelected() {
       const plex = imports(kind) && locations.length;
       selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code>${pathOf(d)}</code>${outside(d) ? html`<span class="tone-warn" title="Outside the mount">Unavailable</span>` : ''}
-        ${plex ? html`<label class="mq-field"><span>Plex folder</span><select class="mq-input" data-plex-folder="${i}" aria-label="Plex folder for ${pathOf(d)}">
+        ${plex ? html`<label class="mq-field"><span>Server folder</span><select class="mq-input" data-plex-folder="${i}" aria-label="Server folder for ${pathOf(d)}">
           <option value="">Whole section</option>${plexChoices(d).map(f => html`<option value="${f}">${f}</option>`)}</select></label>` : ''}
         ${i ? html`<button class="mq-btn mq-btn--sm" type="button" data-up="${i}" aria-label="Move ${pathOf(d)} earlier">Move up</button>` : ''}
         <button class="mq-btn mq-btn--sm" type="button" data-remove="${i}" aria-label="Remove ${pathOf(d)}">Remove</button></li>`)}`);
@@ -92,7 +94,7 @@
       target.focus();
     }
     let timer;
-    async function browse(relative = '', search = '') {
+    async function browse(relative = '', search = '', root = folder?.root) {
       clearTimeout(timer);
       const ticket = ++seq;
       if (!search) prefix.value = '';
@@ -101,12 +103,18 @@
       child.disabled = true;
       retry.hidden = true;
       status.textContent = 'Checking the workspace mount…';
-      const params = new URLSearchParams({kind, relative, prefix: search});
+      const params = new URLSearchParams({kind, relative, prefix: search, ...(root ? {root} : {})});
       const result = await MQ.send('GET','/libraries/folders?' + params,undefined,undefined,{cache:'no-store'});
       if (ticket !== seq || !host.isConnected) return;
       browser.removeAttribute('aria-busy');
       folder = result.ok ? result.data : null;
-      if (folder?.root && !relative) { mountRoot = folder.root; drawSelected(); }
+      if (folder?.root) {
+        mounts = folder.roots?.length ? folder.roots : [folder.root];
+        $('[data-mounts]', host).hidden = mounts.length < 2;
+        mountPick.replaceChildren(...mounts.map(m => new Option(m, m)));
+        mountPick.value = mounts.find(m => trimmed(m) === trimmed(folder.root));
+        drawSelected();
+      }
       browser.hidden = !folder?.visible;
       /* The mount and where it comes from: the environment's variable, or the default. */
       const mount = $('[data-mount]', host);
@@ -129,6 +137,7 @@
       $('[data-parent]', host).disabled = !relative;
       updatePick();
     }
+    mountPick.addEventListener('change', () => browse('', '', mountPick.value));
     child.addEventListener('change', () => {
       if (child.value) browse([folder.relative, child.value].filter(Boolean).join('/'));
     });
@@ -140,7 +149,7 @@
       const relative = folder?.relative || '';
       timer = setTimeout(() => { if (host.isConnected) browse(relative, prefix.value); }, 180);
     });
-    retry.addEventListener('click', () => browse());
+    retry.addEventListener('click', () => browse('', '', mountPick.value || undefined));
     pick.addEventListener('click', () => {
       if (pick.disabled || !folder) return;
       const added = {root: folder.root, relative: folder.relative};
@@ -177,7 +186,7 @@
     browse();
     return {
       value: () => chosen.map(({root, relative, plexFolder}) => (plexFolder && imports(kind) && locations.length ? {root, relative, plexFolder} : {root, relative})),
-      /* The folders of the linked Plex section as Plex sees them; none without a section. */
+      /* The folders of the linked media server section as Plex sees them; none without a section. */
       setLocations(next) {
         locations = (next || []).filter(l => typeof l === 'string' && l.startsWith('/'));
         chosen.forEach(settle);
@@ -190,7 +199,9 @@
         $('[data-legend]', host).textContent = imports(kind) ? 'Destination folders' : 'Folders';
         chosen = selections.get(next) || [];
         folder = null;
-        mountRoot = null;
+        mounts = null;
+        mountPick.replaceChildren();
+        $('[data-mounts]', host).hidden = true;
         orderNote.textContent = '';
         browser.hidden = true;
         drawSelected();

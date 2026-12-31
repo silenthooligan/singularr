@@ -366,6 +366,14 @@ pub(super) async fn cells(
         )
         .await?;
     }
+    // A profile here goes by its name, as a manager's does.
+    for row in titles.iter_mut().filter(|r| r.profile.is_none()) {
+        row.profile = row
+            .own_profile
+            .as_deref()
+            .and_then(|id| policy.lane(id))
+            .map(|l| l.label.clone());
+    }
     let motions: HashMap<i64, Motion> = cards::motions(pool, ids).await?;
     let tmdb: Vec<i64> = titles.iter().filter_map(|r| r.tmdb_id).collect();
     let requested: HashSet<(String, i64)> = cards::requested(pool, &tmdb).await?;

@@ -38,7 +38,7 @@
         ${note ? html`<p role="status" class="mf-note">${note}</p>` : ''}
         ${m ? html`<h4>${m.title}</h4><small>Current movie folder</small><code>${m.path}</code>
           <p>Choose a root folder for the next import. Radarr reports no movie file.</p>` :
-          html`<p>${type} uses these root folders for ${movie ? 'movies' : 'shows'}. Plex has its own catalog paths.</p>`}
+          html`<p>${type} uses these root folders for ${movie ? 'movies' : 'shows'}. The media server has its own catalog paths.</p>`}
         <div class="mf-list">${view.roots.map((r,i)=>html`<div class="mf-row">
           <div><code>${r.path}</code><small>${r.accessible === false ? 'Unavailable' : r.accessible ? 'Accessible' : 'Access unknown'}</small></div>
           ${m ? r.path === m.root ? 'Current' : r.accessible && available() ? button('Select', 'root-'+i) : '' : button('Browse', 'open-'+i)}</div>`)}
@@ -100,7 +100,7 @@
         ${m ? html`<b>${m.title}</b><small>Current</small><code>${m.path}</code><small>Next import</small>` : ''}
         <code>${next}</code>
         <p>${m ? 'Only this missing movie changes.' : 'Radarr will register this existing folder. Current movie assignments stay in place.'}
-        No files move. Plex and Singularr folders stay the same.</p>
+        No files move. Media server and Singularr folders stay the same.</p>
         <div class="mf-actions">${button('Back','back')}<button type="button" class="mq-btn mq-btn--primary" data-mf="save">Save to Radarr</button></div>`);
       focus();
     }

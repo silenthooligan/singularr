@@ -16,6 +16,7 @@
 //! channel and event. They read no integration and write no pass row. Neither do a media server's
 //! sessions.
 
+use crate::catalog::reading::{self, ReadingDeps, ReadingJob};
 use crate::core::config::Config;
 use crate::core::journal::Journal;
 use crate::core::outbox::{self, Outbox};
@@ -45,8 +46,8 @@ pub const LEASE: Duration = Duration::from_secs(120);
 /// The schedule of the outbox's sweep: the open acts no job of their own will move.
 pub const ACTS_SWEEP_JOB: &str = "singularr:acts-sweep";
 
-/// The workers of each queue but the sync's. The scan queue has one for each folder scan: a scan
-/// asked for from the API never waits behind another folder's scan. The default queue has three
+/// The workers of each queue but the sync's. The scan queue has three for its four scans: that of
+/// the movie folders beside Radarr is rarely there. The default queue has three
 /// for the intents, the processing rules, the controller's runs, the outbox's sweep and the two
 /// jobs that run once a day: the location database and the guide catalog. The acts queue has two
 /// for the sends of the outbox, its reads' queue two more: a slow read delays no send. The others
@@ -159,7 +160,8 @@ pub fn connections(sync: Option<&EngineSet>) -> u32 {
 
 /// The schedules of no integration the Jobs page lists, each with the pass its loop was named
 /// by: the folder scans, the processing rules and the guide catalog.
-const LISTED: [(&str, &str); 5] = [
+const LISTED: [(&str, &str); 6] = [
+    (reading::JOB, reading::PASS),
     (sync::MOVIE_FOLDERS_JOB, "movie-folders"),
     (music::JOB, "music"),
     (homemovies::JOB, "home-movies"),
@@ -345,6 +347,38 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
                 source: Source::Default,
             });
         }
+        // The household's Discover lists: from Seerr where one is connected, else from TMDB.
+        if sync.is_some_and(|e| e.request_sites.is_empty()) && config.tmdb_token.is_some() {
+            out.push(Schedule {
+                key: crate::requests::sync::LISTS_JOB.into(),
+                kind: crate::requests::sync::LISTS_KIND.into(),
+                integration: None,
+                queue: "default".into(),
+                every: crate::requests::sync::LISTS_EVERY,
+                floor: Duration::from_secs(1800),
+                first: Duration::from_secs(10),
+                jitter: Duration::ZERO,
+                on_start: true,
+                lease: LEASE,
+                source: Source::Default,
+            });
+        }
+        // What the catalog knows of titles no manager holds, and the days of the calendar.
+        if sync.is_some() && config.tmdb_token.is_some() {
+            out.push(Schedule {
+                key: crate::catalog::facts::JOB.into(),
+                kind: crate::catalog::facts::KIND.into(),
+                integration: None,
+                queue: "index".into(),
+                every: crate::catalog::facts::EVERY,
+                floor: crate::catalog::facts::EVERY,
+                first: Duration::from_secs(60),
+                jitter: Duration::from_secs(10),
+                on_start: true,
+                lease: LEASE,
+                source: Source::Default,
+            });
+        }
         out.push(Schedule {
             key: "singularr:release-inbox".into(),
             kind: "acquire.collect".into(),
@@ -372,6 +406,20 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
             on_start: true,
             lease: LEASE,
             source: Source::Default,
+        });
+    }
+    // The movie and show libraries Singularr manages, from their folders.
+    let roots = &config.native_storage;
+    if sync.is_some() && !(roots.movies.is_empty() && roots.shows.is_empty()) {
+        out.push(Schedule {
+            jitter: Duration::ZERO,
+            ..scan(
+                reading::JOB,
+                reading::KIND,
+                config.library_scan,
+                "jobs.libraryScan",
+                Duration::from_secs(60),
+            )
         });
     }
     if !config.movie_folders.roots.is_empty() {
@@ -790,7 +838,31 @@ pub async fn start_with(
             .handle(sync::REQUESTS, Arc::new(sync::RequestsJob(jobs.clone())))
             .handle(sync::ACCOUNTS, Arc::new(sync::AccountsJob(jobs.clone())))
             .handle(sync::DISCOVER, Arc::new(sync::DiscoverJob(jobs.clone())))
-            .handle(sync::RATINGS, Arc::new(sync::RatingsJob(jobs.clone())));
+            .handle(sync::RATINGS, Arc::new(sync::RatingsJob(jobs.clone())))
+            .handle(
+                reading::KIND,
+                Arc::new(ReadingJob(ReadingDeps {
+                    pool: deps.pool.clone(),
+                    journal: deps.journal.clone(),
+                    assess: jobs.deps.assess.clone(),
+                    metadata: deps.metadata.clone(),
+                    roots: config.native_storage.clone(),
+                })),
+            )
+            .handle(
+                crate::catalog::facts::KIND,
+                Arc::new(crate::catalog::facts::FactsJob {
+                    pool: deps.pool.clone(),
+                    metadata: deps.metadata.clone(),
+                }),
+            )
+            .handle(
+                crate::requests::sync::LISTS_KIND,
+                Arc::new(crate::requests::sync::ListsJob {
+                    pool: deps.pool.clone(),
+                    metadata: deps.metadata.clone(),
+                }),
+            );
     }
     if let Some(p) = &deps.processing {
         runtime = runtime

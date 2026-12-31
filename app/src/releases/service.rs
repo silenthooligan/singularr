@@ -75,12 +75,16 @@ pub async fn score(
     })?;
 
     let held_tags = match &held {
-        Some(h) => catalog_store::title_engines(pool, h.title_id)
-            .await?
-            .into_iter()
-            .find(|e| e.engine == h.engine)
-            .map(|e| e.tags)
-            .unwrap_or_default(),
+        Some(h) => {
+            let manager = catalog_store::title_engines(pool, h.title_id)
+                .await?
+                .into_iter()
+                .find(|e| e.engine == h.engine);
+            match manager {
+                Some(e) => e.tags,
+                None => crate::catalog::tags::of(pool, h.title_id).await?,
+            }
+        }
         None => Vec::new(),
     };
     let original_language = held.as_ref().and_then(|h| h.original_language.clone());

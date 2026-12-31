@@ -599,6 +599,8 @@ pub struct LibraryNow {
     pub current: Option<i64>,
     pub archived: Option<bool>,
     pub native: Option<bool>,
+    /// The kind of media server its section is on; `singularr` for a library Singularr reads itself.
+    pub server: Option<String>,
 }
 
 /// The libraries of these imports: each at the revision named, with its revision now.
@@ -611,10 +613,14 @@ pub async fn libraries(
     sqlx::query_as::<_, LibraryNow>(
         "SELECT x.id, x.revision, r.definition->'choices'->>'displayName' AS name,
                 d.revision AS current, d.archived,
-                (d.definition->'choices'->>'mode' = 'native') AS native
+                (d.definition->'choices'->>'mode' = 'native') AS native,
+                CASE WHEN EXISTS (SELECT FROM libraries o
+                                  WHERE o.id = x.id AND o.integration = 'singularr')
+                     THEN 'singularr' ELSE e.kind END AS server
          FROM unnest($1::text[], $2::bigint[]) AS x(id, revision)
          LEFT JOIN defined_library_revisions r ON r.library_id = x.id AND r.revision = x.revision
-         LEFT JOIN defined_libraries d ON d.id = x.id",
+         LEFT JOIN defined_libraries d ON d.id = x.id
+         LEFT JOIN engine_state e ON e.engine = r.definition->'plexSource'->>'source'",
     )
     .bind(&ids)
     .bind(&revisions)
@@ -704,17 +710,4 @@ pub async fn list(
         .push_bind(paging.offset());
     let rows = qb.build_query_as::<ImportRow>().fetch_all(pool).await?;
     Ok((rows, total))
-}
-
-/// The tags of a title in its managers, for the protections that key on them.
-pub async fn title_tags(pool: &PgPool, title_id: i64) -> Result<Vec<String>, sqlx::Error> {
-    let mut tags: Vec<String> = Vec::new();
-    for engine in crate::catalog::store::title_engines(pool, title_id).await? {
-        for tag in engine.tags {
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-                tags.push(tag);
-            }
-        }
-    }
-    Ok(tags)
 }

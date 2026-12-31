@@ -128,10 +128,17 @@ fn implausible_listing(
     None
 }
 
+/// Whether the titles a server lists are the catalog's own on the Native path. Plex's always are.
+/// Another server's are where no Plex is configured, or once a Native library stands for one of its
+/// sections: a second server that only plays the same files brings in no titles of its own.
+fn holds_titles(kind: &str, plex: bool, sources: bool) -> bool {
+    kind == "plex" || !plex || sources
+}
+
 /// One pass over the server.
 pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<PassOk, String> {
     let result = inventory(deps, server).await;
-    if result.is_err() && server.kind() == "plex" {
+    if result.is_err() {
         // Even a failure before the first section was listed invalidates
         // the previous proof of absence. Never discard a known copy.
         let mut tx = deps.pool.begin().await.map_err(|e| e.to_string())?;
@@ -176,19 +183,41 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         .iter()
         .map(|s| section_library(server.id(), s, &arr_libraries))
         .collect();
-    let native = server.kind() == "plex"
-        && deps.settings.text("general.managementPath").as_deref() == Some("native");
-    // The sections Native libraries stand for: their files are read on the Native path alone.
-    let sources = if native {
-        server_files::native_sources(&deps.pool, server.id())
-            .await
-            .map_err(|e| e.to_string())?
+    let native_path = deps.settings.text("general.managementPath").as_deref() == Some("native");
+    // The sections Native libraries stand for: their files are read on either path. A library can
+    // be Singularr's while Radarr and Sonarr stay connected for the others.
+    let sources = server_files::native_sources(&deps.pool, server.id())
+        .await
+        .map_err(|e| e.to_string())?;
+    let native = native_path
+        && holds_titles(
+            server.kind(),
+            deps.engines.plex_server().is_some(),
+            !sources.is_empty(),
+        );
+    // Their titles are the catalog's own on the Connected path too, and theirs alone.
+    let own_sections: std::collections::HashSet<String> = sections
+        .iter()
+        .zip(&libraries)
+        .filter(|(s, lib)| {
+            sources
+                .iter()
+                .any(|n| n.stands_for(identity.machine_id.as_deref(), &s.key, &lib.kind))
+        })
+        .map(|(_, lib)| lib.id.clone())
+        .collect();
+    // The sections of the libraries Singularr reads itself (`catalog::reading`).
+    let read_here = server_files::read_here(&deps.pool, server.id())
+        .await
+        .map_err(|e| e.to_string())?;
+    let own = if native {
+        catalog_store::OwnTitles::AllBut(&read_here)
     } else {
-        Vec::new()
+        catalog_store::OwnTitles::Sections(&own_sections)
     };
     // Compare approvals with the database clock before requesting any
     // listings. Another section can hold up the write after a movie was read.
-    let observed = if native {
+    let observed = if native || !own_sections.is_empty() {
         Some(
             sqlx::query_scalar("SELECT clock_timestamp()")
                 .fetch_one(&deps.pool)
@@ -198,8 +227,8 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
     } else {
         None
     };
-    let mut complete = Vec::new();
-    let mut expected = Vec::new();
+    // The sections listed in full, each with its files.
+    let mut complete: Vec<(String, i64)> = Vec::new();
     let mut held: Vec<SectionFiles> = Vec::new();
     let mut titles: Vec<TitleServerWrite> = Vec::new();
     let mut artists = Vec::new();
@@ -215,7 +244,12 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                 let mut episode_counts = Vec::new();
                 let mut coherent = true;
                 let mut keys = std::collections::HashSet::new();
-                for item in server.items(s).await.map_err(|e| e.to_string())? {
+                let listed = if source.is_some() {
+                    server.library_items(s).await
+                } else {
+                    server.items(s).await
+                };
+                for item in listed.map_err(|e| e.to_string())? {
                     if item.kind != lib.kind {
                         coherent = false;
                         continue;
@@ -266,6 +300,15 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                         // A listing of the episodes that fails keeps the section's files.
                         files = match server.episode_inventory(s).await {
                             Ok(Some(listed)) => {
+                                // A server that counts its episodes in this listing tells them
+                                // from the ones it only knows of.
+                                if let Some(counted) = &listed.episode_counts {
+                                    episode_counts = counted
+                                        .iter()
+                                        .filter(|(key, count)| **count > 0 && keys.contains(*key))
+                                        .map(|(key, count)| (key.clone(), *count))
+                                        .collect();
+                                }
                                 episode_counts
                                     .retain(|(key, _)| listed.readable_shows.contains(key));
                                 // Rows with no usable parts are absent from files. Require
@@ -313,8 +356,7 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                                     .all(|f| f.readable && f.width.is_some() && f.height.is_some())
                         })
                     {
-                        complete.push(lib.id.clone());
-                        expected.push(files.as_ref().map_or(0, Vec::len) as i64);
+                        complete.push((lib.id.clone(), files.as_ref().map_or(0, Vec::len) as i64));
                     }
                     held.push(SectionFiles {
                         library: lib.id.clone(),
@@ -348,6 +390,10 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
     ) {
         return Err(why);
     }
+    let streams = crate::catalog::streams::complete(&deps.pool, server.as_ref(), &mut held)
+        .await
+        .map_err(|e| e.to_string())?;
+    let listed = crate::catalog::streams::listed(&held);
     let write = async {
         let mut tx = deps.journal.begin(&deps.pool).await?;
         catalog_store::lock_inventory(tx.conn()).await?;
@@ -356,69 +402,25 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         catalog_store::write_server_machine(tx.conn(), server.id(), identity.machine_id.as_deref())
             .await?;
         let inventory =
-            catalog_store::write_title_server_at(tx.conn(), server.id(), &titles, native, observed)
+            catalog_store::write_title_server_at(tx.conn(), server.id(), &titles, own, observed)
                 .await?;
-        if server.kind() == "plex" {
+        let files =
+            server_files::write_server_files(tx.conn(), server.id(), held, &deps.assess).await?;
+        crate::catalog::streams::keep(tx.conn(), server.id(), listed.as_deref(), &streams).await?;
+        if let Some(at) = observed {
+            crate::requests::native::inventory_checked(&mut tx, server.id(), &complete, at).await?;
+        } else {
             sqlx::query("DELETE FROM request_inventory_checks WHERE server=$1")
                 .bind(server.id())
                 .execute(tx.conn())
                 .await?;
         }
-        let files =
-            server_files::write_server_files(tx.conn(), server.id(), held, &deps.assess).await?;
-        if let Some(at) = observed {
-            // A catalog mismatch cannot prove absence either. Compare the actual
-            // usable inventory with the server's complete listing.
-            let checked:Vec<String>=sqlx::query_scalar(
-                "INSERT INTO request_inventory_checks(server,library_id,library_revision,observed_at)
-                 SELECT p.source,d.id,d.revision,$3 FROM defined_plex_sections p JOIN defined_libraries d ON d.id=p.id
-                 JOIN unnest($2::text[],$4::bigint[]) AS e(library,expected) ON e.library=p.library
-                 WHERE p.source=$1 AND e.expected=(SELECT count(*) FROM request_plex_parts q
-                     WHERE q.library=p.id AND q.is_4k IS NOT NULL)
-                 ON CONFLICT(library_id) DO UPDATE SET server=excluded.server,library_revision=excluded.library_revision,
-                     observed_at=excluded.observed_at
-                 RETURNING library_id")
-                .bind(server.id()).bind(&complete).bind(at).bind(&expected).fetch_all(tx.conn()).await?;
-            let complete: Vec<String> =
-                sqlx::query_scalar("SELECT library FROM defined_plex_sections WHERE id=ANY($1)")
-                    .bind(checked)
-                    .fetch_all(tx.conn())
-                    .await?;
-            crate::requests::native::reconcile_availability(&mut tx, server.id(), &complete, at)
-                .await?;
-        }
         music_store::replace_server_music(tx.conn(), server.id(), &artists, &albums, &tracks)
             .await?;
         let actor = format!("sync:{}", server.id());
-        // A wanted title the server lists for the first time (`arrived`, Native monitoring) is a
-        // title added that is not new to the catalog: the notifier sends it as a new title.
-        for (kind, arrived, changes) in [
-            ("title_added", false, &inventory.added),
-            ("title_added", true, &inventory.arrived),
-            ("title_updated", false, &inventory.updated),
-            ("title_removed", false, &inventory.removed),
-        ] {
-            for chunk in changes.chunks(300) {
-                let events = chunk
-                    .iter()
-                    .map(|change| {
-                        let mut body = json!({
-                            "title_id": change.id,
-                            "kind": change.kind,
-                            "title": change.title,
-                            "tmdb_id": change.tmdb_id,
-                            "engine": server.id(),
-                            "new_to_catalog": kind == "title_added" && !arrived,
-                            "gone_from_catalog": kind == "title_removed",
-                        });
-                        if arrived {
-                            body["arrived"] = json!(true);
-                        }
-                        crate::core::journal::event(kind, "title", change.id, &actor, body)
-                    })
-                    .collect();
-                tx.append(events).await?;
-            }
+        let none = std::collections::HashSet::new();
+        for some in inventory.events(server.id(), &actor, &none).chunks(300) {
+            tx.append(some.to_vec()).await?;
         }
         tx.commit().await?;
         Ok::<_, sqlx::Error>((gone, inventory.matched, files))

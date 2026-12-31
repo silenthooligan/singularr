@@ -108,6 +108,12 @@ pub struct Assessment {
 }
 
 impl Assessment {
+    /// No manager holds the file, so there is no reading of one to differ from.
+    pub fn compared_with_nothing(&mut self) {
+        (self.diff_quality, self.diff_group) = (false, false);
+        (self.diff_edition, self.diff_score) = (false, false);
+    }
+
     /// The verdict as it is stored and returned: with the ladder's step count.
     pub fn verdict_view(&self) -> Option<super::model::VerdictView> {
         self.verdict

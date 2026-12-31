@@ -11,13 +11,16 @@ use crate::acquire::failed::{self, Retry, RetryCheck};
 use crate::acquire::grabs::{self, GRAB, scope_of};
 use crate::acquire::native::{self, Asked, DecisionView, Results};
 use crate::acquire::schedule::{self, Came, Schedule};
-use crate::acquire::wanted::{aired, holding, search_holding};
+use crate::acquire::wanted::{self, aired, holding, search_holding};
+use crate::catalog::cuts::{self, Cut};
 use crate::catalog::{
-    defined::{self, DefinedLibrary},
+    defined::DefinedLibrary,
     model::TitleKind,
+    own,
     store::{MonitoringRow, show_choices},
 };
 use crate::core::auth::Caller;
+use crate::core::config::IntegrationType;
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::event;
 use crate::core::model::{Area, Need};
@@ -58,6 +61,7 @@ const SETTLED: [&str; 7] = [
 ];
 /// Why a scope is not searched: its choice was taken off since.
 const NOT_MONITORED: &str = "Monitoring off";
+const NOT_WANTED: &str = "Another edition wanted";
 /// Why a release taken was not sent: the library's schedule is a trial.
 const TRIAL_ONLY: &str = "Trial";
 /// Why a scheduled search stops: the library holds the scope, or may hold it.
@@ -267,6 +271,8 @@ pub(super) struct AutoSearch {
     /// A show's season and episode; absent for a movie.
     season: Option<i32>,
     episode: Option<i32>,
+    /// The movie's edition searched for, where the library's chosen editions are searched in turn.
+    edition: Option<String>,
     /// Why it was not searched: an episode not aired yet; a grab of it is open, or its download
     /// is in its client, or that client cannot be read, with the grab's act and release.
     held: Option<NotSent>,
@@ -309,14 +315,14 @@ pub(crate) struct NativeAutoRun {
     revision: i64,
     /// The library's quality profile, by its name.
     profile: String,
-    /// Where the offers come from: `collected`, `direct` or `prowlarr`.
+    /// Where the offers come from: `collected`, `direct`, `prowlarr` or `jackett`.
     source: String,
     season: Option<i32>,
     edition: Option<String>,
     /// A season's wanted episodes in the order they are searched, once read.
     episodes: Option<Vec<i32>>,
-    /// One result for a movie or an episode; one per wanted episode of a season, in order, each as
-    /// soon as it is decided.
+    /// One result for a movie or an episode; one per chosen edition of a movie or wanted episode of
+    /// a season, in order, each as soon as it is decided.
     searches: Vec<AutoSearch>,
     /// Why the run stopped, in a few words.
     error: Option<String>,
@@ -593,10 +599,11 @@ impl Planned {
         self.schedule.mode != schedule::ON
     }
 
-    /// Whether what the library holds still leaves something to search for: nothing of a missing
-    /// scope, a file of one that could be better.
-    fn fits(&self, held: &Holding) -> bool {
-        match held {
+    /// Whether what the library holds, of a movie's edition alone where the search is for one,
+    /// still leaves something to search for: nothing of a missing scope, a file of one that could
+    /// be better.
+    fn fits(&self, held: &Holding, cut: Option<&str>) -> bool {
+        match cut.map_or_else(|| held.clone(), |key| wanted::of_cut(held, key)) {
             Holding::Nothing => !self.upgrade,
             Holding::Files(_) => self.upgrade,
             Holding::Unread => false,
@@ -628,6 +635,12 @@ impl Ask {
             self.k(),
             self.tmdb
         )
+    }
+
+    /// The movie's edition the search is for. None: any.
+    fn wanted_cut(&self) -> Option<Cut> {
+        let (key, label) = self.cut.clone().zip(self.edition.clone())?;
+        Some(Cut { key, label })
     }
 
     /// The open key of a grab of the movie or of one episode ([`grabs::open_key_of`]).
@@ -715,17 +728,27 @@ fn begin_one(
         })
 }
 
-/// The run of a season's wanted episodes, joined while it runs, else begun. `pressed`: begun by a
-/// press, not by a request's run; None when its caller has [`PER_CALLER`] runs going on.
-fn begin_season(
+/// What a run searches one after another: a season's wanted episodes, or the editions chosen for a
+/// movie.
+enum Parts {
+    Season(i32),
+    Editions(Vec<Cut>),
+}
+
+/// The run of a title's parts, joined while it runs, else begun. `pressed`: begun by a press, not
+/// by a request's run; None when its caller has [`PER_CALLER`] runs going on.
+fn begin_parts(
     s: &impl Runtime,
     caller: &Caller,
     ask: &Ask,
-    season: i32,
+    parts: Parts,
     pressed: bool,
 ) -> Option<Begun> {
-    let key = ask.key(&format!("season-{season}"));
-    let view = ask.view(Some(season));
+    let (key, season) = match &parts {
+        Parts::Season(season) => (ask.key(&format!("season-{season}")), Some(*season)),
+        Parts::Editions(_) => (ask.key("editions"), None),
+    };
+    let view = ask.view(season);
     let starter = ask.starter.clone();
     let (st, caller, ask, at) = (s.clone(), caller.clone(), ask.clone(), key.clone());
     s.native_searches()
@@ -736,17 +759,43 @@ fn begin_season(
                     key: at,
                     run: run.clone(),
                 };
-                season_run(&st, &caller, &ask, season, &run).await;
+                match parts {
+                    Parts::Season(season) => season_run(&st, &caller, &ask, season, &run).await,
+                    Parts::Editions(cuts) => editions_run(&st, &caller, &ask, cuts, &run).await,
+                }
                 run.end(false);
             }
             .boxed()
         })
 }
 
-/// A season's wanted episodes, one after another, each under its own key: the same caller's
-/// press of one of them meanwhile joins it. Each result goes into the season's run once decided;
-/// an episode whose search failed is reported with why, and the next one is searched. Their
-/// grabs go on without a wait: each result names its act.
+/// The editions chosen for a movie: those the library lacks, or each for a better file when it has
+/// them all.
+async fn editions_run(s: &impl Runtime, caller: &Caller, ask: &Ask, mut cuts: Vec<Cut>, run: &Run) {
+    let held = match cuts::held(s.pool(), &ask.library.id, ask.tmdb).await {
+        Ok(held) => held,
+        Err(e) => {
+            run.update(|v| v.error = Some(words_of(e.into())));
+            return;
+        }
+    };
+    let lacks = |cut: &Cut| !held.iter().any(|h| h.key == cut.key);
+    if cuts.iter().any(lacks) {
+        cuts.retain(lacks);
+    }
+    let parts = cuts
+        .into_iter()
+        .map(|cut| Ask {
+            edition: Some(cut.label),
+            cut: Some(cut.key),
+            ..ask.clone()
+        })
+        .map(|ask| (ask, None))
+        .collect();
+    in_turn(s, caller, parts, run).await;
+}
+
+/// A season's wanted episodes, one after another.
 async fn season_run(s: &impl Runtime, caller: &Caller, ask: &Ask, season: i32, run: &Run) {
     let mut scoped = ask.clone();
     match snapshot(s, ask).await {
@@ -766,21 +815,39 @@ async fn season_run(s: &impl Runtime, caller: &Caller, ask: &Ask, season: i32, r
         }
     };
     run.update(|v| v.episodes = Some(episodes.clone()));
-    for number in episodes {
-        let episode = Some((season, number));
+    let parts = episodes
+        .into_iter()
+        .map(|number| (ask.clone(), Some((season, number))))
+        .collect();
+    in_turn(s, caller, parts, run).await;
+}
+
+/// The searches of a run, one after another, each under its own key: the same caller's press of
+/// one of them meanwhile joins it. Each result goes into the run once decided; one whose search
+/// failed is reported with why, and the next one is searched. Their grabs go on without a wait:
+/// each result names its act.
+async fn in_turn(
+    s: &impl Runtime,
+    caller: &Caller,
+    parts: Vec<(Ask, Option<(i32, i32)>)>,
+    run: &Run,
+) {
+    for (ask, episode) in parts {
         let mut failed = AutoSearch::of(episode);
-        // A season's episodes are never refused: only presses count against their caller.
-        let Some(begun) = begin_one(s, caller, ask, episode, Duration::ZERO, false) else {
+        failed.edition.clone_from(&ask.edition);
+        // A run's parts are never refused: only presses count against their caller.
+        let Some(begun) = begin_one(s, caller, &ask, episode, Duration::ZERO, false) else {
             failed.error = Some(SEARCH_BUSY.to_string());
             run.update(|v| v.searches.push(failed));
             continue;
         };
         begun.ending.await;
         let ended = begun.run.view();
-        let result = ended.searches.into_iter().next().unwrap_or_else(|| {
+        let mut result = ended.searches.into_iter().next().unwrap_or_else(|| {
             failed.error = Some(ended.error.unwrap_or_else(|| STOPPED.to_string()));
             failed
         });
+        result.edition = ask.edition;
         run.update(|v| v.searches.push(result));
     }
 }
@@ -939,8 +1006,8 @@ fn status_word(status: DownloadStatus) -> &'static str {
 /// What holds a title's scope (its grab's open key), so that nothing is searched or sent for
 /// it: a grab of it open; else a grab of it confirmed whose download its client still lists, in
 /// whatever status, or whose client cannot be read. A grab no read named, done by hand, holds
-/// nothing, nor one whose client is no longer configured. Each hold names the act and its
-/// release.
+/// nothing, nor one whose client is no longer configured, nor one whose import has ended in the
+/// library. Each hold names the act and its release.
 async fn held(s: &impl Runtime, open_key: &str) -> AppResult<Option<NotSent>> {
     let open = {
         let mut conn = s.pool().acquire().await?;
@@ -1013,8 +1080,14 @@ async fn one(
     {
         return Ok(collected);
     }
-    let Some(source) =
-        schedule::claim_follow_up(s.pool(), &ask.library.id, ask.tmdb, episode).await?
+    let Some(source) = schedule::claim_follow_up(
+        s.pool(),
+        &ask.library.id,
+        ask.tmdb,
+        episode,
+        ask.cut.as_deref(),
+    )
+    .await?
     else {
         return Ok(collected);
     };
@@ -1026,7 +1099,7 @@ async fn one(
 }
 
 /// Why a scheduled search stops before it asks anything: the movie's choice was taken off, a
-/// grab or an import of the scope is recent, the library holds it or may hold it, or its turn
+/// grab of the scope is recent or an import open, the library holds it or may hold it, or its turn
 /// at the live source is gone. Takes that turn.
 async fn stops(
     s: &impl Runtime,
@@ -1038,12 +1111,20 @@ async fn stops(
     if episode.is_none() && !schedule::movie_monitored(s.pool(), &library.id, ask.tmdb).await? {
         return Ok(Some(NOT_MONITORED));
     }
+    let cut = ask.wanted_cut();
+    if episode.is_none() {
+        let key = ask.cut.as_deref();
+        if !cuts::asked(s.pool(), &library.id, ask.tmdb, key, planned.upgrade).await? {
+            return Ok(Some(NOT_WANTED));
+        }
+    }
     if let Some(why) = schedule::resting(
         s.pool(),
         &library.id,
         ask.k(),
         ask.tmdb,
         episode,
+        cut.as_ref(),
         planned.upgrade,
     )
     .await?
@@ -1065,7 +1146,7 @@ async fn stops(
         &wanted.tags,
     )
     .await?;
-    if !planned.fits(&held) {
+    if !planned.fits(&held, ask.cut.as_deref()) {
         return Ok(Some(if planned.upgrade { CHANGED } else { HELD }));
     }
     if ask.source != "collected"
@@ -1192,7 +1273,7 @@ async fn search_one(
     // quality profile in the policy in force, the files it holds.
     let now = {
         let mut conn = s.pool().acquire().await?;
-        defined::read(&mut conn, &library.id).await?
+        own::library(&mut conn, &library.id, ask.k(), ask.tmdb).await?
     };
     let policy_now = s.policy().current();
     let lane_now = now
@@ -1216,7 +1297,11 @@ async fn search_one(
     )
     .await?;
     // A file that came while the search ran is never replaced by a schedule.
-    if let Some(planned) = ask.planned.as_ref().filter(|p| !p.fits(&held_now)) {
+    if let Some(planned) = ask
+        .planned
+        .as_ref()
+        .filter(|p| !p.fits(&held_now, ask.cut.as_deref()))
+    {
         out.held = Some(NotSent {
             reason: if planned.upgrade { CHANGED } else { HELD }.into(),
             ..NotSent::default()
@@ -1538,8 +1623,12 @@ pub(super) async fn for_schedule(
     } else {
         TitleKind::Movie
     };
+    let library = {
+        let mut conn = s.pool().acquire().await?;
+        own::seen_by(&mut conn, library.clone(), kind.as_str(), check.tmdb_id).await?
+    };
     let policy = s.policy().current();
-    let lane = match eligibility::profile(library, None, kind, &policy.policy) {
+    let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
         Ok(lane) => lane,
         Err(block) => {
             return Ok(Came {
@@ -1553,11 +1642,11 @@ pub(super) async fn for_schedule(
         choices: None,
         kind,
         tmdb: check.tmdb_id,
-        edition: None,
-        cut: None,
+        edition: check.edition_label.clone(),
+        cut: check.edition.clone(),
         source: source.to_string(),
         profile: lane.label.clone(),
-        library: library.clone(),
+        library,
         starter: starter(caller),
         request: None,
         retry: None,
@@ -1675,6 +1764,13 @@ pub(super) async fn for_request(
         "show" => TitleKind::Show,
         _ => return failed("Unsupported request type"),
     };
+    // Read again later when the database does not answer.
+    let library = {
+        let mut conn = s.pool().acquire().await.ok()?;
+        own::seen_by(&mut conn, library, kind.as_str(), tmdb)
+            .await
+            .ok()?
+    };
     let policy = s.policy().current();
     let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
         Ok(lane) => lane,
@@ -1765,6 +1861,10 @@ pub(super) async fn for_failure(
         TitleKind::Show
     } else {
         TitleKind::Movie
+    };
+    let library = {
+        let mut conn = s.pool().acquire().await?;
+        own::seen_by(&mut conn, library, kind.as_str(), tmdb).await?
     };
     let policy = s.policy().current();
     let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
@@ -1938,7 +2038,7 @@ async fn request_run(
     let mut stopped = None;
     for part in parts {
         let begun = match part {
-            (Some(season), None) => begin_season(s, caller, ask, season, false),
+            (Some(season), None) => begin_parts(s, caller, ask, Parts::Season(season), false),
             (season, number) => {
                 let episode = season.zip(number);
                 begin_one(s, caller, ask, episode, SEND_WAIT, false)
@@ -2042,14 +2142,12 @@ pub(crate) async fn start(s: &impl Runtime, caller: &Caller, body: Search) -> Ap
         return Err(AppError::bad_request("Invalid movie edition."));
     }
     let source = body.source.as_deref().unwrap_or("collected");
-    if !matches!(source, "collected" | "direct" | "prowlarr") {
-        return Err(AppError::bad_request(
-            "Choose collected, direct or prowlarr as the indexer source.",
-        ));
+    if source != "collected" && !IntegrationType::live_source(source) {
+        return Err(AppError::bad_request(super::search::SOURCES));
     }
     let library = {
         let mut conn = s.pool().acquire().await?;
-        defined::read(&mut conn, &body.library).await?
+        own::library(&mut conn, &body.library, kind.as_str(), tmdb).await?
     }
     .ok_or_else(|| AppError::not_found("This library does not exist."))?;
     let policy = s.policy().current();
@@ -2078,8 +2176,15 @@ pub(crate) async fn start(s: &impl Runtime, caller: &Caller, body: Search) -> Ap
         retry: None,
         planned: None,
     };
+    // No edition named: those chosen for the movie, each by a search of its own.
+    let chosen = if kind == TitleKind::Movie && ask.edition.is_none() {
+        cuts::of(s.pool(), &ask.library.id, tmdb).await?
+    } else {
+        Vec::new()
+    };
     let begun = match season {
-        Some(season) => begin_season(s, caller, &ask, season, true),
+        Some(season) => begin_parts(s, caller, &ask, Parts::Season(season), true),
+        None if !chosen.is_empty() => begin_parts(s, caller, &ask, Parts::Editions(chosen), true),
         None => begin_one(s, caller, &ask, episode, SEND_WAIT, true),
     };
     let Some(Begun { run, joined, .. }) = begun else {

@@ -181,6 +181,10 @@ impl IndexerSource for Prowlarr {
         &self.id
     }
 
+    fn manager(&self) -> Option<&'static str> {
+        Some(MANIFEST.type_id)
+    }
+
     async fn search(&self, query: &IndexerQuery) -> Result<IndexerPage, EngineError> {
         search::lookup(self.search.as_ref(), query).await
     }

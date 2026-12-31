@@ -3,7 +3,7 @@
 //! placement worker runs as its own process on the test's folders.
 use super::native_import::{
     FILM, Fx, Grab, OWNER, SHOW, deps_of, download, feature_download, film, grab, imports,
-    kinds_after, library, only, settle, video,
+    kinds_after, library, only, settle, told, video,
 };
 use super::native_place::{
     act_state, allow_replacement, entries, episode_name, grow, look_now, rewrite, show_grab,
@@ -249,6 +249,15 @@ async fn a_library_asks_until_it_may_replace_and_then_keeps_to_its_day() {
     finish(&fx).await;
     assert_eq!(acts(&fx).await.len(), 3);
     assert!(problems(&fx).await.is_empty());
+    // Each is told as an upgrade, with what it replaced.
+    let said = told(fx.pool()).await;
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(
+        said.iter().all(|(event, facts)| *event == "file.upgraded"
+            && facts.iter().any(|f| f == "Quality: WEBDL-1080p")
+            && facts.iter().any(|f| f == "Replaced: WEBDL-720p")),
+        "{said:?}"
+    );
     let list = read(&fx, &format!("{SCHEDULES}/series/replacements")).await;
     let rows = list["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3, "{list}");

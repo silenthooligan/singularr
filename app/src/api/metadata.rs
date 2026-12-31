@@ -19,13 +19,13 @@ use super::pages::labels;
 use super::processing::{FileMarks, title_processing};
 use super::routes::{ApiPath, ApiQuery};
 use super::state::AppState;
-use crate::catalog::model::{CopyQuery, CopyView, TitleDetail, TitleKind};
+use crate::catalog::model::{CopyQuery, CopyView, NativeHolding, TitleDetail, TitleKind};
 use crate::catalog::service as catalog;
 use crate::catalog::store::{self as catalog_store, LibraryName, TitleServerRow};
 use crate::core::auth::Caller;
 use crate::core::config::{Config, IntegrationType};
 use crate::core::error::{AppError, AppResult};
-use crate::core::model::{Area, Event, EventQuery, Need};
+use crate::core::model::{Area, Event, EventQuery, Need, SINGULARR};
 use crate::core::schema::ProblemDoc;
 use crate::engines::MediaServer;
 use crate::lifecycle::model::Download;
@@ -337,6 +337,14 @@ impl Libraries {
         self.0.iter().find(|l| l.id == id)
     }
 
+    /// The library whose folders Singularr reads that holds the title.
+    fn own(&self, holdings: &[NativeHolding]) -> Option<&LibraryName> {
+        holdings
+            .iter()
+            .filter_map(|h| self.get(&h.library_id))
+            .find(|l| l.integration.as_deref() == Some(SINGULARR))
+    }
+
     /// The server section a manager's title folder is in: a section the manager looks after
     /// whose folders end in the name of the folder that holds the title's folder; else the
     /// one section the manager looks after, when there is one.
@@ -372,11 +380,16 @@ impl Libraries {
         path: Option<&str>,
         server: Option<&TitleServerRow>,
     ) -> (String, String) {
-        let section = self.section_of(manager_library, path).or_else(|| {
-            server
-                .and_then(|s| s.library_id.as_deref())
-                .and_then(|id| self.get(id))
-        });
+        let own = self
+            .get(manager_library)
+            .filter(|l| l.integration.as_deref() == Some(SINGULARR));
+        let section = own
+            .or_else(|| self.section_of(manager_library, path))
+            .or_else(|| {
+                server
+                    .and_then(|s| s.library_id.as_deref())
+                    .and_then(|id| self.get(id))
+            });
         match section.or_else(|| self.get(manager_library)) {
             Some(l) => (l.id.clone(), l.name.clone()),
             None => (manager_library.to_string(), manager_library.to_string()),
@@ -647,16 +660,16 @@ fn library_facts(
     libs: &Libraries,
     server: &[TitleServerRow],
     engines: &crate::engines::service::EngineSet,
-    native: Option<bool>,
+    native: catalog_store::NativeChoice,
 ) -> LibraryFacts {
     let engine = detail.engines.first();
     let is_movie = detail.kind == TitleKind::Movie.as_str();
     let first_server = server.first();
     let (library_id, library) = match engine {
         Some(e) => libs.place(&e.library, e.path.as_deref(), first_server),
-        None => first_server
-            .and_then(|s| s.library_id.as_deref())
-            .and_then(|id| libs.get(id))
+        None => libs
+            .own(&detail.native_holdings)
+            .or_else(|| libs.get(first_server?.library_id.as_deref()?))
             .map(|l| (l.id.clone(), l.name.clone()))
             .unwrap_or_default(),
     };
@@ -750,13 +763,27 @@ fn library_facts(
         state: state.to_string(),
         monitored: match engine {
             Some(_) => Some(detail.engines.iter().any(|e| e.monitored)),
-            None => native,
+            None => native.monitored,
         },
         library,
         library_id,
-        profile: engine.and_then(|e| e.profile.clone()),
+        profile: match engine {
+            Some(e) => e.profile.clone(),
+            None => native.profile.map(|id| {
+                policy
+                    .policy
+                    .lane(&id)
+                    .map_or(id.clone(), |lane| lane.label.clone())
+            }),
+        },
         path: engine.and_then(|e| e.path.clone()),
-        added: detail.engines.iter().filter_map(|e| e.added_at).min(),
+        added: detail
+            .engines
+            .iter()
+            .filter_map(|e| e.added_at)
+            .min()
+            .or(native.added),
+        tags: Vec::new(),
         editions,
         protections: is_movie.then(|| detail.protections.clone()),
         size: counts
@@ -1097,16 +1124,11 @@ async fn title_record(
     let catalog_id = catalog_title(pool, kind, tmdb, r.tvdb).await?;
     let (native_lines, named) = native_history::native_history(&state, kind, tmdb).await?;
     if caller.allows(Need::read(Area::Library)) && caller.allows(Need::read(Area::Acquire)) {
-        let roots = &state.config.native_storage;
-        let root = if kind == TitleKind::Movie {
-            roots.movies.as_deref()
-        } else {
-            roots.shows.as_deref()
-        };
-        if let Some(root) = root {
+        let roots = state.config.native_storage.of(kind.as_str());
+        if !roots.is_empty() {
             r.placed_files = subtitles::placed(
                 pool,
-                root,
+                roots,
                 tmdb,
                 kind.as_str(),
                 super::gates::decide(&caller, "get", Some("/activity/deliveries")).is_ok(),
@@ -1133,7 +1155,7 @@ async fn title_record(
         let native = if detail.engines.is_empty() {
             catalog_store::native_choice(pool, kind.as_str(), tmdb).await?
         } else {
-            None
+            Default::default()
         };
         let mut library = library_facts(
             &detail,
@@ -1144,6 +1166,7 @@ async fn title_record(
             &state.engines,
             native,
         );
+        library.tags = crate::catalog::tags::of(pool, id).await?;
         // Each file with what processing did or does to it.
         if let Some(editions) = library.editions.as_mut() {
             let marks = FileMarks::of(&state, id).await?;
@@ -1152,30 +1175,15 @@ async fn title_record(
             }
         }
         if caller.allows(Need::read(Area::Library)) {
-            let roots = &state.config.native_storage;
-            let root = if kind == TitleKind::Movie {
-                roots.movies.as_deref()
-            } else {
-                roots.shows.as_deref()
-            };
-            if let Some(root) = root
+            let roots = state.config.native_storage.of(kind.as_str());
+            if !roots.is_empty()
                 && let Some(editions) = &mut library.editions
             {
-                let videos = editions
-                    .iter()
-                    .flat_map(|e| &e.files)
-                    .filter_map(|f| {
-                        Some(subtitles::Video {
-                            path: f.file_path.clone()?,
-                            size: f.size,
-                            print: None,
-                        })
-                    })
+                let files = editions.iter_mut().flat_map(|e| &mut e.files);
+                let files = files
+                    .map(|f| (f.copy_id, f.file_path.clone(), f.size, &mut f.media))
                     .collect();
-                let scans = subtitles::inspect(root, videos).await;
-                for f in editions.iter_mut().flat_map(|e| &mut e.files) {
-                    f.media.sidecars = f.file_path.as_ref().and_then(|p| scans.get(p)).cloned();
-                }
+                subtitles::beside(pool, roots, files).await?;
             }
         }
         r.library = Some(library);
@@ -1379,25 +1387,13 @@ async fn season_record(
         s.have = (detail.native_holdings.is_empty() || !detail.engines.is_empty() || have > 0)
             .then_some(have);
     }
-    if let Some(root) = state.config.native_storage.shows.as_deref()
-        && caller.allows(Need::read(Area::Library))
-    {
-        let videos = s
-            .episodes
-            .iter()
-            .filter_map(|e| e.file.as_ref())
-            .filter_map(|f| {
-                Some(subtitles::Video {
-                    path: f.file_path.clone()?,
-                    size: f.size,
-                    print: None,
-                })
-            })
+    let roots = state.config.native_storage.of("show");
+    if !roots.is_empty() && caller.allows(Need::read(Area::Library)) {
+        let files = s.episodes.iter_mut().filter_map(|e| e.file.as_mut());
+        let files = files
+            .map(|f| (f.copy_id, f.file_path.clone(), f.size, &mut f.media))
             .collect();
-        let scans = subtitles::inspect(root, videos).await;
-        for f in s.episodes.iter_mut().filter_map(|e| e.file.as_mut()) {
-            f.media.sidecars = f.file_path.as_ref().and_then(|p| scans.get(p)).cloned();
-        }
+        subtitles::beside(&state.pool, roots, files).await?;
     }
     Ok((
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
@@ -1716,7 +1712,12 @@ mod tests {
         ] {
             file.subtitle_tracks = Some(tracks);
             let media = file_media(media_info(&file).as_ref());
-            assert_eq!(media.subtitle_tracks, file.subtitle_tracks);
+            // Everything stays, the language in words.
+            let mut named = file.subtitle_tracks.clone();
+            for track in named.iter_mut().flatten() {
+                track.language = Some("Spanish".into());
+            }
+            assert_eq!(media.subtitle_tracks, named);
         }
     }
 

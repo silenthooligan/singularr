@@ -95,7 +95,10 @@
       return problem('Review the restore hold','Submission and import are paused after a restore.',
         MQ.caller?.kind === 'owner' ? 'Review restore' : 'Library details',MQ.caller?.kind === 'owner' ? MQ.to('resume') : edit(l));
     }
-    if (row.link !== 'matched') return problem('Link the Plex section',row.discovery?.next || 'No confirmed media server section.','Review folders',folders(l));
+    if (!['matched','unbound'].includes(row.link)) return problem('Review the media server section',row.discovery?.next || 'No confirmed media server section.','Review folders',folders(l));
+    if (l.scanRefused) return problem('Review the last scan','Most files of a folder are gone.','Library details',edit(l));
+    if (l.unnamed) return problem('Choose missing titles',MQ.plural(l.unnamed,'folder') + ' without a title.','Review folders',edit(l));
+    if (l.unread) return problem('Check damaged files',MQ.plural(l.unread,'file') + ' cannot be read.','Review files',edit(l));
     if (!l.profile || row.search?.reason === 'profileUnavailable') return problem('Choose a quality profile','A usable profile is required for search.',l.profile?'Review profile':'Library details',l.profile?profile(l):edit(l));
     if (!l.roots?.length) return problem('Choose a destination','No import folder is assigned.','Review folders',folders(l));
     if ([row.monitoring,row.search].some(s => !s || s.state !== 'ready')) {
@@ -105,7 +108,7 @@
     if (!route) return routeError(l);
     const block = acquisition(l,row,route.native,services);
     if (block) return block;
-    if (row.discovery?.state !== 'ready') return problem('Check Plex discovery',row.discovery?.next || 'No current section observation.','Review media server',server());
+    if (row.link === 'matched' && row.discovery?.state !== 'ready') return problem('Check the media server',row.discovery?.next || 'No current section observation.','Review media server',server());
     if (missingHistory) return problem('Check delivery history','History unavailable. Confirm the last attempt before submitting again.','Download history',MQ.to('activity',null,{tab:'history'}));
     if (delivery && ['bad','warn'].includes(delivery.state[1])) return problem(delivery.state[0],delivery.state[2],'Review receipt',delivery.href);
     return {task:'Check a title',why:'Library checks passed. A specific release, final placement and playback still need confirmation.',label:'Check library',href:check(l)};
@@ -205,7 +208,7 @@
         </div></div>
         <div class="lo-info">
         <div><small>${connected ? type + ' profile' : 'Quality profile'}</small>${l.profile ? connected ? profName(l.profile) : direct(profile(l),profName(l.profile)) : 'None assigned'}</div>
-        <div><small>Catalog and playback</small>${l.plexKey ? 'Plex · ' + l.name : 'No Plex section'}</div>
+        <div><small>Playback</small>${l.plexKey ? 'Media server · ' + l.name : 'No media server linked'}</div>
         <div><small>${connected ? type + ' roots' : 'Import destination'}</small><code>${destination}</code></div></div>
         <div class="lo-next"><div><small>${next.label === 'Check library' ? 'Next step' : 'Needs attention'}</small>
           <h3>${next.task}</h3><p>${next.why}</p></div><a class="mq-btn" href="${next.href}">${next.label}</a></div>

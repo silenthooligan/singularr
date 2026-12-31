@@ -79,7 +79,7 @@ For **Torrenting**, choose **Edit** on its indexer row. Sign in to Torrenting in
 
 The optional Compose overlay shares a local Unix socket between the workspace and the worker. Tracker credentials pass through that socket and reach the configured provider over HTTPS. The worker encrypts saved sessions. Back up the protected `provider-accounts` volume, including its encryption key, to preserve edits. The socket requires a shared Linux kernel. An existing `cookieFile` continues to supply the initial session until it is replaced or removed in Settings.
 
-**Search with Singularr → Search with** opens **Collected releases** from PostgreSQL. Choose **Direct indexers · live** for a new provider query. Choose **Prowlarr** there to compare the connected inventory for one search. Opening another title starts with its collected releases.
+**Search with Singularr → Search with** opens **Collected releases** from PostgreSQL. Choose **Direct indexers · live** for a new provider query. Choose **Prowlarr** or **Jackett** there, when one is connected, to search all of its indexers once. Opening another title starts with its collected releases.
 
 Gluetun documents the supported WireGuard configuration file and health endpoint. [Custom provider setup](https://github.com/qdm12/gluetun-wiki/blob/main/setup/providers/custom.md) · [Gluetun health checks](https://github.com/qdm12/gluetun-wiki/blob/main/faq/healthcheck.md) · [Compose network settings](https://docs.docker.com/reference/compose-file/services/#gw_priority)
 

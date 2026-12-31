@@ -19,7 +19,7 @@
     return exact(r.data?.records?.filter(row => row.identity !== 'archived' && row.kind === l.kind &&
       (l.ownerDefined ? row.definitionId === l.id : row.sourceLibrary === l.id)));
   };
-  const changed = 'This library or its Plex link changed. Reload Libraries and check the server and section.';
+  const changed = 'This library or its media server section changed. Reload Libraries and check the server and section.';
   const stale = row => row?.discovery?.state === 'stale' ? row.discovery.next || changed : '';
   const conflict = message => MQ.dialog({title: 'Check the library', body: html`<p>${message || changed}</p>`,
     foot: html`<button type="button" class="mq-btn" data-close>Close</button><button type="button" class="mq-btn mq-btn--primary" data-reload-libraries>Reload libraries</button>`});
@@ -77,10 +77,11 @@
       $('[data-retry-readiness]', host).onclick = () => checks(host, l, name);
       return;
     }
-    const catalog = row.observed ? `${name(row.observed.source)} · Section ${row.observed.section}` :
-      ({ unbound: 'No Plex section linked', ambiguous: 'More than one matching section', missing: 'Section missing' }[row.link] || 'Section unverified');
+    const own = row.definitionId && row.mode === 'native';
+    const catalog = own ? 'Library folders' : row.observed ? `${name(row.observed.source)}${MQ.sectionNumber(row.observed.section) ? ` · Section ${row.observed.section}` : ''}` :
+      ({ unbound: 'No media server section linked', ambiguous: 'More than one matching section', missing: 'Section missing' }[row.link] || 'Section unverified');
     const steps = [['Search', row.search], ['Download · Torrent', row.submission?.torrent],
-      ['Download · Usenet', row.submission?.usenet], ['Import', row.import], ['Plex confirmation', row.discovery]];
+      ['Download · Usenet', row.submission?.usenet], ['Import', row.import], ['Media server', row.discovery]];
     host.innerHTML = String(html`<div><b>Catalog source</b><span>${catalog}</span></div>
       ${steps.map(([title, step]) => html`<div><b>${title}</b><span data-state="${step?.state || 'unknown'}">${fmt.cap(step?.state || 'unknown')}</span>
         ${step?.next ? html`<small>${step.next}</small>` : ''}</div>`)}`);

@@ -250,11 +250,7 @@ fn destinations(
     inventory: &defined::Inventory,
 ) -> Vec<DestinationEvidence> {
     let storage = &s.config().native_storage;
-    let mount = if d.definition.kind == "movie" {
-        &storage.movies
-    } else {
-        &storage.shows
-    };
+    let mounts = storage.of(&d.definition.kind);
     d.definition
         .destinations
         .iter()
@@ -269,8 +265,9 @@ fn destinations(
                 .any(|other| {
                     folders::overlaps(&path, &folders::folder_path(&other.root, &other.relative))
                 });
-            let mount_matches =
-                mount.as_deref().map(folders::trimmed) == Some(folders::trimmed(&dest.root));
+            let mount_matches = mounts
+                .iter()
+                .any(|m| folders::trimmed(m) == folders::trimmed(&dest.root));
             let overlaps_downloads = storage
                 .downloads
                 .as_deref()

@@ -1237,7 +1237,22 @@
   .mq-monitor-library { color: var(--text-2); }
   .mq-monitor-state { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
   .mq-monitor-why { color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-monitor-own { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-monitor-own .mq-input { inline-size: auto; max-inline-size: min(60vw, 260px); min-block-size: 32px; padding-block: 3px; }
   .mq-monitor-remove { margin-inline-start: auto; }
+  /* A movie's editions in a library, under its row: those wanted with their states, and those held beside them. */
+  .mq-monitor-cuts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-block-end: 6px; color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-monitor-cuts ul { display: contents; list-style: none; }
+  .mq-monitor-cuts-name { margin-inline-end: 4px; }
+  .mq-cut { display: inline-flex; align-items: center; gap: 8px; min-block-size: 30px; padding: 0 4px 0 10px; border: 1px solid var(--line-2); border-radius: var(--r); }
+  .mq-cut b { color: var(--text); font-weight: 550; }
+  .mq-cut > :last-child:not(button) { padding-inline-end: 6px; }
+  .mq-cut-btn { display: inline-grid; place-items: center; inline-size: 24px; block-size: 24px; border-radius: var(--r); color: var(--text-2); }
+  .mq-cut-btn:hover { background: var(--raised); color: var(--text); }
+  .mq-cut-btn[aria-disabled="true"] { opacity: .5; }
+  .mq-cut-btn + .mq-cut-btn { margin-inline-start: -6px; }
+  .mq-cut-form { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .mq-cut-form .mq-input { inline-size: 200px; min-block-size: 32px; padding-block: 3px; }
   .mq-mon-cell { display: inline-flex; align-items: center; gap: 8px; }
   .mq-mon-held { display: inline-flex; }
   .mq-monitor-slot { display: contents; }
@@ -1717,6 +1732,8 @@
     .mq-btn--icon { inline-size: 40px; }
     .mq-btn--icon.mq-btn--sm { inline-size: 36px; }
     .mq-chip { block-size: 36px; }
+    .mq-cut { min-block-size: 40px; }
+    .mq-cut-btn { inline-size: 36px; block-size: 36px; }
     .mq-fopt { min-block-size: 36px; }
     .mq-seg button, .mq-seg a { block-size: 38px; }
     .mq-menu-item { min-block-size: 42px; }

@@ -1,10 +1,15 @@
-//! Native import, part 3: in the media server.
+//! Native import, part 3: in the library.
 //!
-//! An import stands `placed` once each file it places is in the library. From there:
+//! An import stands `placed` once each file it places is in the library. Singularr then reads the
+//! files where they lie ([`in_library`]) and closes the import; a linked media server is asked to
+//! look at the folders too, and holds nothing up. The rest of this page is the media server's
+//! read-back, for a library whose folders Singularr does not read:
+//! - **The server** is the one the library's section is on: Plex, Jellyfin or Emby
+//!   ([`LibraryServer`]). Each says its own words ([`Words`]); below, Plex stands for it.
 //! - **The scan.** The act `scan` on the library's Plex integration, read-only until the owner
 //!   allows it: the section's refresh for the folder of the placed files as Plex sees it, below
 //!   the Plex folder the file's destination names (`plexFolder`), or of the whole section while
-//!   the destination names none. One act per import and folder (its open key is the folder's),
+//!   the destination names none (Jellyfin and Emby are told the folder that changed). One act per import and folder (its open key is the folder's),
 //!   confirmed by Plex's answer, or by a read when its answer was lost, and never sent again by
 //!   the outbox. The pass asks one round at the start of the read-back, again after 10 minutes
 //!   and after an hour while the read does not show the file and no scan of it is open: three
@@ -12,10 +17,10 @@
 //!   them. Without write access to Plex no scan is ever enqueued.
 //! - **The read-back**, which runs with or without a scan, at 10 s, then every 30 s to 10 minutes,
 //!   then every 5 minutes to 2 hours, then hourly (`next_read`): Plex lists each placed file
-//!   under the exact title, episode and cut (`Plex::movie_shown`, `Plex::episode_shown`). A file
+//!   under the exact title, episode and cut (`movie_shown`, `episode_shown`). A file
 //!   found moves to `in_server` with its item, part and edition. A listing that is incomplete, or
 //!   Plex not answering, decides nothing: the import waits "Plex unavailable" as it stood.
-//!   Another title or another edition waits with its words; past 2 hours the import waits "Not in
+//!   Another title or another edition (which only Plex names) waits with its words; past 2 hours the import waits "Not in
 //!   Plex", with Scan again and Check again.
 //! - **Fulfilled.** Once every file is in Plex the import closes `imported` in one transaction
 //!   with one fulfillment per request and scope (`native_fulfillments`, unique) and the event
@@ -25,49 +30,109 @@ use super::model::{self, FileRow, ImportRow};
 use super::{ACTOR, Asked, ImportDeps, NO_SECTION, Next, Wait, store};
 use crate::catalog::configuration::Binding;
 use crate::catalog::defined::{self, LibraryDestination};
-use crate::core::journal::{Journal, JournalTx};
-use crate::core::model::Area;
+use crate::catalog::reading;
+use crate::core::journal::{Journal, JournalTx, event};
+use crate::core::model::{Area, SINGULARR};
 use crate::core::outbox::{
     ACCESS, Act, ConfirmBy, Confirmation, Deliver, Delivered, Enqueued, Held, Hold, NewAct, Outbox,
     Plan, REFUSED, Resend, UNAVAILABLE,
 };
 use crate::core::runtime;
-use crate::engines::MediaServer;
-use crate::engines::plex::{self, NotScanned, PlacedFile, Plex, Shown};
+use crate::engines::plex::{self, NotScanned, PlacedFile, Shown};
 use crate::engines::service::EngineSet;
 use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Map, Value, json};
+use singularr_connector_servers::LibraryServer;
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// The read-back ended without the file: Plex does not list it.
-pub const NOT_IN_PLEX: &str = "Not in Plex";
-/// Plex lists the placed file under another title, or another episode.
-pub const OTHER_TITLE: &str = "Plex matched another title";
-/// Plex lists the placed movie under the title with another edition.
-pub const OTHER_EDITION: &str = "Plex shows another edition";
-/// Plex did not answer, or its listing was incomplete: nothing is decided.
-pub const UNAVAILABLE_WORDS: &str = "Plex unavailable";
-/// Scan again without write access to Plex.
-pub const NEEDS_WRITE: &str = "Needs write access to Plex";
-/// Plex lists the placed file under the title but says it does not exist or is not accessible.
-pub const UNOPENED: &str = "Plex cannot open the file";
-/// The import is closed once Plex lists every file.
-pub const IN_PLEX: &str = "In Plex";
-/// A Scan again or Check again of an import that does not wait for Plex.
-pub const NOT_WAITING: &str = "Not waiting for Plex";
+/// What an import says of the media server its library is on.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Words {
+    /// The read-back ended without the file: the server does not list it.
+    pub missing: &'static str,
+    /// The server lists the placed file under another title, or another episode.
+    pub other_title: &'static str,
+    /// The server lists the placed movie under the title with another edition.
+    pub other_edition: &'static str,
+    /// The server did not answer, or its listing was incomplete: nothing is decided.
+    pub unavailable: &'static str,
+    /// Scan again without write access to the server.
+    pub needs_write: &'static str,
+    /// The server lists the placed file under the title but says it does not exist or is not
+    /// accessible.
+    pub unopened: &'static str,
+    /// The import is closed once the server lists every file.
+    pub shown: &'static str,
+    /// Scan again by a key whose grant does not cover it.
+    pub not_granted: &'static str,
+}
+
+macro_rules! words {
+    ($name:literal, $subject:literal, $kind:literal) => {
+        Words {
+            missing: concat!("Not in ", $name),
+            other_title: concat!($subject, " matched another title"),
+            other_edition: concat!($subject, " shows another edition"),
+            unavailable: concat!($subject, " unavailable"),
+            needs_write: concat!("Needs write access to ", $name),
+            unopened: concat!($subject, " cannot open the file"),
+            shown: concat!("In ", $name),
+            not_granted: concat!(
+                "This key's `acquire` grant does not cover `",
+                $kind,
+                ": scan`."
+            ),
+        }
+    };
+}
+
+static PLEX: Words = words!("Plex", "Plex", "plex");
+static JELLYFIN: Words = words!("Jellyfin", "Jellyfin", "jellyfin");
+static EMBY: Words = words!("Emby", "Emby", "emby");
+/// A library whose folders Singularr reads itself.
+static LIBRARY: Words = Words {
+    missing: "Not in the library",
+    other_title: "Another title",
+    other_edition: "Another edition",
+    unavailable: "Library folder not read",
+    needs_write: "Needs write access to the media server",
+    unopened: "File not readable",
+    shown: "In the library",
+    not_granted: "This key's `acquire` grant does not cover the media server's `scan`.",
+};
+/// A server whose settings are gone.
+static SERVER: Words = words!("the media server", "Media server", "media server");
+
+/// The words of a kind of media server.
+pub fn words_of(kind: Option<&str>) -> &'static Words {
+    match kind {
+        Some("plex") => &PLEX,
+        Some("jellyfin") => &JELLYFIN,
+        Some("emby") => &EMBY,
+        Some(SINGULARR) => &LIBRARY,
+        _ => &SERVER,
+    }
+}
+
+/// A Scan again or Check again of an import that does not wait for its media server.
+pub const NOT_WAITING: &str = "Not waiting for the media server";
+
+/// The wait for a file Singularr could not read in the library's folder.
+pub const UNREAD: &str = "library_unread";
 
 /// The waits of the read-back: each offers Scan again and Check again.
-pub const CLASSES: [&str; 6] = [
+pub const CLASSES: [&str; 7] = [
     "not_in_plex",
     "plex_other_title",
     "plex_other_edition",
     "plex_unavailable",
     "plex_scan_refused",
     "plex_file_unopened",
+    UNREAD,
 ];
 
 /// The first read, in seconds after the start.
@@ -185,17 +250,18 @@ async fn binding(
     )
 }
 
-/// The scan act of one folder as Plex sees it, or of the whole section (`folder` none).
+/// The scan act of one folder as Plex sees it, or of the whole section (`folder` none), on a
+/// server of this kind.
 fn scan_act(
     row: &ImportRow,
-    at: &Binding,
+    (at, kind): (&Binding, &str),
     folder: Option<&str>,
     attempt: i64,
     actor: &str,
 ) -> NewAct {
     NewAct {
         integration: at.source.clone(),
-        kind: plex::KIND.to_string(),
+        kind: kind.to_string(),
         action: plex::SCAN.to_string(),
         key: format!("import:{}:scan:{attempt}", row.id),
         ask: None,
@@ -230,9 +296,9 @@ fn folders(files: &[FileRow], destinations: &[LibraryDestination]) -> BTreeSet<O
 
 /// An import whose every file is in Plex: closed `imported` (by `in_server`, which `commit`
 /// journals first), its fulfillments written with it.
-fn imported(mut next: Next) -> Next {
+fn imported(mut next: Next, words: &Words) -> Next {
     next.fulfill = true;
-    next.closed("imported", IN_PLEX)
+    next.closed("imported", words.shown)
 }
 
 /// The step of an import at `placed`: ask a scan when one is due and allowed, read Plex when a
@@ -243,9 +309,6 @@ pub(super) async fn placed(
     row: &ImportRow,
     mut next: Next,
 ) -> Result<Next, sqlx::Error> {
-    let Some(engines) = deps.media.clone() else {
-        return Ok(next);
-    };
     let wanted: Vec<FileRow> = next
         .files
         .iter()
@@ -255,34 +318,48 @@ pub(super) async fn placed(
     if wanted.is_empty() {
         return Ok(next);
     }
-    if wanted.iter().all(|f| f.state == "in_server") {
-        return Ok(imported(next));
+    if let Some(reader) = deps.reader()
+        && let Some(done) = in_library(deps, &reader, row, &next, &wanted).await?
+    {
+        return Ok(done);
     }
-    let Some((at, destinations)) = binding(&deps.pool, row).await? else {
+    let Some(engines) = deps.media.clone() else {
+        return Ok(next);
+    };
+    let bound = binding(&deps.pool, row).await?;
+    let server: Option<Arc<dyn LibraryServer>> = bound
+        .as_ref()
+        .and_then(|(at, _)| engines.library_server(&at.source))
+        .cloned();
+    let words = words_of(server.as_ref().map(|s| s.kind()));
+    if wanted.iter().all(|f| f.state == "in_server") {
+        return Ok(imported(next, words));
+    }
+    let Some((at, destinations)) = bound else {
         return Ok(next.waiting(Wait::of("no_plex_section", NO_SECTION)));
     };
     let scans = store::scans(&deps.pool, row.id, ACTOR).await?;
     let elapsed = scans
         .since
         .map_or(0, |since| (Utc::now() - since).num_seconds().max(0));
-    let plex: Option<Arc<Plex>> = engines.plexes.iter().find(|p| p.id() == at.source).cloned();
-    if plex.is_some()
+    if let Some(server) = &server
         && !scans.open
         && deps.access.allows(&at.source, plex::SCAN)
         && scan_due(scans.auto, elapsed)
     {
         for (n, folder) in folders(&next.files, &destinations).iter().enumerate() {
             let attempt = scans.last_attempt + n as i64 + 1;
+            let on = (&at, server.kind());
             next.acts
-                .push((-1, scan_act(row, &at, folder.as_deref(), attempt, ACTOR)));
+                .push((-1, scan_act(row, on, folder.as_deref(), attempt, ACTOR)));
         }
     }
     next.look = Some(next_read(elapsed));
     if elapsed < FIRST {
         return Ok(next);
     }
-    let Some(plex) = plex else {
-        return Ok(next.waiting(Wait::of("plex_unavailable", UNAVAILABLE_WORDS)));
+    let Some(server) = server else {
+        return Ok(next.waiting(Wait::of("plex_unavailable", words.unavailable)));
     };
     let (mut title, mut edition, mut unopened) = (false, false, false);
     let default = deps.editions.default_edition().key.clone();
@@ -296,11 +373,11 @@ pub(super) async fn placed(
         if files.is_empty() {
             None
         } else {
-            match plex.episodes(&at.section, row.tmdb_id, &files).await {
+            match server.episodes(&at.section, row.tmdb_id, &files).await {
                 Ok(listed) => Some(listed),
                 Err(e) => {
-                    tracing::debug!(import = row.id, error = %e, "Plex could not be read");
-                    return Ok(next.waiting(Wait::of("plex_unavailable", UNAVAILABLE_WORDS)));
+                    tracing::debug!(import = row.id, error = %e, "the media server could not be read");
+                    return Ok(next.waiting(Wait::of("plex_unavailable", words.unavailable)));
                 }
             }
         }
@@ -316,19 +393,19 @@ pub(super) async fn placed(
             continue;
         };
         let shown = match (row.show(), f.season, f.episodes.first()) {
-            (false, _, _) => plex.movie_shown(&at.section, row.tmdb_id, file).await,
+            (false, _, _) => server.movie_shown(&at.section, row.tmdb_id, file).await,
             (true, Some(season), Some(episode)) => {
                 let Some(listed) = &episodes else {
                     continue;
                 };
-                plex.episode_shown(listed, season, *episode, file).await
+                server.episode_shown(listed, season, *episode, file).await
             }
             (true, _, _) => continue,
         };
         match shown {
             Err(e) => {
-                tracing::debug!(import = row.id, error = %e, "Plex could not be read");
-                return Ok(next.waiting(Wait::of("plex_unavailable", UNAVAILABLE_WORDS)));
+                tracing::debug!(import = row.id, error = %e, "the media server could not be read");
+                return Ok(next.waiting(Wait::of("plex_unavailable", words.unavailable)));
             }
             Ok(Shown::Held {
                 item,
@@ -336,6 +413,7 @@ pub(super) async fn placed(
                 edition: shown,
             }) => {
                 if !row.show()
+                    && server.names_editions()
                     && !same_edition(named_edition(f, &default).as_deref(), shown.as_deref())
                 {
                     edition = true;
@@ -362,21 +440,95 @@ pub(super) async fn placed(
     {
         next.acts.clear();
         next.look = None;
-        return Ok(imported(next));
+        return Ok(imported(next, words));
     }
     Ok(if title {
-        next.waiting(Wait::of("plex_other_title", OTHER_TITLE))
+        next.waiting(Wait::of("plex_other_title", words.other_title))
     } else if edition {
-        next.waiting(Wait::of("plex_other_edition", OTHER_EDITION))
+        next.waiting(Wait::of("plex_other_edition", words.other_edition))
     } else if unopened {
-        next.waiting(Wait::of("plex_file_unopened", UNOPENED))
+        next.waiting(Wait::of("plex_file_unopened", words.unopened))
     } else if over(elapsed) {
-        next.waiting(Wait::of("not_in_plex", NOT_IN_PLEX))
+        next.waiting(Wait::of("not_in_plex", words.missing))
     } else if let Some(why) = scans.refused {
         next.waiting(Wait::of("plex_scan_refused", &why))
     } else {
         next
     })
+}
+
+/// The same step for a library whose folders Singularr reads: the files are looked at where they were
+/// placed, and the import closes once each was read. The media server, where one is linked, is asked
+/// to look at the folders too; its answer holds nothing up. `None` for any other library.
+async fn in_library(
+    deps: &ImportDeps,
+    reader: &reading::ReadingDeps,
+    row: &ImportRow,
+    next: &Next,
+    wanted: &[FileRow],
+) -> Result<Option<Next>, sqlx::Error> {
+    let mut next = next.clone();
+    let placed: Vec<String> = wanted
+        .iter()
+        .filter(|f| f.state == "placed")
+        .filter_map(|f| f.destination.clone())
+        .collect();
+    let Some(read) = reading::read_files(reader, &row.library_id, &placed).await? else {
+        return Ok(None);
+    };
+    let scans = store::scans(&deps.pool, row.id, ACTOR).await?;
+    if !scans.open
+        && scans.auto == 0
+        && let Some((at, destinations)) = binding(&deps.pool, row).await?
+        && let Some(kind) = scannable(deps, &at.source)
+    {
+        for (n, folder) in folders(&next.files, &destinations).iter().enumerate() {
+            let attempt = scans.last_attempt + n as i64 + 1;
+            let act = scan_act(row, (&at, kind), folder.as_deref(), attempt, ACTOR);
+            next.acts.push((-1, act));
+        }
+    }
+    let (mut missing, mut unread) = (false, false);
+    for f in next
+        .files
+        .iter_mut()
+        .filter(|f| f.to_import() && f.state == "placed")
+    {
+        match read
+            .iter()
+            .find(|r| Some(&r.path) == f.destination.as_ref())
+        {
+            Some(r) if r.read => {
+                f.state = "in_server".to_string();
+                f.reason = None;
+                f.plex_item = Some(SINGULARR.to_string());
+                f.plex_part = Some(r.id.to_string());
+                f.plex_edition = r.edition.clone();
+                f.in_server_at = Some(Utc::now());
+            }
+            Some(r) => unread |= r.problem.is_some(),
+            None => missing = true,
+        }
+    }
+    if next
+        .files
+        .iter()
+        .filter(|f| f.to_import() && model::kept(&f.state))
+        .all(|f| f.state == "in_server")
+    {
+        return Ok(Some(imported(next, &LIBRARY)));
+    }
+    let elapsed = scans
+        .since
+        .map_or(0, |since| (Utc::now() - since).num_seconds().max(0));
+    next.look = Some(next_read(elapsed));
+    Ok(Some(if missing {
+        next.waiting(Wait::of(UNREAD, LIBRARY.missing))
+    } else if unread {
+        next.waiting(Wait::of(UNREAD, LIBRARY.unopened))
+    } else {
+        next
+    }))
 }
 
 /// Whether an import waits for Plex: at `placed`, in one of the read-back's waits.
@@ -388,17 +540,26 @@ pub fn waits_for_plex(row: &ImportRow) -> bool {
             .is_some_and(|c| CLASSES.contains(&c))
 }
 
+/// What a caller may ask of a library's media server.
+pub struct May {
+    /// The server's kind, while it is configured.
+    pub kind: Option<&'static str>,
+    /// The server's `scan` is allowed.
+    pub allowed: bool,
+    /// The caller's grant covers it.
+    pub granted: bool,
+}
+
 /// Scan again: a scan of each folder of the files still placed, by the caller, and the read-back
-/// begun again from it. Only with write access to the library's Plex (`allowed`), and for a
-/// caller whose grant covers that Plex's `scan` (`granted`).
+/// begun again from it. Only with write access to the library's media server, and for a caller
+/// whose grant covers that server's `scan` (`may`, asked by the server's integration id).
 pub async fn scan_again(
     pool: &PgPool,
     journal: &Journal,
     outbox: &Outbox,
     id: i64,
     actor: &str,
-    allowed: impl Fn(&str) -> bool,
-    granted: impl Fn(&str) -> bool,
+    may: impl Fn(&str) -> May,
 ) -> Result<Asked, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     let Some(row) = store::lock(tx.conn(), id).await? else {
@@ -407,21 +568,27 @@ pub async fn scan_again(
     if !waits_for_plex(&row) {
         return Ok(Asked::Refused(NOT_WAITING));
     }
+    // What is missing is missing in the library's own folder: no media server can help.
+    if row.wait_class.as_deref() == Some(UNREAD) {
+        drop(tx);
+        return check_again(pool, journal, id).await;
+    }
     let Some((at, destinations)) = binding(pool, &row).await? else {
         return Ok(Asked::Refused(NO_SECTION));
     };
-    if !granted(&at.source) {
-        return Ok(Asked::Forbidden(
-            "This key's `acquire` grant does not cover `plex: scan`.",
-        ));
+    let may = may(&at.source);
+    let words = words_of(may.kind);
+    if !may.granted {
+        return Ok(Asked::Forbidden(words.not_granted));
     }
-    if !allowed(&at.source) {
-        return Ok(Asked::Refused(NEEDS_WRITE));
-    }
+    let Some(kind) = may.kind.filter(|_| may.allowed) else {
+        return Ok(Asked::Refused(words.needs_write));
+    };
     let files = store::files(pool, id).await?;
     let last = store::scans(pool, id, ACTOR).await?.last_attempt;
     for (n, folder) in folders(&files, &destinations).iter().enumerate() {
-        let act = scan_act(&row, &at, folder.as_deref(), last + n as i64 + 1, actor);
+        let on = (&at, kind);
+        let act = scan_act(&row, on, folder.as_deref(), last + n as i64 + 1, actor);
         match outbox.enqueue(&mut tx, act).await {
             Ok(Enqueued::New(_) | Enqueued::Same(_)) => {}
             Ok(Enqueued::Open(_)) => return Ok(Asked::Refused("A scan of this folder is open")),
@@ -439,6 +606,148 @@ pub async fn scan_again(
     answered(pool, id).await
 }
 
+/// The kind of a library's media server whose folders may be scanned.
+fn scannable(deps: &ImportDeps, source: &str) -> Option<&'static str> {
+    if !deps.access.allows(source, plex::SCAN) {
+        return None;
+    }
+    deps.media
+        .as_ref()?
+        .library_server(source)
+        .map(|s| s.kind())
+}
+
+/// An imported file the catalog now holds: as it was read in the library's folder, or as its media
+/// server lists it.
+#[derive(sqlx::FromRow)]
+struct Listed {
+    copy: i64,
+    title_id: i64,
+    kind: String,
+    tmdb_id: i64,
+    title: String,
+    library: String,
+    file: String,
+    bytes: i64,
+}
+
+/// Say once of each imported file that the catalog holds it: the processing rules for imports read
+/// that (`processing::rules::IMPORT_KINDS`), as they read a manager's.
+pub(super) async fn listed(deps: &ImportDeps) -> Result<(), sqlx::Error> {
+    let mut tx = deps.journal.begin(&deps.pool).await?;
+    let found: Vec<Listed> = sqlx::query_as(
+        "WITH held AS (
+            SELECT f.import_id,f.ordinal,c.id AS copy
+            FROM native_import_files f JOIN native_imports i ON i.id=f.import_id
+            JOIN titles t ON t.kind=i.kind AND t.tmdb_id=i.tmdb_id
+            JOIN copies c ON c.engine='singularr' AND c.library_id=i.library_id
+             AND c.title_id=t.id AND c.relative_path=f.destination
+            WHERE f.listed_at IS NULL AND f.in_server_at>now()-interval '7 days'
+            UNION ALL
+            SELECT f.import_id,f.ordinal,c.id
+            FROM native_import_files f JOIN native_imports i ON i.id=f.import_id
+            JOIN defined_library_revisions r
+              ON r.library_id=i.library_id AND r.revision=i.library_revision
+            CROSS JOIN LATERAL (SELECT r.definition->'plexSource' AS at) b
+            JOIN libraries l ON l.integration=b.at->>'source' AND l.machine_id=b.at->>'machine'
+             AND l.section_key=b.at->>'section' AND l.kind=i.kind
+            JOIN titles t ON t.kind=i.kind AND t.tmdb_id=i.tmdb_id
+            JOIN copies c ON c.library_id=l.id AND c.engine=b.at->>'source' AND c.title_id=t.id
+             AND c.engine_file_id::text=f.plex_part
+            WHERE f.listed_at IS NULL AND f.in_server_at>now()-interval '7 days'
+              AND f.plex_item IS DISTINCT FROM 'singularr'
+         ), found AS (
+            SELECT DISTINCT ON (h.import_id,h.ordinal) h.import_id,h.ordinal,h.copy,
+                c.title_id,i.kind,i.tmdb_id,i.title,i.library_id AS library,
+                regexp_replace(c.relative_path,'^.*/','') AS file,c.size_bytes AS bytes
+            FROM held h JOIN native_imports i ON i.id=h.import_id JOIN copies c ON c.id=h.copy
+            ORDER BY h.import_id,h.ordinal,h.copy LIMIT 200
+         ), said AS (
+            UPDATE native_import_files f SET listed_at=now() FROM found x
+            WHERE f.import_id=x.import_id AND f.ordinal=x.ordinal AND f.listed_at IS NULL
+            RETURNING x.*
+         )
+         SELECT copy,title_id,kind,tmdb_id,title,library,file,bytes FROM said ORDER BY copy",
+    )
+    .fetch_all(tx.conn())
+    .await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let events = found
+        .iter()
+        .map(|f| {
+            event(
+                "copy_imported",
+                "copy",
+                f.copy.to_string(),
+                ACTOR,
+                json!({"copy_id": f.copy, "title_id": f.title_id, "kind": f.kind,
+                    "tmdb_id": f.tmdb_id, "title": f.title, "library": f.library,
+                    "file": f.file, "size_bytes": f.bytes}),
+            )
+        })
+        .collect();
+    tx.append(events).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Have a library read again soon after Singularr changed its files, and not only at its next turn,
+/// an hour away as a rule: the catalog, the title's page and the rules for imports wait for it.
+/// Singularr's own reading comes at once; an import's is done already. The media server follows, for
+/// what it says of plays: an imported file is listed there already when this asks, or a minute after
+/// Singularr read it; any other change gets the server a minute to see it. Once for each change, and
+/// never more than a tenth of the time.
+pub(super) async fn read_soon(deps: &ImportDeps) -> Result<(), sqlx::Error> {
+    let due: Vec<String> = sqlx::query_scalar(
+        "WITH changed AS (
+            SELECT i.library_id,max(f.in_server_at+CASE WHEN f.plex_item='singularr'
+                THEN interval '1 minute' ELSE interval '0' END) AS at,false AS own
+            FROM native_import_files f JOIN native_imports i ON i.id=f.import_id
+            WHERE (f.listed_at IS NULL OR f.plex_item='singularr')
+              AND f.in_server_at>now()-interval '1 day'
+            GROUP BY i.library_id
+            UNION ALL
+            SELECT library_id,max(coalesce(undone_at,replaced_at))+interval '1 minute',true
+            FROM native_replacements
+            WHERE (import_id IS NULL OR undone_at IS NOT NULL)
+              AND coalesce(undone_at,replaced_at)>now()-interval '1 day'
+            GROUP BY library_id
+            UNION ALL
+            SELECT library_id,max(coalesce(undone_at,done_at))+interval '1 minute',true
+            FROM native_file_changes WHERE coalesce(undone_at,done_at)>now()-interval '1 day'
+            GROUP BY library_id
+         ), servers AS (
+            SELECT key,integration,last_run_at,
+                last_run_at-make_interval(secs=>coalesce(last_took_ms,0)/1000.0) AS began,
+                greatest(interval '5 minutes',
+                    make_interval(secs=>coalesce(last_took_ms,0)/100.0)) AS rest
+            FROM job_schedules WHERE enabled AND kind=$1
+         )
+         SELECT DISTINCT s.key FROM changed c
+         JOIN linked_server_sections p ON p.id=c.library_id
+         JOIN servers s ON s.integration=p.source
+         WHERE c.at<=now()
+           AND (s.last_run_at IS NULL OR (c.at>s.began AND s.last_run_at+s.rest<=now()))
+         UNION
+         SELECT j.key FROM changed c JOIN job_schedules j ON j.key=$2 AND j.enabled
+         WHERE c.own AND (j.last_run_at IS NULL
+           OR (c.at-interval '1 minute'
+                  >j.last_run_at-make_interval(secs=>coalesce(j.last_took_ms,0)/1000.0)
+              AND j.last_run_at+greatest(interval '30 seconds',
+                      make_interval(secs=>coalesce(j.last_took_ms,0)/100.0))<=now()))",
+    )
+    .bind(crate::lifecycle::sync::SERVER)
+    .bind(reading::JOB)
+    .fetch_all(&deps.pool)
+    .await?;
+    for key in due {
+        runtime::run_now(&deps.pool, &key).await?;
+    }
+    Ok(())
+}
+
 /// Ask Plex to look at an import's folders again, its original back in them: where a scan is
 /// allowed, once. Without it, Plex's own look or the next sync finds the file.
 pub(super) async fn look_at(
@@ -449,9 +758,9 @@ pub(super) async fn look_at(
     let Some((at, destinations)) = binding(&deps.pool, row).await? else {
         return Ok(());
     };
-    if !deps.access.allows(&at.source, plex::SCAN) {
+    let Some(kind) = scannable(deps, &at.source) else {
         return Ok(());
-    }
+    };
     let folders: BTreeSet<Option<String>> = store::files(&deps.pool, row.id)
         .await?
         .iter()
@@ -459,7 +768,8 @@ pub(super) async fn look_at(
         .collect();
     let last = store::scans(&deps.pool, row.id, ACTOR).await?.last_attempt;
     for (n, folder) in folders.iter().enumerate() {
-        let act = scan_act(row, &at, folder.as_deref(), last + n as i64 + 1, ACTOR);
+        let on = (&at, kind);
+        let act = scan_act(row, on, folder.as_deref(), last + n as i64 + 1, ACTOR);
         match deps.outbox.enqueue(tx, act).await {
             // One of the folder is open already.
             Ok(_) | Err(crate::core::outbox::EnqueueError::Mismatch(_)) => {}
@@ -482,9 +792,9 @@ pub(super) async fn look_in(
     let Some(at) = &library.definition.plex_source else {
         return Ok(());
     };
-    if !deps.access.allows(&at.source, plex::SCAN) {
+    let Some(kind) = scannable(deps, &at.source) else {
         return Ok(());
-    }
+    };
     let mut seen: BTreeSet<Option<String>> = folders
         .iter()
         .filter_map(|f| seen_by_plex(f, &library.definition.destinations))
@@ -495,7 +805,7 @@ pub(super) async fn look_in(
     for (n, folder) in seen.iter().enumerate() {
         let act = NewAct {
             integration: at.source.clone(),
-            kind: plex::KIND.to_string(),
+            kind: kind.to_string(),
             action: plex::SCAN.to_string(),
             key: format!("{key}:scan:{}", n + 1),
             ask: None,
@@ -560,6 +870,9 @@ const PLAN: Plan = Plan {
     hold: Hold::UntilSettled,
 };
 
+/// The kinds of media server a library can be on, as its acts `scan` name them.
+pub const KINDS: [&str; 3] = [plex::KIND, "jellyfin", "emby"];
+
 /// The delivery of the acts `scan`.
 pub struct Scanning {
     engines: Arc<EngineSet>,
@@ -567,23 +880,24 @@ pub struct Scanning {
 }
 
 impl Scanning {
-    fn plex(&self, act: &Act) -> Option<&Arc<Plex>> {
+    fn server(&self, act: &Act) -> Option<&Arc<dyn LibraryServer>> {
         self.engines
-            .plexes
-            .iter()
-            .find(|p| p.id() == act.integration)
+            .library_server(&act.integration)
+            .filter(|s| s.kind() == act.kind)
     }
 }
 
-/// The outbox with the acts `scan` of Plex, read in `engines`' access book. With the sync off
+/// The outbox with the acts `scan` of every kind of media server, read in `engines`' access book. With the sync off
 /// (`sync` false) each is held before it is sent, as every other delivery is.
 pub fn with(acts: Outbox, pool: &PgPool, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
     let _ = pool;
-    let delivery = Scanning {
+    let delivery = Arc::new(Scanning {
         engines: engines.clone(),
         sync,
-    };
-    acts.deliver(plex::KIND, plex::SCAN, Arc::new(delivery))
+    });
+    KINDS.iter().fold(acts, |acts, kind| {
+        acts.deliver(kind, plex::SCAN, delivery.clone())
+    })
 }
 
 #[async_trait]
@@ -592,16 +906,17 @@ impl Deliver for Scanning {
         PLAN
     }
 
-    /// Held back: the sync off, no such Plex, or its `scan` read-only.
+    /// Held back: the sync off, no such server, or its `scan` read-only.
     fn held(&self, act: &Act) -> Option<Held> {
         if !self.sync {
             return Some(Held::new(SYNC_IS_OFF, NO_SYNC));
         }
-        if self.plex(act).is_none() {
-            return Some(Held::new(UNAVAILABLE_WORDS, UNAVAILABLE));
+        let words = words_of(Some(&act.kind));
+        if self.server(act).is_none() {
+            return Some(Held::new(words.unavailable, UNAVAILABLE));
         }
         (!self.engines.access.allows(&act.integration, plex::SCAN))
-            .then(|| Held::new(NEEDS_WRITE, ACCESS))
+            .then(|| Held::new(words.needs_write, ACCESS))
     }
 
     fn area(&self, _act: &Act) -> Area {
@@ -639,10 +954,10 @@ impl Deliver for Scanning {
             Value::Null => None,
             _ => return no(plex::OUTSIDE, REFUSED),
         };
-        let Some(plex) = self.plex(act) else {
-            return no(UNAVAILABLE_WORDS, UNAVAILABLE);
+        let Some(server) = self.server(act) else {
+            return no(words_of(Some(&act.kind)).unavailable, UNAVAILABLE);
         };
-        match plex.scan(section, folder).await {
+        match server.scan(section, folder).await {
             Ok(()) => Delivered::Answered(json!({"section": section, "folder": folder})),
             Err(NotScanned::Refused(why)) => no(why, REFUSED),
             Err(NotScanned::Failed(e)) => no(&e.to_string(), UNAVAILABLE),
@@ -704,6 +1019,20 @@ mod tests {
         assert!(!scan_due(2, 3599));
         assert!(scan_due(2, 3600));
         assert!(!scan_due(3, 100_000));
+    }
+
+    #[test]
+    fn each_server_says_its_own_name() {
+        assert_eq!(words_of(Some("plex")).missing, "Not in Plex");
+        assert_eq!(words_of(Some("jellyfin")).shown, "In Jellyfin");
+        assert_eq!(
+            words_of(Some("emby")).needs_write,
+            "Needs write access to Emby"
+        );
+        assert_eq!(words_of(None).unavailable, "Media server unavailable");
+        for kind in KINDS {
+            assert_ne!(words_of(Some(kind)), words_of(None), "{kind}");
+        }
     }
 
     #[test]

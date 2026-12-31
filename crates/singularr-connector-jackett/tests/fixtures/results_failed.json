@@ -1,0 +1,13 @@
+{
+ "Results": [],
+ "Indexers": [
+  {
+   "ID": "drillthree",
+   "Name": "Drill Three",
+   "Status": 1,
+   "Results": 0,
+   "Error": "Jackett.Common.IndexerException: Exception (drillthree): Connection refused\n ---> System.Net.Http.HttpRequestException: Connection refused (127.0.0.1:9181)",
+   "ElapsedTime": 0
+  }
+ ]
+}

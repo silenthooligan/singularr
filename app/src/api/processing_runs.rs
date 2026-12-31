@@ -29,11 +29,12 @@ use super::state::AppState;
 use crate::catalog::store as catalog_store;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
-use crate::core::model::{Area, Need};
+use crate::core::model::{Area, Need, SINGULARR};
 use crate::core::schema::ProblemDoc;
 use crate::engines::Processor;
 use crate::processing::controller::{Documents, WORKER};
 use crate::processing::flows;
+use crate::processing::handback::{LIBRARY, LibraryFile};
 use crate::processing::model::{Run, file_name};
 use crate::processing::rules::RuleFile;
 use crate::processing::runs::{self, Ask, QueueSettings, Refused, RetryError, RunsDeps, Started};
@@ -208,6 +209,8 @@ struct FileRead {
     title_ref: catalog_store::TitleRef,
     path: String,
     copy: catalog_store::CopyRow,
+    /// The library that holds it, when Singularr manages that library: no manager then.
+    own: Option<LibraryFile>,
     name: String,
     facts: Facts,
     planned_print: Option<String>,
@@ -216,6 +219,16 @@ struct FileRead {
     /// The title's original language as the manager names it, and the manager's media info.
     original: Option<String>,
     media_info: Option<Value>,
+}
+
+impl FileRead {
+    /// What a flow names the file's manager by: Singularr, or the manager's id.
+    fn manager(&self) -> &str {
+        match self.own {
+            Some(_) => SINGULARR,
+            None => &self.copy.engine,
+        }
+    }
 }
 
 /// One file of a title, read for its plans: the probe is the image's ffprobe over the read-only
@@ -290,12 +303,34 @@ async fn read_copy(
     } else {
         Kind::Movie
     };
+    let holder = {
+        let mut conn = state.pool.acquire().await?;
+        crate::catalog::defined::holder(&mut conn, copy_id).await?
+    };
+    let own = holder
+        .zip(title_ref.tmdb_id)
+        .map(|((library, name), tmdb)| LibraryFile {
+            integration: crate::engines::access::PLACEMENT.into(),
+            kind: LIBRARY.into(),
+            name,
+            library,
+            title_kind: title_ref.kind.clone(),
+            tmdb,
+            title: title_ref.title.clone(),
+            season: copy.season_number,
+            episodes: copy.episode_numbers.clone(),
+            edition: copy.edition_marked.then(|| copy.edition_label.clone()),
+        });
     let mut facts = Facts {
         name: name.clone(),
         release,
         ctx,
         library: Some(copy.library_id.clone()),
-        manager: Some(copy.engine.clone()),
+        manager: Some(if own.is_some() {
+            SINGULARR.to_string()
+        } else {
+            copy.engine.clone()
+        }),
         container: Path::new(&name)
             .extension()
             .and_then(|e| e.to_str())
@@ -321,6 +356,7 @@ async fn read_copy(
     Ok(FileRead {
         title_ref,
         path,
+        own,
         copy,
         name,
         facts,
@@ -917,8 +953,13 @@ async fn plan_read(
     }
 
     let integration = state.config.integration(&copy.engine);
-    let manager_type = integration.map(|i| i.kind.as_str().to_string());
-    let manager_name = integration.map(|i| i.name.clone());
+    let own = read.own.as_ref();
+    let manager_type = integration
+        .filter(|_| own.is_none())
+        .map(|i| i.kind.as_str().to_string());
+    let manager_name = own
+        .map(|o| o.name.clone())
+        .or_else(|| integration.map(|i| i.name.clone()));
     let manager_engine = state.engines.arr(&copy.engine).cloned();
     // An episode file's episodes as Sonarr maps the source file to them (its own ids), not as the
     // file's name lists them: the import names them (part P5). A file Sonarr maps to no episode
@@ -964,7 +1005,8 @@ async fn plan_read(
                                      "series": copy.engine_title_id, "episode": null,
                                      "file": copy.engine_file_id, "season": season,
                                      "episodes": episode_numbers, "episode_ids": episode_ids})),
-        _ => None,
+        // The output takes the place of a file of a library Singularr manages, by its own name.
+        _ => own.map(|o| json!(o)),
     };
     let language_code = read.original.as_deref().and_then(flow_run::language_code);
     // The output's name and group: the manager's parse of each name tried against the source's
@@ -1012,14 +1054,13 @@ async fn plan_read(
     // A name the plan refuses (no selected edition kept, no planned quality given to the
     // manager): the run would encode for nothing.
     let mut name_refused: Option<crate::processing::handback::NameError> = None;
-    let naming_failed = match crate::processing::handback::name_output(
-        manager_engine.as_ref(),
-        &flow,
-        &plan,
-        &source,
-    )
-    .await
-    {
+    let naming = if own.is_some() {
+        Ok(None)
+    } else {
+        crate::processing::handback::name_output(manager_engine.as_ref(), &flow, &plan, &source)
+            .await
+    };
+    let naming_failed = match naming {
         Ok(naming) => {
             plan.output.name = naming
                 .as_ref()
@@ -1057,11 +1098,21 @@ async fn plan_read(
     // A source an open run holds, here or in a bridge: a file runs once at a time.
     let held_by = held_source(state, path).await?;
     let manager_word = manager_name.as_deref().unwrap_or(&copy.engine);
+    // What the hand-back of a library Singularr manages would refuse, before any work.
+    let own_refused = own
+        .filter(|_| plan.output.to != singularr_core::flow::To::CheckOnly)
+        .and_then(|_| {
+            if plan.output.to == singularr_core::flow::To::Folder {
+                Some(crate::processing::handback::LIBRARY_FOLDER)
+            } else {
+                crate::processing::handback::not_allowed(&state.engines)
+            }
+        });
     // A flow for some managers alone; an empty list takes folder libraries only.
     let manager_refused = flow
         .managers
         .as_ref()
-        .is_some_and(|m| !m.iter().any(|id| id == &copy.engine));
+        .is_some_and(|m| !m.iter().any(|id| id == read.manager()));
     let manager_misfit = if manager_refused {
         misfit(&plan, Some(manager_word))
     } else {
@@ -1107,6 +1158,8 @@ async fn plan_read(
         (Some(reason.into()), Some(conflict))
     } else if let Some((words, status, code)) = misfit(&plan, None) {
         (Some(words), Some((status, code)))
+    } else if let Some(reason) = own_refused {
+        (Some(reason.to_string()), Some(conflict))
     } else if let Err(reason) =
         super::processing_flows::check_stock_worker(state, &flow, state.engines.processor(service))
             .await
@@ -1200,6 +1253,7 @@ async fn plan_read(
     };
     Ok(Planned {
         trial_source: if read.kind == Kind::Episode
+            && own.is_none()
             && (mapped.is_empty() || mapped.iter().any(|e| Some(e.season) != season))
         {
             None
@@ -1252,7 +1306,10 @@ pub(super) async fn options(
         return Err(AppError::not_found(format!("{name} has no flows.")));
     }
     let copy = &read.copy;
-    let manager = name_of(&copy.engine);
+    let manager = match &read.own {
+        Some(own) => own.name.clone(),
+        None => name_of(&copy.engine),
+    };
     let held = held_source(state, &read.path).await?;
     let enqueue = state
         .engines
@@ -1275,7 +1332,7 @@ pub(super) async fn options(
         let off_manager = flow
             .managers
             .as_ref()
-            .is_some_and(|m| !m.iter().any(|id| id == &copy.engine));
+            .is_some_and(|m| !m.iter().any(|id| id == read.manager()));
         let at = standing(state, &service, flow, &read.path, &installed).await?;
         let native = flow.output.to != singularr_core::flow::To::CheckOnly
             && at
@@ -1298,6 +1355,16 @@ pub(super) async fn options(
             && state.engines.placement_socket.is_none()
         {
             Some(("placement_worker", CONNECT_WRITER.into()))
+        } else if read.own.is_some() && plan.output.to == singularr_core::flow::To::Folder {
+            Some((
+                "flow_refused",
+                crate::processing::handback::LIBRARY_FOLDER.into(),
+            ))
+        } else if read.own.is_some()
+            && plan.output.to != singularr_core::flow::To::CheckOnly
+            && let Some(why) = crate::processing::handback::not_allowed(&state.engines)
+        {
+            Some(("placement_worker", why.into()))
         } else {
             None
         };
@@ -1708,8 +1775,8 @@ fn deps(state: &AppState) -> RunsDeps {
 /// Before creating work, check the external changes implied by the resolved output
 /// ([`runs::handback_acts`]; a rule's run in a key's name asks the same, `triggers::key_held`).
 fn handback_grants(caller: &Caller, plan: &Plan, manager: Option<&Value>) -> AppResult<()> {
-    for (id, action) in runs::handback_acts(plan, manager).map_err(AppError::bad_request)? {
-        caller.may(Need::act(Area::Processing, id, action))?;
+    for need in runs::handback_acts(plan, manager).map_err(AppError::bad_request)? {
+        caller.may(need)?;
     }
     Ok(())
 }

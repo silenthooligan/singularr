@@ -29,8 +29,6 @@ use utoipa::ToSchema;
 const PER_SOURCE: usize = 50;
 const OVERALL: usize = 60;
 pub(crate) const SOURCE_LIMIT: usize = 24;
-/// The id of Prowlarr's integration: its indexers are set for interactive and automatic search.
-const PROWLARR: &str = "prowlarr";
 /// Why the automatic search does not ask an indexer, and why its choice holds when every offer
 /// is of such an indexer: Prowlarr does not set it for automatic search.
 pub const NOT_AUTOMATIC: &str = "Not for automatic search";
@@ -209,17 +207,25 @@ pub struct DecisionView {
     pub offer: Option<usize>,
 }
 
-pub(super) fn words(s: &str) -> String {
-    decision::title_words(s)
+/// A title as an indexer is asked for it: the words release names use for it.
+fn asked_title(title: &str) -> String {
+    let bare = decision::bare_title(title).0;
+    let words = decision::release_words(bare).join(" ");
+    if words.is_empty() {
+        bare.to_string()
+    } else {
+        words
+    }
 }
 
 fn query(w: &Wanted) -> String {
+    let title = asked_title(&w.title);
     if let Some((s, e)) = w.episode {
-        format!("{} S{s:02}E{e:02}", w.title)
+        format!("{title} S{s:02}E{e:02}")
     } else if let Some(y) = w.year {
-        format!("{} {y}", w.title)
+        format!("{title} {y}")
     } else {
-        w.title.clone()
+        title
     }
 }
 
@@ -318,6 +324,21 @@ impl Results {
             returned: 0,
             omitted: 0,
         });
+    }
+
+    /// The names whose other titles decide an offer (`Identity::asks`), each once.
+    pub(crate) fn asks(&self) -> Vec<String> {
+        let mut asks: Vec<String> = Vec::new();
+        for name in self
+            .offers
+            .iter()
+            .filter_map(|f| f.candidate.identity.asks.as_ref())
+        {
+            if !asks.contains(name) {
+                asks.push(name.clone());
+            }
+        }
+        asks
     }
 
     /// What the answer shows.
@@ -468,17 +489,17 @@ pub async fn lookup(
                 continue;
             }
         };
-        // Prowlarr sets each indexer for interactive and for automatic search; a direct feed's
+        // A manager sets each indexer for interactive and for automatic search; a direct feed's
         // inventory sets interactive search alone.
-        let prowlarr = source.id() == PROWLARR;
+        let managed = source.manager().is_some();
         for indexer in inventory.indexers {
             let capable = if target.episode.is_some() {
                 indexer.episodes
             } else {
                 indexer.movies
             };
-            let automatic = !prowlarr || indexer.automatic == Some(true);
-            let auto_search = prowlarr && asked == Asked::Automatic;
+            let automatic = !managed || indexer.automatic == Some(true);
+            let auto_search = managed && asked == Asked::Automatic;
             let eligible = if auto_search {
                 indexer.automatic
             } else {
@@ -516,14 +537,14 @@ pub async fn lookup(
                 let q = IndexerQuery {
                     indexer: *indexer,
                     text: query(target),
-                    title: target.title.clone(),
+                    title: asked_title(&target.title),
                     year: target.year,
                     episode: target.episode,
                     tmdb: target.tmdb.unwrap_or_default(),
                     tvdb: target.tvdb,
                     imdb: target.imdb,
                     movie: target.episode.is_none(),
-                    limit: if source.id() == PROWLARR {
+                    limit: if source.manager().is_some() {
                         15
                     } else {
                         PER_SOURCE
@@ -572,8 +593,16 @@ pub async fn lookup(
             omitted,
         });
         let prefs = source.preferences();
+        // A manager's indexers have no minimum of their own here. A torrent nobody shares would
+        // only wait in the client, so a known count must be at least one.
+        let shared = IndexerPreferences {
+            minimum_seeders: prefs.minimum_seeders.max(1),
+            ..prefs.clone()
+        };
         for offer in page.offers {
-            let mut found = score_offer(offer, (&name, source.id(), indexer, &prefs), judge);
+            let counted = source.manager().is_some() && offer.attributes.contains_key("seeders");
+            let prefs = if counted { &shared } else { &prefs };
+            let mut found = score_offer(offer, (&name, source.id(), indexer, prefs), judge);
             found.automatic = automatic;
             result.offers.push(found);
         }
@@ -598,6 +627,16 @@ fn order(result: &mut Results) {
         .sort_by(|a, b| decision::prefer(&a.candidate, &b.candidate));
 }
 
+/// The offers whose title waited for the other titles of its name, judged again with them.
+pub(crate) fn judge_again(result: &mut Results, judge: &Judge<'_>) {
+    for f in &mut result.offers {
+        if f.candidate.identity.asks.is_some() {
+            f.candidate = decision::assess(judge, &f.candidate.offer);
+        }
+    }
+    order(result);
+}
+
 /// A direct source may ignore the requested page size. Apply both live
 /// budgets only after the final refusal ordering. Collected releases have
 /// their own budget and do not go through this step.
@@ -616,7 +655,7 @@ fn trim(result: &mut Results, limit: usize, live: bool) {
             *count += 1;
             *count <= PER_SOURCE
         };
-        if kept < limit && (!live || offer.connector == PROWLARR || within_source()) {
+        if kept < limit && (!live || within_source()) {
             kept += 1;
             return true;
         }
@@ -697,12 +736,20 @@ mod tests {
         }
     }
 
+    /// The type of the fixture's indexer manager. A second one of the type has its own id.
+    const PROWLARR: &str = "prowlarr";
+    const SECOND: &str = "prowlarr-2";
+
     struct Feed(&'static str, usize);
 
     #[singularr_sdk::async_trait]
     impl IndexerSource for Feed {
         fn id(&self) -> &str {
             self.0
+        }
+
+        fn manager(&self) -> Option<&'static str> {
+            [PROWLARR, SECOND].contains(&self.0).then_some(PROWLARR)
         }
 
         async fn inventory(
@@ -724,7 +771,7 @@ mod tests {
                 interactive,
                 automatic,
             };
-            let indexers = if self.0 == PROWLARR {
+            let indexers = if self.manager().is_some() {
                 vec![
                     indexer(1, None, yes, yes),
                     indexer(2, no, yes, yes),
@@ -746,7 +793,7 @@ mod tests {
             &self,
             q: &IndexerQuery,
         ) -> Result<singularr_sdk::indexers::IndexerPage, EngineError> {
-            assert_ne!(self.0, PROWLARR, "ineligible indexer was queried");
+            assert!(self.manager().is_none(), "ineligible indexer was queried");
             assert_eq!(q.limit, PER_SOURCE);
             let offers = (0..self.1)
                 .map(|i| {
@@ -791,6 +838,10 @@ mod tests {
             feed,
             Arc::new(Feed("feed-b", 43)),
         ];
+        // A second manager of a type is asked by its settings as the first one is.
+        let second: Arc<dyn IndexerSource> = Arc::new(Feed(SECOND, 0));
+        let one = lookup(std::slice::from_ref(&second), &judge, Asked::Automatic).await;
+        assert_eq!(one.sources[3].status, NOT_AUTOMATIC);
         for asked in [Asked::Interactive, Asked::Automatic] {
             let mut both = lookup(&sources, &judge, asked).await;
             limit_live(&mut both);

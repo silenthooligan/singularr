@@ -34,6 +34,10 @@ pub const UNDO_FILES: &str = "undo-files";
 /// Write text subtitles beside the videos of a library, and take away those Singularr wrote.
 pub const WRITE_SUBTITLES: &str = "write-subtitles";
 
+/// Put a processed file in the place of the library's file it was made from. The original is kept
+/// and can come back.
+pub const REPLACE_PROCESSED: &str = "replace-processed";
+
 /// An act on a library's files that only the owner reads and asks for.
 pub fn replaces(action: &str) -> bool {
     matches!(
@@ -44,6 +48,7 @@ pub fn replaces(action: &str) -> bool {
             | DELETE_FILES
             | UNDO_FILES
             | WRITE_SUBTITLES
+            | REPLACE_PROCESSED
     )
 }
 
@@ -72,6 +77,10 @@ pub const PLACEMENT_ACTIONS: &[Action] = &[
     Action {
         id: WRITE_SUBTITLES,
         label: "Write subtitles beside a library's videos",
+    },
+    Action {
+        id: REPLACE_PROCESSED,
+        label: "Replace a library's file with its processed version",
     },
     Action {
         id: EXPORT_RECORDING,
@@ -319,6 +328,8 @@ mod tests {
                         | IntegrationType::Sabnzbd
                         | IntegrationType::Seerr
                         | IntegrationType::Plex
+                        | IntegrationType::Jellyfin
+                        | IntegrationType::Emby
                 ),
                 "{}",
                 kind.as_str()
@@ -327,8 +338,14 @@ mod tests {
         // The managers: search, grab, import a refused download, remove a download, import a
         // processed file; and Radarr's change of a movie.
         let ids = |kind| -> Vec<&str> { actions_of(kind).iter().map(|a| a.id).collect() };
-        // Plex: the Native import's scan of a library folder (import part 3).
-        assert_eq!(ids(IntegrationType::Plex), ["scan"]);
+        // A media server: the Native import's scan of a library folder (import part 3).
+        for kind in [
+            IntegrationType::Plex,
+            IntegrationType::Jellyfin,
+            IntegrationType::Emby,
+        ] {
+            assert_eq!(ids(kind), ["scan"]);
+        }
         assert_eq!(
             ids(IntegrationType::Radarr),
             [

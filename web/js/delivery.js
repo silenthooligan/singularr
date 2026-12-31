@@ -29,11 +29,11 @@
   const imported = d => d.placedAt && ['placed','in_server','imported'].includes(d.importState);
   function status(d) {
     if (d.conflict) return ['Conflicting records', 'warn', 'Compare the client and job IDs before taking action.'];
-    if (d.availableAt) return ['Available', 'ok', 'The media server confirmed the file. Check Watch history for plays.'];
+    if (d.availableAt) return ['Available', 'ok', 'The file is in the library. Check Watch history for plays.'];
     if (d.importState === 'cancelled') return ['Import canceled', 'mute', 'The download was left in place.'];
     if (['failed','refused','unmatched'].includes(d.importState)) return ['Import needs attention', 'bad', 'Review the file and destination before retrying.'];
     if (d.importState === 'not_needed') return ['No import needed', 'mute', 'Check the existing library file.'];
-    if (imported(d)) return ['Imported', 'info', 'Waiting for the media server to confirm the file.'];
+    if (imported(d)) return ['Imported', 'info', 'Waiting for the file to be confirmed in the library.'];
     if (d.clientState === 'failed' || (d.failedAt && !d.reportedAt && (!d.updatedAt || Date.parse(d.updatedAt) <= Date.parse(d.failedAt)))) {
       return ['Download failed','bad','Check the client and any later attempts for this request.'];
     }
@@ -61,7 +61,7 @@
   const words = {import_started:'Import started', found:'Found', examined:'Files examined', matched:'Matched', unmatched:'No match',
     decided:'Profile checked', named:'Destination selected', placing:'Placement started', placed:'Placement recorded',
     failed:'Import failed', refused:'Import refused', cancelled:'Import canceled', not_needed:'No import needed',
-    waiting:'Waiting', retry:'Retry requested', imported:'Import closed', in_server:'Media server checked', import_closed:'Import closed'};
+    waiting:'Waiting', retry:'Retry requested', imported:'Import closed', in_server:'Confirmed in the library', import_closed:'Import closed'};
   function trail(d) {
     const points = [[d.requestedAt,'Requested'],[d.decidedAt,'Request approved'],[d.createdAt,'Release selected'],
       [d.sentAt,'Sent to ' + d.client],[d.acceptedAt,'Accepted by ' + d.client],[d.listedAt,'Listed by client'],
@@ -69,7 +69,7 @@
       [d.command === 'manual' && d.settledAt,'Marked done manually'],
       [!d.events.some(e => e.stage === 'import_started') && d.foundAt,'Import opened'],
       ...d.events.map(e => [e.at,words[e.stage] || 'Import updated']),
-      [d.placedAt,imported(d) ? 'Imported · worker receipt' : 'File receipt · partial placement'],[d.availableAt,'Available · media server confirmed']];
+      [d.placedAt,imported(d) ? 'Imported · worker receipt' : 'File receipt · partial placement'],[d.availableAt,'Available in the library']];
     if (['failed','cancelled'].includes(d.command)) points.push([d.settledAt,d.command === 'failed' ? 'Send failed' : 'Send canceled']);
     const items = points.filter(p => p[0]).sort((a,b) => Date.parse(a[0]) - Date.parse(b[0]));
     return html`<details class="dl-log"><summary>Delivery timeline · ${items.length}</summary>
@@ -82,7 +82,7 @@
     const watch = { tab: 'history', title: id, range: 'all' };
     if (single) Object.assign(watch, { season: String(d.season), episode: String(d.episodes[0]) });
     const stamp = d.availableAt || d.updatedAt || d.reportedAt || latest(d);
-    const responsible = d.availableAt ? 'Media server' : d.importId ? 'Singularr' : d.client;
+    const responsible = d.importId ? 'Singularr' : d.client;
     return html`<section class="dl-summary" data-delivery="${d.act}">
       <header><strong data-tone="${tone}">${label}</strong><small>${responsible} · ${fmt.datetime(stamp)}</small></header>
       <p>${d.conflict ? next : d.reason || next}</p>

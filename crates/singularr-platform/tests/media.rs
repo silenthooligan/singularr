@@ -125,6 +125,42 @@ async fn a_second_of_test_sources_probes_as_it_was_made() {
     std::fs::remove_dir_all(&data).unwrap();
 }
 
+/// What only a frame carries is found in the first one. An MPEG-2 picture brings its pan and scan
+/// with each frame, as an HDR10+ picture brings its own data; no stream says either.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_first_frame_says_what_it_carries() {
+    use singularr_platform::media::first_frame_says;
+    if !tools("media_frame") {
+        return;
+    }
+    let data = data_dir("media-frame");
+    let scratch = scratch_dir(&data).unwrap();
+    let file = scratch.join("frames.mkv");
+    let mut args = words(&[
+        "-hide_banner",
+        "-v",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=25:duration=1",
+        "-c:v",
+        "mpeg2video",
+    ]);
+    args.push(file_arg(&file).unwrap());
+    let made = run(Path::new(FFMPEG), &args, Some(&scratch), Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(made.code, Some(0), "{}", made.last_error_line());
+    let file = std::fs::File::open(&file).unwrap();
+    assert!(first_frame_says(&file, "AVPanScan").await.unwrap());
+    assert!(!first_frame_says(&file, "SMPTE2094-40").await.unwrap());
+    std::fs::remove_dir_all(&data).unwrap();
+}
+
 #[tokio::test]
 async fn a_run_past_its_time_is_killed_and_outputs_are_capped() {
     if !tools("media_limits") {

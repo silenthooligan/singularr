@@ -240,7 +240,7 @@ impl Tmdb {
     }
 
     /// The TMDB id for the title, from the id given or through `/find`.
-    async fn resolve(&self, ids: &TitleIds) -> Result<Option<i64>, MetadataError> {
+    pub async fn resolve(&self, ids: &TitleIds) -> Result<Option<i64>, MetadataError> {
         if let Some(id) = ids.tmdb {
             return Ok(Some(id));
         }

@@ -533,13 +533,7 @@ async fn request_targets_explain_missing_proof_without_using_a_live_service() {
     );
     assert_eq!(get_ok(&app, path).await, start);
     let problems = target["problems"].as_array().unwrap();
-    for code in [
-        "plexSection",
-        "indexer",
-        "downloadsFolder",
-        "placement",
-        "destination",
-    ] {
+    for code in ["indexer", "downloadsFolder", "placement", "destination"] {
         assert!(
             problems
                 .iter()
@@ -547,6 +541,11 @@ async fn request_targets_explain_missing_proof_without_using_a_live_service() {
             "{code} {target}"
         );
     }
+    // A library without a media server takes requests like any other.
+    assert!(
+        problems.iter().all(|p| p["code"] != "plexSection"),
+        "{target}"
+    );
     assert!(recorded.calls_sent().is_empty());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM request_intents")

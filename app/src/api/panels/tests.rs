@@ -204,6 +204,8 @@ fn the_types_and_groups_are_data() {
                     | "qbittorrent"
                     | "sabnzbd"
                     | "plex"
+                    | "jellyfin"
+                    | "emby"
                     | "seerr"
                     | "opensubtitles"
                     | "whisper"

@@ -144,6 +144,11 @@ impl Tmdb {
         self.provider.search(query, page).await
     }
 
+    /// The TMDB id of a title known by another id.
+    pub async fn resolve(&self, ids: &TitleIds) -> Result<Option<i64>, MetadataError> {
+        self.provider.resolve(ids).await
+    }
+
     /// Only public title metadata is requested. Submitting a request still uses the compact detail read.
     pub async fn viewer_title(
         &self,

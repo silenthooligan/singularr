@@ -66,26 +66,30 @@ pub async fn local_observations(
     use StoragePurpose::{Downloads, Library, Optional};
     let roots = &config.native_storage;
     let mut jobs = Vec::new();
-    for (name, purpose, path, setting) in [
+    let downloads: Vec<String> = roots.downloads.iter().cloned().collect();
+    let assigned = [
         (
             "Movies",
             Library,
-            roots.movies.as_deref(),
+            &roots.movies,
             "SINGULARR_NATIVE_MOVIE_ROOT",
         ),
-        (
-            "Shows",
-            Library,
-            roots.shows.as_deref(),
-            "SINGULARR_NATIVE_SHOW_ROOT",
-        ),
+        ("Shows", Library, &roots.shows, "SINGULARR_NATIVE_SHOW_ROOT"),
         (
             "Downloads",
             Downloads,
-            roots.downloads.as_deref(),
+            &downloads,
             "SINGULARR_NATIVE_DOWNLOAD_ROOT",
         ),
-    ] {
+    ];
+    // Each mount, or one line that says none is assigned.
+    let lines = assigned.iter().flat_map(|(name, purpose, paths, setting)| {
+        let none = paths.is_empty().then_some(None);
+        let each = paths.iter().map(|p| Some(p.as_str()));
+        each.chain(none)
+            .map(move |path| (*name, *purpose, path, *setting))
+    });
+    for (name, purpose, path, setting) in lines {
         if native || path.is_some() {
             jobs.push((
                 name,

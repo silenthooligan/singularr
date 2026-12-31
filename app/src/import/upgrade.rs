@@ -100,7 +100,7 @@ struct AssessedTitle {
 }
 
 impl AssessedTitle {
-    // The owner can change a manager tag without changing the policy.
+    // The owner can change a tag without changing the policy.
     // Lock its current rows after all dispatch waits and compare the inputs.
     async fn unchanged(
         &self,
@@ -117,18 +117,22 @@ impl AssessedTitle {
         if current.len() > 1 || current.first().copied() != self.id {
             return Ok(false);
         }
-        let tags = sqlx::query_scalar::<_, Vec<String>>(
-            "SELECT tags FROM title_engines WHERE title_id=$1 FOR SHARE",
-        )
-        .bind(self.id)
-        .fetch_all(conn)
-        .await?;
+        let Some(id) = self.id else {
+            return Ok(self.tags.is_empty());
+        };
+        for held in [
+            "SELECT 1 FROM title_engines WHERE title_id=$1 FOR SHARE",
+            "SELECT 1 FROM title_tags WHERE title_id=$1 FOR SHARE",
+        ] {
+            sqlx::query(held).bind(id).execute(&mut *conn).await?;
+        }
         let canonical = |tags: Vec<String>| {
             tags.into_iter()
-                .map(|s| s.to_ascii_lowercase())
+                .map(|s| s.trim().to_lowercase())
                 .collect::<std::collections::BTreeSet<_>>()
         };
-        Ok(canonical(tags.into_iter().flatten().collect()) == canonical(self.tags.clone()))
+        let now = crate::catalog::tags::of(conn, id).await?;
+        Ok(canonical(now) == canonical(self.tags.clone()))
     }
 }
 

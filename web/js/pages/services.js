@@ -430,7 +430,7 @@
   const libraryLink = () => link('#tab=libraries', 'Open libraries');
   const denied = r => r?.status === 403 || r?.status === 401;
   const words = { unmonitored: 'Unmonitored', unreleased: 'Not released', unaired: 'Not aired', missing: 'Missing',
-    inPlex: 'In Plex', unverified: 'Unverified', upgrade: 'Below cutoff', available: 'Available' };
+    get inPlex() { return MQ.inServer(); }, unverified: 'Unverified', upgrade: 'Below cutoff', available: 'Available' };
 
   function report(ctx, lib, t, mon, season, episode, queue) {
     const { roles, feeds, ws, d, roleHref } = ctx;
@@ -462,7 +462,7 @@
     const assignedHere = !assigned || !!managed;
     const inScope = (s, list) => season == null || (s === season && (episode == null || list?.includes(episode)));
     const copies = (t.copies || []).filter(c => inScope(c.season_number, c.episode_numbers) && (assigned ?
-      c.library === lib.managerLibrary && c.engine === assigned : c.library === (source || lib.id)));
+      c.library === lib.managerLibrary && c.engine === assigned : [source, lib.id].includes(c.library)));
     const identity = t.title + (t.year ? ' (' + t.year + ')' : '');
     const seen = source && t.server_libraries?.includes(source);
     if (assigned && !managed) unknown('Catalog', 'No matching record from the assigned manager', settings);
@@ -570,9 +570,9 @@
       else unknown('Upgrades', scope?.stateReason || 'Requires a monitored, assessed file', scoring);
     }
     if (copies.length) add('Files', 'Available', MQ.plural(copies.length, 'file') + ' · ' + (copies[0].relative_path || lib.name) + (t.copies_total > t.copies.length ? ' · Partial listing' : ''), open);
-    else if (!assigned && season == null && t.native_holdings?.some(h => h.library_id === source)) add('Files', 'In library', 'Media server inventory · ' + lib.name + ' · Check file details on the title', open);
+    else if (!assigned && season == null && t.native_holdings?.some(h => [source, lib.id].includes(h.library_id))) add('Files', 'In library', '' + lib.name + ' · Check file details on the title', open);
     else unknown('Files', t.copies_total > t.copies?.length ? 'Partial file listing' : 'No matching file reported', open);
-    if (!source) gap('Playback', 'No linked media server section', libraryLink());
+    if (!source) add('Playback', 'Not linked', 'A media server is optional', libraryLink());
     else if (!seen) unknown('Playback', 'Title not confirmed by the linked section', roleLink('server', 'Media servers'));
     else if (season != null) unknown('Playback', 'Series listed · Check episode availability', open);
     else add('Playback', 'Listed', 'Media server lists this title', open);

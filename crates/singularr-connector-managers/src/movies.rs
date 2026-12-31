@@ -235,6 +235,26 @@ impl LibraryEngine for Radarr {
             .await
     }
 
+    async fn exclusions(&self) -> Result<Vec<super::Excluded>, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            tmdb_id: Option<i64>,
+            movie_title: Option<String>,
+            movie_year: Option<i32>,
+        }
+        let raw: Vec<Raw> = self.client.get("import exclusions", "/exclusions").await?;
+        Ok(raw
+            .into_iter()
+            .map(|x| super::Excluded {
+                tmdb: x.tmdb_id,
+                tvdb: None,
+                title: x.movie_title.unwrap_or_default(),
+                year: x.movie_year.filter(|y| *y > 1800),
+            })
+            .collect())
+    }
+
     fn engine(&self) -> &EngineRef {
         &self.client.engine
     }
@@ -377,7 +397,7 @@ impl LibraryEngine for Radarr {
     }
 
     async fn grab_records(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
-        self.client.history_records(limit, "&eventType=1").await
+        self.client.history_records(1, limit, "&eventType=1").await
     }
 
     async fn queue(&self) -> Result<Vec<QueueItem>, EngineError> {
@@ -415,8 +435,8 @@ impl LibraryEngine for Radarr {
             .collect())
     }
 
-    async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
-        self.client.history_records(limit, "").await
+    async fn history_page(&self, page: u32, size: u32) -> Result<Vec<HistoryEntry>, EngineError> {
+        self.client.history_records(page, size, "").await
     }
 
     async fn edit_import(

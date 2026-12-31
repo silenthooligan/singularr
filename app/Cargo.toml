@@ -30,6 +30,7 @@ singularr-connector-notifications = { workspace = true, optional = true, feature
 singularr-connector-processing = { workspace = true, optional = true }
 singularr-connector-znab = { workspace = true, optional = true }
 singularr-connector-prowlarr = { workspace = true, optional = true }
+singularr-connector-jackett = { workspace = true, optional = true }
 singularr-connector-requests = { workspace = true, optional = true }
 singularr-connector-servers = { workspace = true, optional = true }
 singularr-connector-tautulli = { workspace = true, optional = true }
@@ -107,6 +108,7 @@ ssr = [
     "dep:singularr-connector-notifications",
     "dep:singularr-connector-processing",
     "dep:singularr-connector-prowlarr",
+    "dep:singularr-connector-jackett",
     "dep:singularr-connector-znab",
     "dep:singularr-connector-requests",
     "dep:singularr-connector-servers",

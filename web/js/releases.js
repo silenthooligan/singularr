@@ -483,7 +483,7 @@
     const drawer = MQ.drawer({ title: 'Search with Singularr', sub: t.title, wide: true, cls: 'mq-drawer--xl mq-release-drawer' });
     const body = $('.mq-drawer-body', drawer.el);
     body.innerHTML = String(html`<form class="mq-native-search">
-      <div class="mq-native-field"><label for="native-source">Search with</label><select name="source" id="native-source" class="mq-select"><option value="collected">Collected releases</option><option value="direct">Direct indexers · live</option>${(MQ.workspace?.integrations || []).some(i => i.type === 'prowlarr' && i.configured !== false) ? html`<option value="prowlarr">Prowlarr · live</option>` : ''}</select></div>
+      <div class="mq-native-field"><label for="native-source">Search with</label><select name="source" id="native-source" class="mq-select"><option value="collected">Collected releases</option><option value="direct">Direct indexers · live</option>${MQ.indexerManagers().map(type => html`<option value="${type}">${MQ.INDEXER_MANAGERS[type]} · live</option>`)}</select></div>
       <div class="mq-native-field"><label for="native-search-library">Library</label><select id="native-search-library" name="library" class="mq-select">${libraries.length > 1 ? html`<option value="">Choose a library</option>` : ''}${libraries.map(l => html`<option value="${l.id}">${MQ.choiceName(l)}</option>`)}</select></div>
       ${show ? html`<div class="mq-native-field"><label for="native-search-season">Season</label><select id="native-search-season" class="mq-select" name="season">${seasons.map(s => html`<option value="${s.number}">${s.name || (s.number ? 'Season ' + s.number : 'Specials')}</option>`)}</select></div>
       <div class="mq-native-field"><label for="native-search-episode">Episode</label><select id="native-search-episode" name="episode" class="mq-select"></select></div>` : html`<div class="mq-native-field"><label for="native-search-edition">Edition (optional)</label><input id="native-search-edition" class="mq-input" name="edition" maxlength="160" placeholder="Any edition"></div>`}
@@ -614,13 +614,12 @@
   }
 
   /* Automatic search with Singularr: the same search as the list above, the decision's choice sent through the grab. */
-  const SOURCES = { collected: 'Collected releases', direct: 'Direct indexers', prowlarr: 'Prowlarr' };
+  const SOURCES = { collected: 'Collected releases', direct: 'Direct indexers', ...MQ.INDEXER_MANAGERS };
   /** Where a Native search can read its offers: the drawer's own choices. */
   function nativeSources() {
-    const prowlarr = (MQ.workspace?.integrations || []).some(i => i.type === 'prowlarr' && i.configured !== false);
     return [{ id: 'collected', name: SOURCES.collected, detail: 'Releases already collected' },
       { id: 'direct', name: SOURCES.direct, detail: 'Live search of each direct indexer' },
-      ...(prowlarr ? [{ id: 'prowlarr', name: SOURCES.prowlarr, detail: 'Live search through Prowlarr' }] : [])];
+      ...MQ.indexerManagers().map(id => ({ id, name: SOURCES[id], detail: `Live search through ${SOURCES[id]}` }))];
   }
   /** Why no automatic search can send anything, in a control's words; empty when one can. */
   function autoUnavailable() {
@@ -632,7 +631,8 @@
   const GRAB_STATES = { pending: ['Waiting', 'info'], sending: ['Waiting', 'info'], sent: ['Grabbed', 'ok'], confirmed: ['Grabbed', 'ok'],
     unknown: ['Unconfirmed', 'warn'], failed: ['Failed', 'bad'], cancelled: ['Canceled', 'bad'] };
   /* What a run of each source does while it runs. */
-  const SEARCHING = { collected: 'Searching collected releases', direct: 'Searching indexers', prowlarr: 'Searching Prowlarr' };
+  const SEARCHING = { collected: 'Searching collected releases', direct: 'Searching indexers',
+    ...Object.fromEntries(Object.entries(MQ.INDEXER_MANAGERS).map(([type, name]) => [type, `Searching ${name}`])) };
   /* The download a hold names, by its release, and its row in Activity: the queue narrowed to that release, on the
      chip that lists it (a done download is not among the active ones). */
   const DONE_STAGES = ['seeding', 'completed', 'failed'];
@@ -643,14 +643,14 @@
   /* One result: the choice and its reason, then the grab or why nothing was sent; or why it was not searched, with the
      download that holds it. A failed one, and one held by a client that couldn't be read, offers Retry once its run
      ended: a new press, in which what the run sent is held. */
-  function autoResult(one, episode) {
+  function autoResult(one, part) {
     const again = html` <button type="button" class="mq-btn mq-btn--sm" data-retry hidden>${icon('refresh', 'mq-icon--sm')}Retry</button>`;
     if (!one.decision) {
       const held = one.held;
       const failed = !held || held.reason.startsWith("Couldn't");
       const why = held ? held.reason : "Couldn't search";
       return html`<div class="mq-native-decision" data-action="${failed ? 'failed' : 'hold'}">${MQ.kv([
-        episode ? ['Episode', episode] : null,
+        part ? [one.edition ? 'Edition' : 'Episode', part] : null,
         ['Automatic choice', 'None'],
         ['Reason', html`${!held && one.error ? html`<span data-tip="${one.error}" aria-description="${one.error}">${why}</span>` : why}${failed ? again : ''}`],
         held?.release ? ['Download', heldDownload(held)] : null])}</div>`;
@@ -659,7 +659,7 @@
     const reason = one.decision.reason;
     const grab = one.grab;
     return html`<div class="mq-native-decision" data-action="${take && grab ? 'take' : 'hold'}">${MQ.kv([
-      episode ? ['Episode', episode] : null,
+      part ? [one.edition ? 'Edition' : 'Episode', part] : null,
       ['Automatic choice', take && one.release ? html`<code>${one.release.name}</code>` : 'None'],
       ['Reason', !take && reason.detail ? reasonText(reason) : reason.label],
       ['Release', !take && one.release ? html`<code>${one.release.name}</code>` : ''],
@@ -673,7 +673,7 @@
       A run the server no longer holds (a restart, or long ended) cannot be followed: the journal has every decision. */
   function autoNative(t, scope, library, source) {
     const season = scope.season != null && scope.episode == null;
-    const what = scope.episode != null ? fmt.ep(scope.season, scope.episode) : season ? scope.label : t.year;
+    const what = scope.episode != null ? fmt.ep(scope.season, scope.episode) : season ? scope.label : scope.edition || t.year;
     const d = MQ.drawer({ title: 'Automatic search with Singularr', sub: [t.title, what].filter(Boolean).join(' · '), wide: true, cls: 'mq-release-drawer' });
     const body = $('.mq-drawer-body', d.el);
     const alive = () => d.el.isConnected;
@@ -681,6 +681,7 @@
     const ask = { library: library.id, revision: library.nativeSearchRevision, source };
     if (scope.season != null) ask.season = scope.season;
     if (scope.episode != null) ask.episode = scope.episode;
+    if (scope.edition) ask.edition = scope.edition;
     const retry = (title, detail) => html`<div class="mq-failed">${MQ.empty(title, '', 'alert', html`<button type="button" class="mq-btn mq-btn--primary" data-retry>${icon('refresh', 'mq-icon--sm')}Retry</button>`)}${detail ? html`<details class="mq-failed-why"><summary>Details</summary><code>${detail}</code></details>` : ''}</div>`;
     /* A run that cannot be read: forgotten by the server (its decisions are in the journal), or out of reach for now. */
     const lost = gone => html`<div class="mq-failed">${MQ.empty("Couldn't follow search", '', 'alert', gone
@@ -692,10 +693,10 @@
     /* The results decided since the last read, added below the others: a grab already followed keeps its state. */
     function paint() {
       const searches = run.searches || [];
-      $('[data-auto-count]', body).textContent = season ? (run.episodes?.length ? MQ.plural(run.episodes.length, 'wanted episode') : 'Wanted episodes') : 'Result';
+      $('[data-auto-count]', body).textContent = season ? (run.episodes?.length ? MQ.plural(run.episodes.length, 'wanted episode') : 'Wanted episodes') : searches[0]?.edition ? 'Chosen editions' : 'Result';
       const list = $('[data-auto-results]', body);
       for (const x of searches.slice(shown)) {
-        list.insertAdjacentHTML('beforeend', String(autoResult(x, season ? fmt.ep(x.season, x.episode) : '')));
+        list.insertAdjacentHTML('beforeend', String(autoResult(x, season ? fmt.ep(x.season, x.episode) : x.edition || '')));
         if (x.grab && !['failed', 'cancelled'].includes(x.grab.state)) {
           const show = (label, tone) => { const at = body.querySelector(`[data-auto-act="${x.grab.act}"]`); if (at) at.innerHTML = String(stateMark(label, tone)); };
           followNative(x.grab.act, alive, show);

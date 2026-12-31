@@ -137,7 +137,9 @@
       ],
       "selectsConnected": false,
       "type": "jellyfin",
-      "writes": []
+      "writes": [
+        "Scan a library folder"
+      ]
     },
     {
       "available": true,
@@ -181,7 +183,9 @@
       ],
       "selectsConnected": false,
       "type": "emby",
-      "writes": []
+      "writes": [
+        "Scan a library folder"
+      ]
     },
     {
       "available": true,
@@ -553,6 +557,40 @@
       ],
       "selectsConnected": false,
       "type": "prowlarr",
+      "writes": []
+    },
+    {
+      "available": true,
+      "description": "Movie and episode indexers",
+      "fields": [
+        {
+          "help": "As reached from the server",
+          "key": "address",
+          "label": "Address",
+          "part": "connection",
+          "placeholder": "http://jackett:9117",
+          "type": "url"
+        },
+        {
+          "help": "Read from an environment variable",
+          "key": "apiKey",
+          "label": "API key",
+          "part": "connection",
+          "placeholder": null,
+          "type": "secret"
+        }
+      ],
+      "group": "indexers",
+      "label": "Jackett",
+      "max": null,
+      "reads": [
+        "Configured indexers",
+        "Movie and TV search capabilities",
+        "Movie and episode release search",
+        "Newest releases of the chosen indexers"
+      ],
+      "selectsConnected": false,
+      "type": "jackett",
       "writes": []
     },
     {

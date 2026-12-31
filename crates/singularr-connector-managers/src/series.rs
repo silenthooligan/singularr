@@ -15,6 +15,28 @@ impl LibraryEngine for Sonarr {
             .await
     }
 
+    async fn exclusions(&self) -> Result<Vec<super::Excluded>, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            tvdb_id: Option<i64>,
+            title: Option<String>,
+        }
+        let raw: Vec<Raw> = self
+            .0
+            .get("import exclusions", "/importlistexclusion")
+            .await?;
+        Ok(raw
+            .into_iter()
+            .map(|x| super::Excluded {
+                tmdb: None,
+                tvdb: x.tvdb_id,
+                title: x.title.unwrap_or_default(),
+                year: None,
+            })
+            .collect())
+    }
+
     fn engine(&self) -> &EngineRef {
         &self.0.engine
     }
@@ -170,7 +192,7 @@ impl LibraryEngine for Sonarr {
 
     async fn grab_records(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
         self.0
-            .history_records(limit, "&includeEpisode=true&eventType=1")
+            .history_records(1, limit, "&includeEpisode=true&eventType=1")
             .await
     }
 
@@ -222,8 +244,10 @@ impl LibraryEngine for Sonarr {
             .collect())
     }
 
-    async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
-        self.0.history_records(limit, "&includeEpisode=true").await
+    async fn history_page(&self, page: u32, size: u32) -> Result<Vec<HistoryEntry>, EngineError> {
+        self.0
+            .history_records(page, size, "&includeEpisode=true")
+            .await
     }
 
     async fn wanted(&self, cutoff: bool, limit: u32) -> Result<WantedPage, EngineError> {

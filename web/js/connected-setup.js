@@ -8,7 +8,7 @@
   const read = () => MQ.fetchJson('/setup/managers', { tries: 1, timeout: 8000 });
   const assigned = (r, l) => r && l.manager === r.manager && l.managerLibrary === r.library && l.kind === r.kind
     && !l.sidebarHidden && ['movie', 'show'].includes(l.kind) && (!l.management || ['connected', 'discovery'].includes(l.management));
-  // An owner-defined Connected view lists only its linked Plex section.
+  // An owner-defined Connected view lists only its linked media server section.
   // The standalone manager catalog remains useful before a Plex scan.
   const fits = (r, l) => assigned(r, l) && (!l.ownerDefined || (l.sourceLibrary && l.titles > 0));
   const destination = l => MQ.to(l.kind === 'movie' ? 'movies' : 'shows', { library: l.id });
@@ -68,7 +68,7 @@
           <dl>${[['Root folders', row.roots], ['Assigned profiles', row.profiles]].map(([name, list]) =>
             html`<div><dt>${name}</dt><dd>${list?.length ? list.join(' · ') : 'None observed'}</dd></div>`)}</dl>
           ${row.failedShows ? html`<p>File details incomplete for ${fmt.num(row.failedShows)} shows. Retry the read.</p>` : ''}
-          ${waiting.map(l => html`<p>${l.name} · ${l.sourceLibrary ? 'Sync its Plex section to list titles here.' : 'Link a Plex section in Libraries to use this view.'}</p>`)}
+          ${waiting.map(l => html`<p>${l.name} · ${l.sourceLibrary ? 'Sync its media server section to list titles here.' : 'Link a media server section in Libraries to use this view.'}</p>`)}
           ${available.length ? html`<label class="mq-field">Library to open after setup<select class="mq-input" data-destination>
             <option value="">Choose a library</option>${available.map(l => html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}
           </select></label>` : html`<p>No visible library is ready to open. Check the manager and destination in Libraries.</p>`}

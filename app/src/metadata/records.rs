@@ -14,6 +14,8 @@
 //! The library state of each card is not TMDB's to say; the API layer fills it from the
 //! catalog and the requests.
 
+mod names;
+pub use names::Called;
 mod streaming;
 use super::MetadataError;
 use super::record::{
@@ -27,6 +29,8 @@ use super::tmdb::Tmdb;
 use crate::catalog::model::TitleKind;
 use crate::core::error::{AppError, AppResult};
 use crate::core::outbound::encode_component;
+use crate::engines::DiscoverEntry;
+use crate::engines::model::DiscoverList;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use singularr_core::airing::aired;
@@ -66,6 +70,16 @@ pub fn title_path(kind: TitleKind, tmdb: i64) -> String {
     }
 }
 
+/// The TMDB path of what the catalog itself keeps of a title.
+fn facts_path(kind: TitleKind, tmdb: i64) -> String {
+    match kind {
+        TitleKind::Movie => format!("/movie/{tmdb}?append_to_response=release_dates"),
+        TitleKind::Show => {
+            format!("/tv/{tmdb}?append_to_response=content_ratings,external_ids")
+        }
+    }
+}
+
 pub fn season_path(tmdb: i64, number: i32) -> String {
     format!("/tv/{tmdb}/season/{number}")
 }
@@ -89,6 +103,17 @@ pub enum ListKey {
     Genre(TitleKind, i64),
     Studio(i64),
     Network(i64),
+}
+
+impl From<DiscoverList> for ListKey {
+    fn from(list: DiscoverList) -> Self {
+        match list {
+            DiscoverList::Trending => ListKey::Trending,
+            DiscoverList::PopularMovies => ListKey::PopularMovies,
+            DiscoverList::PopularShows => ListKey::PopularShows,
+            DiscoverList::UpcomingMovies => ListKey::UpcomingMovies,
+        }
+    }
 }
 
 impl ListKey {
@@ -232,8 +257,11 @@ pub(crate) fn valid_episode_rows(raw: &Value, show: i64, record: &SeasonRecord) 
 impl Records<'_> {
     /// One TMDB answer through the cache. `Ok(None)`: TMDB has no such record.
     pub async fn cached(&self, path: &str, ttl_days: i64) -> AppResult<Option<Value>> {
-        let asked = localized(path, &self.language);
-        let path = asked.as_str();
+        self.kept(&localized(path, &self.language), ttl_days).await
+    }
+
+    /// [`Records::cached`] for the path as it stands, in the language it asks for.
+    async fn kept(&self, path: &str, ttl_days: i64) -> AppResult<Option<Value>> {
         let hit = store::get(self.pool, path).await?;
         if let Some(h) = &hit
             && Utc::now() - h.fetched_at < Duration::days(ttl_days)
@@ -308,6 +336,36 @@ impl Records<'_> {
         Ok(title_record(kind, &raw, &self.region))
     }
 
+    /// A title's record for the catalog's own facts (`catalog::facts`), a day old at most. The full
+    /// record is stored where the searches and the pages read it too (`stored`). For any other title
+    /// TMDB is asked for the facts alone, and nothing is stored: a large library would fill the
+    /// cache with what nobody reads. `None`: TMDB has no such title.
+    pub(crate) async fn for_catalog(
+        &self,
+        kind: TitleKind,
+        tmdb: i64,
+        stored: bool,
+    ) -> AppResult<Option<TitleRecord>> {
+        let raw = if stored {
+            self.cached(&title_path(kind, tmdb), LIST_TTL).await?
+        } else {
+            let path = localized(&facts_path(kind, tmdb), &self.language);
+            self.tmdb.get_json(&path).await.map_err(upstream)?
+        };
+        Ok(raw.map(|raw| title_record(kind, &raw, &self.region)))
+    }
+
+    /// A season a day old at most: its episodes get their days while it runs.
+    pub(crate) async fn season_today(&self, tmdb: i64, number: i32) -> AppResult<SeasonRecord> {
+        let raw = self.cached(&season_path(tmdb, number), LIST_TTL).await?;
+        raw.and_then(|raw| season_record(tmdb, number, &raw))
+            .ok_or_else(|| {
+                AppError::Upstream(format!(
+                    "TMDB did not confirm season {number} of show {tmdb}."
+                ))
+            })
+    }
+
     /// Everything of a title's cast and crew, from the same stored answer as its record.
     pub async fn credits(&self, kind: TitleKind, tmdb: i64) -> AppResult<TitleCredits> {
         let raw = self
@@ -379,7 +437,7 @@ impl Records<'_> {
     }
 
     /// The list's title: a fixed name, or the genre, studio or network by its TMDB name.
-    async fn list_title(&self, list: ListKey) -> AppResult<String> {
+    pub(crate) async fn list_title(&self, list: ListKey) -> AppResult<String> {
         Ok(match list {
             ListKey::Trending => "Trending".to_string(),
             ListKey::PopularMovies => "Popular movies".to_string(),
@@ -522,6 +580,31 @@ impl Records<'_> {
             })
             .collect();
         page
+    }
+
+    /// The first page of a list with TMDB's own numbers, as the household's portal keeps it.
+    pub async fn entries(&self, list: ListKey) -> AppResult<Vec<DiscoverEntry>> {
+        let raw = self
+            .cached(&list.path(1, &self.region), LIST_TTL)
+            .await?
+            .unwrap_or(Value::Null);
+        Ok(arr(&raw, "results")
+            .iter()
+            .filter_map(|v| {
+                let card = card(v, list.kind())?;
+                Some(DiscoverEntry {
+                    kind: kind_of(v.get("media_type").and_then(Value::as_str), list.kind())?,
+                    tmdb_id: int(v, "id")?,
+                    title: card.title,
+                    year: card.year,
+                    overview: text(v, "overview"),
+                    rating: v.get("vote_average").and_then(Value::as_f64),
+                    rating_votes: int(v, "vote_count"),
+                    poster_path: card.poster,
+                    backdrop_path: image(v, "backdrop_path"),
+                })
+            })
+            .collect())
     }
 
     pub async fn browse(&self, list: ListKey, page: u32) -> AppResult<BrowseList> {

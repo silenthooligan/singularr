@@ -3,6 +3,7 @@
 use super::{AppResult, AppState, PgConnection};
 use crate::acquire::wanted::{self, Chosen};
 use crate::metadata::records;
+use singularr_core::policy::Policy;
 use sqlx::FromRow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -70,6 +71,7 @@ pub(super) async fn scope(
     id: &str,
     kind: &str,
     acquire: bool,
+    policy: &Policy,
 ) -> AppResult<Option<Scope>> {
     let Some(source) = sqlx::query_as::<_, Source>(
         "SELECT d.definition->'choices'->>'mode'='native' AS native,d.id,
@@ -99,12 +101,14 @@ pub(super) async fn scope(
     }
     if source.native {
         // A TMDB id with several catalog records cannot identify a monitoring target.
-        let rows: Vec<(i64, bool, bool)> = sqlx::query_as(
+        let rows: Vec<(i64, bool, bool, Option<String>)> = sqlx::query_as(
             "WITH choices AS (
                  SELECT tmdb_id,bool_or(monitored) AS active FROM native_monitoring
                  WHERE library_id=$1 AND kind=$2 GROUP BY tmdb_id
              )
-             SELECT t.id,coalesce(c.active,false),NOT EXISTS(SELECT FROM title_server r WHERE r.title_id=t.id AND r.library_id=$3)
+             SELECT t.id,coalesce(c.active,false),NOT EXISTS(SELECT FROM title_server r WHERE r.title_id=t.id AND r.library_id=$3),
+                    (SELECT p.profile FROM native_title_profiles p
+                      WHERE p.library_id=$1 AND p.kind=$2 AND p.tmdb_id=t.tmdb_id)
                FROM titles t LEFT JOIN choices c USING (tmdb_id)
               WHERE t.kind=$2 AND (c.active IS NOT NULL OR t.id IN
                   (SELECT title_id FROM defined_plex_titles WHERE id=$1))
@@ -117,7 +121,12 @@ pub(super) async fn scope(
         .bind(source.section.as_deref())
         .fetch_all(&mut *db)
         .await?;
-        for (title, on, missing) in rows {
+        let name = |id: &str| policy.lane(id).map(|l| l.label.clone());
+        let library = source.profile.as_deref().and_then(name);
+        for (title, on, missing, own) in rows {
+            if let Some(profile) = own.as_deref().and_then(name).or_else(|| library.clone()) {
+                out.profiles.insert(title, profile);
+            }
             if missing {
                 out.missing.push(title);
             }
@@ -201,7 +210,9 @@ pub(super) async fn below(
            CROSS JOIN LATERAL unnest(CASE WHEN t.kind='movie' THEN ARRAY[0] ELSE c.episode_numbers END) AS ep(number)
           WHERE t.kind=$3 AND c.mq_score IS NOT NULL AND c.assessed_with LIKE $4 || ':%'
             AND ($5::text IS NULL OR c.engine=$5)
-            AND (NOT $6 OR (c.library_id=$7 AND c.engine=$8 AND c.lane=$9
+            AND (NOT $6 OR (c.library_id=$7 AND c.engine=$8
+                AND c.lane=coalesce((SELECT p.profile FROM native_title_profiles p
+                      WHERE p.library_id=$10 AND p.kind=t.kind AND p.tmdb_id=t.tmdb_id),$9)
                 AND NOT EXISTS (SELECT FROM titles x WHERE x.kind=t.kind AND x.tmdb_id=t.tmdb_id AND x.id<>t.id)
                 AND (t.kind='movie' OR coalesce((
                   SELECT m.monitored FROM native_monitoring m
@@ -273,7 +284,7 @@ pub(super) async fn native_episodes(
          WHERE d.id=$1 AND c.season_number>=0 AND e.number>0",
     )
     .bind(library)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     let mut held = BTreeMap::<i64, HashSet<(i32, i32)>>::new();
     for (id, s, e) in files {
@@ -337,6 +348,21 @@ pub(super) async fn native_episodes(
         scope
             .counts
             .insert(id, (have as i32, Some(episodes.len() as i32)));
+    }
+    // The stored seasons are those somebody opened or a search read. What the catalog counts of
+    // the whole show goes first.
+    let whole: Vec<(i64, i32, i32)> =
+        sqlx::query_as("SELECT title_id, have, episodes FROM own_episodes WHERE title_id=ANY($1)")
+            .bind(targets.values().map(|(id, _)| *id).collect::<Vec<_>>())
+            .fetch_all(db)
+            .await?;
+    for (id, have, episodes) in whole {
+        if have < episodes {
+            missing.insert(id);
+        } else {
+            missing.remove(&id);
+        }
+        scope.counts.insert(id, (have, Some(episodes)));
     }
     Ok(missing)
 }

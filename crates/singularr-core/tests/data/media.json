@@ -100,7 +100,7 @@
   {"in": ["HDR", ""], "video": true, "name": "HDR"},
   {"in": [null, "HDR10"], "video": true, "name": "HDR10"},
   {"in": [null, "DV HDR10"], "video": true, "name": "DV HDR10"},
-  {"in": [null, null], "video": true, "name": "SDR"},
+  {"in": [null, null], "video": true, "name": null},
   {"in": ["HDR", "DV P8 HDR10"], "video": true, "name": "DV P8 HDR10"},
   {"in": ["HDR", "HDR10+"], "video": true, "name": "HDR10+"}
  ],
@@ -121,7 +121,7 @@
  ],
  "files": [
   {"info": {"audioBitrate": 768000, "audioChannels": 5.1, "audioCodec": "EAC3 Atmos", "audioLanguages": "eng/eng", "audioStreamCount": 2, "videoBitDepth": 10, "videoBitrate": 0, "videoCodec": "x265", "videoFps": 23.976, "videoDynamicRange": "HDR", "videoDynamicRangeType": "DV HDR10Plus", "resolution": "3840x1600", "runTime": "2:11:04", "scanType": "Progressive", "subtitles": "eng/spa"}, "names": {"video": "HEVC", "bitDepth": 10, "range": "DV HDR10+", "audio": "EAC3 Atmos", "channels": "5.1"}, "languages": ["eng"]},
-  {"info": {"audioChannels": "2", "audioCodec": "AAC", "audioLanguages": "eng", "videoBitDepth": "8", "videoCodec": "h264", "videoFps": "29.97", "resolution": "1280x720", "runTime": "42:10"}, "names": {"video": "H.264", "bitDepth": 8, "range": "SDR", "audio": "AAC", "channels": "2.0"}, "languages": ["eng"]},
+  {"info": {"audioChannels": "2", "audioCodec": "AAC", "audioLanguages": "eng", "videoBitDepth": "8", "videoCodec": "h264", "videoDynamicRange": "", "videoFps": "29.97", "resolution": "1280x720", "runTime": "42:10"}, "names": {"video": "H.264", "bitDepth": 8, "range": "SDR", "audio": "AAC", "channels": "2.0"}, "languages": ["eng"]},
   {"info": {"audioChannels": 0, "audioStreamCount": 0, "videoBitDepth": 10, "videoCodec": "AV1", "videoDynamicRange": "", "videoDynamicRangeType": ""}, "names": {"video": "AV1", "bitDepth": 10, "range": "SDR"}, "languages": []},
   {"info": {}, "names": {}, "languages": []},
   {"info": null, "names": {}, "languages": []}

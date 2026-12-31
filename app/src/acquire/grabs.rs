@@ -128,7 +128,7 @@ pub struct ReleaseRef {
     pub name: String,
     /// The indexer's name, as the search showed it.
     pub indexer: String,
-    /// The offer's source: `feed-<uuid>`, or a Prowlarr integration's id.
+    /// The offer's source: `feed-<uuid>`, or an indexer manager's id.
     pub source: String,
     pub indexer_id: i64,
     /// The offer's identifier at its source.
@@ -839,7 +839,7 @@ async fn unmark(pool: &PgPool, engines: &EngineSet, client: &Arc<dyn DownloadCli
     }
 }
 
-/// A Prowlarr source whose search results keep their links, sealed: a grab of one of them then
+/// An indexer manager whose search results keep their links, sealed: a grab of one of them then
 /// finds its link. The names of its indexers come from the inventory read before each search.
 pub struct Linking {
     pool: PgPool,
@@ -899,6 +899,9 @@ impl IndexerSource for Linking {
     }
     fn preferences(&self) -> IndexerPreferences {
         self.inner.preferences()
+    }
+    fn manager(&self) -> Option<&'static str> {
+        self.inner.manager()
     }
     async fn inventory(&self) -> Result<IndexerInventory, EngineError> {
         let inventory = self.inner.inventory().await?;

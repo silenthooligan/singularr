@@ -580,12 +580,20 @@ pub(crate) async fn take(
                 )));
             }
             if let Some(by) = schedule
-                && !crate::acquire::schedule::allows(tx.conn(), &library.id, by.revision, k, tmdb)
-                    .await?
+                && !crate::acquire::schedule::allows(
+                    tx.conn(),
+                    &library.id,
+                    by.revision,
+                    k,
+                    tmdb,
+                    g.cut.as_deref(),
+                    by.upgrade,
+                )
+                .await?
             {
                 return Ok(Taken::Refused(conflict(
                     "Schedule changed",
-                    "The library's schedule or the movie's monitoring changed during the search.",
+                    "The library's schedule or what it wants of the movie changed during the search.",
                 )));
             }
             // Monitoring changes hold the same journal lock. Roll back the

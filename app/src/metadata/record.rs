@@ -579,6 +579,9 @@ pub struct LibraryFacts {
     pub profile: Option<String>,
     pub path: Option<String>,
     pub added: Option<DateTime<Utc>>,
+    /// The title's tags, its own and its managers'.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// A movie: its editions, each with its files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editions: Option<Vec<LibraryEdition>>,
@@ -731,7 +734,7 @@ pub struct TitleRecord {
     pub processing: Option<TitleProcessing>,
     /// Its plays on the media server: how many, by how many people, the hours, the last, and
     /// the newest few (for the owner only). Null when the installation reads no media server
-    /// and no play history; zero when it does and nobody played the title.
+    /// and no play history and kept none; zero when it reads one and nobody played the title.
     #[serde(default)]
     pub plays: Option<TitlePlays>,
 }

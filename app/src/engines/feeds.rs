@@ -402,7 +402,7 @@ pub async fn remove(pool: &PgPool, id: &str, revision: i64) -> AppResult<bool> {
 /// How many of an indexer's newest releases one read through its manager takes.
 const NEWEST: usize = 100;
 
-/// One indexer of a connected indexer manager (Prowlarr), read for its newest releases alone. A
+/// One indexer of a connected indexer manager (Prowlarr, Jackett), read for its newest releases alone. A
 /// search goes through the manager itself, so no indexer is asked twice for one.
 struct Through {
     pool: PgPool,
@@ -556,7 +556,7 @@ pub async fn collect_through(
         let known = inventory.indexers.iter().find(|i| i.id == indexer);
         if known.is_none() && !now.contains(&indexer) {
             return Err(AppError::bad_request(
-                "An indexer in this choice is no longer in Prowlarr. Read the list again.",
+                "An indexer in this choice is no longer in its manager. Read the list again.",
             ));
         }
         if let Some(i) = known {

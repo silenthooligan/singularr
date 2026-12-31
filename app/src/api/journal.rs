@@ -122,6 +122,11 @@ impl Names {
 
 // Reading a body ---------------------------------------------------------------------------------
 
+/// Written by Singularr's reading of the libraries it manages.
+fn own(b: &Value) -> bool {
+    text(b, "engine") == Some(crate::core::model::SINGULARR)
+}
+
 fn text<'a>(b: &'a Value, key: &str) -> Option<&'a str> {
     b.get(key)
         .and_then(Value::as_str)
@@ -273,12 +278,19 @@ pub const KINDS: &[(&str, &str)] = &[
     ("title_added", "title.arrived"),
     ("title_removed", "title.removed"),
     ("monitoring_changed", "monitoring.changed"),
+    ("title_profile_changed", "title.profile"),
+    ("title_editions_changed", "title.editions"),
+    ("title_tags_changed", "title.tags"),
     ("search_schedule_changed", "search.scheduled"),
     ("subtitle_schedule_changed", "subtitles.scheduled"),
     ("retention_changed", "retention.changed"),
     ("title_leaving", "retention.leaving"),
     ("title_kept", "retention.kept"),
     ("title_released", "retention.released"),
+    ("title_lists_changed", "lists.changed"),
+    ("title_excluded", "lists.excluded"),
+    ("title_allowed", "lists.allowed"),
+    ("title_exclusions_imported", "lists.imported"),
     ("original_returned", "file.returned"),
     ("original_removed", "file.released"),
     ("library_files_renamed", "file.renamed"),
@@ -289,6 +301,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("copy_added", "file.added"),
     ("copy_replaced", "file.replaced"),
     ("copy_replaced", "file.upgraded"),
+    ("copy_imported", "file.listed"),
     ("copy_removed", "file.removed"),
     ("copy_changed", "file.changed"),
     ("score_changed", "file.rescored"),
@@ -745,6 +758,10 @@ pub fn summary(e: &Event, names: &Names) -> String {
     };
     match e.kind.as_str() {
         "demand_reported" => "Reported demand for this title".to_string(),
+        // Singularr's own reading of its libraries' folders.
+        "title_added" if own(b) && flag(b, "arrived") => "In the library".to_string(),
+        "title_added" if own(b) => "Found in the library folders".to_string(),
+        "title_removed" if own(b) => "Gone from the library folders".to_string(),
         "title_added" if flag(b, "arrived") => format!("Listed by {}", integration("engine")),
         "title_added" if text(b, "source") == Some("monitoring") => {
             format!("Added when monitored in {}", library())
@@ -770,6 +787,40 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => {}
             }
             line
+        }
+        "title_profile_changed" => {
+            let after = b.get("after").unwrap_or(&Value::Null);
+            let before = b.get("before").unwrap_or(&Value::Null);
+            let profile = match (text(after, "label"), text(before, "label")) {
+                (Some(now), then) if then != Some(now) => format!("Profile {now}"),
+                (None, Some(_)) => "Profile of the library".to_string(),
+                _ => "Folder changed".to_string(),
+            };
+            format!("{profile} in {}", library())
+        }
+        "title_editions_changed" => {
+            let wanted: Vec<&str> = b
+                .get("after")
+                .and_then(Value::as_array)
+                .map(|e| e.iter().filter_map(|e| text(e, "label")).collect())
+                .unwrap_or_default();
+            if wanted.is_empty() {
+                format!("Any edition in {}", library())
+            } else {
+                format!("Editions {} in {}", wanted.join(", "), library())
+            }
+        }
+        "title_tags_changed" => {
+            let tags: Vec<&str> = b
+                .get("after")
+                .and_then(Value::as_array)
+                .map(|t| t.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if tags.is_empty() {
+                "No tags of its own".to_string()
+            } else {
+                format!("Tags {}", tags.join(", "))
+            }
         }
         "search_schedule_changed" => {
             let after = b.get("after").unwrap_or(&Value::Null);
@@ -807,6 +858,26 @@ pub fn summary(e: &Event, names: &Names) -> String {
             };
             format!("Automatic removal {mode} in {}", library())
         }
+        "title_lists_changed" => {
+            let mode = match b.get("after").and_then(|a| text(a, "mode")) {
+                Some("on") => "on",
+                Some("trial") => "on trial",
+                _ => "off",
+            };
+            format!("Titles from lists {mode} in {}", library())
+        }
+        "title_excluded" => format!(
+            "{} excluded from lists",
+            text(b, "title").unwrap_or("A title")
+        ),
+        "title_allowed" => format!(
+            "{} allowed from lists again",
+            text(b, "title").unwrap_or("A title")
+        ),
+        "title_exclusions_imported" => match int(b, "added").unwrap_or(0) {
+            1 => "1 excluded title imported".to_string(),
+            n => format!("{n} excluded titles imported"),
+        },
         "title_leaving" | "title_kept" | "title_released" => {
             let title = text(b, "title").unwrap_or("A title");
             let which = match int(b, "season") {
@@ -900,6 +971,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 format!("{verb} {}, was {}", file_words(&new), file_words(&old))
             }
         }
+        "copy_imported" => labeled("In the library", text(b, "file").map(str::to_string)),
         "copy_removed" => format!("File removed: {}", file_words(b)),
         "copy_changed" => {
             let what: Vec<String> = list(b, "changed")

@@ -38,6 +38,8 @@ pub async fn libraries(pool: &PgPool) -> Result<Vec<Library>, sqlx::Error> {
     libraries_on(&mut conn).await
 }
 
+/// Every library a media server or a manager lists. A library whose folders Singularr reads is in
+/// the owner's own list (`defined::active`).
 pub(super) async fn libraries_on(conn: &mut PgConnection) -> Result<Vec<Library>, sqlx::Error> {
     sqlx::query_as::<_, Library>(
         "SELECT l.id, l.name, l.kind, l.integration, l.section_key, l.managed_by, l.locations,
@@ -51,7 +53,8 @@ pub(super) async fn libraries_on(conn: &mut PgConnection) -> Result<Vec<Library>
                 (SELECT count(*) FROM copies c WHERE c.library_id = l.id) AS copies,
                 COALESCE((SELECT sum(c.size_bytes) FROM copies c
                           WHERE c.library_id = l.id), 0)::bigint AS size_bytes
-         FROM libraries l ORDER BY (l.section_key IS NULL), l.kind NULLS LAST, l.name, l.id",
+         FROM libraries l WHERE l.integration IS DISTINCT FROM 'singularr'
+         ORDER BY (l.section_key IS NULL), l.kind NULLS LAST, l.name, l.id",
     )
     .fetch_all(conn)
     .await

@@ -192,14 +192,14 @@
       const section = r.sections.find(s => s.library === selection.section);
       const main = $('[data-compare-body]', slot);
       main.innerHTML = String(html`
-        <label>Plex section
+        <label>Media server section
           <select class="mq-input" data-compare-section>
             <option value="">Choose a section</option>
             ${r.sections.map(s => html`<option value="${s.library}">${s.name} · ${s.library}</option>`)}
           </select>
         </label>
         <p>Manager read · ${when(r.titlesAt)} ${section ? ' · Plex listing · ' + when(section.observedAt) : ''}</p>
-        ${!ready ? html`<p class="pi-loss">${!section ? 'Select a Plex section for verified comparisons.' :
+        ${!ready ? html`<p class="pi-loss">${!section ? 'Select a media server section for verified comparisons.' :
           'Missing, stale or incomplete evidence. Refresh both sources before planning a move.'}</p>` : ''}
         ${section && !r.listingComplete ? html`<p class="pi-loss">Incomplete Plex coverage. Counts are observations only. A missing link cannot prove absence. Refresh the listing and check unidentified items.</p>` : ''}
         ${r.nativeProfile ? html`<p>Destination profile · <a data-compare-rules class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles', profile: r.nativeProfile })}">${r.nativeProfile}</a></p>` : ''}

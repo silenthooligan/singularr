@@ -212,18 +212,91 @@ pub struct ServerInventory {
     pub arrived: Vec<ServerTitleChange>,
 }
 
+impl ServerInventory {
+    /// What the journal says of a pass. A wanted title listed for the first time (`arrived`, Native
+    /// monitoring) is a title added that is not new to the catalog: the notifier sends it as a new
+    /// title. `quiet`: titles that were there before and are no news.
+    pub fn events(
+        &self,
+        engine: &str,
+        actor: &str,
+        quiet: &std::collections::HashSet<i64>,
+    ) -> Vec<crate::core::journal::NewEvent> {
+        let mut out = Vec::new();
+        for (kind, arrived, changes) in [
+            ("title_added", false, &self.added),
+            ("title_added", true, &self.arrived),
+            ("title_updated", false, &self.updated),
+            ("title_removed", false, &self.removed),
+        ] {
+            for change in changes {
+                let quiet = quiet.contains(&change.id);
+                if arrived && quiet {
+                    continue;
+                }
+                let mut body = serde_json::json!({
+                    "title_id": change.id,
+                    "kind": change.kind,
+                    "title": change.title,
+                    "tmdb_id": change.tmdb_id,
+                    "engine": engine,
+                    "new_to_catalog": kind == "title_added" && !arrived && !quiet,
+                    "gone_from_catalog": kind == "title_removed",
+                });
+                if arrived {
+                    body["arrived"] = serde_json::json!(true);
+                }
+                out.push(crate::core::journal::event(
+                    kind, "title", change.id, actor, body,
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Which of the titles a server lists are the catalog's own.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OwnTitles<'a> {
+    /// Every one it lists: the Native path.
+    All,
+    /// Every one but those of these sections, whose libraries Singularr reads itself: they only
+    /// link to its titles.
+    AllBut(&'a std::collections::HashSet<String>),
+    /// Those of the sections Native libraries stand for (library ids; none: no title): the
+    /// Connected path, where a manager brings in the titles of every other section.
+    Sections(&'a std::collections::HashSet<String>),
+}
+
+impl OwnTitles<'_> {
+    fn holds(self, library: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::AllBut(ids) => !ids.contains(library),
+            Self::Sections(ids) => ids.contains(library),
+        }
+    }
+}
+
 /// Reconcile the complete listing for one server, inside the inventory transaction.
-/// Connected listings identify existing titles. Native Plex can additionally introduce a
-/// navigable title whose media kind and TMDB identity are known. A Plex row holds its title on
-/// the Native path, and on either path while no manager links the title: a title leaves when the
-/// server no longer lists it, never because the path changed.
+/// Connected listings identify existing titles. A server whose titles are the catalog's own on the
+/// Native path (`native`) can additionally introduce a navigable title whose media kind and TMDB
+/// identity are known, and holds the titles it lists. A Plex row holds its title on either path
+/// while no manager links the title: a title leaves when the server no longer lists it, never
+/// because the path changed.
 pub async fn write_title_server(
     conn: &mut PgConnection,
     server: &str,
     rows: &[TitleServerWrite],
     native: bool,
 ) -> Result<ServerInventory, sqlx::Error> {
-    write_title_server_at(conn, server, rows, native, None).await
+    let none = std::collections::HashSet::new();
+    let own = if native {
+        OwnTitles::All
+    } else {
+        OwnTitles::Sections(&none)
+    };
+    write_title_server_at(conn, server, rows, own, None).await
 }
 
 /// A collected Native listing is only as fresh as the start of its read.
@@ -231,7 +304,42 @@ pub(crate) async fn write_title_server_at(
     conn: &mut PgConnection,
     server: &str,
     rows: &[TitleServerWrite],
-    native: bool,
+    own: OwnTitles<'_>,
+    observed_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<ServerInventory, sqlx::Error> {
+    let none = std::collections::HashSet::new();
+    reconcile(conn, server, rows, own, &none, observed_at).await
+}
+
+/// The same for the libraries Singularr reads itself. `same`: the items written as they are
+/// already, which are only seen again.
+pub(crate) async fn write_own_titles(
+    conn: &mut PgConnection,
+    server: &str,
+    rows: &[TitleServerWrite],
+    same: &std::collections::HashSet<String>,
+    observed_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<ServerInventory, sqlx::Error> {
+    let keys: Vec<&str> = same.iter().map(String::as_str).collect();
+    sqlx::query(
+        "UPDATE title_server SET seen_at = coalesce($3, clock_timestamp()), listed_episodes = NULL,
+                readable_movie_parts = NULL, readable_episode_parts = NULL
+         WHERE server = $1 AND rating_key = ANY($2)",
+    )
+    .bind(server)
+    .bind(&keys)
+    .bind(observed_at)
+    .execute(&mut *conn)
+    .await?;
+    reconcile(conn, server, rows, OwnTitles::All, same, observed_at).await
+}
+
+async fn reconcile(
+    conn: &mut PgConnection,
+    server: &str,
+    rows: &[TitleServerWrite],
+    own: OwnTitles<'_>,
+    same: &std::collections::HashSet<String>,
     observed_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<ServerInventory, sqlx::Error> {
     // Include replaced rating keys as well as removed items.
@@ -252,6 +360,11 @@ pub(crate) async fn write_title_server_at(
     let mut observed = Vec::with_capacity(rows.len());
     let mut conflicts = std::collections::HashSet::new();
     for (r, identity) in rows.iter().zip(identities) {
+        if same.contains(&r.rating_key) {
+            observed.push(r.rating_key.as_str());
+            inventory.matched += 1;
+            continue;
+        }
         let Some(super::server_identity::Identity {
             tmdb,
             tvdb,
@@ -289,7 +402,7 @@ pub(crate) async fn write_title_server_at(
                 .bind(imdb)
                 .bind(r.server_kind)
                 .bind(Json(&r.rating_sources))
-                .bind(native && r.server_kind == "plex")
+                .bind(own.holds(&r.library_id))
                 .bind(description.title.trim())
                 .bind(ingest::sort_name(description.title.trim()))
                 .bind(description.year.filter(|y| *y > 0))
@@ -352,7 +465,7 @@ async fn record_coverage(
 ) -> Result<(), sqlx::Error> {
     let observed: std::collections::HashSet<_> = observed.iter().copied().collect();
     let mut sections = std::collections::HashMap::<&str, (i64, Vec<serde_json::Value>)>::new();
-    for r in rows.iter().filter(|r| r.server_kind == "plex") {
+    for r in rows {
         let (total, list) = sections.entry(&r.library_id).or_default();
         *total += 1;
         if observed.contains(r.rating_key.as_str()) || list.len() >= 5000 {

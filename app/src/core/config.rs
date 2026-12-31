@@ -6,7 +6,7 @@
 //!
 //! The connections are **integrations**: typed (`plex`, `radarr`, `sonarr`,
 //! the download clients `qbittorrent`, `transmission`, `deluge`, `sabnzbd` and `nzbget`,
-//! `prowlarr`, `tdarr`, `hush`, `seerr`, `tautulli`), any number per type, each with an id, a display name,
+//! `prowlarr`, `jackett`, `tdarr`, `hush`, `seerr`, `tautulli`), any number per type, each with an id, a display name,
 //! an address and a secret. The code names no instance. A simple install lists them in the
 //! environment, one per type (`RADARR_URL` and `RADARR_API_KEY`); a larger one lists them in
 //! the instance file named by `SINGULARR_INSTANCE` (`singularr.toml`), which names each secret's
@@ -49,6 +49,8 @@ pub enum IntegrationType {
     Sabnzbd,
     Nzbget,
     Prowlarr,
+    /// Jackett: an indexer manager as Prowlarr is, for torrents alone.
+    Jackett,
     Tdarr,
     /// The HUSH bridge: it stages files for a worker and imports what the worker made.
     Hush,
@@ -70,6 +72,7 @@ impl IntegrationType {
         IntegrationType::Sabnzbd,
         IntegrationType::Nzbget,
         IntegrationType::Prowlarr,
+        IntegrationType::Jackett,
         IntegrationType::Tdarr,
         IntegrationType::Hush,
         IntegrationType::Seerr,
@@ -91,6 +94,7 @@ impl IntegrationType {
             IntegrationType::Sabnzbd => "sabnzbd",
             IntegrationType::Nzbget => "nzbget",
             IntegrationType::Prowlarr => "prowlarr",
+            IntegrationType::Jackett => "jackett",
             IntegrationType::Tdarr => "tdarr",
             IntegrationType::Hush => "hush",
             IntegrationType::Seerr => "seerr",
@@ -112,6 +116,20 @@ impl IntegrationType {
     /// gives ratings on either path.
     pub fn external_manager(self) -> bool {
         matches!(self, Self::Radarr | Self::Sonarr)
+    }
+
+    /// The indexer managers: services with indexers of their own, all searched through them.
+    pub fn manages_indexers(self) -> bool {
+        matches!(self, Self::Prowlarr | Self::Jackett)
+    }
+
+    /// Whether a search can ask this source live: `direct`, the indexers added here, or the
+    /// type of an indexer manager.
+    pub fn live_source(word: &str) -> bool {
+        word == "direct"
+            || Self::ALL
+                .iter()
+                .any(|k| k.manages_indexers() && k.as_str() == word)
     }
 
     /// The download client of this type, for a type that is one.
@@ -496,11 +514,24 @@ pub struct MovieFoldersConfig {
     pub interval: Duration,
 }
 
+/// The mounts the libraries Singularr runs take their folders from, movies and shows each on one or
+/// several, and the folder finished downloads lie in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeStorageRoots {
-    pub movies: Option<String>,
-    pub shows: Option<String>,
+    pub movies: Vec<String>,
+    pub shows: Vec<String>,
     pub downloads: Option<String>,
+}
+
+impl NativeStorageRoots {
+    /// The mounts of a library of this kind.
+    pub fn of(&self, kind: &str) -> &[String] {
+        match kind {
+            "movie" => &self.movies,
+            "show" => &self.shows,
+            _ => &[],
+        }
+    }
 }
 
 /// A local container directory, never a network URL or an authority with credentials.
@@ -524,6 +555,38 @@ fn native_root(env: &dyn Env, key: &'static str) -> Result<Option<String>, Confi
         ));
     }
     Ok(Some(value.trim_end_matches('/').to_owned()))
+}
+
+/// Mounts of one kind of library, separated by commas. None lies in another: a folder has one mount.
+fn native_roots(env: &dyn Env, key: &'static str) -> Result<Vec<String>, ConfigError> {
+    let mut roots: Vec<String> = Vec::new();
+    for value in set(env, key).unwrap_or_default().split(',') {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if !storage_path(value) {
+            return Err(ConfigError::Invalid(
+                key,
+                "use absolute folder paths inside the workspace container, separated by commas"
+                    .into(),
+            ));
+        }
+        let root = value.trim_end_matches('/').to_owned();
+        let within = |inner: &str, outer: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        if roots.iter().any(|r| within(r, &root) || within(&root, r)) {
+            return Err(ConfigError::Invalid(
+                key,
+                "name each folder once, and none that lies in another".into(),
+            ));
+        }
+        roots.push(root);
+    }
+    Ok(roots)
 }
 
 /// How often each engine is asked. The engines are shared production services, so the
@@ -718,6 +781,9 @@ pub struct Config {
     pub movie_folders: MovieFoldersConfig,
     /// Explicit import folders in the workspace's own mount namespace.
     pub native_storage: NativeStorageRoots,
+    /// How often the folders of the movie and show libraries Singularr manages are read
+    /// (`SINGULARR_LIBRARY_SCAN_SECS`).
+    pub library_scan: Duration,
     pub tmdb_token: Option<String>,
     pub tvdb_key: Option<String>,
     /// The API key and the account of OpenSubtitles.com. All three, or no subtitle is looked for.
@@ -1807,6 +1873,7 @@ impl Config {
                 .collect(),
             interval: seconds(env, "SINGULARR_MOVIE_SCAN_SECS", 21_600, 600, &mut warnings),
         };
+        let library_scan = seconds(env, "SINGULARR_LIBRARY_SCAN_SECS", 3600, 600, &mut warnings);
 
         let address = |var: &str, file: Option<String>| {
             set(env, var)
@@ -2019,10 +2086,11 @@ impl Config {
             videos,
             movie_folders,
             native_storage: NativeStorageRoots {
-                movies: native_root(env, "SINGULARR_NATIVE_MOVIE_ROOT")?,
-                shows: native_root(env, "SINGULARR_NATIVE_SHOW_ROOT")?,
+                movies: native_roots(env, "SINGULARR_NATIVE_MOVIE_ROOT")?,
+                shows: native_roots(env, "SINGULARR_NATIVE_SHOW_ROOT")?,
                 downloads: native_root(env, "SINGULARR_NATIVE_DOWNLOAD_ROOT")?,
             },
+            library_scan,
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),
             tvdb_key: set(env, "SINGULARR_TVDB_KEY"),
             opensubtitles: SubtitleAccount {

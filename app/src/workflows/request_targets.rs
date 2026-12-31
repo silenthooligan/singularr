@@ -101,7 +101,7 @@ fn visible(root: Option<&RootObservation>) -> bool {
 fn check_route(evidence: &RouteEvidence, problems: &mut Vec<TargetBlock>) {
     use TargetBlock::*;
     let library = &evidence.library;
-    if library.link != SectionLink::Matched {
+    if !matches!(library.link, SectionLink::Matched | SectionLink::Unbound) {
         problems.push(PlexSection);
     }
     if library.monitoring.state != ReadinessState::Ready {

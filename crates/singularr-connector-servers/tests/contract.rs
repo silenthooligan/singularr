@@ -1,5 +1,5 @@
 //! Media server contracts without a host, credentials, HTTP client or database.
-use singularr_connector_servers::{ALL, Endpoint, Endpoints, PlexEndpoint, Read};
+use singularr_connector_servers::{ALL, ActEndpoint, Endpoint, Endpoints, PlexEndpoint, Read};
 use singularr_sdk::{async_trait, http::OutResponse, kinds::EngineError};
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ impl Endpoints for Recorded {
     fn alternate(
         &self,
         dialect: singularr_connector_servers::jellyfin::Dialect,
-    ) -> Option<Arc<dyn Endpoint>> {
+    ) -> Option<Arc<dyn ActEndpoint>> {
         assert_eq!(self.0, dialect.kind());
         Some(Arc::new(Self(self.0)))
     }
@@ -47,6 +47,13 @@ impl PlexEndpoint for Recorded {
     }
 }
 
+#[async_trait]
+impl ActEndpoint for Recorded {
+    async fn send(&self, path: &str, _: &serde_json::Value) -> Result<(), EngineError> {
+        panic!("unexpected call: {path}")
+    }
+}
+
 #[tokio::test]
 async fn the_build_registers_only_its_servers_and_their_matching_readers() {
     let mut ids = Vec::new();
@@ -73,7 +80,7 @@ async fn the_build_registers_only_its_servers_and_their_matching_readers() {
         assert_eq!(identity.name, "Recorded");
         assert_eq!(identity.machine_id.as_deref(), Some("one"));
         assert!(server.sections().await.unwrap().is_empty());
-        assert_eq!(reg.manifest.actions.len(), usize::from(kind == "plex"));
+        assert_eq!(reg.manifest.actions.len(), 1, "the folder scan alone");
     }
     assert_eq!(ids, ["plex", "jellyfin", "emby"]);
 }

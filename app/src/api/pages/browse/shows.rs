@@ -397,7 +397,8 @@ pub(in crate::api::pages) async fn answer(
             .execute(&mut *db)
             .await?;
         let mut choices = if let Some(id) = &q.library {
-            super::scope::scope(&mut db, id, "show", acquire).await?
+            let active = state.policy.current();
+            super::scope::scope(&mut db, id, "show", acquire, &active.policy).await?
         } else {
             None
         };

@@ -25,7 +25,7 @@ use singularr_sdk::kinds::{
     ServerPlay, ServerPlayPage, ServerSection, ServerSession, ServerTrack, ServerVideo,
     height_word,
 };
-use singularr_sdk::kinds::{EpisodeInventory, SubtitleTrack};
+use singularr_sdk::kinds::{EpisodeInventory, FileStreams, StreamsAt, SubtitleTrack, audio_layout};
 use std::sync::Arc;
 
 /// The kind of engine the Plex server is, in the engine list.
@@ -55,7 +55,7 @@ pub fn calls() -> Calls {
         "/status/sessions/history/all",
         "/accounts",
         "/devices",
-        "/library/metadata/{id}",
+        "/library/metadata/{ids}",
         "/library/metadata/{id}/allLeaves",
         "/photo/:/transcode",
     ]
@@ -440,6 +440,68 @@ pub fn item(v: &Value) -> Option<ServerItem> {
     })
 }
 
+/// The dynamic range of a video stream in a manager's words: empty for SDR.
+fn range_word(s: &Value) -> String {
+    let base = match text(s, "colorTrc").as_deref() {
+        Some("smpte2084") if flag(s, "HDR10PlusPresent") == Some(true) => "HDR10Plus",
+        Some("smpte2084") => "HDR10",
+        Some("arib-std-b67") => "HLG",
+        _ => "",
+    };
+    if flag(s, "DOVIPresent") != Some(true) {
+        return base.to_string();
+    }
+    // What a player without Dolby Vision shows of it.
+    let base = match int(s, "DOVIBLCompatID") {
+        Some(1 | 6) if base.is_empty() => "HDR10",
+        Some(2) => "SDR",
+        Some(4) => "HLG",
+        Some(0) => "",
+        _ => base,
+    };
+    format!("DV {base}").trim_end().to_string()
+}
+
+/// What the streams of a part say, where the answer has them. Its audio is the track the version
+/// is listed with.
+fn streams(media: &Value, part: &Value) -> Option<FileStreams> {
+    let all = list(part, "Stream");
+    let of = |kind| {
+        all.iter()
+            .filter(move |s| int(s, "streamType") == Some(kind))
+    };
+    let video = of(1).next();
+    if video.is_none() && of(2).next().is_none() {
+        return None;
+    }
+    let (codec, count) = (text(media, "audioCodec"), channels(media, "audioChannels"));
+    let audio = of(2).find(|s| text(s, "codec") == codec && channels(s, "channels") == count);
+    Some(FileStreams {
+        bit_depth: video.and_then(|s| int(s, "bitDepth")).filter(|n| *n > 0),
+        range: video.map(range_word),
+        audio_profile: audio.and_then(|s| text(s, "profile")),
+        audio_layout: audio
+            .and_then(|s| text(s, "audioChannelLayout"))
+            .and_then(|words| audio_layout(&words)),
+        audio_languages: stream_languages(part, 2),
+        subtitle_languages: stream_languages(part, 3),
+        subtitle_tracks: subtitle_tracks(part),
+    })
+}
+
+/// The streams of the files of an answer's items, by part.
+pub fn file_streams(rows: &[Value]) -> Vec<(i64, FileStreams)> {
+    let mut out = Vec::new();
+    for media in rows.iter().flat_map(|row| list(row, "Media")) {
+        for part in list(media, "Part") {
+            if let (Some(id), Some(read)) = (int(part, "id"), streams(media, part)) {
+                out.push((id, read));
+            }
+        }
+    }
+    out
+}
+
 fn subtitle_tracks(part: &Value) -> Option<Vec<SubtitleTrack>> {
     let streams = part.get("Stream")?.as_array()?;
     if streams.is_empty() || streams.iter().any(|s| int(s, "streamType").is_none()) {
@@ -450,7 +512,7 @@ fn subtitle_tracks(part: &Value) -> Option<Vec<SubtitleTrack>> {
             .iter()
             .filter(|s| int(s, "streamType") == Some(3))
             .map(|s| SubtitleTrack {
-                language: text(s, "language").or_else(|| text(s, "languageCode")),
+                language: stream_language(s),
                 codec: text(s, "codec"),
                 external: flag(s, "external").or_else(|| {
                     if text(s, "key").is_some_and(|key| key.starts_with("/library/streams/")) {
@@ -467,6 +529,13 @@ fn subtitle_tracks(part: &Value) -> Option<Vec<SubtitleTrack>> {
     )
 }
 
+/// A stream's language by its code (`ger`). Plex writes the name beside it in that language's own
+/// words ("Deutsch") or with a region ("English (UK)"), so the name only stands in for a code Plex
+/// leaves out.
+fn stream_language(s: &Value) -> Option<String> {
+    text(s, "languageCode").or_else(|| text(s, "language"))
+}
+
 /// The languages of a part's streams of one type (2 audio, 3 subtitle), each once, where the
 /// listing gives its streams.
 fn stream_languages(part: &Value, stream_type: i64) -> Vec<String> {
@@ -475,7 +544,7 @@ fn stream_languages(part: &Value, stream_type: i64) -> Vec<String> {
         if int(s, "streamType") != Some(stream_type) {
             continue;
         }
-        if let Some(language) = text(s, "language")
+        if let Some(language) = stream_language(s)
             && !out.iter().any(|l| l.eq_ignore_ascii_case(&language))
         {
             out.push(language);
@@ -512,7 +581,8 @@ pub fn files(
             else {
                 continue;
             };
-            out.push(ServerFile {
+            let read = streams(media, part);
+            let mut file = ServerFile {
                 id,
                 readable,
                 item_key: item_key.to_string(),
@@ -532,12 +602,20 @@ pub fn files(
                     .or_else(|| int(media, "duration"))
                     .filter(|n| *n > 0),
                 frame_rate: text(media, "videoFrameRate"),
-                audio_languages: stream_languages(part, 2),
-                subtitle_languages: stream_languages(part, 3),
-                subtitle_tracks: subtitle_tracks(part),
                 edition: text(v, "editionTitle"),
                 added: unix(v, "addedAt"),
-            });
+                streams_at: text(v, "ratingKey")
+                    .filter(|key| read.is_none() && is_key(key))
+                    .map(|key| StreamsAt {
+                        key,
+                        changed: int(v, "updatedAt"),
+                    }),
+                ..ServerFile::default()
+            };
+            if let Some(read) = &read {
+                file.read_streams(read);
+            }
+            out.push(file);
         }
     }
     out
@@ -1266,7 +1344,20 @@ impl MediaServer for Plex {
             complete_versions: complete && unread.is_empty(),
             files: out,
             readable_shows,
+            // Each show's own record counts its episodes.
+            episode_counts: None,
         }))
+    }
+
+    async fn file_streams(&self, keys: &[String]) -> Result<Vec<(i64, FileStreams)>, EngineError> {
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if keys.is_empty() || !keys.iter().all(|k| is_key(k)) {
+            return Ok(Vec::new());
+        }
+        let answer = self
+            .get("streams", &format!("/library/metadata/{}", keys.join(",")))
+            .await?;
+        Ok(file_streams(list(&answer["MediaContainer"], "Metadata")))
     }
 
     async fn artists(&self, section: &str) -> Result<Vec<ServerArtist>, EngineError> {
@@ -1395,7 +1486,7 @@ impl MediaServer for Plex {
 
 #[cfg(test)]
 mod track_tests {
-    use super::subtitle_tracks;
+    use super::{stream_languages, subtitle_tracks};
     use serde_json::json;
 
     #[test]
@@ -1412,6 +1503,19 @@ mod track_tests {
             {"streamType":3,"languageCode":"eng","forced":1,"key":"/library/streams/7"},
             {"streamType":3,"codec":"pgs"}
         ]});
+        let named = json!({"Stream":[
+            {"streamType":2,"language":"Deutsch","languageCode":"ger","languageTag":"de"},
+            {"streamType":2,"language":"English (UK)","languageCode":"eng","languageTag":"en-GB"},
+            {"streamType":2,"language":"English","languageCode":"eng","languageTag":"en"},
+            {"streamType":2,"codec":"aac"},
+            {"streamType":3,"language":"Español","languageCode":"spa","languageTag":"es"}
+        ]});
+        assert_eq!(stream_languages(&named, 2), ["ger", "eng"]);
+        assert_eq!(stream_languages(&named, 3), ["spa"]);
+        assert_eq!(
+            subtitle_tracks(&named).unwrap()[0].language.as_deref(),
+            Some("spa")
+        );
         let tracks = subtitle_tracks(&part).unwrap();
         assert_eq!(tracks.len(), 3);
         assert_eq!(tracks[0].external, Some(false));

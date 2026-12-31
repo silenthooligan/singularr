@@ -311,6 +311,7 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "export-recording"
             | "replace-recording"
             | "replace-import"
+            | "replace-processed"
             | "rename-files"
             | "delete-files"
             | "write-subtitles"
@@ -728,8 +729,8 @@ impl BodyRule {
 }
 
 /// Whether `path` is the path `declared` names. A declared segment `{id}` stands for one
-/// segment of one to ten digits (a record's number), `{any}` for any one segment that is not
-/// empty; `{sha}` for a git commit or blob id written out (forty hexadecimal digits in lower
+/// segment of one to ten digits (a record's number), `{ids}` for one to fifty of them with a
+/// comma between, `{any}` for any one segment that is not empty; `{sha}` for a git commit or blob id written out (forty hexadecimal digits in lower
 /// case: a branch's name is none); a segment with `{month}` in it for the same text around a
 /// month written `YYYY-MM` (`dbip-city-lite-{month}.mmdb.gz`). Every other segment is itself,
 /// exactly.
@@ -760,6 +761,9 @@ fn path_under(declared: &str, path: &str) -> bool {
 fn segment_is(declared: &str, segment: &str) -> bool {
     match declared {
         "{id}" => (1..=10).contains(&segment.len()) && segment.bytes().all(|b| b.is_ascii_digit()),
+        "{ids}" => {
+            segment.split(',').count() <= 50 && segment.split(',').all(|id| segment_is("{id}", id))
+        }
         "{any}" => !segment.is_empty(),
         "{sha}" => {
             segment.len() == 40
@@ -1489,6 +1493,13 @@ impl Allowlist {
         rule.profile.in_flight = 2;
         list.rules
             .insert(format!("https://{TMDB_IMAGE_HOST}:443"), rule);
+        // The public lists of titles. Nothing is read of them until the owner names one.
+        for (host, calls) in crate::title_lists::hosts() {
+            let mut rule = HostRule::new(crate::title_lists::LABEL, true, calls);
+            rule.profile.max_body = crate::title_lists::LIST_MAX;
+            rule.profile.in_flight = 1;
+            list.rules.insert(format!("https://{host}:443"), rule);
+        }
         list
     }
 

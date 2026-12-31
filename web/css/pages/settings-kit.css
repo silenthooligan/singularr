@@ -101,6 +101,8 @@
   .st-cell { display: grid; min-inline-size: 0; }
   .st-cell > span { display: none; color: var(--text-2); font-size: var(--fs-sm); }
   .st-cell .mq-input { inline-size: 100%; }
+  .st-cell:has(> [data-pick-setting]) { grid-template-columns: minmax(0, 1fr) auto; column-gap: 4px; align-items: center; }
+  .st-cell:has(> [data-pick-setting]) > span { grid-column: 1 / -1; }
   .st-rowsadd { justify-self: start; }
   .st-rowstable { border-collapse: collapse; inline-size: 100%; font-size: var(--fs-md); }
   .st-rowstable th { text-align: start; color: var(--text-2); font-size: var(--fs-sm); font-weight: 550; padding: 0 10px 4px 0; }
