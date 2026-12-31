@@ -83,7 +83,9 @@ impl Notifier {
         server.addrs = addrs;
         match tokio::time::timeout(ROUND_BUDGET, self.mail.send(&server, &mail)).await {
             Ok(Ok(_)) => "sent",
-            Ok(Err(MailError::Refused(_))) => "refused",
+            Ok(Err(MailError::Refused(_) | MailError::Transport { handed: false, .. })) => {
+                "refused"
+            }
             _ => "uncertain",
         }
     }

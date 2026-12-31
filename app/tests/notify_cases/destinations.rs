@@ -10,7 +10,7 @@ use singularr::core::model::{Area, Grant as KeyGrant, NewApiKey, SINGULARR};
 use singularr::core::outbound::{OutRequest, OutResponse, Transport};
 use sqlx::Row;
 
-const CHANNELS: &str = "/api/v1/notifications/channels";
+pub(super) const CHANNELS: &str = "/api/v1/notifications/channels";
 const TEST: &str = "/api/v1/notifications/test";
 const OWNER_EMAIL: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
 const MOVED: &str = "Required for a new destination";
@@ -20,17 +20,17 @@ const PRIVATE: &str = "Only the owner can set a private address";
 
 /// The routes over a test database, a way out over recorded answers, a recorded mailer, and a
 /// key granted only the notifications of settings.
-struct Site {
-    t: TestDb,
-    st: AppState,
-    recorded: Arc<Recorded>,
+pub(super) struct Site {
+    pub(super) t: TestDb,
+    pub(super) st: AppState,
+    pub(super) recorded: Arc<Recorded>,
     mails: Arc<Mails>,
     app: axum::Router,
     bearer: String,
 }
 
 impl Site {
-    async fn new(test: &str) -> Option<Site> {
+    pub(super) async fn new(test: &str) -> Option<Site> {
         let t = TestDb::new(test).await?;
         let journal = Journal::new();
         let recorded = Recorded::new();
@@ -70,11 +70,11 @@ impl Site {
         [("authorization", self.bearer.as_str())]
     }
 
-    async fn owner(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn owner(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
         call(&self.app, method, path, &OWNER_EMAIL, Some(body)).await
     }
 
-    async fn keyed(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn keyed(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
         call(&self.app, method, path, &self.key(), Some(body)).await
     }
 

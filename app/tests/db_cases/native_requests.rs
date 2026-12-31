@@ -30,6 +30,8 @@ mod policy_intake;
 mod request_availability;
 #[path = "request_devices.rs"]
 mod request_devices;
+#[path = "request_letters.rs"]
+mod request_letters;
 #[path = "request_updates.rs"]
 mod request_updates;
 #[path = "scheduled_search.rs"]

@@ -858,6 +858,10 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/requests/updates/{id}/replay"),
     ("get", "/requests/watchlists"),
     ("put", "/requests/watchlists/{account}"),
+    ("get", "/requests/letters"),
+    ("put", "/requests/letters"),
+    ("post", "/requests/letters/preview"),
+    ("post", "/requests/letters/test"),
     ("get", "/requests/recipients"),
     ("post", "/requests/recipients/{account}/invite"),
     ("delete", "/requests/recipients/{id}"),
@@ -1226,7 +1230,10 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if path.starts_with("/requests/watchlists") {
             return caller.owner_only("Watchlist access");
         }
-        if path.starts_with("/requests/recipients") || path.starts_with("/requests/updates/") {
+        if path.starts_with("/requests/recipients")
+            || path.starts_with("/requests/letters")
+            || path.starts_with("/requests/updates/")
+        {
             return caller.owner_only("Request mail");
         }
         if path.starts_with("/requests/migrations/") {
@@ -1309,7 +1316,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path.starts_with("/requests/watchlists") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner alone may manage Watchlist permissions.".into();
     }
-    if (path.starts_with("/requests/recipients") || path.starts_with("/requests/updates/"))
+    if (path.starts_with("/requests/recipients")
+        || path.starts_with("/requests/letters")
+        || path.starts_with("/requests/updates/"))
         && OWNER_ONLY.contains(&(method, path))
     {
         return "**Grant:** the owner alone may manage request mail.".into();

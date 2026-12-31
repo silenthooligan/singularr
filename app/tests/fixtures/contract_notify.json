@@ -70,6 +70,40 @@
    ]
   },
   {
+   "type": "teams",
+   "label": "Microsoft Teams",
+   "fields": [
+    {"key": "url", "label": "Workflow address", "type": "secret", "required": true, "secret": true, "placeholder": "https://...", "help": "Make a workflow in Teams that posts to a channel when a webhook request arrives", "destination": true}
+   ]
+  },
+  {
+   "type": "matrix",
+   "label": "Matrix",
+   "fields": [
+    {"key": "server", "label": "Homeserver", "type": "url", "required": true, "secret": false, "placeholder": "https://matrix.example.org", "destination": true},
+    {"key": "room", "label": "Room ID", "type": "text", "required": true, "secret": false, "placeholder": "!abcdef:example.org", "help": "In the room's settings, under Advanced. The account has to be in the room"},
+    {"key": "token", "label": "Access token", "type": "secret", "required": true, "secret": true}
+   ]
+  },
+  {
+   "type": "pushbullet",
+   "label": "Pushbullet",
+   "fields": [
+    {"key": "token", "label": "Access token", "type": "secret", "required": true, "secret": true},
+    {"key": "tag", "label": "Channel tag", "type": "text", "required": false, "secret": false, "help": "Empty: every device of the account"}
+   ]
+  },
+  {
+   "type": "apprise",
+   "label": "Apprise",
+   "fields": [
+    {"key": "url", "label": "Notify address", "type": "secret", "required": true, "secret": true, "placeholder": "https://apprise.example.com/notify/media", "help": "A server of your own that passes messages on to any service it knows", "destination": true},
+    {"key": "tag", "label": "Tag", "type": "text", "required": false, "secret": false, "help": "Empty: every service of the configuration"},
+    {"key": "user", "label": "User", "type": "text", "required": false, "secret": false},
+    {"key": "password", "label": "Password", "type": "secret", "required": false, "secret": true}
+   ]
+  },
+  {
    "type": "push",
    "label": "Device",
    "fields": [],
@@ -114,6 +148,7 @@
   {"id": "movie", "label": "Movies"},
   {"id": "show", "label": "Shows"}
  ],
+ "libraries": [],
  "channels": [],
  "deliveries": []
 }

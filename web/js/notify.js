@@ -17,6 +17,11 @@
   const RESULT = { sent: ['ok', 'Accepted'], failed: ['failed', 'Failed'], pending: ['queued', 'Queued'], sending: ['searching', 'Working'] };
   const ORDER = { failing: 0, ok: 1, new: 2, off: 3 };
   const KIND_ALL = 'all';
+  /* When a channel is told. What waits arrives as one message. */
+  const WHEN = [{ id: 'now', label: 'At once' }, { id: 'quiet', label: 'Quiet hours' }, { id: 'daily', label: 'Once a day' }];
+  const WAITS = { quiet: 'What happens in between arrives as one message at the end.', daily: 'Everything since the last message, in one message.' };
+  const whenOf = r => r?.daily ? 'daily' : r?.quiet ? 'quiet' : 'now';
+  const whenWords = r => r?.daily ? `Daily at ${r.daily}` : r?.quiet ? `Quiet ${r.quiet.from} to ${r.quiet.to}` : '';
 
   let data = null;
   let host = null;
@@ -60,7 +65,9 @@
     const all = (data.events || []).length;
     const groups = (data.groups || []).filter(g => (data.events || []).some(e => e.group === g.id && ids.has(e.id))).map(g => g.label);
     const kinds = (c.kinds || []).map(k => (data.kinds || []).find(x => x.id === k)?.label || k);
-    return html`<span class="mq-cell-two"><span>${ids.size === all ? 'All events' : MQ.plural(ids.size, 'event')}</span><small>${MQ.join([groups.join(', '), kinds.join(', ')], ' · ')}</small></span>`;
+    const libraries = (c.rules?.libraries || []).map(id => (data.libraries || []).find(x => x.id === id)?.label || id);
+    const people = c.rules?.people || [];
+    return html`<span class="mq-cell-two"><span>${MQ.join([ids.size === all ? 'All events' : MQ.plural(ids.size, 'event'), whenWords(c.rules)], ' · ')}</span><small>${MQ.join([groups.join(', '), kinds.join(', '), libraries.join(', '), people.length ? `Requests from ${people.join(', ')}` : ''], ' · ')}</small></span>`;
   }
 
   const stateOf = c => { const [key, label] = STATE[c.state] || STATE.new; return MQ.stateDot(key, label); };
@@ -209,7 +216,7 @@
 
   function draw(slot) {
     const channels = data.channels || [];
-    slot.innerHTML = String(html`<div data-nt-device></div><div data-nt-channels></div><div class="nt-log" data-nt-log></div>`);
+    slot.innerHTML = String(html`<div data-nt-device></div><div data-nt-channels></div><div data-nt-people></div><div class="nt-log" data-nt-log></div>`);
     drawDevice($('[data-nt-device]', slot));
     $('[data-nt-device]', slot).addEventListener('click', onDevice);
     MQ.table($('[data-nt-channels]', slot), {
@@ -223,6 +230,7 @@
       ],
       onRow: c => open(c.id),
     });
+    MQ.requestMail?.panel($('[data-nt-people]', slot), () => { const mail = typeOf('email'); if (mail) create(mail); });
     const log = MQ.table($('[data-nt-log]', slot), {
       id: 'nt-log', rows: data.deliveries || [], toolbar: 'mini', title: 'Deliveries', pageSize: 0, sticky: false, api: 'GET /api/v1/notifications/deliveries',
       empty: { title: 'No deliveries', icon: 'clock' },
@@ -307,18 +315,63 @@
 
   /* "Select all" turns into "Clear" when the whole group is on. */
   function syncGroups(el) {
-    for (const g of $$('[data-nt-group]', el)) {
+    for (const g of $$('.nt-group', el)) {
       const boxes = $$('input[type="checkbox"]', g);
       const all = boxes.length && boxes.every(b => b.checked);
       const btn = $('[data-nt-all]', g); if (btn) btn.textContent = all ? 'Clear' : 'Select all';
+      const why = $('.st-err', g); if (why && boxes.some(b => b.checked)) why.textContent = '';
     }
+  }
+
+  /* What a rule chooses from, with what a saved channel names and the list no longer holds. */
+  const choices = (list, saved) => [...list, ...saved.filter(id => !list.some(x => x.id === id)).map(id => ({ id, label: id }))];
+  const libraryChoices = r => choices(data.libraries || [], r.libraries || []);
+  const peopleChoices = r => choices((data.people || []).map(id => ({ id, label: id })), r.people || []);
+
+  /* Libraries or people: every box is ticked until the owner narrows it, and a new one then counts too. */
+  function pickBox(key, label, list, saved) {
+    if (list.length < 2 && !saved.length) return '';
+    const on = new Set(saved.length ? saved : list.map(x => x.id));
+    return html`<fieldset class="nt-group nt-pick" data-nt-pick="${key}"><legend><span>${label}</span><button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-nt-all>Select all</button></legend>
+      <div class="st-checklist">${list.map(x => html`<label class="st-checkrow"><input type="checkbox" class="mq-check" value="${x.id}"${raw(on.has(x.id) ? ' checked' : '')}><span>${x.label}</span></label>`)}</div>
+      <p class="st-err" data-nt-err="rules.${key}" role="alert"></p></fieldset>`;
+  }
+
+  const clock = (name, label, value) => html`<label>${label} <input type="text" class="mq-input nt-clock" data-nt-clock="${name}" value="${value}" inputmode="numeric" maxlength="5" autocomplete="off" spellcheck="false"></label>`;
+
+  /* When, and about which libraries and people. */
+  function rulesBox(r) {
+    return html`<section class="nt-section" data-nt-rules><h4>Delivery</h4><div data-nt-when></div>
+      <div class="nt-times" data-nt-for="quiet">${clock('from', 'From', r.quiet?.from || '22:00')}${clock('to', 'to', r.quiet?.to || '07:00')}</div>
+      <div class="nt-times" data-nt-for="daily">${clock('daily', 'At', r.daily || '08:00')}</div>
+      <p class="st-err" data-nt-err="rules.quiet" role="alert"></p><p class="st-err" data-nt-err="rules.daily" role="alert"></p>
+      <div data-nt-waits><p class="muted nt-waits"></p><label class="st-checkrow"><input type="checkbox" class="mq-check" data-nt-problems${raw(r.problemsNow === false ? '' : ' checked')}><span>Send problems at once</span></label></div>
+      <div class="nt-events nt-picks">${pickBox('libraries', 'Libraries', libraryChoices(r), r.libraries || [])}${pickBox('people', 'Requests from', peopleChoices(r), r.people || [])}</div></section>`;
   }
 
   /* One form, in a dialog for a new channel and in a drawer for a saved one. */
   function form(type, channel) {
+    const readRules = el => {
+      const at = name => $(`[data-nt-clock="${name}"]`, el).value.trim();
+      const picked = key => {
+        const boxes = $$(`[data-nt-pick="${key}"] input`, el);
+        return boxes.every(b => b.checked) ? [] : boxes.filter(b => b.checked).map(b => b.value);
+      };
+      return {
+        libraries: picked('libraries'), people: picked('people'), problemsNow: $('[data-nt-problems]', el).checked,
+        quiet: when === 'quiet' ? { from: at('from'), to: at('to') } : null, daily: when === 'daily' ? at('daily') : null,
+      };
+    };
     const fields = fieldsOf(type, channel);
     const g = { id: channel ? `nt-ch-${channel.id}` : 'nt-new', label: '', fields };
     let kind = channel?.kinds?.length === 1 ? channel.kinds[0] : KIND_ALL;
+    const rules = channel?.rules || {};
+    let when = whenOf(rules);
+    const showWhen = el => {
+      for (const x of $$('[data-nt-for]', el)) x.hidden = x.dataset.ntFor !== when;
+      $('[data-nt-waits]', el).hidden = when === 'now';
+      $('.nt-waits', el).textContent = WAITS[when] || '';
+    };
     const kinds = [{ id: KIND_ALL, label: 'Movies and shows' }, ...(data.kinds || []).map(k => ({ id: k.id, label: k.label }))];
     const hasSigningKey = type.type === 'webhook' && channel?.secrets?.signingSecret === true;
     /* Saving makes a destination the owner's only when it names it: a box for one that shows, the URL typed again
@@ -335,12 +388,15 @@
       ${keySet}
       ${hasSigningKey ? html`<label class="st-checkrow"><input type="checkbox" class="mq-check" data-nt-remove-signing><span>Remove signing secret</span></label>` : ''}
       <section class="nt-section"><h4>Events</h4><div data-nt-kinds></div>${eventsBox(channel ? channel.events || [] : [])}<p class="st-err" data-nt-err="events"></p></section>
+      ${rulesBox(rules)}
       <div data-nt-result></div>`;
     return {
       markup,
       wire(el) {
         const ctl = MQ.cfg.wire(el, [g], { flush: true, bar: false, onChange: () => askAgain(el, channel) });
         $('[data-nt-kinds]', el).replaceChildren(MQ.seg(kinds, kind, v => { kind = v; }, 'Kind'));
+        $('[data-nt-when]', el).replaceChildren(MQ.seg(WHEN, when, v => { when = v; showWhen(el); }, 'When'));
+        showWhen(el);
         syncGroups(el);
         el.addEventListener('change', e => {
           if (e.target.closest('.nt-events')) syncGroups(el);
@@ -352,7 +408,7 @@
         });
         el.addEventListener('click', e => {
           const b = e.target.closest('[data-nt-all]'); if (!b) return;
-          const boxes = $$(`[data-nt-group="${CSS.escape(b.dataset.ntAll)}"] input[type="checkbox"]`, el);
+          const boxes = $$('input[type="checkbox"]', b.closest('.nt-group'));
           const on = !boxes.every(x => x.checked);
           boxes.forEach(x => { x.checked = on; });
           syncGroups(el);
@@ -381,7 +437,12 @@
           if (channel && f.destination && !f.secret && !take && where(v) === where(channel.settings?.[f.key] ?? f.default ?? '')) continue;
           settings[f.key] = v;
         }
-        return { name: values.name, settings, events: $$('.nt-events input:checked', el).map(x => x.value), kinds: kind === KIND_ALL ? [] : [kind] };
+        return { name: values.name, settings, events: $$('[data-nt-group] input:checked', el).map(x => x.value), kinds: kind === KIND_ALL ? [] : [kind], rules: readRules(el) };
+      },
+      /* A list with no box ticked would mean every one: it is asked about before anything is sent. */
+      missing(el) {
+        const none = $$('[data-nt-pick]', el).filter(p => !$('input:checked', p));
+        return none.length ? Object.fromEntries(none.map(p => [`rules.${p.dataset.ntPick}`, 'Select at least one'])) : null;
       },
       /* The server's reasons, under the fields they are about. */
       errors(el, errors) {
@@ -421,6 +482,8 @@
   }
 
   async function save(el, f, type, channel, btn, done) {
+    const missing = f.missing(el);
+    if (missing) { f.errors(el, missing); $(`[data-nt-err="${CSS.escape(Object.keys(missing)[0])}"]`, el).scrollIntoView({ block: 'nearest' }); return; }
     busy(btn, true);
     const v = f.read(el);
     const r = channel
@@ -454,7 +517,7 @@
   /* The events or the kind of a saved channel differ from what is saved. */
   function chosenChanged(el, channel) {
     if (!channel) return true;
-    const now = $$('.nt-events input:checked', el).map(x => x.value).sort().join();
+    const now = $$('[data-nt-group] input:checked', el).map(x => x.value).sort().join();
     return now !== [...(channel.events || [])].sort().join();
   }
 
@@ -495,7 +558,7 @@
     const dr = MQ.drawer({
       title: channel.name, sub: MQ.join([channel.typeLabel, channel.destination], ' · '), wide: true, cls: 'st-drawer',
       art: html`<span class="st-mono st-mono--lg">${fmt.initials(channel.typeLabel || channel.type).slice(0, 2)}</span>`,
-      head: html`<div class="mq-row st-dhead">${MQ.badge(key, label)}</div>`,
+      head: html`<div class="mq-row st-dhead">${MQ.badge(key, label)}${channel.held ? html`<span class="muted" data-nt-held>${MQ.plural(channel.held.count, 'message')} waiting${channel.held.until ? ` until ${fmt.datetime(channel.held.until)}` : ''}</span>` : ''}</div>`,
       body: html`${f.markup}<h4>Deliveries</h4><div data-nt-mine></div>`,
       foot: actions(channel),
       onClose: () => { MQ.table.unmark?.(); if (MQ.hash.get('open')) MQ.hash.set({ open: null }); },

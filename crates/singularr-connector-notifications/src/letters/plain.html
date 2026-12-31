@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{subject}}</title>
+</head>
+<body style="margin:0;padding:20px;font-family:'Segoe UI',-apple-system,BlinkMacSystemFont,Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:23px">
+<p>Hello {{person}},</p>
+<p><strong>{{heading}}: {{title}}</strong>{{#details}}<br>{{details}}{{/details}}</p>
+<p>{{message}}</p>
+{{#link}}<p><a href="{{link}}">{{button}}</a></p>{{/link}}
+<p style="font-size:13px;line-height:19px">{{site}}. <a href="{{stop}}">Choose which emails you get</a></p>
+</body>
+</html>

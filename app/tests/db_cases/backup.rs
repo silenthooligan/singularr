@@ -286,6 +286,8 @@ async fn seed_pending_request_mail(pool: &PgPool) {
         INSERT INTO request_devices(plex_account_id,generation,portal_revision,name,endpoint,p256dh,auth,origin,mark)
             VALUES (7012,99,1,'Phone','https://push.example/x',repeat('B',87),repeat('A',22),
                 'https://requests.example.org',repeat('ab',32));
+        INSERT INTO request_addresses(plex_account_id,generation,portal_revision,sealed,shown,origin)
+            VALUES (7012,99,1,decode(repeat('ab',60),'hex'),'s…@example.org','https://requests.example.org');
         WITH channel AS (
         INSERT INTO notification_channels(type,name,created_by,updated_by,destination_by)
         VALUES('email','Private','user:fixture','user:fixture','user:fixture') RETURNING id,updated_at
@@ -466,7 +468,8 @@ async fn the_tables_and_columns_a_backup_names_exist() {
             assert!(tables.iter().any(|t| t == table), "{table} is gone");
         }
     }
-    // Every column that holds sealed values is one the check opens.
+    // Every column that holds sealed values is one the check opens, or an address that a restore
+    // removes.
     let sealed: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname::text || '.' || a.attname::text
          FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
@@ -478,7 +481,9 @@ async fn the_tables_and_columns_a_backup_names_exist() {
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    assert_eq!(sealed, backup::SEALED);
+    let mut named = [backup::SEALED, backup::SEALED_ADDRESSES].concat();
+    named.sort_unstable();
+    assert_eq!(sealed, named);
     t.drop_db().await;
 }
 
@@ -630,6 +635,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
             "request_recipients"
             | "request_watchlists"
             | "request_inventory_checks"
+            | "request_addresses"
             | "request_devices" => {
                 assert_eq!(
                     rows_of(&source.pool, table, "true").await.len(),

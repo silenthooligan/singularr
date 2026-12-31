@@ -61,6 +61,12 @@ pub const SEALED: &[&str] = &[
     "service_connections.sealed",
 ];
 
+/// The sealed columns the check does not open: the email addresses of the people who request,
+/// sealed by the request site for the address key, which the connection key derives. A restore
+/// removes them, and each person's next sign-in brings theirs again.
+pub const SEALED_ADDRESSES: &[&str] =
+    &["request_addresses.sealed", "request_letter_choices.sealed"];
+
 /// What a restore check reads back, by group: one line each with its tables' rows.
 pub const GROUPS: &[(&str, &[&str])] = &[
     (

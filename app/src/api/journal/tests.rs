@@ -545,6 +545,13 @@ fn every_kind() -> Vec<Event> {
             json!({"name":"Chrome on Android"}),
         ),
         ev(
+            "request_letters_changed",
+            "request_letters",
+            "rules",
+            "user:owner@example.org",
+            json!({"server":2,"letters":["available"],"notices":["available"],"look":"poster","own_words":["available"]}),
+        ),
+        ev(
             "request_watchlist_permission",
             "request_viewer",
             "7",

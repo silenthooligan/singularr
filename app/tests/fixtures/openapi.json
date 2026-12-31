@@ -18672,6 +18672,259 @@
         }
       }
     },
+    "/api/v1/requests/letters": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "The rules, and what they can be made of: the email channels, the kinds of update, the looks\nand the fields of a template.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "read",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LetterView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Save the rules. They hold for the updates from now on.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "save",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LetterRules"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The rules changed since they were read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Nothing was saved: why, by key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelRefused"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/letters/preview": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "The letter as it would be sent, with a title of this library. Nothing is sent.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LetterDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LetterPreview"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Not a letter: why, by key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelRefused"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/letters/test": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Send the letter once, to the recipients of the email channel. No person who requests gets it.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "test",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LetterDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestOutcome"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Held after a restore until the owner resumes (`singularr.held`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Not a letter: why, by key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelRefused"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many tests this minute: `Retry-After` says when",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/migrations/seerr/apply": {
       "post": {
         "tags": [
@@ -28773,13 +29026,17 @@
           "name": {
             "type": "string"
           },
+          "rules": {
+            "$ref": "#/components/schemas/Rules",
+            "description": "What else narrows it, and when it is told."
+          },
           "settings": {
             "type": "object",
             "description": "The type's fields by key, its secrets among them."
           },
           "type": {
             "type": "string",
-            "description": "`slack`, `discord`, `email`, `webhook`, `ntfy`, `telegram`, `pushover` or `gotify`."
+            "description": "`slack`, `discord`, `teams`, `matrix`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`,\n`pushbullet`, `gotify` or `apprise`."
           }
         }
       },
@@ -28815,6 +29072,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "rules": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Rules",
+                "description": "All of its rules: given, they replace the ones it has."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "settings": {
@@ -28856,6 +29124,7 @@
           "secrets",
           "events",
           "kinds",
+          "rules",
           "destination",
           "state",
           "createdAt",
@@ -28889,6 +29158,17 @@
               "type": "string"
             }
           },
+          "held": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HeldView",
+                "description": "What waits for the end of its quiet hours or for its daily message."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "type": "integer",
             "format": "int64"
@@ -28919,6 +29199,10 @@
               "null"
             ],
             "description": "A dedicated recipient channel. Only returned to the owner."
+          },
+          "rules": {
+            "$ref": "#/components/schemas/Rules",
+            "description": "What else narrows it, and when it is told. Without the people when a key asks."
           },
           "secrets": {
             "type": "object",
@@ -32001,7 +32285,7 @@
           },
           "event": {
             "type": "string",
-            "description": "The event (`file.upgraded`), or `test`."
+            "description": "The event (`file.upgraded`), `summary` (several events in one message), or `test`."
           },
           "finishedAt": {
             "type": [
@@ -37507,57 +37791,22 @@
       },
       "HeldView": {
         "type": "object",
-        "description": "A file held now, scored by Singularr and by the manager.",
+        "description": "The messages that wait for a channel's own time.",
         "required": [
-          "copyId",
-          "file",
-          "release",
-          "episodes",
-          "size",
-          "edition",
-          "singularr",
-          "manager"
+          "count"
         ],
         "properties": {
-          "copyId": {
-            "type": "integer",
-            "format": "int64",
-            "description": "The file's id in the catalog; what a release's `against` names."
-          },
-          "edition": {
-            "type": "string"
-          },
-          "episodes": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32"
-            }
-          },
-          "file": {
-            "type": "string",
-            "description": "The file name."
-          },
-          "manager": {
-            "$ref": "#/components/schemas/ManagerScore"
-          },
-          "release": {
-            "type": "string",
-            "description": "The release name the file was scored by."
-          },
-          "season": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
-          },
-          "singularr": {
-            "$ref": "#/components/schemas/HeldScore"
-          },
-          "size": {
+          "count": {
             "type": "integer",
             "format": "int64"
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When they go, as one message. None while it is reckoned again."
           }
         }
       },
@@ -39946,6 +40195,45 @@
           }
         }
       },
+      "Kind": {
+        "type": "object",
+        "description": "A kind of update a person can be told about.",
+        "required": [
+          "id",
+          "label",
+          "choice",
+          "byDefault",
+          "heading",
+          "message",
+          "button"
+        ],
+        "properties": {
+          "button": {
+            "type": "string"
+          },
+          "byDefault": {
+            "type": "boolean",
+            "description": "Told unless the owner says otherwise."
+          },
+          "choice": {
+            "type": "string",
+            "description": "Which of the person's two choices covers it: `decisions` or `ready`."
+          },
+          "heading": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "The stage of a request, or `automatic` for an approval by rule."
+          },
+          "label": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
       "LabelStat": {
         "type": "object",
         "description": "A label by its plays: a resolution, a reason.",
@@ -40100,6 +40388,257 @@
           "held": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "LetterDraft": {
+        "type": "object",
+        "description": "A letter to look at or to test, saved or not.",
+        "required": [
+          "kind",
+          "look"
+        ],
+        "properties": {
+          "dark": {
+            "type": "boolean",
+            "description": "Preview only: as a mail program in dark shows it."
+          },
+          "kind": {
+            "type": "string"
+          },
+          "look": {
+            "type": "string"
+          },
+          "ownHtml": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Test only: the email channel to send it by, to that channel's recipients."
+          },
+          "words": {
+            "$ref": "#/components/schemas/Words"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LetterField": {
+        "type": "object",
+        "required": [
+          "name",
+          "about",
+          "inWords"
+        ],
+        "properties": {
+          "about": {
+            "type": "string"
+          },
+          "inWords": {
+            "type": "boolean",
+            "description": "Whether a subject, a heading or a message can use it too."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "LetterLookView": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "html"
+        ],
+        "properties": {
+          "html": {
+            "type": "string",
+            "description": "The template as shipped: something to start one's own from."
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "LetterPeople": {
+        "type": "object",
+        "description": "How many of the people who can ask are reached. No names and no addresses.",
+        "required": [
+          "reached",
+          "choseNone",
+          "waiting"
+        ],
+        "properties": {
+          "choseNone": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reached": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Their address comes with their next sign-in."
+          }
+        }
+      },
+      "LetterPreview": {
+        "type": "object",
+        "required": [
+          "subject",
+          "html",
+          "text"
+        ],
+        "properties": {
+          "html": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "LetterRules": {
+        "type": "object",
+        "description": "The rules as one form saves them.",
+        "required": [
+          "revision",
+          "letters",
+          "notices",
+          "look"
+        ],
+        "properties": {
+          "letters": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Kinds of update told by email."
+          },
+          "look": {
+            "type": "string",
+            "description": "`poster`, `compact`, `plain` or `own`."
+          },
+          "notices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Kinds of update told on a person's own devices."
+          },
+          "ownHtml": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owner's own template. It is kept while another look is in use."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision these rules were read at. A save over another one is refused."
+          },
+          "server": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The email channel whose mail server sends. Absent: no email."
+          },
+          "words": {
+            "type": "object",
+            "description": "The owner's words by kind of update. What is absent or empty is the shipped text.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Words"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "LetterServer": {
+        "type": "object",
+        "description": "An email channel that can send the letters.",
+        "required": [
+          "id",
+          "name",
+          "from",
+          "on"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "The sender's address."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          }
+        }
+      },
+      "LetterView": {
+        "type": "object",
+        "required": [
+          "rules",
+          "servers",
+          "kinds",
+          "looks",
+          "fields",
+          "people"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LetterField"
+            }
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Kind"
+            }
+          },
+          "looks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LetterLookView"
+            }
+          },
+          "people": {
+            "$ref": "#/components/schemas/LetterPeople"
+          },
+          "rules": {
+            "$ref": "#/components/schemas/LetterRules"
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LetterServer"
+            }
           }
         }
       },
@@ -45466,6 +46005,7 @@
           "groups",
           "events",
           "kinds",
+          "libraries",
           "channels",
           "deliveries"
         ],
@@ -45501,6 +46041,20 @@
               "$ref": "#/components/schemas/Named"
             },
             "description": "The kinds a channel may narrow to."
+          },
+          "libraries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Named"
+            },
+            "description": "The libraries a channel may narrow to."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The people a channel may narrow the requests to, by the name on their requests. Only\nreturned to the owner."
           },
           "types": {
             "type": "array",
@@ -51682,6 +52236,23 @@
           }
         }
       },
+      "Quiet": {
+        "type": "object",
+        "description": "Between these two times, on the installation's clock (`22:00`, `07:00`). They may lie on two\ndays.",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "QuotaCharge": {
         "type": "object",
         "required": [
@@ -55150,6 +55721,54 @@
             "description": "`import`, `request` or `library`."
           }
         }
+      },
+      "Rules": {
+        "type": "object",
+        "description": "The rules of one channel.",
+        "properties": {
+          "daily": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Everything waits for this time of the day (`08:00`) and goes as one message.",
+            "default": null
+          },
+          "libraries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The libraries it is told about, by id. None: every library.",
+            "default": []
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The people whose requests it is told about, by the name on the request. None: everyone.",
+            "default": []
+          },
+          "problemsNow": {
+            "type": "boolean",
+            "description": "Problems go at once all the same.",
+            "default": true
+          },
+          "quiet": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Quiet",
+                "description": "What happens in these hours waits until they end."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "additionalProperties": false
       },
       "RulesView": {
         "type": "object",
@@ -63705,7 +64324,7 @@
           },
           "type": {
             "type": "string",
-            "description": "`slack`, `discord`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`, `gotify`, `push`."
+            "description": "`slack`, `discord`, `teams`, `matrix`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`,\n`pushbullet`, `gotify`, `apprise`, `push`."
           }
         }
       },
@@ -64577,7 +65196,7 @@
           },
           "event": {
             "type": "string",
-            "description": "The event: `file.upgraded`, or `test`."
+            "description": "The event: `file.upgraded`, `summary` for several events in one message, or `test`."
           },
           "eventId": {
             "type": [
@@ -64594,13 +65213,13 @@
           },
           "group": {
             "type": "string",
-            "description": "The group's id, or `test`."
+            "description": "The group's id, `summary` or `test`."
           },
           "journal": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/JournalEvent",
-                "description": "The journal event, or null for a test. Demand reports use a system actor to keep the reporter private."
+                "description": "The journal event, or null for a test and for a summary. Demand reports use a system actor to keep the reporter private."
               },
               {
                 "type": "null"
@@ -64699,6 +65318,25 @@
             "type": "string"
           }
         }
+      },
+      "Words": {
+        "type": "object",
+        "description": "The owner's words for one kind of update. What is empty is the shipped text.",
+        "properties": {
+          "heading": {
+            "type": "string",
+            "default": ""
+          },
+          "message": {
+            "type": "string",
+            "default": ""
+          },
+          "subject": {
+            "type": "string",
+            "default": ""
+          }
+        },
+        "additionalProperties": false
       },
       "WorkerCountsView": {
         "type": "object",
@@ -65430,7 +66068,7 @@
     },
     {
       "name": "notifications",
-      "description": "Channels (Slack, Discord, email, webhooks, ntfy, Telegram, Pushover, Gotify, devices), the events they subscribe to, and what was sent to them"
+      "description": "Channels (Slack, Discord, Microsoft Teams, Matrix, email, webhooks, ntfy, Telegram, Pushover, Pushbullet, Gotify, Apprise, devices), the events they subscribe to, the rules they follow, and what was sent to them"
     },
     {
       "name": "stats",

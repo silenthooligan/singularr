@@ -517,7 +517,15 @@ async fn numbers_have_to_match_only_where_they_decide_something() {
     );
     assert_eq!(plan["notes"][0]["source"], 50);
     assert_eq!(left(&plan).len(), 0);
-    // Another series altogether.
+    // Another series altogether, and no other record is found for it.
+    answer(&format!("{TMDB}/find/"), json!({"tv_results":[]}));
+    answer(&format!("{TMDB}/search/"), json!({"results":[]}));
+    transport.answer(
+        Method::Get,
+        "https://api.tvmaze.com/lookup/shows?",
+        404,
+        "{}",
+    );
     tmdb(json!(999), &[(0, 2), (1, 1)]);
     assert_eq!(
         left(&review().await),
@@ -556,6 +564,11 @@ async fn numbers_have_to_match_only_where_they_decide_something() {
     .execute(&db.pool)
     .await
     .unwrap();
+    answer(
+        &format!("{TMDB}/tv/514?"),
+        json!({"id":514,"external_ids":{"tvdb_id":701},
+            "seasons":[{"season_number":1,"episode_count":1}]}),
+    );
     transport.answer(
         Method::Get,
         &format!("{SONARR}/api/v3/series/60"),
@@ -646,6 +659,22 @@ async fn a_show_with_no_number_or_a_wrong_one_moves_by_its_own() {
     assert_eq!(
         left(&plan),
         [(80, "Not found on TMDB, TVDB or TVmaze".to_string())]
+    );
+    // A service that does not answer is not a show that nobody lists.
+    transport.answer(
+        Method::Get,
+        "https://api.tvmaze.com/lookup/shows?thetvdb=703",
+        503,
+        "{}",
+    );
+    let plan = submit(&app, &body, StatusCode::OK).await;
+    assert_eq!(plan["sources"], json!([60, 70]), "{plan}");
+    assert_eq!(
+        left(&plan),
+        [(
+            80,
+            "TMDB, TVDB or TVmaze did not answer. Review it again.".to_string()
+        )]
     );
     let mut body = json!({"target":"tv","manager":"sonarr","titles":[60,70]});
     let plan = submit(&app, &body, StatusCode::OK).await;

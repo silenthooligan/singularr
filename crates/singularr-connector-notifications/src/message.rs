@@ -1,8 +1,15 @@
-use super::model::{EVENTS, Notice, Tone, artwork, group_of, label_of, tone_of};
+use super::model::{EVENTS, Notice, SUMMARY, Tone, artwork, group_of, label_of, tone_of};
 use chrono::SecondsFormat;
 use serde_json::{Value, json};
 
-const OPEN: &str = "Open title";
+/// The words on the way back: to the title, or to the workspace when a message is about several.
+fn open(n: &Notice) -> &'static str {
+    if n.event == SUMMARY {
+        "Open Singularr"
+    } else {
+        "Open title"
+    }
+}
 
 /// A formatted notice before the host attaches the address or credentials.
 pub enum Draft {
@@ -52,7 +59,7 @@ fn page_of(n: &Notice) -> String {
         "library" => "library",
         "processing" => "processing",
         "system" if n.event.starts_with("integration.") => "settings#tab=integrations",
-        "system" => "journal",
+        "system" | SUMMARY => "journal",
         // A test: where the device was turned on.
         _ => "settings#tab=notifications",
     }
@@ -87,6 +94,18 @@ pub(crate) fn pushover_draft(n: &Notice) -> Draft {
 pub(crate) fn gotify_draft(n: &Notice) -> Draft {
     Draft::Post(gotify(n))
 }
+pub(crate) fn teams_draft(n: &Notice) -> Draft {
+    Draft::Post(teams(n))
+}
+pub(crate) fn matrix_draft(n: &Notice) -> Draft {
+    Draft::Post(matrix(n))
+}
+pub(crate) fn pushbullet_draft(n: &Notice) -> Draft {
+    Draft::Post(pushbullet(n))
+}
+pub(crate) fn apprise_draft(n: &Notice) -> Draft {
+    Draft::Post(apprise(n))
+}
 
 /// At most `max` characters, with `...` where it was cut.
 pub fn cut(text: &str, max: usize) -> String {
@@ -99,7 +118,7 @@ pub fn cut(text: &str, max: usize) -> String {
 }
 
 /// The title with its year, or what the notice is about.
-fn about(n: &Notice) -> String {
+pub(crate) fn about(n: &Notice) -> String {
     match &n.title {
         Some(t) => match t.year {
             Some(year) => format!("{} ({year})", t.title),
@@ -148,7 +167,7 @@ fn group_id(event: &str) -> &'static str {
         .iter()
         .find(|e| e.id == event)
         .map(|e| e.group)
-        .unwrap_or("test")
+        .unwrap_or(if event == SUMMARY { SUMMARY } else { "test" })
 }
 
 /// Text for HTML: `&`, `<`, `>` and quotes escaped.
@@ -344,7 +363,7 @@ fn telegram(n: &Notice) -> Value {
         }
     }
     if let Some(link) = &n.link {
-        text.push_str(&format!("\n\n<a href=\"{}\">{OPEN}</a>", html(link)));
+        text.push_str(&format!("\n\n<a href=\"{}\">{}</a>", html(link), open(n)));
     }
     let preview = match poster(n) {
         Some(poster) => json!({"url": poster, "prefer_small_media": true}),
@@ -370,7 +389,7 @@ fn pushover(n: &Notice) -> Value {
     });
     if let Some(link) = &n.link {
         body["url"] = json!(link);
-        body["url_title"] = json!(OPEN);
+        body["url_title"] = json!(open(n));
     }
     body
 }
@@ -388,7 +407,7 @@ fn gotify(n: &Notice) -> Value {
         }
     }
     if let Some(link) = &n.link {
-        message.push_str(&format!("\n\n[{OPEN}]({link})"));
+        message.push_str(&format!("\n\n[{}]({link})", open(n)));
     }
     let mut shown = json!({});
     if let Some(link) = &n.link {
@@ -408,6 +427,133 @@ fn gotify(n: &Notice) -> Value {
     })
 }
 
+/// An Adaptive Card, as a Teams workflow posts it. Every text is a run: Teams reads no marks in
+/// it, so a title with a star or a bracket stays as it is, and nothing in it mentions anyone.
+fn teams(n: &Notice) -> Value {
+    let line =
+        |runs: Vec<Value>| json!({"type": "RichTextBlock", "spacing": "Small", "inlines": runs});
+    let run = |text: &str| json!({"type": "TextRun", "text": cut(text, 2000)});
+    let color = match tone_of(&n.event) {
+        Tone::Ok => "Good",
+        Tone::Bad => "Attention",
+        Tone::Warn => "Warning",
+        Tone::Info | Tone::Proc => "Accent",
+    };
+    let mut words = vec![json!({"type": "RichTextBlock", "inlines": [
+        {"type": "TextRun", "text": label_of(&n.event), "color": color, "weight": "Bolder", "size": "Small"},
+    ]})];
+    let about = about(n);
+    if !about.is_empty() {
+        words.push(line(vec![
+            json!({"type": "TextRun", "text": cut(&about, 500), "weight": "Bolder", "size": "Medium"}),
+        ]));
+    }
+    if !n.summary.trim().is_empty() {
+        words.push(line(vec![run(&n.summary)]));
+    }
+    for f in &n.facts {
+        words.push(line(vec![
+            json!({"type": "TextRun", "text": format!("{}: ", f.label), "isSubtle": true}),
+            run(&f.value),
+        ]));
+    }
+    words.push(line(vec![
+        json!({"type": "TextRun", "text": format!("{}, {}", group_of(&n.event), when(n)), "isSubtle": true, "size": "Small"}),
+    ]));
+    let body = match poster(n) {
+        Some(src) => json!([{"type": "ColumnSet", "columns": [
+            {"type": "Column", "width": "auto", "items": [
+                {"type": "Image", "url": src, "width": "80px", "altText": cut(&about, 200)},
+            ]},
+            {"type": "Column", "width": "stretch", "items": words},
+        ]}]),
+        None => Value::Array(words),
+    };
+    let mut card = json!({
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "body": body,
+    });
+    if let Some(link) = &n.link {
+        card["actions"] = json!([{"type": "Action.OpenUrl", "title": open(n), "url": link}]);
+    }
+    json!({
+        "type": "message",
+        "attachments": [{
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "contentUrl": Value::Null,
+            "content": card,
+        }],
+    })
+}
+
+/// A room message in plain text and in the HTML Matrix takes. It is `m.text`: clients stay silent
+/// for an `m.notice`.
+fn matrix(n: &Notice) -> Value {
+    let mut text = headline(n);
+    let mut formatted = format!("<strong>{}</strong>", html(&headline(n)));
+    if !n.summary.trim().is_empty() {
+        text.push_str(&format!("\n{}", n.summary));
+        formatted.push_str(&format!("<br>{}", html(&n.summary)));
+    }
+    if !n.facts.is_empty() {
+        formatted.push_str("<ul>");
+        for f in &n.facts {
+            text.push_str(&format!("\n{}: {}", f.label, f.value));
+            formatted.push_str(&format!("<li>{}: {}</li>", html(&f.label), html(&f.value)));
+        }
+        formatted.push_str("</ul>");
+    }
+    if let Some(link) = &n.link {
+        text.push_str(&format!("\n{}: {link}", open(n)));
+        if n.facts.is_empty() {
+            formatted.push_str("<br>");
+        }
+        formatted.push_str(&format!("<a href=\"{}\">{}</a>", html(link), open(n)));
+    }
+    json!({
+        "msgtype": "m.text",
+        "body": text,
+        "format": "org.matrix.custom.html",
+        "formatted_body": formatted,
+        // No text of a message may ping anyone.
+        "m.mentions": {},
+    })
+}
+
+fn pushbullet(n: &Notice) -> Value {
+    let mut body = json!({
+        "type": "note",
+        "title": cut(&headline(n), 250),
+        "body": cut(&plain_text(n), 4096),
+    });
+    if let Some(link) = &n.link {
+        body["type"] = json!("link");
+        body["url"] = json!(link);
+    }
+    body
+}
+
+/// What an Apprise server passes on: plain text, which it turns into each service's own form.
+fn apprise(n: &Notice) -> Value {
+    let mut text = plain_text(n);
+    if let Some(link) = &n.link {
+        text.push_str(&format!("\n{}: {link}", open(n)));
+    }
+    json!({
+        "title": cut(&headline(n), 250),
+        "body": cut(&text, 8000),
+        "type": match tone_of(&n.event) {
+            Tone::Ok => "success",
+            Tone::Bad => "failure",
+            Tone::Warn => "warning",
+            Tone::Info | Tone::Proc => "info",
+        },
+        "format": "text",
+    })
+}
+
 /// The text part of an email.
 fn mail_text(n: &Notice) -> String {
     let mut text = format!("{}\n\n{}\n", headline(n), text_of(n));
@@ -418,7 +564,7 @@ fn mail_text(n: &Notice) -> String {
         }
     }
     if let Some(link) = &n.link {
-        text.push_str(&format!("\n{OPEN}: {link}\n"));
+        text.push_str(&format!("\n{}: {link}\n", open(n)));
     }
     text.push_str(&format!("\n{}, {}\n", group_of(&n.event), when(n)));
     text
@@ -456,8 +602,9 @@ fn mail_html(n: &Notice) -> String {
         .as_ref()
         .map(|href| {
             format!(
-                "<p style=\"margin:16px 0 0\"><a href=\"{}\" style=\"display:inline-block;padding:8px 14px;border-radius:4px;background:#5daeff;color:#ffffff;text-decoration:none;font-size:13px\">{OPEN}</a></p>",
-                html(href)
+                "<p style=\"margin:16px 0 0\"><a href=\"{}\" style=\"display:inline-block;padding:8px 14px;border-radius:4px;background:#5daeff;color:#ffffff;text-decoration:none;font-size:13px\">{}</a></p>",
+                html(href),
+                open(n)
             )
         })
         .unwrap_or_default();

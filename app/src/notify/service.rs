@@ -12,6 +12,11 @@
 //!   stored, so a restart does not create a second delivery for the same event. A channel's cursor starts at the event of its
 //!   own creation: nothing from before it is sent. A disabled channel's cursor moves without a
 //!   delivery. A channel enabled again starts at that change.
+//! - **Rules.** A channel may be told about some libraries or people only, and at its own times
+//!   ([`super::rules`]). What waits for the end of its quiet hours or for its daily message is
+//!   kept (`notification_held`) and becomes one delivery when its time comes. What the channel
+//!   no longer wants by then is dropped, and so is everything that waits once it is disabled.
+//!   When its rules change, the wait is reckoned again.
 //! - **Sending.** A delivery is claimed (its attempt counted) before anything is sent. Three
 //!   attempts, 30 s and then 2 min apart; after the third it is failed, and the channel shows
 //!   it. An attempt a stop cut short counts, and the delivery waits again.
@@ -39,6 +44,7 @@
 //!   channel is removed with a journal event.
 
 mod request_devices;
+pub mod request_letters;
 mod request_mail;
 pub(crate) use request_mail::dedicated;
 
@@ -47,7 +53,8 @@ use super::device::{self, DeviceInput};
 use super::message::{self, Message};
 use super::model::{self, ChannelType, Checked, Errors, Notice};
 use super::push_key;
-use super::store::{self, ChannelRow, ChannelWrite, DeliveryRow, Ended, NewDelivery};
+use super::rules::Rules;
+use super::store::{self, ChannelRow, ChannelWrite, DeliveryRow, Ended, NewDelivery, NewHeld};
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::{Journal, event};
 use crate::core::model::{Event, SINGULARR};
@@ -185,10 +192,21 @@ fn signed_webhook(channel: &ChannelRow) -> bool {
             .is_some_and(|s| !s.is_empty())
 }
 
+/// The address of a channel as the way out lists it. Matrix takes each message under a name of
+/// its own below it.
+fn listed_target(kind: ChannelType, label: &str, checked: &Checked) -> Option<Target> {
+    let target = Target::new(label, &model::target(kind, checked)?).ok()?;
+    Some(match kind {
+        ChannelType::Matrix => target.numbered(),
+        _ => target,
+    })
+}
+
 fn queued_notice(channel: &ChannelRow, notice: &Notice) -> Value {
     let mut value = serde_json::to_value(notice).unwrap_or(Value::Null);
     // Private queue metadata. The sender only serializes the typed notice.
-    if (notice.event == "request.updates" || channel.kind == "email")
+    if (matches!(notice.event.as_str(), "request.updates" | model::SUMMARY)
+        || channel.kind == "email")
         && let Some(map) = value.as_object_mut()
     {
         map.insert(
@@ -250,7 +268,8 @@ impl ReplayDelivery {
 /// `Debug`.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 pub struct ChannelInput {
-    /// `slack`, `discord`, `email`, `webhook`, `ntfy`, `telegram`, `pushover` or `gotify`.
+    /// `slack`, `discord`, `teams`, `matrix`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`,
+    /// `pushbullet`, `gotify` or `apprise`.
     #[serde(rename = "type")]
     pub kind: String,
     pub name: String,
@@ -266,6 +285,9 @@ pub struct ChannelInput {
     /// `movie`, `show`; none: both.
     #[serde(default)]
     pub kinds: Vec<String>,
+    /// What else narrows it, and when it is told.
+    #[serde(default)]
+    pub rules: Rules,
 }
 
 /// A change to a channel (`PATCH /api/v1/notifications/channels/{id}`). What it leaves out
@@ -279,6 +301,8 @@ pub struct ChannelPatch {
     pub settings: Option<Map<String, Value>>,
     pub events: Option<Vec<String>>,
     pub kinds: Option<Vec<String>>,
+    /// All of its rules: given, they replace the ones it has.
+    pub rules: Option<Rules>,
 }
 
 /// A channel to test before it is saved (`POST /api/v1/notifications/test`).
@@ -332,6 +356,24 @@ impl From<sqlx::Error> for ChangeError {
     }
 }
 
+/// What the dispatcher asks the workspace's settings for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    /// The time zone the rules' times are in, by its IANA name.
+    pub zone: String,
+    /// The page a message about several events opens.
+    pub page: Option<String>,
+}
+
+impl Default for Workspace {
+    fn default() -> Workspace {
+        Workspace {
+            zone: "UTC".to_string(),
+            page: None,
+        }
+    }
+}
+
 /// Turns journal events into notices: the event as the journal route gives it, its title
 /// card, its facts, the link to its title. The layers above have the words and the cards;
 /// the dispatcher is handed one.
@@ -339,6 +381,11 @@ impl From<sqlx::Error> for ChangeError {
 pub trait Describe: Send + Sync {
     /// One notice for each event, in order. Each comes with the notification event it is.
     async fn describe(&self, events: &[(Event, &'static str)]) -> Result<Vec<Notice>, String>;
+
+    /// The workspace's own clock and page.
+    fn workspace(&self) -> Workspace {
+        Workspace::default()
+    }
 }
 
 /// One attempt to send a message.
@@ -472,8 +519,8 @@ fn from_a_form(kind: &str) -> Result<(), ChangeError> {
 /// The field that holds the address of an HTTP channel, for an error about it.
 fn address_field(kind: ChannelType) -> &'static str {
     match kind {
-        ChannelType::Ntfy | ChannelType::Gotify => "settings.server",
-        ChannelType::Telegram | ChannelType::Pushover => "settings.token",
+        ChannelType::Ntfy | ChannelType::Gotify | ChannelType::Matrix => "settings.server",
+        ChannelType::Telegram | ChannelType::Pushover | ChannelType::Pushbullet => "settings.token",
         ChannelType::Email => "settings.host",
         ChannelType::Push => "endpoint",
         _ => "settings.url",
@@ -493,7 +540,7 @@ fn channel_body(row: &ChannelRow, changed: &[String]) -> Value {
     })
 }
 
-/// What a change changed, by name: `name`, `enabled`, `events`, `kinds`, `settings.<field>`,
+/// What a change changed, by name: `name`, `enabled`, `events`, `kinds`, `rules`, `settings.<field>`,
 /// `secret.<field>` (a secret's name, never its value).
 fn changes(old: &ChannelRow, new: &ChannelRow) -> Vec<String> {
     let mut out = Vec::new();
@@ -508,6 +555,9 @@ fn changes(old: &ChannelRow, new: &ChannelRow) -> Vec<String> {
     }
     if old.kinds != new.kinds {
         out.push("kinds".to_string());
+    }
+    if old.rules != new.rules {
+        out.push("rules".to_string());
     }
     changed_keys("settings", &old.settings, &new.settings, &mut out);
     changed_keys("secret", &old.secrets, &new.secrets, &mut out);
@@ -558,6 +608,7 @@ struct Valid {
     checked: Checked,
     events: Vec<String>,
     kinds: Vec<String>,
+    rules: Rules,
 }
 
 /// What a channel is checked with, and who asks.
@@ -569,6 +620,7 @@ struct Asked<'a> {
     stored: Option<&'a Checked>,
     events: &'a [String],
     kinds: &'a [String],
+    rules: &'a Rules,
 }
 
 /// Each caller's tests of the last minute, by the caller's actor. Every clone shares them.
@@ -827,9 +879,7 @@ impl Notifier {
     /// List a channel's address in the way out, or take it off when it has none.
     fn list(&self, id: i64, kind: ChannelType, checked: &Checked) {
         let key = target_key(id);
-        let target = model::target(kind, checked)
-            .and_then(|url| Target::new(&target_label(kind, id), &url).ok());
-        match target {
+        match listed_target(kind, &target_label(kind, id), checked) {
             Some(t) => self.out.targets().put(&key, t),
             None => self.out.targets().remove(&key),
         }
@@ -842,6 +892,13 @@ impl Notifier {
         let name = keep(&mut errors, "name", model::check_name(asked.name));
         let events = keep(&mut errors, "events", model::check_events(asked.events));
         let kinds = keep(&mut errors, "kinds", model::check_kinds(asked.kinds));
+        let rules = match asked.rules.check() {
+            Ok(rules) => Some(rules),
+            Err(e) => {
+                errors.extend(e);
+                None
+            }
+        };
         let Some(kind) = ChannelType::parse(asked.kind) else {
             errors.insert("type".to_string(), "Not a type of channel".to_string());
             return Err(errors);
@@ -865,14 +922,17 @@ impl Notifier {
                 "An integration's address".to_string(),
             );
         }
-        match (name, events, kinds, checked) {
-            (Some(name), Some(events), Some(kinds), Some(checked)) if errors.is_empty() => {
+        match (name, events, kinds, rules, checked) {
+            (Some(name), Some(events), Some(kinds), Some(rules), Some(checked))
+                if errors.is_empty() =>
+            {
                 Ok(Valid {
                     kind,
                     name,
                     checked,
                     events,
                     kinds,
+                    rules,
                 })
             }
             _ => Err(errors),
@@ -961,6 +1021,7 @@ impl Notifier {
         store::lock_devices(tx.conn()).await?;
         let known = store::device(tx.conn(), &v.mark).await?;
         let kinds = known.as_ref().map(|k| k.kinds.clone()).unwrap_or_default();
+        let rules = known.as_ref().map(|k| k.rules.clone()).unwrap_or_default();
         let write = ChannelWrite {
             kind: ChannelType::Push.as_str(),
             name: known.as_ref().map_or(&v.name, |k| &k.name),
@@ -969,6 +1030,7 @@ impl Notifier {
             secrets: &v.checked.secrets,
             events: known.as_ref().map_or(&v.events, |k| &k.events),
             kinds: &kinds,
+            rules: &rules,
             by,
             destination_by: by,
         };
@@ -1038,6 +1100,7 @@ impl Notifier {
                 stored: None,
                 events: &input.events,
                 kinds: &input.kinds,
+                rules: &input.rules,
             })
             .map_err(ChangeError::Invalid)?;
         self.judge_destination(v.kind, &v.checked, Scope::of(by), by)
@@ -1054,6 +1117,7 @@ impl Notifier {
                 secrets: &v.checked.secrets,
                 events: &v.events,
                 kinds: &v.kinds,
+                rules: &v.rules,
                 by,
                 destination_by: by,
             },
@@ -1095,6 +1159,15 @@ impl Notifier {
             .ok_or(ChangeError::NotFound)?;
         let stored = checked_of(&old);
         let scope = Scope::of(by);
+        // A key reads the rules without the people: what it writes back leaves them as they are.
+        let rules = match &patch.rules {
+            Some(given) if scope == Scope::Key && given.people.is_empty() => Rules {
+                people: old.rules.people.clone(),
+                ..given.clone()
+            },
+            Some(given) => given.clone(),
+            None => old.rules.clone(),
+        };
         let v = self
             .check(Asked {
                 scope,
@@ -1104,6 +1177,7 @@ impl Notifier {
                 stored: Some(&stored),
                 events: patch.events.as_deref().unwrap_or(&old.events),
                 kinds: patch.kinds.as_deref().unwrap_or(&old.kinds),
+                rules: &rules,
             })
             .map_err(ChangeError::Invalid)?;
         let moved = !model::same_destination_as(v.kind, &v.checked, &stored, scope);
@@ -1133,6 +1207,7 @@ impl Notifier {
                 secrets: &v.checked.secrets,
                 events: &v.events,
                 kinds: &v.kinds,
+                rules: &v.rules,
                 by,
                 destination_by,
             },
@@ -1158,6 +1233,8 @@ impl Notifier {
         }
         if !enabled || (row.kind == "email" && row.events.is_empty()) {
             store::drop_waiting(tx.conn(), id).await?;
+        } else if row.rules != old.rules {
+            store::rejudge(tx.conn(), id).await?;
         }
         tx.commit().await?;
         self.list(id, v.kind, &v.checked);
@@ -1198,13 +1275,22 @@ impl Notifier {
     ) -> Attempt {
         let started = Instant::now();
         let mut redact = checked.secret_values();
-        let mut attempt = match message::compose(kind, checked, notice, delivery) {
+        let message = message::compose(kind, checked, notice, delivery);
+        let named = matches!(message, Ok(Message::Put { .. }));
+        let mut attempt = match message {
             Err(why) => Attempt::failed(&why),
-            Ok(Message::Post {
-                url,
-                mut headers,
-                body,
-            }) => match host_port(&url) {
+            Ok(
+                Message::Post {
+                    url,
+                    mut headers,
+                    body,
+                }
+                | Message::Put {
+                    url,
+                    mut headers,
+                    body,
+                },
+            ) => match host_port(&url) {
                 None => Attempt::failed("Not an http or https address"),
                 Some((host, port)) => match self.addresses(&host, port, scope, known).await {
                     Err(why) => Attempt::refused(&why),
@@ -1229,7 +1315,11 @@ impl Notifier {
                             headers.push(("Singularr-Timestamp".into(), at.to_string()));
                             headers.push(("Singularr-Signature".into(), signature));
                         }
-                        let mut req = OutRequest::post(url, Body::Json(body));
+                        let mut req = if named {
+                            OutRequest::put(url, Body::Json(body))
+                        } else {
+                            OutRequest::post(url, Body::Json(body))
+                        };
                         for (name, value) in headers {
                             req = req.header(&name, value);
                         }
@@ -1487,6 +1577,7 @@ impl Notifier {
                 stored: stored.as_ref(),
                 events: &no_events,
                 kinds: &no_events,
+                rules: &Rules::default(),
             })
             .map_err(ChangeError::Invalid)?;
         if scope == Scope::Key
@@ -1514,16 +1605,15 @@ impl Notifier {
         let notice = model::test_notice(&v.name, kind, Utc::now());
         let key = format!("test:{}", uuid::Uuid::new_v4().simple());
         let waits = format!("notify:{}:{key}", kind.as_str());
-        let listed = model::target(kind, &v.checked)
-            .and_then(|url| Target::new(&format!("notify:{}:test", kind.as_str()), &url).ok())
-            .map(|target| {
-                self.out.targets().put(&key, target.waiting_as(&waits));
-                Listed {
-                    out: self.out.clone(),
-                    key: key.clone(),
-                    waits: waits.clone(),
-                }
-            });
+        let label = format!("notify:{}:test", kind.as_str());
+        let listed = listed_target(kind, &label, &v.checked).map(|target| {
+            self.out.targets().put(&key, target.waiting_as(&waits));
+            Listed {
+                out: self.out.clone(),
+                key: key.clone(),
+                waits: waits.clone(),
+            }
+        });
         let known = self.known().await;
         let attempt = self
             .deliver(kind, &v.checked, &notice, None, judged_as, &known, &key)
@@ -1542,8 +1632,19 @@ impl Notifier {
     }
 
     /// One round of the dispatcher: the journal past the channels' cursors, a page at a time,
-    /// into deliveries. Returns how many deliveries it wrote.
+    /// into deliveries, and into what waits for a channel's own time. Returns how many
+    /// deliveries it wrote.
     pub async fn dispatch(&self, describe: &dyn Describe) -> Result<u64, String> {
+        self.dispatch_at(describe, Utc::now()).await
+    }
+
+    /// [`Notifier::dispatch`] with the time the channels' quiet hours are judged at.
+    pub async fn dispatch_at(
+        &self,
+        describe: &dyn Describe,
+        now: DateTime<Utc>,
+    ) -> Result<u64, String> {
+        let zone = describe.workspace().zone;
         let mut written = 0;
         loop {
             let channels = store::channels(&self.pool)
@@ -1574,6 +1675,12 @@ impl Notifier {
             let updates = request_mail::notices(&self.pool, &ids)
                 .await
                 .map_err(|e| e.to_string())?;
+            // What the channels' rules look at: the event's own library and person.
+            let bodies: HashMap<i64, Value> = if channels.iter().any(|c| c.rules.narrows()) {
+                page.iter().map(|e| (e.id, e.body.clone())).collect()
+            } else {
+                HashMap::new()
+            };
             let wanted: Vec<(Event, &'static str)> = page
                 .into_iter()
                 .filter_map(|e| model::event_of(&e.kind, &e.body).map(|id| (e, id)))
@@ -1583,18 +1690,20 @@ impl Notifier {
             } else {
                 describe.describe(&wanted).await?
             };
-            let mut rows: Vec<NewDelivery> = Vec::new();
+            let mut found: Vec<(&ChannelRow, i64, &Notice)> = Vec::new();
             for c in channels.iter().filter(|c| c.enabled) {
+                let told = |id: i64, notice: &Notice| {
+                    id > c.last_event
+                        && model::wants(&c.events, &c.kinds, notice)
+                        && bodies
+                            .get(&id)
+                            .is_none_or(|body| c.rules.lets_through(&notice.event, body))
+                };
                 let timeline = c.events.iter().any(|id| id == "request.updates");
                 if timeline {
                     for (&id, notice) in &updates {
-                        if id > c.last_event && model::wants(&c.events, &c.kinds, notice) {
-                            rows.push(NewDelivery {
-                                channel_id: c.id,
-                                event_id: Some(id),
-                                event: notice.event.clone(),
-                                notice: queued_notice(c, notice),
-                            });
+                        if told(id, notice) {
+                            found.push((c, id, notice));
                         }
                     }
                 }
@@ -1602,20 +1711,42 @@ impl Notifier {
                     if timeline && updates.contains_key(&e.id) {
                         continue;
                     }
-                    if e.id > c.last_event && model::wants(&c.events, &c.kinds, notice) {
-                        rows.push(NewDelivery {
-                            channel_id: c.id,
-                            event_id: Some(e.id),
-                            event: notice.event.clone(),
-                            notice: queued_notice(c, notice),
-                        });
+                    if told(e.id, notice) {
+                        found.push((c, e.id, notice));
                     }
                 }
             }
-            rows.sort_by_key(|r| (r.channel_id, r.event_id));
+            found.sort_by_key(|(c, id, _)| (c.id, *id));
             let ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
             let stored: Result<u64, sqlx::Error> = async {
                 let mut tx = self.pool.begin().await?;
+                let mut until: HashMap<i64, Option<DateTime<Utc>>> = HashMap::new();
+                for (c, _, _) in &found {
+                    if c.rules.may_hold() && !until.contains_key(&c.id) {
+                        let at = store::held_until(&mut tx, &c.rules, &zone, now).await?;
+                        until.insert(c.id, at);
+                    }
+                }
+                let (mut rows, mut held) = (Vec::new(), Vec::new());
+                for (c, id, notice) in &found {
+                    let wait = until.get(&c.id).copied().flatten();
+                    match wait.filter(|_| c.rules.holds(&notice.event)) {
+                        Some(due_at) => held.push(NewHeld {
+                            channel_id: c.id,
+                            event_id: *id,
+                            event: notice.event.clone(),
+                            notice: serde_json::to_value(notice).unwrap_or(Value::Null),
+                            due_at,
+                        }),
+                        None => rows.push(NewDelivery {
+                            channel_id: c.id,
+                            event_id: Some(*id),
+                            event: notice.event.clone(),
+                            notice: queued_notice(c, notice),
+                        }),
+                    }
+                }
+                store::insert_held(&mut tx, &held).await?;
                 let added = store::insert_deliveries(&mut tx, &rows, Utc::now()).await?;
                 store::advance(&mut tx, &ids, last).await?;
                 tx.commit().await?;
@@ -1624,6 +1755,66 @@ impl Notifier {
             .await;
             written += stored.map_err(|e| e.to_string())?;
         }
+    }
+
+    /// What waited for a channel's own time and is due at `now`, as one delivery per channel: one
+    /// event as itself, several as a summary. An event the channel no longer wants is dropped.
+    /// While the workspace is held after a restore everything stays where it is. Returns how
+    /// many deliveries it wrote.
+    pub async fn release(
+        &self,
+        workspace: &Workspace,
+        now: DateTime<Utc>,
+    ) -> Result<u64, sqlx::Error> {
+        if crate::core::hold::held(&self.pool).await?.is_some() {
+            return Ok(0);
+        }
+        let mut written = 0;
+        for (id, reckon) in store::held_channels(&self.pool, now).await? {
+            let mut tx = self.pool.begin().await?;
+            // Locked: a change to the channel comes before all of this or after it.
+            let Some(c) = store::channel_for_release(&mut tx, id).await? else {
+                continue;
+            };
+            if reckon {
+                let until = store::held_until(&mut tx, &c.rules, &workspace.zone, now).await?;
+                store::hold_until(&mut tx, id, until.unwrap_or(now)).await?;
+            }
+            let notices: Vec<Notice> = store::take_held(&mut tx, id, now)
+                .await?
+                .into_iter()
+                .filter_map(|row| {
+                    let notice: Notice = serde_json::from_value(row.notice).ok()?;
+                    let told = c.enabled
+                        && model::wants(&c.events, &c.kinds, &notice)
+                        && row
+                            .body
+                            .is_none_or(|body| c.rules.lets_through(&notice.event, &body));
+                    told.then_some(notice)
+                })
+                .collect();
+            let notice = match notices.as_slice() {
+                [] => None,
+                [one] => Some(one.clone()),
+                several => Some(model::summary_notice(several, now, workspace.page.clone())),
+            };
+            if let Some(notice) = notice {
+                let row = NewDelivery {
+                    channel_id: id,
+                    event_id: notice.seq,
+                    event: notice.event.clone(),
+                    notice: queued_notice(&c, &notice),
+                };
+                written += store::insert_deliveries(&mut tx, &[row], now).await?;
+            }
+            tx.commit().await?;
+        }
+        Ok(written)
+    }
+
+    /// Each channel's messages that wait for its own time: how many, and until when.
+    pub async fn held(&self) -> Result<HashMap<i64, (i64, Option<DateTime<Utc>>)>, sqlx::Error> {
+        store::held(&self.pool).await
     }
 
     /// Send what is due at `now`, a round's worth at most. A failed attempt waits
@@ -1731,7 +1922,7 @@ impl Notifier {
             // Check the current row after claiming the attempt.
             let manual = d.notice.get("manualReplay").is_some();
             let current;
-            let private = d.event == "request.updates"
+            let private = matches!(d.event.as_str(), "request.updates" | model::SUMMARY)
                 || d.notice.get("channelRevision").is_some()
                 || channels
                     .get(&d.channel_id)
@@ -1835,7 +2026,7 @@ impl Notifier {
     }
 
     /// One round of the dispatcher, as its loop ran each turn: the journal into deliveries, then
-    /// the deliveries that are due. The next round comes when the next delivery is due, a minute
+    /// what waited for a channel's own time, then the deliveries that are due. The next round comes when the next delivery is due, a minute
     /// at most, after a failed round too. A commit asks for one sooner ([`spawn_trigger`]). An
     /// attempt that outlived its own lease is recovered first.
     pub async fn round(&self, describe: &dyn Describe) -> Result<Done, Failed> {
@@ -1855,6 +2046,9 @@ impl Notifier {
             Ok(n) => tracing::info!(deliveries = n, "notifications dispatched"),
             Err(e) => tracing::warn!(error = %e, "notifications could not be dispatched"),
         }
+        if let Err(e) = self.release(&describe.workspace(), Utc::now()).await {
+            tracing::warn!(error = %e, "what waited for a channel's own time could not be taken up");
+        }
         let sent = self.send_due(Utc::now()).await;
         // Private request mail and optional administrator notifications are independent queues.
         if let Err(e) = self.send_request_updates().await {
@@ -1863,15 +2057,20 @@ impl Notifier {
         if let Err(e) = self.send_device_notices().await {
             tracing::warn!(error = %e, "the notices for viewers' devices could not be processed");
         }
+        if let Err(e) = self.send_letters().await {
+            tracing::warn!(error = %e, "the letters to the people who request could not be processed");
+        }
         if let Err(e) = &sent {
             tracing::warn!(error = %e, "notifications could not be sent");
         }
         // Held, the deliveries that are due wait for the resume, whose commit asks for a round.
         let held = matches!(crate::core::hold::held(&self.pool).await, Ok(Some(_)));
         let next = match store::next_due(&self.pool).await {
-            Ok(channels) => crate::requests::store::devices::next_due(&self.pool)
-                .await
-                .map(|devices| channels.into_iter().chain(devices).min()),
+            Ok(channels) => tokio::try_join!(
+                crate::requests::store::devices::next_due(&self.pool),
+                crate::requests::store::letters::next_due(&self.pool),
+            )
+            .map(|(devices, letters)| channels.into_iter().chain(devices).chain(letters).min()),
             Err(e) => Err(e),
         };
         let wait = match next {

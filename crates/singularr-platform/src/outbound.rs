@@ -1817,6 +1817,35 @@ mod tests {
         assert_eq!(out.turn_in("notify:slack:test:a"), Duration::ZERO);
     }
 
+    /// A service that takes each message under a name of its own: a PUT of one name below the
+    /// address passes, and nothing else does.
+    #[test]
+    fn a_numbered_target_takes_a_put_of_one_name_below_its_address() {
+        const ROOM: &str = "https://matrix.example.org/_matrix/client/v3/rooms/%21abc:example.org/send/m.room.message";
+        let out = Outbound::with_transport(allow(), Recorded::new());
+        out.targets().put(
+            "channel:1",
+            Target::new("notify:matrix", ROOM).unwrap().numbered(),
+        );
+        let ask = |method, url: &str| out.check(method, url, &Body::Json("{}".into()));
+        let passed = ask(Method::Put, &format!("{ROOM}/singularr-7-1795456800000")).unwrap();
+        assert_eq!(passed.label, "notify:matrix");
+        for url in [
+            ROOM.to_string(),
+            format!("{ROOM}/"),
+            format!("{ROOM}/one/two"),
+            format!("{ROOM}/../m.room.name/one"),
+            format!("{ROOM}/one?access_token=x"),
+            ROOM.replace("/send/", "/state/") + "/one",
+            ROOM.replace("matrix.", "other.") + "/one",
+        ] {
+            assert!(ask(Method::Put, &url).is_err(), "{url}");
+        }
+        for method in [Method::Post, Method::Delete, Method::Get] {
+            assert!(ask(method, &format!("{ROOM}/one")).is_err());
+        }
+    }
+
     /// A notification channel's address: POST to exactly that address passes, and nothing
     /// else on its host does.
     #[tokio::test]

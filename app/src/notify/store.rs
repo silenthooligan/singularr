@@ -1,12 +1,14 @@
-//! SQL over `notification_channels` and `notification_deliveries`.
+//! SQL over `notification_channels`, `notification_deliveries` and `notification_held`.
 //!
 //! The caller chooses which pending deliveries are due. PostgreSQL alone
 //! times a sending attempt, including any time spent waiting for a row lock.
 
+use super::rules::Rules;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
+use std::collections::HashMap;
 
 /// While sending, (id, attempts) identifies the owner and next_at holds
 /// the start of its lease. Recovery and completion use the same lifetime
@@ -27,6 +29,9 @@ pub struct ChannelRow {
     pub secrets: Map<String, Value>,
     pub events: Vec<String>,
     pub kinds: Vec<String>,
+    /// What else narrows it, and when it is told.
+    #[sqlx(json)]
+    pub rules: Rules,
     /// The journal event the dispatcher has gone through for this channel.
     pub last_event: i64,
     pub created_at: DateTime<Utc>,
@@ -49,13 +54,14 @@ impl std::fmt::Debug for ChannelRow {
             .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
             .field("events", &self.events)
             .field("kinds", &self.kinds)
+            .field("rules", &self.rules)
             .field("last_event", &self.last_event)
             .finish_non_exhaustive()
     }
 }
 
-const CHANNEL: &str = "id, type, name, enabled, settings, secrets, events, kinds, last_event,
-    created_at, created_by, updated_at, updated_by, destination_by";
+const CHANNEL: &str = "id, type, name, enabled, settings, secrets, events, kinds, rules,
+    last_event, created_at, created_by, updated_at, updated_by, destination_by";
 
 /// What a channel is written with.
 pub struct ChannelWrite<'a> {
@@ -66,6 +72,7 @@ pub struct ChannelWrite<'a> {
     pub secrets: &'a Map<String, Value>,
     pub events: &'a [String],
     pub kinds: &'a [String],
+    pub rules: &'a Rules,
     /// Who writes it, as the journal names them.
     pub by: &'a str,
     /// Who set where it sends: the writer when the destination is new, else as it was.
@@ -79,8 +86,8 @@ pub async fn insert_channel(
     sqlx::query_as::<_, ChannelRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO notification_channels
              (type, name, enabled, settings, secrets, events, kinds, created_by, updated_by,
-              destination_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9)
+              destination_by, rules)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10)
          RETURNING {CHANNEL}"
     )))
     .bind(c.kind)
@@ -92,6 +99,7 @@ pub async fn insert_channel(
     .bind(c.kinds)
     .bind(c.by)
     .bind(c.destination_by)
+    .bind(Json(c.rules))
     .fetch_one(conn)
     .await
 }
@@ -105,7 +113,7 @@ pub async fn update_channel(
     sqlx::query_as::<_, ChannelRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE notification_channels
          SET type = $2, name = $3, enabled = $4, settings = $5, secrets = $6, events = $7,
-             kinds = $8, updated_by = $9, updated_at = now(), destination_by = $10
+             kinds = $8, updated_by = $9, updated_at = now(), destination_by = $10, rules = $11
          WHERE id = $1
          RETURNING {CHANNEL}"
     )))
@@ -119,6 +127,7 @@ pub async fn update_channel(
     .bind(c.kinds)
     .bind(c.by)
     .bind(c.destination_by)
+    .bind(Json(c.rules))
     .fetch_optional(conn)
     .await
 }
@@ -374,10 +383,13 @@ pub async fn due(
     .await
 }
 
-/// When the next waiting delivery is due.
+/// When the next waiting delivery is due, or the next channel's messages have waited long enough.
 pub async fn next_due(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "SELECT min(next_at) FROM notification_deliveries WHERE state IN ('pending', 'replay_pending')",
+        "SELECT LEAST(
+             (SELECT min(next_at) FROM notification_deliveries
+              WHERE state IN ('pending', 'replay_pending')),
+             (SELECT min(due_at) FROM notification_held))",
     )
     .fetch_one(pool)
     .await
@@ -495,9 +507,183 @@ pub async fn reset_stranded(pool: &PgPool, attempts: i32) -> Result<u64, sqlx::E
     .map(|r| r.rows_affected())
 }
 
-/// Drop waiting messages when a channel is disabled. Keep the history of any
+// Held -------------------------------------------------------------------------------------------
+
+/// Until when a channel with these rules is told nothing, on the clock of `zone` (an IANA name):
+/// the next time of its daily message, or the end of the quiet hours `now` lies in. `None`: it
+/// is told at once.
+pub async fn held_until(
+    conn: &mut PgConnection,
+    rules: &Rules,
+    zone: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    let (from, to) = match (&rules.daily, &rules.quiet) {
+        (Some(at), _) => (None, at),
+        (None, Some(quiet)) => (Some(&quiet.from), &quiet.to),
+        (None, None) => return Ok(None),
+    };
+    sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        "WITH here AS (
+             SELECT ($1::timestamptz AT TIME ZONE $2) AS at, $3::time AS begins, $4::time AS ends
+         ), next AS (
+             SELECT min(((h.at::date + d) + h.ends) AT TIME ZONE $2) AS at
+             FROM here h, generate_series(0, 2) AS d
+             WHERE ((h.at::date + d) + h.ends) AT TIME ZONE $2 > $1
+         )
+         SELECT CASE
+             WHEN h.begins IS NULL THEN n.at
+             WHEN h.begins < h.ends AND h.at::time >= h.begins AND h.at::time < h.ends THEN n.at
+             WHEN h.begins > h.ends AND (h.at::time >= h.begins OR h.at::time < h.ends) THEN n.at
+         END FROM here h, next n",
+    )
+    .bind(now)
+    .bind(zone)
+    .bind(from)
+    .bind(to)
+    .fetch_one(conn)
+    .await
+}
+
+/// A message that waits for its channel's time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewHeld {
+    pub channel_id: i64,
+    pub event_id: i64,
+    pub event: String,
+    pub notice: Value,
+    pub due_at: DateTime<Utc>,
+}
+
+/// Messages that wait. One event waits for one channel once. Returns how many were added.
+pub async fn insert_held(conn: &mut PgConnection, rows: &[NewHeld]) -> Result<u64, sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let channels: Vec<i64> = rows.iter().map(|r| r.channel_id).collect();
+    let ids: Vec<i64> = rows.iter().map(|r| r.event_id).collect();
+    let events: Vec<&str> = rows.iter().map(|r| r.event.as_str()).collect();
+    let notices: Vec<String> = rows.iter().map(|r| r.notice.to_string()).collect();
+    let due: Vec<DateTime<Utc>> = rows.iter().map(|r| r.due_at).collect();
+    sqlx::query(
+        "INSERT INTO notification_held (channel_id, event_id, event, notice, due_at)
+         SELECT t.channel_id, t.event_id, t.event, t.notice::jsonb, t.due_at
+         FROM UNNEST($1::bigint[], $2::bigint[], $3::text[], $4::text[], $5::timestamptz[])
+              AS t(channel_id, event_id, event, notice, due_at)
+         ON CONFLICT (channel_id, event_id) DO NOTHING",
+    )
+    .bind(channels)
+    .bind(ids)
+    .bind(events)
+    .bind(notices)
+    .bind(due)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected())
+}
+
+/// The channel's rules changed: when its waiting messages go is reckoned again.
+pub async fn rejudge(conn: &mut PgConnection, channel_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE notification_held SET due_at = NULL WHERE channel_id = $1")
+        .bind(channel_id)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// The channels with messages that are due at `now` or whose time is to be reckoned again, the
+/// second as `true`.
+pub async fn held_channels(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+) -> Result<Vec<(i64, bool)>, sqlx::Error> {
+    sqlx::query_as::<_, (i64, bool)>(
+        "SELECT channel_id, bool_or(due_at IS NULL) FROM notification_held
+         WHERE due_at IS NULL OR due_at <= $1 GROUP BY channel_id ORDER BY channel_id",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+/// The messages without a time go at `at`.
+pub async fn hold_until(
+    conn: &mut PgConnection,
+    channel_id: i64,
+    at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE notification_held SET due_at = $2 WHERE channel_id = $1 AND due_at IS NULL")
+        .bind(channel_id)
+        .bind(at)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Lock a channel for its waiting messages: a change to it waits, or is seen.
+pub async fn channel_for_release(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Option<ChannelRow>, sqlx::Error> {
+    sqlx::query_as::<_, ChannelRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {CHANNEL} FROM notification_channels WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// A message whose wait is over, with what its journal event says (nothing once the journal let
+/// it go).
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct HeldRow {
+    pub event_id: i64,
+    pub event: String,
+    pub notice: Value,
+    pub body: Option<Value>,
+}
+
+/// Take a channel's messages that are due at `now`, in the journal's order.
+pub async fn take_held(
+    conn: &mut PgConnection,
+    channel_id: i64,
+    now: DateTime<Utc>,
+) -> Result<Vec<HeldRow>, sqlx::Error> {
+    sqlx::query_as::<_, HeldRow>(
+        "WITH taken AS (
+             DELETE FROM notification_held WHERE channel_id = $1 AND due_at <= $2
+             RETURNING event_id, event, notice
+         )
+         SELECT t.event_id, t.event, t.notice, e.body
+         FROM taken t LEFT JOIN events e ON e.id = t.event_id ORDER BY t.event_id",
+    )
+    .bind(channel_id)
+    .bind(now)
+    .fetch_all(conn)
+    .await
+}
+
+/// How many messages wait for each channel, and until when.
+pub async fn held(
+    pool: &PgPool,
+) -> Result<HashMap<i64, (i64, Option<DateTime<Utc>>)>, sqlx::Error> {
+    Ok(sqlx::query_as::<_, (i64, i64, Option<DateTime<Utc>>)>(
+        "SELECT channel_id, count(*), min(due_at) FROM notification_held GROUP BY channel_id",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(channel, count, until)| (channel, (count, until)))
+    .collect())
+}
+
+/// Drop waiting messages when a channel is disabled, held ones too. Keep the history of any
 /// completed delivery whose additional attempt is canceled.
 pub async fn drop_waiting(conn: &mut PgConnection, channel_id: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM notification_held WHERE channel_id = $1")
+        .bind(channel_id)
+        .execute(&mut *conn)
+        .await?;
     sqlx::query(
         "UPDATE notification_deliveries SET state='failed', finished_at=clock_timestamp(),
             detail='Replay canceled when the channel was disabled'

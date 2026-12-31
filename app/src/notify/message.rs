@@ -1,6 +1,7 @@
 //! The message each type of channel is sent for a notice: Slack blocks, a Discord embed, an
-//! email with a text and an HTML part, the webhook's JSON document, and the forms ntfy,
-//! Telegram, Pushover and Gotify take. Pure: the service sends what is built here.
+//! email with a text and an HTML part, the webhook's JSON document, a Teams card, a Matrix room
+//! message, and the forms ntfy, Telegram, Pushover, Gotify, Pushbullet and Apprise take. Pure:
+//! the service sends what is built here.
 //!
 //! The webhook's document is the event as `GET /api/v1/journal` gives it (`journal`), with
 //! the title card, the facts, the link and the words of the event beside it. It comes with
@@ -20,6 +21,13 @@ use singularr_connector_notifications::{discord, markdown, slack};
 pub enum Message {
     /// A POST of a JSON document to the channel's one address.
     Post {
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Value,
+    },
+    /// A PUT of a JSON document under a name of its own below the channel's address. Sent again
+    /// it has the same name, so the service keeps one.
+    Put {
         url: String,
         headers: Vec<(String, String)>,
         body: Value,
@@ -63,6 +71,7 @@ pub(super) fn mail(
         subject,
         text,
         html: Some(html),
+        stop: None,
     })
 }
 
@@ -122,6 +131,44 @@ pub fn compose(
         ChannelType::Gotify => {
             headers.push(("X-Gotify-Key".to_string(), need("token")?));
         }
+        ChannelType::Teams => {}
+        ChannelType::Matrix => {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", need("token")?),
+            ));
+            // One name per delivery: the server takes a retry as the message it has. The time
+            // keeps the names of an installation put back from a backup apart from the earlier.
+            let name = match delivery {
+                Some(id) => format!("singularr-{id}-{}", n.at.timestamp_millis()),
+                None => format!("singularr-test-{}", uuid::Uuid::new_v4().simple()),
+            };
+            return Ok(Message::Put {
+                url: format!("{url}/{name}"),
+                headers,
+                body,
+            });
+        }
+        ChannelType::Pushbullet => {
+            headers.push(("Access-Token".to_string(), need("token")?));
+            if let Some(tag) = checked.text("tag") {
+                body["channel_tag"] = json!(tag);
+            }
+        }
+        ChannelType::Apprise => {
+            if let Some(user) = checked.text("user") {
+                headers.push((
+                    "Authorization".to_string(),
+                    crate::core::outbound::basic_auth(
+                        user,
+                        checked.text("password").unwrap_or_default(),
+                    ),
+                ));
+            }
+            if let Some(tag) = checked.text("tag") {
+                body["tag"] = json!(tag);
+            }
+        }
         ChannelType::Email | ChannelType::Push => {
             return Err("The message does not match this channel".into());
         }
@@ -142,7 +189,13 @@ pub fn redacted_answer_words(body: &[u8], secrets: &[String]) -> String {
     let from_json = match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(o)) => ["description", "errorDescription", "message", "error"]
             .iter()
-            .find_map(|k| o.get(*k).and_then(Value::as_str).map(str::to_string))
+            // Pushbullet's `error` is an object with a message of its own; Matrix has a code
+            // beside its words.
+            .find_map(|k| {
+                let v = o.get(*k)?;
+                v.as_str().or_else(|| v.get("message")?.as_str())
+            })
+            .map(str::to_string)
             .or_else(|| {
                 o.get("errors")
                     .and_then(Value::as_array)

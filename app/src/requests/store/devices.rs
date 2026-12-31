@@ -189,6 +189,7 @@ pub(crate) async fn address(
 }
 
 /// The update a notice tells, unless a later one of the same request made it untrue or says more.
+/// A download that failed and is tried again takes nothing back from an approval.
 pub(crate) async fn told(
     conn: &mut sqlx::PgConnection,
     update: i64,
@@ -197,7 +198,8 @@ pub(crate) async fn told(
         "SELECT d.* FROM request_update_details d WHERE d.id=$1
          AND (d.stage='issueResolved' OR NOT EXISTS (
              SELECT FROM request_updates n WHERE n.intent_id=d.intent_id AND n.id>d.id
-             AND (n.stage IN ('unavailable','failed','withdrawn','reopened')
+             AND (n.stage IN ('unavailable','withdrawn')
+                 OR (n.stage IN ('failed','reopened') AND d.stage NOT IN ('approved','scopeChanged'))
                  OR (n.stage<>'issueResolved' AND request_update_told(n.stage, n.decision)))))",
     )
     .bind(update)

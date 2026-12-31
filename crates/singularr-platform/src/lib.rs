@@ -58,6 +58,7 @@ pub mod placement;
 pub mod push;
 pub mod queue_directory;
 pub mod runtime;
+pub mod sealed_box;
 pub mod settings;
 pub mod signin;
 pub mod smtp;

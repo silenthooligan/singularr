@@ -221,11 +221,18 @@ async fn a_notice_that_is_no_longer_true_or_no_longer_theirs_is_not_sent() {
     reaches(&fx, id, "approved", "available").await;
     assert_eq!(n.send_device_notices().await.unwrap(), 2, "two were taken");
     assert_eq!(sent(&fx, PHONE), 2, "one was sent");
+    // A first download that failed takes nothing back from an approval.
+    let other = portal.ask(&fx.st, &first, "movie", 604, &[], None).await;
+    approve(&fx.app, other).await;
+    reaches(&fx, other, "approved", "failed").await;
+    reaches(&fx, other, "failed", "approved").await;
+    assert_eq!(n.send_device_notices().await.unwrap(), 1);
+    assert_eq!(sent(&fx, PHONE), 3);
     // Gone again before the round: nothing says that it is ready.
     reaches(&fx, id, "failed", "available").await;
     reaches(&fx, id, "available", "failed").await;
     n.send_device_notices().await.unwrap();
-    assert_eq!(sent(&fx, PHONE), 2);
+    assert_eq!(sent(&fx, PHONE), 3);
 
     // An approval by rule comes with the request itself, and is not told.
     let mut tx = fx.st.journal.begin(pool).await.unwrap();

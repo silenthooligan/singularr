@@ -1114,6 +1114,10 @@ async fn owner_generation(
     if let Err(e) = notify.push_public_key().await {
         tracing::warn!(error = %e, "no device can be told anything: the push signing key could not be made or read");
     }
+    // The same for the key it seals a person's address with.
+    if let Err(e) = notify.publish_address_key().await {
+        tracing::warn!(error = %e, "nobody who requests gets email: the key for their addresses could not be made or saved");
+    }
     for (key, listed) in outbound.targets().list() {
         let (host, label) = (listed.host(), listed.label);
         tracing::info!(target: "singularr::outbound", key = %key, host = %host, label = %label, "notification target");

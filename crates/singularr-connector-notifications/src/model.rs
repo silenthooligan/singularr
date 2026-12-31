@@ -48,6 +48,10 @@ pub enum Shape {
     Topic,
     /// Text without spaces: a token, a key, a chat.
     Word,
+    /// A Matrix room's own ID, which starts with `!`. An alias (`#room`) takes no message.
+    Room,
+    /// An Apprise server's address up to a configuration's key: `.../notify/<key>`.
+    Notify,
     /// A user-managed HMAC key, independent of the bearer credential.
     SigningKey,
 }
@@ -235,6 +239,47 @@ const GOTIFY: &[Field] = &[
     Field::new("token", "Application token", Input::Secret, Shape::Word).required(),
 ];
 
+const TEAMS: &[Field] = &[
+    Field::new("url", "Workflow address", Input::Secret, Shape::Url)
+        .required()
+        .destination()
+        .placeholder("https://...")
+        .help("Make a workflow in Teams that posts to a channel when a webhook request arrives"),
+];
+
+const MATRIX: &[Field] = &[
+    Field::new("server", "Homeserver", Input::Url, Shape::Url)
+        .required()
+        .destination()
+        .placeholder("https://matrix.example.org"),
+    Field::new("room", "Room ID", Input::Text, Shape::Room)
+        .required()
+        .recipient()
+        .placeholder("!abcdef:example.org")
+        .help("In the room's settings, under Advanced. The account has to be in the room"),
+    Field::new("token", "Access token", Input::Secret, Shape::Word).required(),
+];
+
+const PUSHBULLET: &[Field] = &[
+    Field::new("token", "Access token", Input::Secret, Shape::Word).required(),
+    Field::new("tag", "Channel tag", Input::Text, Shape::Word)
+        .recipient()
+        .help("Empty: every device of the account"),
+];
+
+const APPRISE: &[Field] = &[
+    Field::new("url", "Notify address", Input::Secret, Shape::Notify)
+        .required()
+        .destination()
+        .placeholder("https://apprise.example.com/notify/media")
+        .help("A server of your own that passes messages on to any service it knows"),
+    Field::new("tag", "Tag", Input::Text, Shape::Word)
+        .recipient()
+        .help("Empty: every service of the configuration"),
+    Field::new("user", "User", Input::Text, Shape::Word).recipient(),
+    Field::new("password", "Password", Input::Secret, Shape::Word),
+];
+
 /// A device that turned its notices on (Web Push). Its browser gives these: nobody types them.
 const PUSH: &[Field] = &[
     Field::new("endpoint", "Address", Input::Secret, Shape::Url)
@@ -265,6 +310,8 @@ pub fn artwork(url: &str) -> bool {
 pub const TELEGRAM_API: &str = "https://api.telegram.org";
 /// Where Pushover takes a message.
 pub const PUSHOVER_MESSAGES: &str = "https://api.pushover.net/1/messages.json";
+/// Where Pushbullet takes a message.
+pub const PUSHBULLET_PUSHES: &str = "https://api.pushbullet.com/v2/pushes";
 
 /// A type of channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -277,13 +324,19 @@ pub enum ChannelType {
     Telegram,
     Pushover,
     Gotify,
+    /// Microsoft Teams, through a workflow that starts from a webhook.
+    Teams,
+    Matrix,
+    Pushbullet,
+    /// An Apprise server of one's own, which passes the message on.
+    Apprise,
     /// One device: a browser, or Singularr installed as an app.
     Push,
 }
 
 impl ChannelType {
     /// In the order the panel lists them.
-    pub const ALL: [ChannelType; 9] = [
+    pub const ALL: [ChannelType; 13] = [
         ChannelType::Slack,
         ChannelType::Discord,
         ChannelType::Email,
@@ -292,6 +345,10 @@ impl ChannelType {
         ChannelType::Telegram,
         ChannelType::Pushover,
         ChannelType::Gotify,
+        ChannelType::Teams,
+        ChannelType::Matrix,
+        ChannelType::Pushbullet,
+        ChannelType::Apprise,
         ChannelType::Push,
     ];
 
@@ -486,6 +543,8 @@ pub const DEVICE_EVENTS: [&str; 7] = [
 
 /// The event of a test message: no channel subscribes to it.
 pub const TEST: &str = "test";
+/// The event of a message that stands for several held ones: no channel subscribes to it.
+pub const SUMMARY: &str = "summary";
 
 /// The kinds a channel may narrow to.
 pub const KINDS: &[(&str, &str)] = &[("movie", "Movies"), ("show", "Shows")];
@@ -494,9 +553,13 @@ pub fn event(id: &str) -> Option<&'static EventSpec> {
     EVENTS.iter().find(|e| e.id == id)
 }
 
-/// The words of an event: its label, or `Test message`.
+/// The words of an event: its label, `Summary`, or `Test message`.
 pub fn label_of(id: &str) -> &'static str {
-    event(id).map(|e| e.label).unwrap_or("Test message")
+    event(id).map(|e| e.label).unwrap_or(if id == SUMMARY {
+        "Summary"
+    } else {
+        "Test message"
+    })
 }
 
 /// The label of the group an event is in.
@@ -504,7 +567,7 @@ pub fn group_of(id: &str) -> &'static str {
     event(id)
         .and_then(|e| GROUPS.iter().find(|(g, _)| *g == e.group))
         .map(|(_, label)| *label)
-        .unwrap_or("Test")
+        .unwrap_or(if id == SUMMARY { "All groups" } else { "Test" })
 }
 
 pub fn tone_of(id: &str) -> Tone {
@@ -596,6 +659,62 @@ pub fn test_notice(channel: &str, kind: ChannelType, at: DateTime<Utc>) -> Notic
     }
 }
 
+/// The titles or subjects a summary names of one event before it counts the rest.
+const NAMED: usize = 5;
+/// The lines a summary has: as many as Slack shows of a message's facts.
+const LINES: usize = 10;
+
+/// One message for several: how many there were, and for each kind of event what it was about.
+/// Its number is the last event's. `link` is the workspace's own page.
+pub fn summary_notice(held: &[Notice], at: DateTime<Utc>, link: Option<String>) -> Notice {
+    let mut facts: Vec<Fact> = Vec::new();
+    for spec in EVENTS {
+        let of: Vec<&Notice> = held.iter().filter(|n| n.event == spec.id).collect();
+        if of.is_empty() {
+            continue;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for name in of.iter().map(|n| crate::message::about(n)) {
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let more = names.len().saturating_sub(NAMED);
+        names.truncate(NAMED);
+        let mut value = names.join(", ");
+        if more > 0 {
+            value.push_str(&format!(" and {more} more"));
+        }
+        facts.push(Fact {
+            label: match of.len() {
+                1 => spec.label.to_string(),
+                n => format!("{} ({n})", spec.label),
+            },
+            value,
+        });
+    }
+    if facts.len() > LINES {
+        let rest = facts.split_off(LINES - 1);
+        facts.push(Fact::new(
+            "And",
+            format!("{} other kinds of events", rest.len()),
+        ));
+    }
+    Notice {
+        event: SUMMARY.to_string(),
+        seq: held.iter().filter_map(|n| n.seq).max(),
+        at,
+        kind: None,
+        summary: String::new(),
+        subject: format!("{} notifications", held.len()),
+        title: None,
+        facts,
+        link,
+        journal: Value::Null,
+        test: false,
+    }
+}
+
 pub struct Registration {
     pub kind: ChannelType,
     pub id: &'static str,
@@ -662,6 +781,34 @@ impl ChannelType {
                 label: "Gotify",
                 fields: GOTIFY,
                 render: crate::message::gotify_draft,
+            },
+            Self::Teams => &Registration {
+                kind: Self::Teams,
+                id: "teams",
+                label: "Microsoft Teams",
+                fields: TEAMS,
+                render: crate::message::teams_draft,
+            },
+            Self::Matrix => &Registration {
+                kind: Self::Matrix,
+                id: "matrix",
+                label: "Matrix",
+                fields: MATRIX,
+                render: crate::message::matrix_draft,
+            },
+            Self::Pushbullet => &Registration {
+                kind: Self::Pushbullet,
+                id: "pushbullet",
+                label: "Pushbullet",
+                fields: PUSHBULLET,
+                render: crate::message::pushbullet_draft,
+            },
+            Self::Apprise => &Registration {
+                kind: Self::Apprise,
+                id: "apprise",
+                label: "Apprise",
+                fields: APPRISE,
+                render: crate::message::apprise_draft,
             },
             Self::Push => &Registration {
                 kind: Self::Push,

@@ -43,6 +43,8 @@ struct Remark {
 
 /// No source's record proves to be the show's.
 const UNKNOWN_SHOW: &str = "Not found on TMDB, TVDB or TVmaze";
+/// One of them gave no answer, so nothing can be said of its number.
+const UNHEARD_SHOW: &str = "TMDB, TVDB or TVmaze did not answer. Review it again.";
 const SONARR: &str = "Sonarr";
 const TMDB: &str = "TMDB";
 /// The wait before a series is read once more after a service did not answer.
@@ -152,10 +154,12 @@ async fn items(
 }
 
 /// See to the numbers of these shows before they are read: Sonarr has none of some, and of a few
-/// the wrong one ([`numbers`]). A show nothing answered for keeps what it has, and says so later.
-async fn settled(s: &AppState, manager: &str, sources: &[i64]) -> AppResult<()> {
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT title_id FROM title_engines WHERE engine=$1 AND engine_title_id=ANY($2) ORDER BY 1",
+/// the wrong one ([`numbers`]). The shows a service did not answer for, by Sonarr's id: they keep
+/// what they have, and stay.
+async fn settled(s: &AppState, manager: &str, sources: &[i64]) -> AppResult<BTreeSet<i64>> {
+    let ids: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT title_id,engine_title_id FROM title_engines
+         WHERE engine=$1 AND engine_title_id=ANY($2) ORDER BY 1",
     )
     .bind(manager)
     .bind(sources)
@@ -163,15 +167,19 @@ async fn settled(s: &AppState, manager: &str, sources: &[i64]) -> AppResult<()> 
     .await?;
     let seen = ids
         .iter()
-        .map(|id| numbers::verify(&s.pool, &s.journal, &s.metadata, *id));
-    for (id, done) in ids.iter().zip(futures::future::join_all(seen).await) {
+        .map(|(id, _)| numbers::verify(&s.pool, &s.journal, &s.metadata, *id));
+    let mut unheard = BTreeSet::new();
+    for ((id, source), done) in ids.iter().zip(futures::future::join_all(seen).await) {
         match done {
             Err(e @ (AppError::Db(_) | AppError::Internal(_))) => return Err(e),
-            Err(e) => tracing::warn!(title = id, error = %e, "a show's number could not be read"),
+            Err(e) => {
+                tracing::warn!(title = id, error = %e, "a show's number could not be read");
+                unheard.insert(*source);
+            }
             Ok(_) => {}
         }
     }
-    Ok(())
+    Ok(unheard)
 }
 
 /// A title as the page may show it.
@@ -731,9 +739,11 @@ pub(super) async fn run(
             .find(|e| e.engine().id == manager && e.engine().kind.as_str() == kind)
             .ok_or_else(unknown)?;
         source_library.clone_from(&engine.engine().library);
-        if kind == "show" && body.confirm.is_none() {
-            settled(&s, manager, &body.titles).await?;
-        }
+        let unheard = if kind == "show" && body.confirm.is_none() {
+            settled(&s, manager, &body.titles).await?
+        } else {
+            BTreeSet::new()
+        };
         let mut conn = s.pool.acquire().await?;
         selected = items(
             &mut conn,
@@ -760,6 +770,8 @@ pub(super) async fn run(
             selected.retain(|t| {
                 let reason = if t.transferred {
                     "Already moved"
+                } else if unheard.contains(&t.source) {
+                    UNHEARD_SHOW
                 } else if t.tmdb.is_none_or(|id| id <= 0) {
                     if kind == "show" {
                         UNKNOWN_SHOW

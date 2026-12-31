@@ -10,6 +10,7 @@ use crate::requests::rules::seasons_text;
 use std::sync::LazyLock;
 
 pub(super) mod devices;
+pub(super) mod letters;
 mod placeholder;
 
 /// Text for an HTML text node or a quoted attribute.
@@ -1128,10 +1129,31 @@ fn next_step(r: &FaceMyRequest) -> &'static str {
     }
 }
 
+/// The email choices of a person whom the owner invited to an address of their own.
+pub(super) fn invited_address(m: &crate::requests::store::updates::MailSettings) -> String {
+    let proof = if m.verified {
+        ""
+    } else {
+        r#"<p>Enter the code from your invitation within 15 minutes. Choose which updates to receive.</p><label>Verification code <input name="code" required maxlength="32" autocomplete="one-time-code" spellcheck="false"></label>"#
+    };
+    let check = |value| if value { " checked" } else { "" };
+    format!(
+        r#"<form class="rq-mail" method="post" action="/requests/updates"><input type="hidden" name="recipient" value="{}">
+            <fieldset><legend>Email updates</legend>{proof}
+            <label><input name="decisions" type="checkbox" value="yes"{}> Approvals, declines and changes to your selection</label>
+            <label><input name="availability" type="checkbox" value="yes"{}> Ready to watch, missing or delivery needs attention</label>
+            <button class="rq-button" type="submit">Save preferences</button>
+            <span class="rq-facts">Clear both to turn off email. Your updates stay here.</span></fieldset></form>"#,
+        m.id,
+        check(m.decisions),
+        check(m.availability)
+    )
+}
+
 pub(super) fn updates_page(
     shell: &Shell<'_>,
     updates: &[crate::requests::store::updates::Update],
-    mail: Option<&crate::requests::store::updates::MailSettings>,
+    email: &str,
     saved: bool,
     watchlist: Option<&crate::requests::store::watchlists::Preference>,
     watch_saved: bool,
@@ -1140,7 +1162,7 @@ pub(super) fn updates_page(
     let mut body = String::from(r#"<a href="/requests">My requests</a><h1>Updates</h1>"#);
     body.push_str(devices);
     if saved {
-        body.push_str(r#"<p class="rq-note" role="status">Email preferences saved.</p>"#)
+        body.push_str(r#"<p class="rq-note" role="status">Email choices saved.</p>"#)
     }
     if watchlist.is_none() {
         body.push_str(r#"<p class="rq-facts">Plex Watchlist requests are off. The server owner can allow them under Requests, then People.</p>"#);
@@ -1185,22 +1207,7 @@ pub(super) fn updates_page(
           <span class="rq-facts">After saving, the next Plex sign-in skips existing titles. Later sign-ins can request up to five new HD titles under your usual approval rules and limits. You can turn this off by clearing both choices.</span>
           {choices}<button class="rq-button" type="submit">Save Watchlist choices</button></fieldset></form>"#,w.revision));
     }
-    if let Some(m) = mail {
-        let proof = if m.verified {
-            ""
-        } else {
-            r#"<p>Enter the code from your invitation within 15 minutes. Choose which updates to receive.</p><label>Verification code <input name="code" required maxlength="32" autocomplete="one-time-code" spellcheck="false"></label>"#
-        };
-        let check = |value| if value { " checked" } else { "" };
-        body.push_str(&format!(r#"<form class="rq-mail" method="post" action="/requests/updates"><input type="hidden" name="recipient" value="{}">
-            <fieldset><legend>Email updates</legend>{proof}
-            <label><input name="decisions" type="checkbox" value="yes"{}> Approvals, declines and changes to your selection</label>
-            <label><input name="availability" type="checkbox" value="yes"{}> Ready to watch, missing or delivery needs attention</label>
-            <button class="rq-button" type="submit">Save preferences</button>
-            <span class="rq-facts">Clear both to turn off email. Your updates stay here.</span></fieldset></form>"#,m.id,check(m.decisions),check(m.availability)));
-    } else {
-        body.push_str(r#"<p class="rq-facts">Email is off. Ask your server owner for an invitation to turn it on.</p>"#)
-    }
+    body.push_str(email);
     if updates.is_empty() {
         body.push_str("<p>Your next request and its progress will appear here.</p>")
     }
@@ -2521,13 +2528,22 @@ mod tests {
             ),
         ];
         let key = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+        let mail = crate::requests::store::letters::Mine::for_test(Some("s\u{2026}@example.org"));
         let with = |mine: Vec<ViewerDevice>, word| {
             let devices = Devices {
                 key: Some(key.into()),
                 mine,
             };
             let block = devices::block(&devices, word);
-            updates_page(&shell, &updates, None, false, None, false, &block)
+            updates_page(
+                &shell,
+                &updates,
+                &letters::block(Some(&mail)),
+                false,
+                None,
+                false,
+                &block,
+            )
         };
         let off = with(vec![], None);
         assert_eq!(off.matches("<script").count(), 1);
@@ -2535,7 +2551,7 @@ mod tests {
             "REQUEST_DEVICES {}",
             serde_json::json!({
                 "csp": crate::face::routes::CSP_DEVICES,
-                "none": updates_page(&shell, &updates, None, false, None, false, ""),
+                "none": updates_page(&shell, &updates, &letters::block(None), false, None, false, ""),
                 "off": off,
                 "on": with(mine, Some("on")),
             })

@@ -3377,6 +3377,7 @@ dependencies = [
  "argon2",
  "async-stream",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64ct",
  "chrono",
