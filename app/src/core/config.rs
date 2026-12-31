@@ -759,12 +759,23 @@ impl GuidesConfig {
 /// The portal's database role, kept by the full process at each start (`requests::role`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PortalRoleConfig {
-    /// `SINGULARR_REQUESTS_DB_ROLE`: the role's name. Unset, the role `deploy/requests-role.sql`
-    /// names.
+    /// `SINGULARR_REQUESTS_DB_ROLE`: the role's name. Unset, the login of
+    /// `SINGULARR_REQUESTS_DATABASE_URL` when no password is set, else the role
+    /// `deploy/requests-role.sql` names.
     pub role: Option<String>,
     /// `SINGULARR_REQUESTS_DB_PASSWORD`: the role's password, the one in the portal's
-    /// `SINGULARR_REQUESTS_DATABASE_URL`. Unset, the role is left as it is.
+    /// `SINGULARR_REQUESTS_DATABASE_URL`. Unset, a role that already serves the site keeps its
+    /// password and gets the grants of this version.
     pub password: Option<String>,
+}
+
+/// The login a database address signs in as, when it names one that is a plain role name.
+fn login_of(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (login, _) = authority.rsplit_once('@')?;
+    let name = login.split(':').next()?;
+    plain_role_name(name).then(|| name.to_string())
 }
 
 /// The variable that says where the request site listens inside the full process, or `off`.
@@ -2264,6 +2275,7 @@ impl Config {
                 off,
             }
         };
+        let portal_password = set(env, "SINGULARR_REQUESTS_DB_PASSWORD");
         let portal_role = PortalRoleConfig {
             role: match set(env, "SINGULARR_REQUESTS_DB_ROLE") {
                 Some(name) if !plain_role_name(&name) => {
@@ -2274,9 +2286,13 @@ impl Config {
                         ),
                     ));
                 }
-                name => name,
+                Some(name) => Some(name),
+                None if portal_password.is_none() => {
+                    set(env, "SINGULARR_REQUESTS_DATABASE_URL").and_then(|url| login_of(&url))
+                }
+                None => None,
             },
-            password: set(env, "SINGULARR_REQUESTS_DB_PASSWORD"),
+            password: portal_password,
         };
         let sync = SyncConfig {
             enabled: set(env, "SINGULARR_SYNC_ENABLED")

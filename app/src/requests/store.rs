@@ -2222,6 +2222,26 @@ pub struct RoleFacts {
     pub owns_database: bool,
     /// The role owns the schema `public` or a relation, function or type in it.
     pub owns_objects: bool,
+    /// The role reads the signed-in session: what every version of `deploy/requests-role.sql`
+    /// gives, and nothing else does.
+    pub reads_the_site: bool,
+}
+
+impl RoleFacts {
+    /// Whether `role` is the site's already: a login and nothing more, which holds the site's
+    /// grants of some version.
+    pub fn serves_the_site(&self, role: &str) -> bool {
+        self.role_exists
+            && self.plain_name
+            && self.can_login
+            && self.reads_the_site
+            && self.login != role
+            && !self.powers
+            && !self.has_members
+            && !self.is_member
+            && !self.owns_database
+            && !self.owns_objects
+    }
 }
 
 pub async fn role_facts(
@@ -2251,7 +2271,9 @@ pub async fn role_facts(
                             WHERE p.proowner = r.oid AND p.pronamespace = 'public'::regnamespace)
                  OR EXISTS (SELECT 1 FROM pg_type t
                             WHERE t.typowner = r.oid AND t.typnamespace = 'public'::regnamespace))
-                    AS owns_objects
+                    AS owns_objects,
+                coalesce(has_table_privilege(r.oid, to_regclass('public.face_session')::oid, 'SELECT'),
+                         false) AS reads_the_site
          FROM (SELECT 1) AS one LEFT JOIN pg_roles r ON r.rolname::text = $1::text",
     )
     .bind(role)

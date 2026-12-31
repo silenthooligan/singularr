@@ -275,8 +275,9 @@ async fn serve_owner() -> Result<(), String> {
         .map_err(|_| "Could not resolve saved manager connections".to_owned())?;
     // Print the redacted startup diagnostics after resolving workspace keys.
     println!("{config}");
-    // The portal's role, when a portal password is set (requests::role). A refusal is one
-    // warning. The start goes on.
+    // The portal's role: made and kept with a portal password, and a role that already serves the
+    // site gets this version's grants either way (requests::role). A refusal is one warning. The
+    // start goes on.
     singularr::requests::role::keep(&pool, &config.portal_role)
         .await
         .log();

@@ -4,6 +4,10 @@
 //! existing role holds the script's grants again: the views of later migrations follow at the
 //! next start.
 //!
+//! Without that password a start still renews the grants of a role that already serves the site:
+//! one that signs in with `SINGULARR_REQUESTS_DATABASE_URL`, here or in a process of its own. Only
+//! a role that reads the site's views is taken, and its password is left alone.
+//!
 //! The password reaches the database as a SCRAM-SHA-256 verifier computed here (RFC 5802, RFC
 //! 7677). PostgreSQL keeps a verifier as it is sent. The password itself is never part of a
 //! statement. An existing role keeps its password while a sign-in with the configured one works.
@@ -69,7 +73,7 @@ fn replace_word(text: &str, name: &str, with: &str) -> String {
 /// What the start did with the portal's role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kept {
-    /// No portal password is set: the role is left as it is.
+    /// No portal password is set, and no role of that name serves the site: nothing is done.
     NotAsked,
     /// The role was missing. It exists now, with the password and the script's grants.
     Created { role: String },
@@ -102,17 +106,46 @@ impl Kept {
 /// Keeps the portal's role, as the module says. A refusal is a warning: the start goes on
 /// without the role.
 pub async fn keep(pool: &PgPool, config: &PortalRoleConfig) -> Kept {
-    let Some(password) = config.password.as_deref() else {
-        return Kept::NotAsked;
-    };
     let role = match config.role.as_deref() {
         Some(role) => role,
         None => script_role(),
     };
-    match keep_role(pool, role, password).await {
-        Ok(kept) => kept,
-        Err(warning) => Kept::Warning(warning),
+    let kept = match config.password.as_deref() {
+        Some(password) => keep_role(pool, role, password).await,
+        None => renew(pool, role).await,
+    };
+    kept.unwrap_or_else(Kept::Warning)
+}
+
+/// The start's warning about a role whose grants could not be given.
+fn not_kept(role: &str, e: sqlx::Error) -> String {
+    format!(
+        "The portal role {role} could not be kept: {e}. Run deploy/requests-role.sql by hand as a role that may create roles and grant on the tables, such as postgres. Singularr starts without it."
+    )
+}
+
+/// The grants of this version for a role that already serves the site, without its password. Any
+/// other role, and a missing one, is left alone without a word: the site's own check says what it
+/// lacks.
+async fn renew(pool: &PgPool, role: &str) -> Result<Kept, String> {
+    if !plain_role_name(role) || role.starts_with("pg_") {
+        return Ok(Kept::NotAsked);
     }
+    let failed = |e: sqlx::Error| not_kept(role, e);
+    let mut connection = pool.acquire().await.map_err(failed)?;
+    let facts = store::role_facts(&mut connection, role)
+        .await
+        .map_err(failed)?;
+    if !facts.serves_the_site(role) {
+        return Ok(Kept::NotAsked);
+    }
+    store::apply_role_script(&mut connection, script_for(role), role, None)
+        .await
+        .map_err(failed)?;
+    Ok(Kept::Granted {
+        role: role.to_string(),
+        password_set: false,
+    })
 }
 
 async fn keep_role(pool: &PgPool, role: &str, password: &str) -> Result<Kept, String> {
@@ -134,11 +167,7 @@ async fn keep_role(pool: &PgPool, role: &str, password: &str) -> Result<Kept, St
             "SINGULARR_REQUESTS_DB_PASSWORD holds a character SCRAM refuses (a control character, for one). The portal role {role} is left alone."
         ));
     };
-    let failed = |e: sqlx::Error| {
-        format!(
-            "The portal role {role} could not be kept: {e}. Run deploy/requests-role.sql by hand as a role that may create roles and grant on the tables, such as postgres. Singularr starts without it."
-        )
-    };
+    let failed = |e: sqlx::Error| not_kept(role, e);
     let options = (*pool.connect_options())
         .clone()
         .disable_statement_logging();
@@ -157,11 +186,7 @@ async fn keep_on(
     prepared: &str,
     left_alone: &dyn Fn(&str) -> String,
 ) -> Result<Kept, String> {
-    let failed = |e: sqlx::Error| {
-        format!(
-            "The portal role {role} could not be kept: {e}. Run deploy/requests-role.sql by hand as a role that may create roles and grant on the tables, such as postgres. Singularr starts without it."
-        )
-    };
+    let failed = |e: sqlx::Error| not_kept(role, e);
     let facts = store::role_facts(quiet, role).await.map_err(failed)?;
     if !facts.plain_name {
         return Err(left_alone("a word SQL reserves"));

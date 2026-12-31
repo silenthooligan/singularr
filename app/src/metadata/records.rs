@@ -47,6 +47,9 @@ pub const LIST_TTL: i64 = 1;
 pub const CAST_MAX: usize = 40;
 pub const CREW_MAX: usize = 40;
 const CARDS_MAX: usize = 20;
+/// How long Discover waits for the lists of the genres that have no picture yet. What came by then
+/// is shown; the rest is asked at the next visit.
+const PICTURES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Titles on the Discover billboard.
 const BILLBOARD_MAX: usize = 6;
 
@@ -58,6 +61,28 @@ pub const DISCOVER_LISTS: [ListKey; 5] = [
     ListKey::PopularShows,
     ListKey::OnTheAir,
 ];
+
+/// The backdrops of titles in each genre.
+type Pictures = HashMap<(TitleKind, i64), Vec<String>>;
+
+/// A picture for each genre that no other of them shows. The genre with the fewest to choose from
+/// chooses first; one that finds all of its pictures taken is left out.
+fn one_each(genres: &[(TitleKind, i64)], pictures: &Pictures) -> HashMap<(TitleKind, i64), String> {
+    let mut order: Vec<((TitleKind, i64), &Vec<String>)> = genres
+        .iter()
+        .filter_map(|key| Some((*key, pictures.get(key)?)))
+        .collect();
+    order.sort_by_key(|(_, list)| list.iter().collect::<HashSet<_>>().len());
+    let mut taken: HashSet<&str> = HashSet::new();
+    let mut out = HashMap::new();
+    for (key, list) in order {
+        if let Some(own) = list.iter().find(|p| !taken.contains(p.as_str())) {
+            taken.insert(own);
+            out.insert(key, own.clone());
+        }
+    }
+    out
+}
 
 /// The TMDB path of a title record with everything appended.
 pub fn title_path(kind: TitleKind, tmdb: i64) -> String {
@@ -518,11 +543,12 @@ impl Records<'_> {
     }
 
     /// Discover from TMDB: the billboard (trending titles with a backdrop, each from its
-    /// record), the rows, and the genres, each with the backdrop of a title in it from those
-    /// rows. A part TMDB cannot give is left empty; library states are the API layer's.
+    /// record), the rows, and the genres, each with the backdrop of a title in it: from those
+    /// rows, else from the genre's own list, and no picture twice while a genre has another. A
+    /// part TMDB cannot give is left empty; library states are the API layer's.
     pub async fn discover(&self) -> DiscoverPage {
         let mut page = DiscoverPage::default();
-        let mut backdrops: HashMap<(&'static str, i64), String> = HashMap::new();
+        let mut pictures: Pictures = HashMap::new();
         let mut trending: Vec<(TitleKind, i64)> = Vec::new();
         for list in DISCOVER_LISTS {
             let raw = match self.cached(&list.path(1, &self.region), LIST_TTL).await {
@@ -542,9 +568,10 @@ impl Records<'_> {
                     continue;
                 };
                 for g in arr(r, "genre_ids").iter().filter_map(Value::as_i64) {
-                    backdrops
-                        .entry((kind.as_str(), g))
-                        .or_insert_with(|| backdrop.clone());
+                    pictures
+                        .entry((kind, g))
+                        .or_default()
+                        .push(backdrop.clone());
                 }
                 if list == ListKey::Trending
                     && trending.len() < BILLBOARD_MAX
@@ -560,26 +587,41 @@ impl Records<'_> {
                 items: cards(arr(&raw, "results"), list.kind(), CARDS_MAX),
             });
         }
+        let mut genres: Vec<(TitleKind, i64, String)> = Vec::new();
         for kind in [TitleKind::Movie, TitleKind::Show] {
-            let tiles: Vec<BrowseTile> = match self.genre_names(kind).await {
-                Ok(names) => names
-                    .into_iter()
-                    .map(|(id, name)| BrowseTile {
-                        id,
-                        key: ListKey::Genre(kind, id).key(),
-                        name,
-                        backdrop: backdrops.get(&(kind.as_str(), id)).cloned(),
-                        logo: None,
-                    })
-                    .collect(),
-                Err(e) => {
-                    tracing::warn!(error = %e, "the genres could not be read");
-                    Vec::new()
-                }
+            match self.genre_names(kind).await {
+                Ok(names) => genres.extend(names.into_iter().map(|(id, name)| (kind, id, name))),
+                Err(e) => tracing::warn!(error = %e, "the genres could not be read"),
+            }
+        }
+        let keys: Vec<(TitleKind, i64)> = genres.iter().map(|(k, id, _)| (*k, *id)).collect();
+        let mut chosen = one_each(&keys, &pictures);
+        let bare: Vec<(TitleKind, i64)> = keys
+            .iter()
+            .filter(|k| !chosen.contains_key(*k))
+            .copied()
+            .collect();
+        if !bare.is_empty() {
+            for (key, more) in self.genre_pictures(bare).await {
+                pictures.entry(key).or_default().extend(more);
+            }
+            chosen = one_each(&keys, &pictures);
+        }
+        for (kind, id, name) in genres {
+            // A genre whose every picture is on another tile shows one of them again.
+            let backdrop = chosen
+                .remove(&(kind, id))
+                .or_else(|| pictures.get(&(kind, id))?.first().cloned());
+            let tile = BrowseTile {
+                id,
+                key: ListKey::Genre(kind, id).key(),
+                name,
+                backdrop,
+                logo: None,
             };
             match kind {
-                TitleKind::Movie => page.genres.movie = tiles,
-                TitleKind::Show => page.genres.show = tiles,
+                TitleKind::Movie => page.genres.movie.push(tile),
+                TitleKind::Show => page.genres.show.push(tile),
             }
         }
         let records =
@@ -607,6 +649,34 @@ impl Records<'_> {
             })
             .collect();
         page
+    }
+
+    /// The backdrops on the first page of these genres' own lists, a few asked at a time.
+    async fn genre_pictures(&self, genres: Vec<(TitleKind, i64)>) -> Pictures {
+        use futures::StreamExt;
+        let until = tokio::time::Instant::now() + PICTURES_WAIT;
+        let mut asked = futures::stream::iter(genres)
+            .map(|(kind, id)| async move {
+                let path = ListKey::Genre(kind, id).path(1, &self.region);
+                let found = match self.cached(&path, LIST_TTL).await {
+                    Ok(Some(raw)) => arr(&raw, "results")
+                        .iter()
+                        .filter_map(|r| image(r, "backdrop_path"))
+                        .collect(),
+                    Ok(None) => Vec::new(),
+                    Err(e) => {
+                        tracing::debug!(path, error = %e, "a genre's list could not be read");
+                        Vec::new()
+                    }
+                };
+                ((kind, id), found)
+            })
+            .buffer_unordered(4);
+        let mut out = Pictures::new();
+        while let Ok(Some((key, found))) = tokio::time::timeout_at(until, asked.next()).await {
+            out.insert(key, found);
+        }
+        out
     }
 
     /// The first page of a list with TMDB's own numbers, as the household's portal keeps it.
@@ -1469,6 +1539,24 @@ mod tests {
         let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn no_two_genres_show_one_picture_while_another_is_there() {
+        let key = |id| (TitleKind::Movie, id);
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let pictures: Pictures = HashMap::from([
+            (key(28), list(&["/a.jpg", "/b.jpg", "/c.jpg"])),
+            (key(12), list(&["/a.jpg", "/a.jpg"])),
+            (key(16), list(&["/a.jpg", "/b.jpg"])),
+            (key(35), list(&["/a.jpg"])),
+        ]);
+        let chosen = one_each(&[key(28), key(12), key(16), key(35), key(99)], &pictures);
+        assert_eq!(chosen[&key(12)], "/a.jpg");
+        assert_eq!(chosen[&key(16)], "/b.jpg");
+        assert_eq!(chosen[&key(28)], "/c.jpg");
+        // Its one picture is taken, and the last has none at all.
+        assert!(!chosen.contains_key(&key(35)) && !chosen.contains_key(&key(99)));
     }
 
     #[test]

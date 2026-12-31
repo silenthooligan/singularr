@@ -633,6 +633,43 @@ pub async fn name_counts(pool: &PgPool, field: &str) -> Result<Vec<(String, i64)
     query.fetch_all(pool).await
 }
 
+/// Titles of these studios (`studio`) or networks (`network`) by their TMDB number, to learn the
+/// studio or network from: one of each name first, then a second and a third of each.
+pub async fn titles_of_names(
+    pool: &PgPool,
+    field: &str,
+    names: &[String],
+) -> Result<Vec<i64>, sqlx::Error> {
+    let query = if field == "network" {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT tmdb_id FROM (
+                 SELECT t.tmdb_id, n.at,
+                        row_number() OVER (PARTITION BY n.at ORDER BY min(t.id)) AS turn
+                 FROM unnest($1::text[]) WITH ORDINALITY AS n(name, at)
+                 JOIN titles t ON t.kind = 'show' AND t.network = n.name
+                 WHERE t.tmdb_id BETWEEN 1 AND $2
+                 GROUP BY n.at, t.tmdb_id
+             ) of_name WHERE turn <= 3 ORDER BY turn, at",
+        )
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT tmdb_id FROM (
+                 SELECT t.tmdb_id, n.at,
+                        row_number() OVER (PARTITION BY n.at ORDER BY min(t.id)) AS turn
+                 FROM unnest($1::text[]) WITH ORDINALITY AS n(name, at)
+                 JOIN titles t ON t.kind = 'movie' AND t.studio = n.name
+                 WHERE t.tmdb_id BETWEEN 1 AND $2
+                 GROUP BY n.at, t.tmdb_id
+             ) of_name WHERE turn <= 3 ORDER BY turn, at",
+        )
+    };
+    query
+        .bind(names.to_vec())
+        .bind(singularr_sdk::numbers::TMDB_LAST)
+        .fetch_all(pool)
+        .await
+}
+
 // Shared by the advertised poster URL and its retrieval. $1 lists this process's Plex connectors.
 macro_rules! plex_poster_query {
     ($prefix:literal, $suffix:literal) => {

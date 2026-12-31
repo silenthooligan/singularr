@@ -136,37 +136,53 @@ pub async fn stale_of(
         .collect())
 }
 
-/// The studios and networks of the stored title answers, by name in lower case: TMDB's id,
-/// its name and its logo. `networks` asks the show answers' networks, anything else the
-/// movie answers' production companies.
+/// A studio or a network as the stored title answers name it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Named {
+    pub id: i64,
+    pub name: String,
+    pub logo: Option<String>,
+    /// Its country as TMDB writes it (`US`, `GB`).
+    pub country: Option<String>,
+}
+
+/// The studios and networks of the stored title answers with one of these names, in any case. One
+/// of each name and country, the one with a logo first. `networks` asks the show answers' networks,
+/// anything else the movie answers' production companies.
 pub async fn companies_named(
     pool: &PgPool,
     field: &str,
     names: &[String],
-) -> Result<Vec<(i64, String, Option<String>)>, sqlx::Error> {
+) -> Result<Vec<Named>, sqlx::Error> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
     let lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
     let query = if field == "networks" {
-        sqlx::query_as::<_, (i64, String, Option<String>)>(
-            "SELECT DISTINCT ON (lower(c ->> 'name')) (c ->> 'id')::bigint, c ->> 'name', c ->> 'logo_path'
+        sqlx::query_as::<_, Named>(
+            "SELECT DISTINCT ON (lower(c ->> 'name'), c ->> 'origin_country')
+                    (c ->> 'id')::bigint AS id, c ->> 'name' AS name, c ->> 'logo_path' AS logo,
+                    nullif(c ->> 'origin_country', '') AS country
              FROM metadata_cache,
                   jsonb_array_elements(CASE WHEN jsonb_typeof(body -> 'networks') = 'array'
                                             THEN body -> 'networks' ELSE '[]'::jsonb END) AS c
              WHERE key LIKE '/tv/%' AND lower(c ->> 'name') = ANY($1)
                AND jsonb_typeof(c -> 'id') = 'number'
-             ORDER BY lower(c ->> 'name'), (c ->> 'logo_path') IS NULL, (c ->> 'id')::bigint",
+             ORDER BY lower(c ->> 'name'), c ->> 'origin_country', (c ->> 'logo_path') IS NULL,
+                      (c ->> 'id')::bigint",
         )
     } else {
-        sqlx::query_as::<_, (i64, String, Option<String>)>(
-            "SELECT DISTINCT ON (lower(c ->> 'name')) (c ->> 'id')::bigint, c ->> 'name', c ->> 'logo_path'
+        sqlx::query_as::<_, Named>(
+            "SELECT DISTINCT ON (lower(c ->> 'name'), c ->> 'origin_country')
+                    (c ->> 'id')::bigint AS id, c ->> 'name' AS name, c ->> 'logo_path' AS logo,
+                    nullif(c ->> 'origin_country', '') AS country
              FROM metadata_cache,
                   jsonb_array_elements(CASE WHEN jsonb_typeof(body -> 'production_companies') = 'array'
                                             THEN body -> 'production_companies' ELSE '[]'::jsonb END) AS c
              WHERE key LIKE '/movie/%' AND lower(c ->> 'name') = ANY($1)
                AND jsonb_typeof(c -> 'id') = 'number'
-             ORDER BY lower(c ->> 'name'), (c ->> 'logo_path') IS NULL, (c ->> 'id')::bigint",
+             ORDER BY lower(c ->> 'name'), c ->> 'origin_country', (c ->> 'logo_path') IS NULL,
+                      (c ->> 'id')::bigint",
         )
     };
     query.bind(lower).fetch_all(pool).await

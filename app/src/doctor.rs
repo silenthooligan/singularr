@@ -251,7 +251,7 @@ async fn portal_role(report: &mut Report, pool: &sqlx::PgPool, config: &Config) 
         .role
         .clone()
         .unwrap_or_else(|| singularr::requests::role::script_role().to_string());
-    let rerun = "Run deploy/requests-role.sql as postgres after every upgrade, or set SINGULARR_REQUESTS_DB_PASSWORD so Singularr keeps the role at each start";
+    let rerun = "Restart Singularr: each start gives the role that serves the site the grants of its version. If it stays, run deploy/requests-role.sql as postgres";
     match requests_store::role_state(pool, &role).await {
         Ok(None) => report.line(
             Level::Ok,

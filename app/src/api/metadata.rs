@@ -37,7 +37,9 @@ use crate::metadata::record::{
     PersonRecord, Plays, PlexLink, QueueItem, RatingSource, RequestWhat, Requester, RottenTomatoes,
     Score, SeasonRecord, ServerLink, Specials, TitleCredits, TitleRecord, TitleRequest, TraceLine,
 };
-use crate::metadata::records::{ListKey, RECORD_TTL, collection_path, collection_record, title_id};
+use crate::metadata::records::{
+    ListKey, RECORD_TTL, collection_path, collection_record, title_id, title_path,
+};
 use crate::metadata::store as metadata_store;
 use crate::policy::ActivePolicy;
 use crate::requests::store as requests_store;
@@ -52,7 +54,7 @@ use utoipa::OpenApi;
 
 type ApiResult<T> = Result<Json<T>, AppError>;
 
-/// Collection records fetched in the background by one call of the collections list.
+/// Records fetched by one call of the collections list, or for one row of Discover's tiles.
 const WARM_PER_CALL: usize = 20;
 
 /// `movie`, `show` (or `tv`).
@@ -1515,6 +1517,8 @@ pub struct BrowseQuery {
 const RECENT_REQUESTS: &str = "recent-requests";
 /// Studios and networks on Discover.
 const TILES_MAX: usize = 13;
+/// How long Discover waits to learn studios and networks the stored answers do not have.
+const TILES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The titles asked for most recently, as cards.
 async fn recent_requests(pool: &sqlx::PgPool, limit: i64) -> AppResult<Vec<Card>> {
@@ -1540,38 +1544,119 @@ async fn recent_requests(pool: &sqlx::PgPool, limit: i64) -> AppResult<Vec<Card>
         .collect())
 }
 
-/// The studios (`studio`) or networks (`network`) the library has most titles of, named as
-/// the stored TMDB answers name them, so each has TMDB's id, its logo and its list. A name no
-/// stored answer has is left out until a title of it is opened.
-async fn library_tiles(pool: &sqlx::PgPool, field: &str) -> AppResult<Vec<BrowseTile>> {
+/// The studios (`studio`) or networks (`network`) the library has most titles of, named as TMDB
+/// names them, so each has TMDB's id, its logo and its list. A name no stored answer has is learned
+/// from titles of it, a few at a time and within [`TILES_WAIT`]; one still unknown is left out.
+async fn library_tiles(state: &AppState, field: &str) -> AppResult<Vec<BrowseTile>> {
+    let pool = &state.pool;
     let counts = catalog_store::name_counts(pool, field).await?;
-    let names: Vec<String> = counts.iter().map(|(n, _)| n.clone()).collect();
+    let names: Vec<&str> = counts.iter().map(|(n, _)| n.as_str()).collect();
+    let (tiles, unknown) = known_tiles(pool, field, &names).await?;
+    if unknown.is_empty() || !state.metadata.tmdb.info().configured {
+        return Ok(tiles);
+    }
+    let kind = match field {
+        "network" => TitleKind::Show,
+        _ => TitleKind::Movie,
+    };
+    let paths: Vec<String> = catalog_store::titles_of_names(pool, field, &unknown)
+        .await?
+        .into_iter()
+        .map(|id| title_path(kind, id))
+        .collect();
+    let st = state.clone();
+    // On its own task: what is not here in time is stored for the next visit.
+    let asked = tokio::spawn(async move {
+        st.metadata
+            .records(&st.pool)
+            .warm(&paths, RECORD_TTL, WARM_PER_CALL)
+            .await
+    });
+    match tokio::time::timeout(TILES_WAIT, asked).await {
+        Ok(Ok(0)) => Ok(tiles),
+        _ => Ok(known_tiles(pool, field, &names).await?.0),
+    }
+}
+
+/// The tiles of the first names the stored TMDB answers have, at most [`TILES_MAX`], and the names
+/// before the last of them that no answer has.
+async fn known_tiles(
+    pool: &sqlx::PgPool,
+    field: &str,
+    names: &[&str],
+) -> AppResult<(Vec<BrowseTile>, Vec<String>)> {
     let (source, prefix) = match field {
         "network" => ("networks", "network"),
         _ => ("production_companies", "studio"),
     };
-    let known = metadata_store::companies_named(pool, source, &names).await?;
-    Ok(counts
+    let asked: Vec<String> = names
         .iter()
-        .filter_map(|(name, _)| {
-            let lower = name.to_lowercase();
-            let (id, tmdb_name, logo) = known.iter().find(|(_, n, _)| n.to_lowercase() == lower)?;
-            Some(BrowseTile {
-                id: *id,
-                key: format!("{prefix}-{id}"),
-                name: tmdb_name.clone(),
-                backdrop: None,
-                logo: logo.clone().filter(|l| l.starts_with('/')),
+        .flat_map(|n| [*n, without_country(n).0])
+        .map(str::to_string)
+        .collect();
+    let known = metadata_store::companies_named(pool, source, &asked).await?;
+    let (mut tiles, mut unknown): (Vec<BrowseTile>, Vec<String>) = (Vec::new(), Vec::new());
+    for name in names {
+        if tiles.len() == TILES_MAX {
+            break;
+        }
+        let Some(found) = company(name, &known) else {
+            unknown.push(name.to_string());
+            continue;
+        };
+        // A catalog may name one network in two ways.
+        if tiles.iter().any(|t| t.id == found.id) {
+            continue;
+        }
+        tiles.push(BrowseTile {
+            id: found.id,
+            key: format!("{prefix}-{}", found.id),
+            name: found.name.clone(),
+            backdrop: None,
+            logo: found.logo.clone().filter(|l| l.starts_with('/')),
+        });
+    }
+    Ok((tiles, unknown))
+}
+
+/// The studio or network of this name: the same name, else the name without the country some
+/// catalogs add, from that country. One with a logo first.
+fn company<'a>(
+    name: &str,
+    known: &'a [metadata_store::Named],
+) -> Option<&'a metadata_store::Named> {
+    let best = |name: &str, country: Option<&str>| {
+        known
+            .iter()
+            .filter(|n| n.name.to_lowercase() == name.to_lowercase())
+            .filter(|n| match (country, n.country.as_deref()) {
+                (Some(asked), Some(from)) => asked == from,
+                _ => true,
             })
-        })
-        .take(TILES_MAX)
-        .collect())
+            .min_by_key(|n| (n.logo.is_none(), n.id))
+    };
+    best(name, None).or_else(|| match without_country(name) {
+        (bare, Some(country)) => best(bare, Some(country)),
+        _ => None,
+    })
+}
+
+/// A name without the country at its end (`ABC (US)`), and that country as TMDB writes it.
+fn without_country(name: &str) -> (&str, Option<&str>) {
+    let Some((bare, code)) = name
+        .strip_suffix(')')
+        .and_then(|n| n.rsplit_once(" ("))
+        .filter(|(_, code)| code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()))
+    else {
+        return (name, None);
+    };
+    (bare, Some(if code == "UK" { "GB" } else { code }))
 }
 
 /// Discover: the billboard (trending titles with their backdrop, logo and facts), the rows
 /// (trending, popular movies, upcoming movies, popular shows, on the air, recent requests),
 /// the genres with a backdrop each, and the studios and networks the library has most titles
-/// of. Every card and billboard title carries its library state. Without TMDB only the
+/// of. The first visit waits a few seconds for what TMDB has not been asked yet. Every card and billboard title carries its library state. Without TMDB only the
 /// library's parts are there.
 #[utoipa::path(get, path = "/api/v1/discover", tag = "metadata",
     responses((status = 200, body = DiscoverPage), (status = 401, body = ProblemDoc)))]
@@ -1586,8 +1671,12 @@ async fn discover(State(state): State<AppState>) -> ApiResult<DiscoverPage> {
             items: recent,
         });
     }
-    page.studios = library_tiles(pool, "studio").await?;
-    page.networks = library_tiles(pool, "network").await?;
+    let (studios, networks) = tokio::try_join!(
+        library_tiles(&state, "studio"),
+        library_tiles(&state, "network")
+    )?;
+    page.studios = studios;
+    page.networks = networks;
     let mut lists: Vec<&mut Vec<Card>> = page.rows.iter_mut().map(|r| &mut r.items).collect();
     mark(pool, &mut lists).await?;
     let keys: Vec<(String, i64)> = page
@@ -1695,6 +1784,37 @@ mod tests {
     use super::*;
     use crate::engines::DownloadStatus;
     use chrono::Utc;
+
+    #[test]
+    fn a_network_is_found_with_and_without_the_country_a_catalog_adds() {
+        let named = |id: i64, name: &str, logo: Option<&str>, country: Option<&str>| {
+            metadata_store::Named {
+                id,
+                name: name.into(),
+                logo: logo.map(str::to_string),
+                country: country.map(str::to_string),
+            }
+        };
+        let known = [
+            named(18, "ABC", Some("/au.png"), Some("AU")),
+            named(2, "ABC", Some("/us.png"), Some("US")),
+            named(1063, "Sky Atlantic", Some("/sky.png"), Some("GB")),
+            named(9, "Plain", None, None),
+            named(11, "Plain", Some("/plain.png"), Some("CA")),
+        ];
+        let id = |name: &str| company(name, &known).map(|n| n.id);
+        assert_eq!(id("ABC (US)"), Some(2));
+        assert_eq!(id("ABC (AU)"), Some(18));
+        assert_eq!(id("Sky Atlantic (UK)"), Some(1063));
+        assert_eq!(id("sky atlantic"), Some(1063));
+        // Another country's network of the same name is not it.
+        assert_eq!(id("Sky Atlantic (IT)"), None);
+        assert_eq!(id("Plain"), Some(11));
+        assert_eq!(
+            without_country("Discovery (Kids)"),
+            ("Discovery (Kids)", None)
+        );
+    }
 
     #[test]
     fn file_subtitle_origins_survive_the_native_catalog() {

@@ -5,10 +5,10 @@
   .br-banner-art { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; object-fit: cover; object-position: center 30%; opacity: 0.3; }
   .br-banner > :not(.br-banner-art) { position: relative; }
   .br-banner-text { display: grid; gap: 8px; min-inline-size: 0; }
-  .br-banner h1 { font-size: clamp(1.5rem, 2.6vw, 2rem); letter-spacing: -0.02em; text-shadow: 0 1px 2px rgb(0 0 0 / 0.5); }
+  .br-banner h1 { font-size: clamp(1.5rem, 2.6vw, 2rem); letter-spacing: -0.02em; text-shadow: 0 1px 2px color-mix(in srgb, var(--bg) 50%, transparent); }
   .br-banner .mq-metaline { color: var(--text); }
   .br-logo { margin-inline-start: auto; display: grid; place-items: center; inline-size: 200px; block-size: 84px; flex: none; }
-  .br-logo .mq-tile-logo { max-inline-size: 100%; max-block-size: 100%; object-fit: contain; filter: brightness(0) invert(0.9); }
+  .br-logo .mq-tile-logo { max-inline-size: 100%; max-block-size: 100%; object-fit: contain; filter: var(--logo-tone); }
   .br-more .mq-tile { inline-size: 220px; }
   .br-logo-tile { background: var(--raised); }
   .lib-rating { display: inline-flex; align-items: center; gap: 4px; }

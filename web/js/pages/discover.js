@@ -79,7 +79,7 @@
   function rows(host, d, kind) {
     const want = c => kind === 'all' || c.kind === kind;
     const tile = g => html`<a class="mq-tile" href="${MQ.to('browse', { key: g.key })}">${g.backdrop ? html`<img class="mq-tile-bg" src="${MQ.img(g.backdrop, 'w780')}" alt="" loading="lazy">` : ''}<span>${g.name}</span></a>`;
-    const logo = s => html`<a class="mq-tile disc-logo" href="${MQ.to('browse', { key: s.key })}" aria-label="${s.name}" data-tip="${s.name}">${s.logo ? html`<img class="mq-tile-logo" src="${MQ.img(s.logo, 'w300')}" alt="${s.name}" loading="lazy" data-l="${s.name}">` : html`<span>${s.name}</span>`}</a>`;
+    const logo = s => html`<a class="mq-tile disc-logo" href="${MQ.to('browse', { key: s.key })}" aria-label="${s.name}" data-tip="${s.name}">${s.logo ? html`<img class="mq-tile-logo" src="${MQ.logo(s.logo)}" alt="${s.name}" loading="lazy" data-l="${s.name}">` : html`<span>${s.name}</span>`}</a>`;
     const out = [];
     for (const r of d.rows || []) {
       const items = (r.items || []).filter(want);
