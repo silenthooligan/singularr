@@ -337,11 +337,9 @@ fn a_stop_before_the_record_finishes_or_leaves_nothing() {
             Method::Symlink => symlink(&job.staged, kept.join("ready")).unwrap(),
             _ => fs::hard_link(&job.staged, kept.join("ready")).unwrap(),
         }
-        std::process::Command::new("ln")
-            .arg("-P")
-            .args([&kept.join("ready"), &job.destination])
-            .status()
-            .unwrap();
+        // The link itself where it is one. Not through `ln`: until its exec a child holds a copy of
+        // every open file here, and with it the journal locks of the tests that run beside this one.
+        fs::hard_link(kept.join("ready"), &job.destination).unwrap();
         recover(&roots).unwrap();
         assert!(receipt(&roots, &job).unwrap().is_some_and(|r| !r.left));
         assert_eq!(digest(&job.destination), job.output);

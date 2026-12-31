@@ -207,6 +207,12 @@ async fn request_updates_require_a_verified_viewer_and_never_repeat_a_download()
         .fetch_one(pool)
         .await
         .unwrap();
+    // Read without its times: a fraction of a second may hold the digits of the viewer's id.
+    let mut told = again.clone();
+    for update in told.as_array_mut().unwrap() {
+        let update = update.as_object_mut().unwrap();
+        assert!(update.remove("at").is_some() && update.remove("attemptedAt").is_some());
+    }
     for secret in [
         "First",
         "Second",
@@ -215,7 +221,7 @@ async fn request_updates_require_a_verified_viewer_and_never_repeat_a_download()
         "fixture-mail-value",
         &proof,
     ] {
-        assert!(!again.to_string().contains(secret), "{again}");
+        assert!(!told.to_string().contains(secret), "{again}");
     }
     assert!(!logged.contains(&proof));
     assert_eq!(
