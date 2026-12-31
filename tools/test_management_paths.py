@@ -267,7 +267,7 @@ def check(browser, base, width, locked):
         expect(details.locator("p").first).to_be_visible()
         expect(details).to_contain_text("browse the music in Plex")
         expect(details).to_contain_text("download new albums")
-        expect(details).to_contain_text("find subtitles")
+        expect(details).to_contain_text("missing subtitles")
         expect(details).to_contain_text("retention rules")
         expect(details).to_contain_text("clean up downloads")
         expect(details).to_contain_text("write access unchanged")
