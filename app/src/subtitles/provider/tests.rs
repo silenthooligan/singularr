@@ -56,6 +56,7 @@ async fn the_key_and_the_account_go_only_where_they_belong() {
     let query = SubtitleQuery {
         kind: TitleKind::Movie,
         tmdb: 603,
+        imdb: None,
         episode: None,
         languages: vec!["en".into()],
         forced: false,

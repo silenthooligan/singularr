@@ -222,6 +222,12 @@ fn unix(v: &Value, key: &str) -> Option<DateTime<Utc>> {
 /// The ids in a `Guid` list: `imdb://tt0133093`, `tmdb://603`, `tvdb://81189`. A provider
 /// listed with two different ids (Plex can merge two TMDB entries into one of its own) has no
 /// single id; its ids come back as listed ids, and the other providers still identify the item.
+/// Whether a row is the title of this number.
+fn is(row: &Value, number: i64) -> bool {
+    let (_, tmdb, tvdb, _) = guids(row);
+    singularr_sdk::numbers::same(number, tmdb, tvdb)
+}
+
 fn guids(
     v: &Value,
 ) -> (
@@ -1481,6 +1487,22 @@ impl MediaServer for Plex {
             content_type,
             bytes: res.body.to_vec(),
         })
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use serde_json::json;
+    use singularr_sdk::numbers::Source;
+
+    /// Plex names a show by TMDB's and by TVDB's id: a number of either source finds it.
+    #[test]
+    fn a_row_is_found_by_the_source_of_the_number() {
+        let row = json!({"Guid": [{"id": "tmdb://72844"}, {"id": "tvdb://345246"}]});
+        assert!(super::is(&row, 72844));
+        assert!(super::is(&row, Source::Tvdb(345246).number()));
+        assert!(!super::is(&row, Source::Tvdb(72844).number()));
+        assert!(!super::is(&row, Source::Tvmaze(345246).number()));
     }
 }
 

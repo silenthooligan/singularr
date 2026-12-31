@@ -11,6 +11,7 @@
 
 use super::sync::SyncDeps;
 use crate::catalog::model::{Library, TitleKind};
+use crate::catalog::numbers::Numbers;
 use crate::catalog::server_files::{self, SectionFiles};
 use crate::catalog::service as catalog;
 use crate::catalog::store::{self as catalog_store, ServerLibraryWrite, TitleServerWrite};
@@ -231,6 +232,7 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
     let mut complete: Vec<(String, i64)> = Vec::new();
     let mut held: Vec<SectionFiles> = Vec::new();
     let mut titles: Vec<TitleServerWrite> = Vec::new();
+    let numbers = Numbers::read(&deps.pool).await.map_err(|e| e.to_string())?;
     let mut artists = Vec::new();
     let mut albums = Vec::new();
     let mut tracks = Vec::new();
@@ -254,8 +256,9 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                         coherent = false;
                         continue;
                     }
+                    let number = numbers.of(&lib.kind, item.tmdb, item.tvdb);
                     if source.is_some() {
-                        coherent &= item.tmdb.is_some()
+                        coherent &= number.is_some()
                             && item.listed.is_empty()
                             && keys.insert(item.rating_key.clone());
                         if lib.kind == "movie" {
@@ -281,7 +284,7 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                         rating_key: item.rating_key,
                         kind: lib.kind.clone(),
                         library_id: lib.id.clone(),
-                        tmdb: item.tmdb,
+                        tmdb: number,
                         tvdb: item.tvdb,
                         imdb: item.imdb,
                         listed: item.listed,

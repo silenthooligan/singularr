@@ -757,6 +757,8 @@ pub(super) fn consistent_ids(name: &str, title: &Title) -> bool {
             return false;
         };
         let ours = match c[1].to_ascii_lowercase().as_str() {
+            // The show goes by another source's record: no number of TMDB's says anything of it.
+            "tmdb" if title.wanted.tmdb.is_none() => continue,
             "tmdb" => title.wanted.tmdb,
             "tvdb" => title.wanted.tvdb,
             _ => title.wanted.imdb,

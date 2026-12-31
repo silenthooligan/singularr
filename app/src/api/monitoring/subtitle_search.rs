@@ -638,7 +638,8 @@ async fn look(s: &AppState, body: &SubtitleSearch) -> AppResult<Result<Asked, Re
         Err(why) => return Ok(Err(conflict_of("Video not read", why))),
     };
     // Those a machine translated are listed too, and marked.
-    let found = match find::offers(&*provider, &video, &known, &[&want], true).await {
+    let imdb = find::imdb_of(&mut *s.pool.acquire().await?, &video).await?;
+    let found = match find::offers(&*provider, &video, imdb, &known, &[&want], true).await {
         Ok(found) => found,
         Err(e) => return Err(AppError::Upstream(note(&s.pool, &e).await?)),
     };

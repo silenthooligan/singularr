@@ -8,9 +8,13 @@ pub mod record;
 #[cfg(feature = "ssr")]
 pub mod artwork;
 #[cfg(feature = "ssr")]
+pub mod numbers;
+#[cfg(feature = "ssr")]
 pub mod records;
 #[cfg(feature = "ssr")]
 pub mod service;
+#[cfg(feature = "ssr")]
+mod standin;
 #[cfg(feature = "ssr")]
 pub mod store;
 #[cfg(feature = "ssr")]

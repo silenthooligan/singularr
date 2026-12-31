@@ -1,6 +1,8 @@
 use super::Connection;
+use super::standin::Show;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use singularr_sdk::async_trait;
 use singularr_sdk::metadata::seasons_from_episodes;
 use singularr_sdk::metadata::{
@@ -9,6 +11,10 @@ use singularr_sdk::metadata::{
 use singularr_sdk::model::TitleKind;
 
 pub struct Tvdb(pub(crate) Connection);
+
+/// TVDB lists 500 episodes at a time; the longest shows have some 20 000.
+const PAGE: usize = 500;
+const PAGES: u32 = 60;
 
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -60,6 +66,31 @@ impl Tvdb {
         let parsed: Envelope<T> =
             serde_json::from_slice(&res.body).map_err(|e| MetadataError::Decode(e.to_string()))?;
         Ok(parsed.data)
+    }
+
+    /// A show with every episode of its aired order. `None`: TVDB has no such show.
+    pub async fn show(&self, id: i64) -> Result<Option<Show>, MetadataError> {
+        let path = format!("/series/{id}/extended?meta=translations&short=true");
+        let Some(series) = self.get::<Value>(&path).await? else {
+            return Ok(None);
+        };
+        let mut rows = Vec::new();
+        for page in 0..PAGES {
+            let path = format!("/series/{id}/episodes/default/eng?page={page}");
+            let mut listed = match self.get::<Value>(&path).await? {
+                Some(v) => v,
+                None => break,
+            };
+            let Some(Value::Array(some)) = listed.get_mut("episodes").map(Value::take) else {
+                break;
+            };
+            let full = some.len() >= PAGE;
+            rows.extend(some);
+            if !full {
+                break;
+            }
+        }
+        Ok(Show::tvdb(&series, &rows))
     }
 
     async fn remote(&self, imdb: &str) -> Result<Option<RawRemote>, MetadataError> {

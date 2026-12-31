@@ -264,6 +264,8 @@ mod title_facts;
 mod title_history;
 #[path = "db_cases/title_lists.rs"]
 mod title_lists;
+#[path = "db_cases/title_numbers.rs"]
+mod title_numbers;
 #[path = "db_cases/viewer_access.rs"]
 mod viewer_access;
 

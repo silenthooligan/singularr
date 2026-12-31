@@ -8,6 +8,7 @@ use singularr_sdk::http::OutResponse;
 use singularr_sdk::metadata::{self, MetadataError, ProviderSpec};
 use std::sync::Arc;
 
+pub mod standin;
 pub mod tmdb;
 pub mod tvdb;
 pub mod tvmaze;

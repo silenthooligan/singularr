@@ -83,6 +83,7 @@ use singularr_core::edition::EditionList;
 use singularr_core::policy::{Lane, Policy};
 use singularr_core::profile::{Convention, Model};
 use singularr_platform::storage::{folders, tree};
+use singularr_sdk::numbers::at_tmdb;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::path::Path;
@@ -1354,7 +1355,7 @@ async fn title_of(
                 season: None,
                 title: row.title.clone(),
                 year: row.year,
-                tmdb: Some(row.tmdb_id),
+                tmdb: at_tmdb(row.tmdb_id),
                 imdb: imdb
                     .as_deref()
                     .and_then(|i| i.trim_start_matches("tt").parse().ok()),

@@ -24,6 +24,10 @@ pub mod manager_rules;
 #[cfg(feature = "ssr")]
 pub mod movie_imports;
 #[cfg(feature = "ssr")]
+/// The number each title goes by.
+#[cfg(feature = "ssr")]
+pub mod numbers;
+#[cfg(feature = "ssr")]
 pub mod origins;
 
 pub mod own;

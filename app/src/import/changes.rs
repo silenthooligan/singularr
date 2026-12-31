@@ -53,6 +53,7 @@ use singularr_core::edition::{EditionList, EditionRead, lengths};
 use singularr_core::naming::parse_library_name;
 use singularr_platform::placement::{CHANGE_FILES, FileChange, Moved, Standing, sampled_print};
 use singularr_platform::storage::tree::{self, Entry, EntryKind};
+use singularr_sdk::numbers::at_tmdb;
 use sqlx::PgConnection;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -541,7 +542,7 @@ async fn look(
             season: None,
             title: known.title.clone(),
             year: known.year,
-            tmdb: Some(tmdb),
+            tmdb: at_tmdb(tmdb),
             imdb: imdb
                 .as_deref()
                 .and_then(|i| i.trim_start_matches("tt").parse().ok()),

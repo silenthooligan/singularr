@@ -54,6 +54,7 @@ use serde_json::{Value, json};
 use singularr_core::convention::{self, Facts, ManagerFile, PRESETS, TOKENS};
 use singularr_core::profile::{Colon, Convention, NameKind};
 use singularr_core::release::ParsedRelease;
+use singularr_sdk::numbers::at_tmdb;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -880,7 +881,7 @@ fn facts_of(f: &HeldFile, named: &BTreeSet<String>) -> Facts {
     Facts {
         title: Some(f.title.clone()),
         year: f.year.map(i64::from),
-        tmdb_id: f.tmdb_id,
+        tmdb_id: f.tmdb_id.and_then(at_tmdb),
         imdb_id: f.imdb_id.clone(),
         tvdb_id: f.tvdb_id,
         edition: f.edition_marked.then(|| f.edition_label.clone()),

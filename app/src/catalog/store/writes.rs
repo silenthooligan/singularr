@@ -1,5 +1,6 @@
 //! What the sync reads, and the writes, always inside the caller's transaction.
 use super::*;
+use crate::catalog::numbers;
 use crate::core::model::SINGULARR;
 
 // Reads for the sync -----------------------------------------------------------------------------
@@ -120,14 +121,24 @@ pub async fn upsert_title(
     engine: &str,
     t: &TitleFacts,
 ) -> Result<(i64, bool), sqlx::Error> {
-    let key = ingest::ext_key(t, engine);
+    // The number the title goes by, where that is another than the manager says.
+    let tmdb = numbers::of(&mut *conn, t.kind.as_str(), t.tmdb_id, t.tvdb_id).await?;
+    let key = if tmdb == t.tmdb_id {
+        ingest::ext_key(t, engine)
+    } else {
+        let t = TitleFacts {
+            tmdb_id: tmdb,
+            ..t.clone()
+        };
+        ingest::ext_key(&t, engine)
+    };
     // A title Plex holds and no manager links takes the manager's key and ids before the
     // upsert (a show first identified by TMDB arrives at Sonarr with a TVDB key), keeping its id
     // and what hangs on it. Several titles sharing an id are left as they are: none is removed.
     sqlx::query(include_str!("adopt_native_title.sql"))
         .bind(&key)
         .bind(t.kind.as_str())
-        .bind(t.tmdb_id.filter(|n| *n > 0))
+        .bind(tmdb.filter(|n| *n > 0))
         .bind(t.tvdb_id.filter(|n| *n > 0))
         .bind(super::server_identity::imdb_id(t.imdb_id.as_deref()))
         .execute(&mut *conn)
@@ -175,7 +186,7 @@ pub async fn upsert_title(
     )
     .bind(&key)
     .bind(t.kind.as_str())
-    .bind(t.tmdb_id.filter(|n| *n > 0))
+    .bind(tmdb.filter(|n| *n > 0))
     .bind(t.tvdb_id.filter(|n| *n > 0))
     .bind(t.imdb_id.as_deref().filter(|s| !s.is_empty()))
     .bind(&t.title)

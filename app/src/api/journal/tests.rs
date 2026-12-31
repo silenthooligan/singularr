@@ -85,6 +85,14 @@ fn every_kind() -> Vec<Event> {
             json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "year": 2008, "tmdb_id": 1396, "library": "sonarr", "engine": "sonarr", "lane": "shows-hd", "new_to_catalog": true}),
         ),
         ev(
+            "title_number_changed",
+            "title",
+            "7",
+            "metadata",
+            json!({"title_id": 7, "kind": "show", "tmdb_id": 1_000_000_081_189_i64, "title": "Breaking Bad",
+                   "before": 1396, "after": 1_000_000_081_189_i64, "found_by": "tvdb", "source": "TVDB"}),
+        ),
+        ev(
             "title_removed",
             "title",
             "7",

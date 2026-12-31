@@ -12,7 +12,7 @@
 //!
 //! While the workspace waits after a restore, or sync is off, nothing is searched.
 use super::acts::{self, note};
-use super::find::{Rules, offers, rank, release_of, scored};
+use super::find::{Rules, imdb_of, offers, rank, release_of, scored};
 use super::making::Maker;
 use super::schedule::{self, BETTER, Claimed, ON, Schedule, TRANSLATE, VideoRow, Want};
 use super::{Subtitles, making, video::Known};
@@ -229,7 +229,8 @@ async fn search(
 ) -> AppResult<Option<String>> {
     let pool = s.pool();
     let asked: Vec<&Want> = wants.iter().map(|w| &w.want).collect();
-    let found = match offers(provider, video, known, &asked, schedule.machine).await {
+    let imdb = imdb_of(&mut *pool.acquire().await?, video).await?;
+    let found = match offers(provider, video, imdb, known, &asked, schedule.machine).await {
         Ok(found) => found,
         Err(e) => {
             let ids: Vec<i64> = wants.iter().map(|w| w.id).collect();

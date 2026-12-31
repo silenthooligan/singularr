@@ -42334,9 +42334,6 @@
       "Links": {
         "type": "object",
         "description": "Addresses out, each a full URL.",
-        "required": [
-          "tmdb"
-        ],
         "properties": {
           "homepage": {
             "type": [
@@ -42357,7 +42354,8 @@
             ]
           },
           "tmdb": {
-            "type": "string"
+            "type": "string",
+            "description": "Empty for a show whose record is another source's."
           },
           "trakt": {
             "type": [
@@ -42366,6 +42364,12 @@
             ]
           },
           "tvdb": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tvmaze": {
             "type": [
               "string",
               "null"
@@ -62527,11 +62531,26 @@
           "dates": {
             "$ref": "#/components/schemas/Dates"
           },
+          "detailsFrom": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The source of the record of a show TMDB has none of: `TVDB` or `TVmaze`."
+          },
           "genres": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "goneSince": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when TMDB has no record of the title. What is shown is the last one it gave."
           },
           "history": {
             "type": "array",

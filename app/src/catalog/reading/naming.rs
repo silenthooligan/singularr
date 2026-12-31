@@ -7,14 +7,14 @@
 use super::names::{self, Says};
 use super::{Library, ReadingDeps};
 use crate::catalog::model::TitleKind;
+use crate::catalog::numbers;
 use crate::core::error::{AppError, AppResult};
 use crate::core::model::SINGULARR;
+use crate::metadata::numbers::{Known, identify};
 use crate::metadata::service::ProviderSet;
 use singularr_core::decision::title_key;
-use singularr_sdk::metadata::TitleIds;
-use singularr_sdk::model::TitleKind as SdkKind;
 use sqlx::PgPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::time::Instant;
 
 pub const NO_NAME: &str = "Its name gives no title";
@@ -279,7 +279,10 @@ async fn ask(
             return Ok(());
         }
         let answers = some.iter().map(|(unit, says)| async move {
-            let answer = found(&deps.pool, &deps.metadata, library.kind, says).await;
+            let answer = match seasons(&deps.pool, library, &unit.folder).await {
+                Ok(seasons) => found(&deps.pool, &deps.metadata, library.kind, says, seasons).await,
+                Err(e) => Err(e.into()),
+            };
             (unit, answer)
         });
         for (unit, answer) in futures::future::join_all(answers).await {
@@ -306,32 +309,70 @@ async fn ask(
     Ok(())
 }
 
-/// The title TMDB has for what a folder says, or why there is none.
+/// The regular seasons a folder's files are of, with how many episodes. A movie has none.
+async fn seasons(
+    pool: &PgPool,
+    library: &Library,
+    folder: &str,
+) -> Result<BTreeMap<i32, usize>, sqlx::Error> {
+    if library.movies() {
+        return Ok(BTreeMap::new());
+    }
+    let rows: Vec<(i32, i64)> = sqlx::query_as(
+        "SELECT f.season, count(DISTINCT e.n) FROM library_files f
+         CROSS JOIN LATERAL unnest(f.episodes) AS e(n)
+         WHERE f.library_id = $1 AND f.folder = $2 AND f.season > 0 GROUP BY 1",
+    )
+    .bind(&library.id)
+    .bind(folder)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(n, count)| (n, usize::try_from(count).unwrap_or(0)))
+        .collect())
+}
+
+/// The title a source has for what a folder says, or why there is none.
 async fn found(
     pool: &PgPool,
     metadata: &ProviderSet,
     kind: TitleKind,
     says: &Says,
+    seasons: BTreeMap<i32, usize>,
 ) -> AppResult<Result<Named, &'static str>> {
     let records = metadata.records(pool);
+    let show = kind == TitleKind::Show;
+    let tvdb = says.tvdb.filter(|_| show);
+    let mut conn = pool.acquire().await?;
+    let mut tmdb = numbers::of(&mut conn, kind.as_str(), says.tmdb, tvdb).await?;
+    drop(conn);
     let mut by = "id";
-    let mut tmdb = says.tmdb;
-    if tmdb.is_none() && says.id() {
-        let ids = TitleIds {
-            kind: match kind {
-                TitleKind::Movie => SdkKind::Movie,
-                TitleKind::Show => SdkKind::Show,
-            },
-            tmdb: None,
-            tvdb: says.tvdb.filter(|_| kind == TitleKind::Show),
+    let gone = match tmdb {
+        Some(id) if tvdb.is_some() || says.imdb.is_some() => {
+            records.for_catalog(kind, id, false).await?.is_none()
+        }
+        _ => tmdb.is_none(),
+    };
+    if gone && (tvdb.is_some() || says.imdb.is_some()) {
+        let known = Known {
+            show,
+            tvdb,
             imdb: says.imdb.clone(),
+            title: says.title.clone().unwrap_or_default(),
+            year: says.year,
+            seasons,
         };
-        if ids.tvdb.is_some() || ids.imdb.is_some() {
-            tmdb = metadata
-                .tmdb
-                .resolve(&ids)
-                .await
-                .map_err(|e| AppError::Upstream(e.to_string()))?;
+        let settled = identify(metadata, &known)
+            .await
+            .map_err(|e| AppError::Upstream(e.to_string()))?;
+        tmdb = settled.map(|s| s.number);
+        if let Some(s) = settled {
+            let mut conn = pool.acquire().await?;
+            numbers::stands_in(&mut conn, kind.as_str(), tvdb, s).await?;
+            if s.by == "name" {
+                by = "search";
+            }
         }
     }
     if tmdb.is_none() {
@@ -418,9 +459,10 @@ pub async fn suggest(
         if refused >= REFUSED || Instant::now() >= until {
             break;
         }
-        let answers = some
-            .iter()
-            .map(|(at, says)| async move { (*at, found(pool, metadata, kind, says).await) });
+        let answers = some.iter().map(|(at, says)| async move {
+            let answer = found(pool, metadata, kind, says, BTreeMap::new()).await;
+            (*at, answer)
+        });
         for (at, answer) in futures::future::join_all(answers).await {
             match answer {
                 Ok(Ok(named)) => {

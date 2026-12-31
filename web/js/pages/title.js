@@ -764,6 +764,7 @@
         ['Network', names(t.networks)], ['Episodes', episodes ? `${fmt.num(episodes)} in ${MQ.plural(t.seasons.length, 'season')}` : '']]
         : [[releases.length > 1 ? 'Release dates' : 'Release date', releases.length ? stack(releases) : dateLabel(dates.release)], ['Revenue', money(t.revenue)], ['Budget', money(t.budget)]]),
       ['Original language', fmt.lang(t.language)], ['Production countries', countries], ['Studios', studioList(t.studios)],
+      ['Details from', t.detailsFrom], ['No longer on TMDB', t.goneSince ? `Since ${dateLabel(t.goneSince)}` : ''],
     ];
     const scores = MQ.ratings(t);
     const readings = MQ.ratingDetails(t);
@@ -774,7 +775,7 @@
       ? t.library.servers.map(s => [s.name, s.kind === 'plex' ? 'plex' : null, s.url])
       : [['Plex', 'plex', t.library?.plex?.url]];
     const destinations = [
-      ...onServers, ['TMDB', 'tmdb', links.tmdb], ['TVDB', 'tvdb', show && links.tvdb],
+      ...onServers, ['TMDB', 'tmdb', links.tmdb], ['TVDB', 'tvdb', show && links.tvdb], ['TVmaze', null, show && links.tvmaze],
       ['IMDb', 'imdb', links.imdb], ['Rotten Tomatoes', 'rt', rt?.url], ['Trakt', 'trakt', links.trakt],
       ['Simkl', 'simkl', imdb && `https://api.simkl.com/redirect?to=Simkl&imdb=${encodeURIComponent(imdb)}`],
       ['Letterboxd', 'letterboxd', !show && links.letterboxd],

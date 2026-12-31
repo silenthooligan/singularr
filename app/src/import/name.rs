@@ -15,6 +15,7 @@ use singularr_core::naming::parse_library_name;
 use singularr_core::profile::{Colon, Convention, NameKind};
 use singularr_core::release::ParsedRelease;
 use singularr_platform::storage::{folders, tree};
+use singularr_sdk::numbers::at_tmdb;
 use std::io;
 use std::path::Path;
 
@@ -135,7 +136,7 @@ fn facts_of(file: &FileRow, parsed: &ParsedRelease, ctx: &Context<'_>) -> Facts 
     }
     facts.title = Some(ctx.record.title.clone());
     facts.year = ctx.record.year.map(i64::from);
-    facts.tmdb_id = Some(ctx.row.tmdb_id);
+    facts.tmdb_id = at_tmdb(ctx.row.tmdb_id);
     facts.imdb_id = ctx.record.imdb.clone();
     facts.tvdb_id = ctx.record.tvdb;
     if ctx.row.show() {

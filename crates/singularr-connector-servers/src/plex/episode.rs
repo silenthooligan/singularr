@@ -1,4 +1,5 @@
 use super::*;
+use singularr_sdk::numbers::{Source, at_tmdb};
 
 /// A PMS that omits GUIDs on allLeaves requires a separate HTTP read for each candidate.
 const MAX_UNIDENTIFIED_DETAILS_PER_SHOW: usize = 8;
@@ -29,9 +30,14 @@ pub(super) fn native_order(item: &Value) -> Option<(i64, i64)> {
 }
 
 fn show_guid(item: &Value, expected: i64) -> Option<bool> {
+    let (provider, expected) = match Source::of(expected) {
+        Source::Tmdb(id) => ("tmdb://", id),
+        Source::Tvdb(id) => ("tvdb://", id),
+        Source::Tvmaze(_) => return None,
+    };
     let mut ids = list(item, "Guid")
         .iter()
-        .filter_map(|g| g["id"].as_str()?.strip_prefix("tmdb://"));
+        .filter_map(|g| g["id"].as_str()?.strip_prefix(provider));
     let first: i64 = ids.next()?.parse().ok()?;
     (first > 0 && ids.all(|id| id.parse::<i64>().ok() == Some(first))).then_some(first == expected)
 }
@@ -45,7 +51,7 @@ fn episode_guids(item: &Value, expected: EpisodeIdentity) -> Option<bool> {
             continue;
         };
         let wanted = match provider {
-            "tmdb" => expected.tmdb_episode_id,
+            "tmdb" => expected.tmdb_episode_id.and_then(at_tmdb),
             "tvdb" => expected.tvdb_episode_id,
             _ => None,
         };

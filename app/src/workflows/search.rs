@@ -22,6 +22,7 @@ use singularr_core::{
     edition::EditionList,
     policy::{Lane, Policy, evaluate},
 };
+use singularr_sdk::numbers::at_tmdb;
 use sqlx::PgPool;
 use std::sync::Arc;
 use utoipa::ToSchema;
@@ -366,7 +367,7 @@ pub(crate) async fn target(
             known: None,
             title,
             year,
-            tmdb: Some(tmdb),
+            tmdb: at_tmdb(tmdb),
             tvdb,
             imdb: imdb.and_then(|id| id.trim_start_matches("tt").parse().ok()),
             language,

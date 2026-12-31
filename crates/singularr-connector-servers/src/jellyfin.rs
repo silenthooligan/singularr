@@ -287,6 +287,12 @@ fn image_of(v: &Value, id: &str) -> Option<String> {
 
 /// The ids in a `ProviderIds` record: `{"Imdb": "tt0074236", "Tmdb": "9878", "Tvdb": "170551"}`,
 /// the names in any case.
+/// Whether a row is the title of this number.
+fn is(row: &Value, number: i64) -> bool {
+    let (_, tmdb, tvdb) = provider_ids(row);
+    singularr_sdk::numbers::same(number, tmdb, tvdb)
+}
+
 fn provider_ids(v: &Value) -> (Option<String>, Option<i64>, Option<i64>) {
     let (mut imdb, mut tmdb, mut tvdb) = (None, None, None);
     let Some(map) = v.get("ProviderIds").and_then(Value::as_object) else {

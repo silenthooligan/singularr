@@ -280,6 +280,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("monitoring_changed", "monitoring.changed"),
     ("title_profile_changed", "title.profile"),
     ("title_editions_changed", "title.editions"),
+    ("title_number_changed", "title.record"),
     ("title_tags_changed", "title.tags"),
     ("search_schedule_changed", "search.scheduled"),
     ("subtitle_schedule_changed", "subtitles.scheduled"),
@@ -813,6 +814,10 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 format!("Editions {} in {}", wanted.join(", "), library())
             }
         }
+        "title_number_changed" => match text(b, "source") {
+            Some("TMDB") | None => "Another TMDB record".to_string(),
+            Some(source) => format!("Details from {source}: TMDB has no record that fits"),
+        },
         "file_edition_changed" => {
             let label = |key: &str| {
                 b.get(key)

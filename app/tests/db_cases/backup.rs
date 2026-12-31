@@ -2290,7 +2290,20 @@ async fn populated_upgrade_and_rollback_keep_the_library_and_saved_policy() {
     let lib = folder_library(&source.pool, "video", "Recovery clips", &[root.as_str()]).await;
 
     let journal = Journal::new();
+    // Today's passes fill the older database. They ask a table it does not have yet, so an empty
+    // one stands in for it while they run.
+    sqlx::raw_sql(
+        "CREATE TABLE title_numbers (kind text, known text, number bigint, found_by text,
+         asked_at timestamptz)",
+    )
+    .execute(&source.pool)
+    .await
+    .unwrap();
     recorded_catalog(&source.pool, &journal, &Recorded::new()).await;
+    sqlx::raw_sql("DROP TABLE title_numbers")
+        .execute(&source.pool)
+        .await
+        .unwrap();
     face_data(&source.pool).await;
     seed_workspace(&source.pool).await;
     let st = state_with(&source.pool, journal.clone(), &[]);

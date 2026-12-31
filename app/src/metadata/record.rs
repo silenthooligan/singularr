@@ -90,6 +90,8 @@ pub struct Ratings {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct Links {
+    /// Empty for a show whose record is another source's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tmdb: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imdb: Option<String>,
@@ -97,6 +99,8 @@ pub struct Links {
     pub tvdb: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trakt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tvmaze: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub letterboxd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -665,6 +669,12 @@ pub struct TitleRecord {
     pub rating_sources: Vec<RatingSource>,
     pub links: Links,
     pub rich: bool,
+    /// The source of the record of a show TMDB has none of: `TVDB` or `TVmaze`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_from: Option<String>,
+    /// Since when TMDB has no record of the title. What is shown is the last one it gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_since: Option<DateTime<Utc>>,
     /// The title's word in the status vocabulary: what the library has of it, else whether it
     /// is requested or downloading. Absent for a title nobody has or asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
