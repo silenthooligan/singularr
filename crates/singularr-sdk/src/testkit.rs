@@ -47,6 +47,7 @@ fn body_text(body: &Body) -> String {
             .map(|p| p.name.clone())
             .collect::<Vec<_>>()
             .join("&"),
+        Body::Bytes { content_type, .. } => content_type.to_string(),
     }
 }
 

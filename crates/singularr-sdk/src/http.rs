@@ -80,6 +80,11 @@ pub enum Body {
     Json(String),
     /// A `multipart/form-data` body: a torrent or NZB file upload.
     Multipart(Vec<Part>),
+    /// Bytes of a type of their own: an encrypted push message.
+    Bytes {
+        content_type: &'static str,
+        bytes: Vec<u8>,
+    },
 }
 
 /// One part of a multipart body.
@@ -993,7 +998,7 @@ impl ActCall {
                             && !fields[..n].iter().any(|other| other.name == field.name)
                     })
             }
-            (None, Body::Multipart(_)) => false,
+            (None, Body::Multipart(_) | Body::Bytes { .. }) => false,
             (None, _) => true,
             (Some(names), Body::Multipart(parts)) => {
                 parts.len() == names.len()

@@ -1,5 +1,18 @@
 /* Notifications in Settings: the panel of js/notify.js (channels, their forms, the delivery log). */
 .nt-log { margin-block-start: 24px; }
+/* This device: one line above the channels. */
+.nt-device { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 14px; }
+.nt-device > .mq-icon { flex: none; color: var(--text-2); }
+.nt-device-words { flex: 1 1 220px; display: grid; gap: 2px; min-inline-size: 0; }
+.nt-device-words small { color: var(--text-2); font-size: var(--fs-sm); }
+.nt-device > .mq-state { font-size: var(--fs-sm); }
+.nt-device-actions { display: flex; gap: 8px; }
+.nt-device-actions:empty { display: none; }
+@media (max-width: 640px) {
+  .nt-device-words { flex-basis: 160px; }
+  .nt-device-actions { inline-size: 100%; }
+  .nt-device-actions .mq-btn { flex: 1; }
+}
 .nt-type { display: flex; align-items: center; gap: 10px; margin-block-end: 12px; }
 .nt-section { margin-block-start: 18px; }
 .nt-section > h4 { margin: 0 0 8px; }

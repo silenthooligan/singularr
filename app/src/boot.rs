@@ -1102,6 +1102,7 @@ async fn owner_generation(
     .listening(listen_address()?)
     .home_networks(home)
     .test_limit(singularr::notify::service::TESTS_PER_MINUTE)
+    .sealing(singularr::engines::feeds::Sealer::of(&config))
     .proxy_set(proxy);
     let channels = notify
         .load()

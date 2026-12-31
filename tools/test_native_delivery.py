@@ -408,7 +408,8 @@ def run(image, folder):
     def docker(*args, check=True, source=None):
         result = subprocess.run(["docker", *map(str, args)], input=source, capture_output=True, text=True)
         if check and result.returncode:
-            detail = result.stdout + result.stderr
+            # What a check says itself is on its standard output, and is what the end must show.
+            detail = result.stderr[-4000:] + "\n" + result.stdout
             for value in credentials.values():
                 detail = detail.replace(value, "[redacted]")
             raise RuntimeError(f"Docker {args[0]} failed: {detail[-1400:].strip()}")

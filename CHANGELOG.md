@@ -38,6 +38,7 @@ change settings or behavior.
 - A torrent from Prowlarr or Jackett that nobody shares is not taken.
 - Releases are found by every name TMDB lists for a title, however they write its accents, `&` or part number. An episode needs no year unless another known show has the same name.
 - **Wanted**, **History** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
+- **Notifications on this device** sends Singularr's notifications straight to a phone, tablet or computer, without Slack or another service. Turn each one on under **Settings → Notifications**. An iPhone or iPad needs Singularr on its Home Screen first. Messages are encrypted for the device.
 - Notifications tell what Singularr itself imported, upgraded or deleted, once per download, and which download needs a hand. **Download failed** is new in a channel's events.
 - The automatic search uses its daily searches for missing titles and files below the cutoff quality. A better score alone comes from new releases.
 - What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit

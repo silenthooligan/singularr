@@ -813,6 +813,7 @@ pub fn target(kind: ChannelType, checked: &Checked) -> Option<String> {
             .map(|token| format!("{TELEGRAM_API}/bot{token}/sendMessage")),
         ChannelType::Pushover => Some(PUSHOVER_MESSAGES.to_string()),
         ChannelType::Gotify => trimmed("server").map(|server| format!("{server}/message")),
+        ChannelType::Push => checked.text("endpoint").map(str::to_string),
         ChannelType::Email => None,
     }
 }
@@ -836,6 +837,9 @@ pub fn destination(kind: ChannelType, checked: &Checked) -> String {
         ChannelType::Telegram => format!("Chat {}", checked.text("chat").unwrap_or_default()),
         ChannelType::Pushover => "Pushover".to_string(),
         ChannelType::Gotify => host("server"),
+        ChannelType::Push => {
+            super::device::service_name(checked.text("endpoint").unwrap_or_default()).to_string()
+        }
         ChannelType::Email => {
             let to = checked.list("to");
             let first = to.first().cloned().unwrap_or_default();

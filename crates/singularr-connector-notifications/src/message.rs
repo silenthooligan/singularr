@@ -12,6 +12,51 @@ pub enum Draft {
         text: String,
         html: String,
     },
+    /// What a device shows. The host encrypts it.
+    Push {
+        title: String,
+        body: String,
+        /// The page of the installation a tap opens, relative to its own address.
+        path: String,
+        /// Shown without waiting for the device to wake by itself.
+        urgent: bool,
+    },
+}
+
+pub(crate) fn push_draft(n: &Notice) -> Draft {
+    let headline = headline(n);
+    let said = plain_text(n);
+    Draft::Push {
+        // A test and a notice without words of its own say one thing, not the same twice.
+        body: if said == headline {
+            String::new()
+        } else {
+            said
+        },
+        title: headline,
+        path: page_of(n),
+        urgent: tone_of(&n.event) == Tone::Bad,
+    }
+}
+
+/// The page that shows what a notice is about: the title's own, else the one its group is on.
+fn page_of(n: &Notice) -> String {
+    let title = n.title.as_ref().and_then(|t| t.id.as_deref());
+    if let Some(id) = title.filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    {
+        return format!("title?id={id}");
+    }
+    match group_id(&n.event) {
+        "requests" => "requests",
+        "downloads" => "activity",
+        "library" => "library",
+        "processing" => "processing",
+        "system" if n.event.starts_with("integration.") => "settings#tab=integrations",
+        "system" => "journal",
+        // A test: where the device was turned on.
+        _ => "settings#tab=notifications",
+    }
+    .to_string()
 }
 
 pub(crate) fn email_draft(n: &Notice) -> Draft {

@@ -54,7 +54,7 @@ fn post(
 ) -> (String, Vec<(String, String)>, Value) {
     match compose(kind, &settings(kind, value), &notice(), delivery).unwrap() {
         Message::Post { url, headers, body } => (url, headers, body),
-        Message::Mail(_) => panic!("{} is no mail", kind.as_str()),
+        Message::Mail(_) | Message::Push(_) => panic!("{} is no JSON post", kind.as_str()),
     }
 }
 

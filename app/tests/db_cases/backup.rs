@@ -184,6 +184,16 @@ async fn seed_sealed(pool: &PgPool, key: &CredentialKey, at: &str) {
     service.sealed = Some(sealed.unwrap());
     sqlx::query("INSERT INTO service_connections(service,address,revision,sealed) VALUES('whisper',$1,1,$2)")
         .bind(at).bind(&service.sealed).execute(pool).await.unwrap();
+    // The signing key of the devices, sealed as its owner seals it.
+    let public = "B".repeat(87);
+    let context = singularr::notify::push_key::context(&installation, &public);
+    let sealed = key.seal(context.as_bytes(), b"push-signing-key-of-the-backup");
+    sqlx::query("INSERT INTO push_signing_key(public_key,sealed) VALUES($1,$2)")
+        .bind(&public)
+        .bind(sealed.unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
     let endpoint = format!("{at}/api");
     let (id, revision): (String, i64) = sqlx::query_as(
         "INSERT INTO native_indexers (name, protocol, endpoint) VALUES ('Backup indexer', 'torznab', $1)
@@ -744,7 +754,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
         );
     }
     assert!(
-        checked.lines.iter().any(|l| l.contains("7 of 7")),
+        checked.lines.iter().any(|l| l.contains("8 of 8")),
         "{:?}",
         checked.lines
     );
@@ -929,7 +939,7 @@ async fn restore_refuses_what_it_cannot_trust_and_loads_nothing() {
         .await
         .unwrap();
     match &checked.verdict {
-        Verdict::Failed(why) => assert!(why.contains("0 of 5"), "{why}"),
+        Verdict::Failed(why) => assert!(why.contains("0 of 6"), "{why}"),
         v => panic!("{v:?}"),
     }
     let e = backup::restore_check(&setup, &made.folder, &url_of(&scratch.name), false)
@@ -1338,7 +1348,7 @@ async fn a_check_whose_seal_does_not_verify_is_not_verified() {
     assert_eq!((result.as_str(), sealed), ("failed", Some(false)));
     // The load and every other check held: what fails it is the seal alone.
     assert!(
-        checked.lines.iter().any(|l| l.contains("5 of 5")),
+        checked.lines.iter().any(|l| l.contains("6 of 6")),
         "{:?}",
         checked.lines
     );

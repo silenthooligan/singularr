@@ -10,6 +10,8 @@
 //!   under `/api/v1` (the health, the caller, the journal, the keys) and their part of the
 //!   OpenAPI document.
 //! - `outbound` sends every HTTP call over the SDK's rules. `smtp` sends every mail.
+//! - `push`: Web Push for one device. The notice encrypted for it and the token that names this
+//!   installation to its push service. No I/O.
 //! - `checks`: the recent checks of each integration, this process's own. `observe`: the names
 //!   of the metrics.
 //! - `runtime`: the durable jobs. Schedules, a tick, workers with leases and a heartbeat, the
@@ -53,6 +55,7 @@ pub mod observe;
 pub mod outbound;
 pub mod outbox;
 pub mod placement;
+pub mod push;
 pub mod queue_directory;
 pub mod runtime;
 pub mod settings;

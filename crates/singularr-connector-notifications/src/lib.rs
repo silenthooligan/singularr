@@ -1,4 +1,4 @@
-//! Notification fields and message bodies for the eight supported channels.
+//! Notification fields and message bodies for the nine supported channels.
 //! Credentials, recipients, network access and attempt ownership stay in the host.
 #![forbid(unsafe_code)]
 

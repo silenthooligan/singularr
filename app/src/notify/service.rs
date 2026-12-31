@@ -33,26 +33,35 @@
 //!   (`Retry-After`) has its deliveries wait until then, and the round goes on without it. A
 //!   round starts no delivery after [`ROUND_BUDGET`], counted once the integrations' names are
 //!   looked up; what is left waits for the next round.
+//! - **Devices.** A device that turned its notices on is a channel of the type `push`
+//!   ([`Notifier::add_device`]). A message to it is encrypted for it and signed with the
+//!   installation's push key. Once its push service says that the device is gone (404, 410), its
+//!   channel is removed with a journal event.
 
 mod request_mail;
 pub(crate) use request_mail::dedicated;
 
 use super::address::{self, Known, Network, Refusal, Scope};
+use super::device::{self, DeviceInput};
 use super::message::{self, Message};
 use super::model::{self, ChannelType, Checked, Errors, Notice};
+use super::push_key;
 use super::store::{self, ChannelRow, ChannelWrite, DeliveryRow, Ended, NewDelivery};
+use crate::core::error::{AppError, AppResult};
 use crate::core::journal::{Journal, event};
-use crate::core::model::Event;
+use crate::core::model::{Event, SINGULARR};
 use crate::core::outbound::{Body, OutRequest, Outbound, OutboundError, Target};
 use crate::core::runtime::{self, Cx, Done, Failed, Handler};
 use crate::core::smtp::{MailError, Mailer, Security, Server};
 use crate::core::store as core_store;
 use crate::core::units;
+use crate::engines::feeds::Sealer;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use singularr_platform::push::{CONTENT_TYPE, SigningKey};
 use sqlx::PgPool;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -445,12 +454,27 @@ fn outcome_for(by: &str, attempt: Attempt, delivery: Option<i64>) -> TestOutcome
     }
 }
 
+/// Why a device's address and keys are taken from no form.
+const FROM_ITSELF: &str = "A device is turned on from its own browser";
+
+/// A channel a form adds or tests: a device adds itself ([`Notifier::add_device`]).
+fn from_a_form(kind: &str) -> Result<(), ChangeError> {
+    if ChannelType::parse(kind).is_some_and(ChannelType::is_device) {
+        return Err(ChangeError::Invalid(Errors::from([(
+            "type".to_string(),
+            FROM_ITSELF.to_string(),
+        )])));
+    }
+    Ok(())
+}
+
 /// The field that holds the address of an HTTP channel, for an error about it.
 fn address_field(kind: ChannelType) -> &'static str {
     match kind {
         ChannelType::Ntfy | ChannelType::Gotify => "settings.server",
         ChannelType::Telegram | ChannelType::Pushover => "settings.token",
         ChannelType::Email => "settings.host",
+        ChannelType::Push => "endpoint",
         _ => "settings.url",
     }
 }
@@ -566,7 +590,12 @@ pub struct Notifier {
     tests: Option<(usize, TestsSent)>,
     /// The proxy variable set in the environment: notifications do not go through it.
     proxy: Option<String>,
+    /// What the push signing key is sealed with. None: no device can be turned on or sent to.
+    sealer: Option<Sealer>,
 }
+
+/// How a change to a device ended: its channel, and whether it is a new one.
+pub type DeviceAdded = (ChannelRow, bool);
 
 impl Notifier {
     pub fn new(pool: PgPool, journal: Journal, out: Outbound, mail: Arc<dyn Mailer>) -> Notifier {
@@ -579,7 +608,27 @@ impl Notifier {
             home: Vec::new(),
             tests: None,
             proxy: None,
+            sealer: None,
         }
+    }
+
+    /// The key that seals the installation's push signing key.
+    pub fn sealing(mut self, sealer: Sealer) -> Notifier {
+        self.sealer = Some(sealer);
+        self
+    }
+
+    /// The installation's push signing key, made when it is first asked for.
+    async fn push_key(&self) -> AppResult<SigningKey> {
+        let Some(sealer) = &self.sealer else {
+            return Err(AppError::Internal("Push is not set up.".into()));
+        };
+        push_key::signing_key(&self.pool, sealer).await
+    }
+
+    /// What a browser subscribes a device with (`applicationServerKey`).
+    pub async fn push_public_key(&self) -> AppResult<String> {
+        Ok(self.push_key().await?.public())
     }
 
     /// The workspace's listening address (`SINGULARR_LISTEN`); `0.0.0.0:3000` until it is set.
@@ -796,6 +845,9 @@ impl Notifier {
             errors.insert("type".to_string(), "Not a type of channel".to_string());
             return Err(errors);
         };
+        if kind.is_device() && asked.settings.is_some_and(|s| !s.is_empty()) {
+            errors.insert("settings".to_string(), FROM_ITSELF.to_string());
+        }
         let checked =
             match model::check_settings_as(kind, asked.settings, asked.stored, asked.scope) {
                 Ok(checked) => Some(checked),
@@ -892,8 +944,90 @@ impl Notifier {
         Ok(true)
     }
 
+    /// Turn a device's notices on: a channel of its own, told about what happens from now on. A
+    /// device that is on already keeps its name, its events and its log, and takes the keys its
+    /// browser gives now.
+    pub async fn add_device(
+        &self,
+        input: &DeviceInput,
+        by: &str,
+    ) -> Result<DeviceAdded, ChangeError> {
+        let v = device::check(input).map_err(ChangeError::Invalid)?;
+        self.judge_destination(ChannelType::Push, &v.checked, Scope::of(by), by)
+            .await
+            .map_err(ChangeError::Invalid)?;
+        let mut tx = self.journal.begin(&self.pool).await?;
+        store::lock_devices(tx.conn()).await?;
+        let known = store::device(tx.conn(), &v.mark).await?;
+        let kinds = known.as_ref().map(|k| k.kinds.clone()).unwrap_or_default();
+        let write = ChannelWrite {
+            kind: ChannelType::Push.as_str(),
+            name: known.as_ref().map_or(&v.name, |k| &k.name),
+            enabled: true,
+            settings: &v.checked.settings,
+            secrets: &v.checked.secrets,
+            events: known.as_ref().map_or(&v.events, |k| &k.events),
+            kinds: &kinds,
+            by,
+            destination_by: by,
+        };
+        let row = match &known {
+            Some(k) => store::update_channel(tx.conn(), k.id, &write)
+                .await?
+                .ok_or(ChangeError::NotFound)?,
+            None => store::insert_channel(tx.conn(), &write).await?,
+        };
+        let changed = known.as_ref().map(|k| changes(k, &row));
+        let mut last_event = row.last_event;
+        if changed.as_ref().is_none_or(|c| !c.is_empty()) {
+            let e = tx
+                .append_one(event(
+                    if known.is_some() {
+                        "notification_channel_changed"
+                    } else {
+                        "notification_channel_added"
+                    },
+                    "notification_channel",
+                    row.id,
+                    by,
+                    channel_body(&row, changed.as_deref().unwrap_or_default()),
+                ))
+                .await?;
+            if known.as_ref().is_none_or(|k| !k.enabled) {
+                store::start_at(tx.conn(), row.id, e.id).await?;
+                last_event = e.id;
+            }
+        }
+        tx.commit().await?;
+        self.list(row.id, ChannelType::Push, &v.checked);
+        Ok((ChannelRow { last_event, ..row }, known.is_none()))
+    }
+
+    /// Its push service says a device is gone: its channel is removed. Nothing is said when it
+    /// was removed meanwhile.
+    async fn forget_device(&self, id: i64) -> Result<(), sqlx::Error> {
+        let mut tx = self.journal.begin(&self.pool).await?;
+        let Some(row) = store::delete_channel(tx.conn(), id).await? else {
+            return Ok(());
+        };
+        let mut body = channel_body(&row, &[]);
+        body["gone"] = json!(true);
+        tx.append_one(event(
+            "notification_channel_removed",
+            "notification_channel",
+            id,
+            SINGULARR,
+            body,
+        ))
+        .await?;
+        tx.commit().await?;
+        self.out.targets().remove(&target_key(id));
+        Ok(())
+    }
+
     /// Add a channel. It is told about what happens from now on.
     pub async fn create(&self, input: &ChannelInput, by: &str) -> Result<ChannelRow, ChangeError> {
+        from_a_form(&input.kind)?;
         let v = self
             .check(Asked {
                 scope: Scope::of(by),
@@ -1111,6 +1245,9 @@ impl Notifier {
                     }
                 },
             },
+            Ok(Message::Push(notice)) => {
+                self.push(&notice, scope, known, target, &mut redact).await
+            }
             Ok(Message::Mail(mail)) => match mail_server(checked) {
                 None => Attempt::failed("The channel has no mail server"),
                 Some(mut server) => match self
@@ -1138,6 +1275,64 @@ impl Notifier {
         attempt.detail = message::scrub(&attempt.detail, &redact);
         attempt.ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         attempt
+    }
+
+    /// Encrypt a notice for its device, sign it, and send it to the device's push service.
+    async fn push(
+        &self,
+        notice: &device::Notice,
+        scope: Scope,
+        known: &Known,
+        target: &str,
+        redact: &mut Vec<String>,
+    ) -> Attempt {
+        let key = match self.push_key().await {
+            Ok(key) => key,
+            Err(e) => return Attempt::failed(&e.to_string()),
+        };
+        let message = match notice.device.message(
+            &key,
+            &notice.shown,
+            notice.urgent,
+            device::KEPT_SECS,
+            notice.contact.as_deref(),
+            Utc::now().timestamp() + device::TOKEN_SECS,
+        ) {
+            Ok(message) => message,
+            Err(e) => return Attempt::failed(&e.to_string()),
+        };
+        let Some((host, port)) = host_port(&message.endpoint) else {
+            return Attempt::failed("Not an http or https address");
+        };
+        let addrs = match self.addresses(&host, port, scope, known).await {
+            Ok(addrs) => addrs,
+            Err(why) => return Attempt::refused(&why),
+        };
+        let body = Body::Bytes {
+            content_type: CONTENT_TYPE,
+            bytes: message.body,
+        };
+        let mut req = OutRequest::post(message.endpoint, body);
+        for (name, value) in message.headers {
+            // A push service may echo the header it refuses.
+            if name == "authorization" {
+                redact.push(value.clone());
+            }
+            req = req.header(name, value);
+        }
+        match self.out.send_pinned(req, &addrs, target).await {
+            Ok(res) => Attempt {
+                ok: res.ok(),
+                status: Some(i32::from(res.status)),
+                detail: match res.status {
+                    404 | 410 => "Notifications were turned off on the device".to_string(),
+                    _ => message::redacted_answer_words(&res.body, redact),
+                },
+                ms: 0,
+                refused: false,
+            },
+            Err(e) => Attempt::failed(&self.failure_words(&e)),
+        }
     }
 
     /// Send a test message to a saved channel now, and record it with its deliveries and in the
@@ -1222,7 +1417,12 @@ impl Notifier {
         };
         self.record_test(Some(id), &row.name, kind, &checked, &attempt, by)
             .await?;
-        Ok(outcome_for(by, attempt, Some(delivery)))
+        // A device that is gone goes with its log.
+        let gone = device::gone(kind, attempt.status);
+        if gone {
+            self.forget_device(id).await?;
+        }
+        Ok(outcome_for(by, attempt, (!gone).then_some(delivery)))
     }
 
     /// Send a test message to a channel that is not saved: its address is listed for this
@@ -1251,6 +1451,7 @@ impl Notifier {
         input: &TestInput,
         by: &str,
     ) -> Result<TestOutcome, ChangeError> {
+        from_a_form(&input.kind)?;
         let Some(kind) = ChannelType::parse(&input.kind) else {
             return Err(ChangeError::Invalid(Errors::from([(
                 "type".to_string(),
@@ -1583,6 +1784,13 @@ impl Notifier {
                 (_, _, None) => Attempt::failed("The message could not be read"),
             };
             let at = Utc::now();
+            if kind.is_some_and(|kind| device::gone(kind, attempt.status)) {
+                // Its log goes with it, and with it what still waits for the device.
+                self.forget_device(d.channel_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                break;
+            }
             let ended = if attempt.ok {
                 Ended {
                     state: store::SENT,

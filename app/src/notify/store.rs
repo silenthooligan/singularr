@@ -123,6 +123,28 @@ pub async fn update_channel(
     .await
 }
 
+/// Devices are turned on one at a time: a double click is one device.
+pub async fn lock_devices(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('singularr:notification-devices'))")
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// The channel of a device, by its mark.
+pub async fn device(
+    conn: &mut PgConnection,
+    mark: &str,
+) -> Result<Option<ChannelRow>, sqlx::Error> {
+    sqlx::query_as::<_, ChannelRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {CHANNEL} FROM notification_channels
+         WHERE type = 'push' AND settings->>'mark' = $1 FOR UPDATE"
+    )))
+    .bind(mark)
+    .fetch_optional(conn)
+    .await
+}
+
 /// Nothing at or before `event` is sent to this channel.
 pub async fn start_at(conn: &mut PgConnection, id: i64, event: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE notification_channels SET last_event = $2 WHERE id = $1")

@@ -25,6 +25,8 @@ pub enum Message {
         body: Value,
     },
     Mail(Mail),
+    /// An encrypted message to a device's push service.
+    Push(Box<super::device::Notice>),
 }
 
 /// Version 1 authenticates the stable delivery ID, this attempt's Unix timestamp, and the
@@ -87,6 +89,10 @@ pub fn compose(
         } if kind == ChannelType::Email => {
             return mail(checked, subject, text, html).map(Message::Mail);
         }
+        draft @ Draft::Push { .. } if kind == ChannelType::Push => {
+            return super::device::notice(checked, draft, delivery)
+                .map(|notice| Message::Push(Box::new(notice)));
+        }
         _ => return Err("The message does not match this channel".into()),
     };
     let url = target(kind, checked).ok_or_else(|| "The channel has no address".to_string())?;
@@ -116,7 +122,9 @@ pub fn compose(
         ChannelType::Gotify => {
             headers.push(("X-Gotify-Key".to_string(), need("token")?));
         }
-        ChannelType::Email => return Err("The message does not match this channel".into()),
+        ChannelType::Email | ChannelType::Push => {
+            return Err("The message does not match this channel".into());
+        }
     }
     Ok(Message::Post { url, headers, body })
 }

@@ -7,6 +7,8 @@
 //!   and the journal kinds behind them, how a channel's settings are checked. Pure.
 //! - `message`: what each type is sent for one event. Pure.
 //! - `store`: the channels (their secrets in their rows) and the deliveries.
+//! - `device`: a device that turned its notices on, checked, and the message it is sent. Pure.
+//! - `push_key`: the installation's signing key for Web Push, sealed.
 //! - `service`: changes with their journal events, test messages, the dispatcher that follows
 //!   the journal from a cursor per channel, and the sender with its three attempts.
 //!
@@ -15,7 +17,9 @@
 //! addresses their host was judged at, and to no other.
 
 pub mod address;
+pub mod device;
 pub mod message;
 pub mod model;
+pub mod push_key;
 pub mod service;
 pub mod store;

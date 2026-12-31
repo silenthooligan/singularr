@@ -52,7 +52,7 @@ fn signing_credentials_are_optional_distinct_and_write_only() {
 
 #[test]
 fn every_type_describes_its_fields_and_its_secrets_are_write_only() {
-    assert_eq!(ChannelType::ALL.len(), 8);
+    assert_eq!(ChannelType::ALL.len(), 9);
     for kind in ChannelType::ALL {
         assert_eq!(ChannelType::parse(kind.as_str()), Some(kind));
         assert_eq!(
@@ -511,6 +511,7 @@ fn a_stored_secret_stays_with_the_destination_it_was_saved_for() {
             ("telegram", vec![]),
             ("pushover", vec![]),
             ("gotify", vec!["server"]),
+            ("push", vec!["endpoint"]),
         ]
     );
     let check = |kind, sent: Value, stored: Option<&Checked>| {

@@ -235,6 +235,19 @@ const GOTIFY: &[Field] = &[
     Field::new("token", "Application token", Input::Secret, Shape::Word).required(),
 ];
 
+/// A device that turned its notices on (Web Push). Its browser gives these: nobody types them.
+const PUSH: &[Field] = &[
+    Field::new("endpoint", "Address", Input::Secret, Shape::Url)
+        .required()
+        .destination(),
+    Field::new("p256dh", "Key", Input::Secret, Shape::Word).required(),
+    Field::new("auth", "Secret", Input::Secret, Shape::Word).required(),
+    // The address of the page it was turned on from.
+    Field::new("origin", "Turned on at", Input::Text, Shape::Word).required(),
+    // The SHA-256 of `endpoint`: how a browser finds itself in the list.
+    Field::new("mark", "Mark", Input::Text, Shape::Word).required(),
+];
+
 /// The hosts the page's content policy allows artwork from (`img-src` in `client.rs`). An image
 /// a message shows is kept only from these.
 pub const ARTWORK_HOSTS: [&str; 2] = ["image.tmdb.org", "artworks.thetvdb.com"];
@@ -264,11 +277,13 @@ pub enum ChannelType {
     Telegram,
     Pushover,
     Gotify,
+    /// One device: a browser, or Singularr installed as an app.
+    Push,
 }
 
 impl ChannelType {
     /// In the order the panel lists them.
-    pub const ALL: [ChannelType; 8] = [
+    pub const ALL: [ChannelType; 9] = [
         ChannelType::Slack,
         ChannelType::Discord,
         ChannelType::Email,
@@ -277,7 +292,14 @@ impl ChannelType {
         ChannelType::Telegram,
         ChannelType::Pushover,
         ChannelType::Gotify,
+        ChannelType::Push,
     ];
+
+    /// Added by the device itself, from its own browser: no form adds one, and its address and
+    /// keys never change.
+    pub fn is_device(self) -> bool {
+        self == ChannelType::Push
+    }
 
     pub fn as_str(self) -> &'static str {
         self.registration().id
@@ -449,6 +471,17 @@ pub const EVENTS: &[EventSpec] = &[
         Tone::Warn,
     ),
     ev("act.failed", "system", "Action failed", Tone::Bad),
+];
+
+/// What a device is told until its owner chooses: what waits for someone, and what broke.
+pub const DEVICE_EVENTS: [&str; 7] = [
+    "request.created",
+    "request.failed",
+    "download.attention",
+    "processing.stuck",
+    "processing.failed",
+    "integration.down",
+    "act.failed",
 ];
 
 /// The event of a test message: no channel subscribes to it.
@@ -629,6 +662,13 @@ impl ChannelType {
                 label: "Gotify",
                 fields: GOTIFY,
                 render: crate::message::gotify_draft,
+            },
+            Self::Push => &Registration {
+                kind: Self::Push,
+                id: "push",
+                label: "Device",
+                fields: PUSH,
+                render: crate::message::push_draft,
             },
         }
     }
