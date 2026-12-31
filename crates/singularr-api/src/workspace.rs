@@ -134,6 +134,10 @@ pub struct WorkspaceCounts {
     /// manages. Absent when the managers did not answer in time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wanted: Option<i64>,
+    /// Titles that moved here from a manager that is still connected: what it would take can be
+    /// compared with what Singularr took. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

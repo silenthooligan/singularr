@@ -18,15 +18,14 @@ Search by title, then use the filters on each page of up to 25 files. Use **Deta
 
 ## Find missing subtitles
 
-The owner can let Singularr look for missing subtitles on OpenSubtitles.com and save them beside the videos. It is off in every library until you turn it on.
+The owner can let Singularr look for missing subtitles on OpenSubtitles.com and save them beside the videos. It is off in every library until you turn it on. [Services to connect](connected-services.md) says what else can help.
 
 ### Set it up
 
-1. Create an account on OpenSubtitles.com and an API key under **API consumers** in its profile.
-2. Set `SINGULARR_OPENSUBTITLES_API_KEY`, `SINGULARR_OPENSUBTITLES_USER` and `SINGULARR_OPENSUBTITLES_PASSWORD` in the application environment, then restart Singularr.
-3. In **Settings → Integrations** open **OpenSubtitles.com** and select **Test**. It shows the downloads left.
-4. Open **Subtitles → Automatic search**, add the languages every video should have, choose **Trial** and save.
-5. Check the choices after a while. To let Singularr download, allow **Download subtitles within the account's daily allowance** on OpenSubtitles.com and **Write subtitles beside a library's videos** on the placement worker, then choose **On**.
+1. Create an account on OpenSubtitles.com. It sets how many subtitles a day can be downloaded.
+2. In **Settings → Integrations** choose **OpenSubtitles.com**, select **Connect** and enter the user name and password. An API key is optional: Singularr brings one, and your own takes its place when you enter it.
+3. Open **Subtitles → Automatic search**, add the languages every video should have, choose **Trial** and save.
+4. Check the choices after a while. To let Singularr download, allow **Download subtitles within the account's daily allowance** on OpenSubtitles.com and **Write subtitles beside a library's videos** on the placement worker, then choose **On**.
 
 ### Settings of a library
 
@@ -60,6 +59,10 @@ The title or the exact episode must be the one of the file. Each offer then gets
 | Another cut | -20 |
 
 The best one at or above the minimum is taken. Otherwise nothing is, and the list says why. A high score is a good sign for the timing and no proof of it. The sound decides that.
+
+### Descriptions for the hard of hearing
+
+A subtitle for full dialogue is written without them: sounds in brackets, music notes and the names of speakers in capitals are taken out, and lines with nothing else go. To keep them, choose SDH for the language. A subtitle made up mostly of descriptions stays as it is.
 
 ### Timing
 
@@ -98,8 +101,8 @@ Singularr has no speech recognition of its own. Connect a Whisper service you ru
 1. Run a service. Either interface works, and Singularr finds out which one it is:
    - `whisper-asr-webservice`, with `/asr` and `/detect-language`
    - OpenAI's transcription interface, which speaches, faster-whisper-server and LocalAI also have
-2. Set `SINGULARR_WHISPER_URL` to its address and restart Singularr. Add `SINGULARR_WHISPER_API_KEY` when it asks for a key, and `SINGULARR_WHISPER_MODEL` when its model has another name than `whisper-1`.
-3. In **Settings → Integrations** open **Whisper**, select **Test**, and allow **Make subtitles from a video's sound**. The placement worker needs **Write subtitles beside a library's videos** as well.
+2. In **Settings → Integrations** choose **Whisper service**, select **Connect** and enter its address. Add a key when it asks for one, and a model when it has another name than `whisper-1`.
+3. Allow **Make subtitles from a video's sound** there. The placement worker needs **Write subtitles beside a library's videos** as well.
 4. Choose what to make in **Subtitles → Automatic search**, or select **Make with Whisper** in a search by hand.
 
 - It is asked after two searches without a match. Without an OpenSubtitles.com account it is asked at once.
@@ -107,6 +110,7 @@ Singularr has no speech recognition of its own. Connect a Whisper service you ru
 - The language is taken from the sound at three places, not from the track's label alone. A video in another language than the wanted one is left out, unless you allow translations. Whisper translates into English only.
 - A subtitle made this way counts for the library's daily limit. One made by hand does not.
 - **The sound of your videos goes to the address you set.** With a service in your own network, nothing leaves it.
+- The same service can confirm the language of an audio track before a file is processed: **Language by speech** in a processing flow's **Audio** step.
 
 What Whisper writes can contain mistakes, most often in names, songs and quiet scenes.
 
@@ -115,8 +119,8 @@ What Whisper writes can contain mistakes, most often in names, songs and quiet s
 Singularr has no language model of its own. Connect an AI service you run, or one you trust, and it translates a subtitle the video already has when nobody offers one in the language you want.
 
 1. Run a service with OpenAI's chat interface. Ollama, LM Studio, llama.cpp, vLLM, LocalAI, LiteLLM and OpenRouter have it.
-2. Set `SINGULARR_AI_URL` to its address and restart Singularr. Add `SINGULARR_AI_API_KEY` when it asks for a key, and `SINGULARR_AI_MODEL` when it has more than one model.
-3. In **Settings → Integrations** open **AI service**, select **Test**, and allow **Translate subtitles**. The placement worker needs **Write subtitles beside a library's videos** as well.
+2. In **Settings → Integrations** choose **AI service**, select **Connect** and enter its address. Add a key when it asks for one, and a model when it has more than one.
+3. Allow **Translate subtitles** there. The placement worker needs **Write subtitles beside a library's videos** as well.
 4. Turn on **Translate with AI** in **Subtitles → Automatic search**, or select **Translate with AI** in a search by hand.
 
 - It is asked after two searches without a match. Without an OpenSubtitles.com account it is asked at once.

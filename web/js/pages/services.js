@@ -3,9 +3,9 @@
 (() => {
   'use strict';
   const { $, $$, html, raw, icon, fmt } = MQ;
-  const order = ['managers', 'downloads', 'indexers', 'server', 'requests', 'playback', 'processing', 'placement', 'metadata'];
+  const order = ['managers', 'downloads', 'indexers', 'server', 'requests', 'playback', 'processing', 'placement', 'subtitles', 'speech', 'ai', 'metadata'];
   const labels = { managers: 'Managers', downloads: 'Downloads', indexers: 'Indexers', server: 'Media servers',
-    requests: 'Requests', playback: 'Playback', processing: 'Processing', placement: 'Import', metadata: 'Metadata' };
+    requests: 'Requests', playback: 'Playback', processing: 'Processing', placement: 'Import', subtitles: 'Subtitles', speech: 'Speech recognition', ai: 'AI', metadata: 'Metadata' };
   const nameOf = i => i.name || i.typeLabel || i.type;
   const job = i => ({ radarr: 'Movies', sonarr: 'Shows', qbittorrent: 'Torrents', transmission: 'Torrents', deluge: 'Torrents', sabnzbd: 'Usenet' }[i.type] || fmt.cap(i.role || i.typeLabel || i.type));
   const label = key => MQ.stack.role(key)?.label || key;
@@ -34,10 +34,12 @@
       <p>${offered ? 'Assigning a profile changes one movie. Its profile definition stays the same.' : movie ? 'Assign a profile in the movie editor.' : 'Assign a profile in the series editor. Episode searches use that series profile.'}</p>
     </section>`;
   }
+  /* A service the owner can connect right here. */
+  const connects = i => MQ.live && MQ.caller?.kind === 'owner' && i.configured === false && i.editable !== false && !!MQ.serviceConnection?.handles(i.type);
   const sync = i => i.lastSync ? html`<time datetime="${i.lastSync}" title="${fmt.datetime(i.lastSync)}">${fmt.rel(i.lastSync)}</time>` : 'No sync yet';
   const state = i => MQ.stateDot(i.state, i.state === 'off' ? 'Not configured' : MQ.state(i.state).label);
   const hint = i => {
-    if (i.state === 'off') return 'Complete the connection settings to use this service.';
+    if (i.state === 'off') return MQ.serviceConnection?.note(i.type) || 'Complete the connection settings to use this service.';
     if (i.state === 'configured') return 'Configured. No check recorded yet.';
     if (i.state === 'down') return 'Check the connection in this service’s settings, then test again.';
     if (i.attention) return 'Open Manage to review the most recent check.';
@@ -256,7 +258,7 @@
           ${ownership(i)}
           <div data-result role="status">${resultOf(i)}</div>
         </div>
-        <footer><button class="mq-btn" data-details>Manage service</button>
+        <footer>${connects(i) ? html`<a class="mq-btn mq-btn--primary" href="${MQ.serviceConnection.href(i.type)}">Connect</a>` : ''}<button class="mq-btn" data-details>Manage service</button>
           <button class="mq-btn" data-check="${i.id}"${raw(testing.has(i.id) ? ' disabled data-ready="Test connection"' : canTest ? '' : ' disabled')}>${testing.has(i.id) ? 'Testing' : 'Test connection'}</button></footer>`);
       if (focusPanel) $('h2', panel).focus({ preventScroll: true });
     }

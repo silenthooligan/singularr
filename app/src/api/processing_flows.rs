@@ -64,7 +64,7 @@ use serde_json::{Value, json};
 use singularr_core::flow::compile::{flow_id, variant_flow_id, variant_library_id};
 use singularr_core::flow::schema::{self, Schema};
 use singularr_core::flow::words::{self, Setting};
-use singularr_core::flow::{Flow, FlowError, Height, Kind, Spot, Step, Video};
+use singularr_core::flow::{Flow, FlowError, Height, Installation, Kind, Spot, Step, Video};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
@@ -358,9 +358,28 @@ pub struct ControllerView {
     pub launcher: Option<String>,
     /// A node can run steps that require the step runner. Speech support is separate.
     pub runner: bool,
+    /// The step runner this build offers and the one Tdarr has.
+    pub step_runner: StepRunnerView,
+    /// The language of a track can be confirmed by its speech: a Whisper service is connected, or
+    /// the toolkit on the node has its own.
+    pub speech: bool,
     pub roots: Vec<RootView>,
     /// The library template the compiler starts from is read.
     pub template: bool,
+}
+
+/// The step runner: a plugin of Singularr's own that a person installs in Tdarr once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StepRunnerView {
+    /// The version this build offers.
+    pub version: String,
+    /// The version Tdarr has, as last read. `None`: it has none, or was not read yet.
+    pub installed: Option<String>,
+    /// Flows of this build run on the installed version.
+    pub fits: bool,
+    /// Where the file goes, below the folder Tdarr keeps its plugins in.
+    pub path: String,
 }
 
 /// `GET /api/v1/processing/flows`.
@@ -672,11 +691,24 @@ fn source_view(state: &AppState, caller: &Caller, folder: Option<&Folder>) -> So
     }
 }
 
-fn controller_view(folder: Option<&Folder>) -> ControllerView {
+fn controller_view(
+    folder: Option<&Folder>,
+    installed: Option<String>,
+    speech: bool,
+) -> ControllerView {
     let c = folder.and_then(|f| f.controller.as_ref());
+    let fits = installed.as_deref().is_some_and(singularr_runner::fits);
+    let at = flows::installation(c, fits, speech);
     ControllerView {
         launcher: c.and_then(|c| c.launcher.clone()),
-        runner: flows::installation(c).runner.available(),
+        runner: at.runner.available(),
+        speech: at.runner.speech() || at.speech,
+        step_runner: StepRunnerView {
+            version: singularr_runner::VERSION.to_string(),
+            installed,
+            fits,
+            path: runner_path(),
+        },
         roots: c
             .map(|c| {
                 c.roots
@@ -691,6 +723,28 @@ fn controller_view(folder: Option<&Folder>) -> ControllerView {
             .unwrap_or_default(),
         template: folder.is_some_and(|f| f.template.is_some()),
     }
+}
+
+/// Where Tdarr's server reads the step runner's plugin from, below its `Plugins` folder.
+fn runner_path() -> String {
+    format!(
+        "FlowPlugins/LocalFlowPlugins/User/{}/{}/index.js",
+        singularr_runner::NAME,
+        singularr_runner::VERSION
+    )
+}
+
+/// Whether flows of this build run on it.
+fn runner_ready(state: &AppState) -> bool {
+    runner_installed(state)
+        .as_deref()
+        .is_some_and(singularr_runner::fits)
+}
+
+/// The step runner of the Tdarr worker the flows are written to, as last read.
+fn runner_installed(state: &AppState) -> Option<String> {
+    let (worker, _) = tdarr(state)?;
+    flows::runner_installed(&state.engines, worker.id()).flatten()
 }
 
 /// The Tdarr worker the flows are written to, with its name.
@@ -769,7 +823,22 @@ fn roots_of(flow: &Flow, folder: Option<&Folder>) -> Vec<String> {
     flow.served_roots(&all).into_iter().cloned().collect()
 }
 
-fn summary(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr, runs: FlowRuns) -> FlowSummary {
+/// What the installation offers a flow now, for one read of the worker's setup (`runner`).
+fn offers<'a>(state: &AppState, folder: Option<&'a Folder>, runner: bool) -> Installation<'a> {
+    flows::installation(
+        folder.and_then(|f| f.controller.as_ref()),
+        runner,
+        flows::speech(&state.engines),
+    )
+}
+
+fn summary(
+    f: &InForce,
+    folder: Option<&Folder>,
+    at: &Installation<'_>,
+    tdarr: InTdarr,
+    runs: FlowRuns,
+) -> FlowSummary {
     let stored = f.stored.as_ref();
     let current = f.version.is_some();
     FlowSummary {
@@ -791,12 +860,7 @@ fn summary(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr, runs: FlowRuns)
         roots: roots_of(&f.flow, folder),
         runs,
         tdarr,
-        draft: f
-            .flow
-            .draft(&flows::installation(
-                folder.and_then(|f| f.controller.as_ref()),
-            ))
-            .is_some(),
+        draft: f.flow.draft(at).is_some(),
         updated_at: stored.filter(|_| current).map(|s| s.at),
         updated_by: stored.filter(|_| current).map(|s| s.author.clone()),
     }
@@ -805,6 +869,7 @@ fn summary(f: &InForce, folder: Option<&Folder>, tdarr: InTdarr, runs: FlowRuns)
 fn detail(
     f: &InForce,
     folder: Option<&Folder>,
+    at: &Installation<'_>,
     tdarr: InTdarr,
     runs: FlowRuns,
     editable: bool,
@@ -812,7 +877,7 @@ fn detail(
     let mut output = Vec::new();
     words::output_settings(&f.flow.output, &mut output);
     FlowDetail {
-        summary: summary(f, folder, tdarr, runs),
+        summary: summary(f, folder, at, tdarr, runs),
         flow: flows::body_of(&f.flow),
         cards: f
             .flow
@@ -944,7 +1009,12 @@ async fn folder_targets<'a>(
 
 /// Hold a flow to the checks at save, with what the installation offers: the problem of the
 /// first check it fails, or none when it passes.
-fn refusal(flow: &Flow, folder: Option<&Folder>, targets: &[String]) -> Option<Response> {
+fn refusal(
+    state: &AppState,
+    flow: &Flow,
+    folder: Option<&Folder>,
+    targets: &[String],
+) -> Option<Response> {
     if NOT_KEYS.contains(&flow.key.as_str()) {
         return Some(placed(
             AppError::bad_request(format!("`{}` cannot be a flow's key.", flow.key)).problem(),
@@ -954,8 +1024,7 @@ fn refusal(flow: &Flow, folder: Option<&Folder>, targets: &[String]) -> Option<R
             }),
         ));
     }
-    let controller = folder.and_then(|f| f.controller.as_ref());
-    let mut at = flows::installation(controller);
+    let mut at = offers(state, folder, false);
     at.folder_libraries = targets;
     flow.check_save(&at).err().map(refused)
 }
@@ -987,6 +1056,12 @@ async fn flows_list(
     let (named, setup) = worker(&state);
     let roots = installation_roots(folder.as_deref());
     let mut runs = run_counts(&state).await?;
+    let controller = controller_view(
+        folder.as_deref(),
+        runner_installed(&state),
+        flows::speech(&state.engines),
+    );
+    let at = offers(&state, folder.as_deref(), controller.runner);
     Ok(Json(FlowList {
         flows: all
             .iter()
@@ -999,11 +1074,11 @@ async fn flows_list(
                     &roots,
                 );
                 let runs = runs.remove(&f.flow.key).unwrap_or_default();
-                summary(f, folder.as_deref(), tdarr, runs)
+                summary(f, folder.as_deref(), &at, tdarr, runs)
             })
             .collect(),
         source: source_view(&state, &caller, folder.as_deref()),
-        controller: controller_view(folder.as_deref()),
+        controller,
     }))
 }
 
@@ -1022,7 +1097,44 @@ async fn flows_one(
         && caller.allows(Need::change(Area::Processing, "flows"));
     let tdarr = list_state(&state, &key, folder.as_deref()).await?;
     let runs = run_counts(&state).await?.remove(&key).unwrap_or_default();
-    Ok(Json(detail(&f, folder.as_deref(), tdarr, runs, editable)))
+    let at = offers(&state, folder.as_deref(), runner_ready(&state));
+    Ok(Json(detail(
+        &f,
+        folder.as_deref(),
+        &at,
+        tdarr,
+        runs,
+        editable,
+    )))
+}
+
+/// The step runner as one file: the plugin a person puts into Tdarr's own plugins folder, at
+/// `stepRunner.path` of the flows' answer.
+#[utoipa::path(get, path = "/api/v1/processing/step-runner", tag = "processing",
+    responses((status = 200, description = "The plugin (JavaScript)", content_type = "text/javascript", body = String),
+        (status = 404, description = "This build carries no step runner", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn step_runner(State(state): State<AppState>) -> AppResult<Response> {
+    let rules = tokio::fs::read(&state.config.step_runner)
+        .await
+        .map_err(|e| {
+            tracing::warn!(path = %state.config.step_runner, error = %e, "the step runner could not be read");
+            AppError::not_found("No step runner in this build.")
+        })?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/javascript; charset=utf-8".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"index.js\"".to_string(),
+            ),
+        ],
+        singularr_runner::plugin(&rules),
+    )
+        .into_response())
 }
 
 /// The form of every flow, made from the model: each step kind with its settings (type, range,
@@ -1065,14 +1177,15 @@ async fn flows_save(
     }
     let folder = folder_of(&state, false).await;
     let targets = folder_targets(&state, [&flow]).await?;
-    if let Some(no) = refusal(&flow, folder.as_deref(), &targets) {
+    if let Some(no) = refusal(&state, &flow, folder.as_deref(), &targets) {
         return Ok(no);
     }
     flows::save(&state.pool, &state.journal, &flow, "saved", &caller.actor()).await?;
     let f = one(&state, &key, folder.as_deref()).await?;
     let tdarr = list_state(&state, &key, folder.as_deref()).await?;
     let runs = run_counts(&state).await?.remove(&key).unwrap_or_default();
-    Ok(Json(detail(&f, folder.as_deref(), tdarr, runs, true)).into_response())
+    let at = offers(&state, folder.as_deref(), runner_ready(&state));
+    Ok(Json(detail(&f, folder.as_deref(), &at, tdarr, runs, true)).into_response())
 }
 
 /// Every version of a flow, newest first.
@@ -1171,7 +1284,7 @@ async fn flows_import(
             }
             let flow = Flow::from_toml(&text).map_err(|e| AppError::bad_request(e.to_string()))?;
             let targets = folder_targets(&state, [&flow]).await?;
-            if let Some(no) = refusal(&flow, folder.as_deref(), &targets) {
+            if let Some(no) = refusal(&state, &flow, folder.as_deref(), &targets) {
                 return Ok(no);
             }
             let version = flows::save(&state.pool, &state.journal, &flow, "import", &actor).await?;
@@ -1205,7 +1318,7 @@ async fn flows_import(
             }
             let targets = folder_targets(&state, folder.flows.iter().map(|(_, f)| f)).await?;
             for (_, flow) in &folder.flows {
-                if let Some(no) = refusal(flow, Some(folder), &targets) {
+                if let Some(no) = refusal(&state, flow, Some(folder), &targets) {
                     return Ok(no);
                 }
             }
@@ -1286,6 +1399,7 @@ async fn written_for(
 
 /// What the compiler writes, with the Tdarr version the native form read its catalog at. The
 /// native form reads Tdarr's plugin catalog now: a plugin missing refuses the write, naming it.
+/// The step runner's form reads which step runner Tdarr has now.
 async fn written_with(
     state: &AppState,
     flow: &Flow,
@@ -1298,32 +1412,41 @@ async fn written_with(
         .await
         .map_err(|_| "Could not check the selected folder libraries".to_string())?;
     if !targets.is_empty() {
-        let mut at = flows::installation(folder.and_then(|f| f.controller.as_ref()));
+        let mut at = offers(state, folder, false);
         at.folder_libraries = &targets;
         flow.check_save(&at).map_err(|e| e.to_string())?;
     }
     let catalog = if flows::native_on(flow, folder) {
-        Some(catalog_of(state, worker).await?)
+        Some(catalog_of(state, worker, &singularr_core::flow::native::PLUGINS).await?)
+    } else if flows::runner_on(flow, folder) {
+        let plugin = singularr_core::flow::compile::STEP_PLUGIN;
+        Some(catalog_of(state, worker, &[plugin]).await?)
     } else {
         None
     };
-    let written = flows::written(flow, folder, catalog.as_ref())?;
+    let written = flows::written(
+        flow,
+        folder,
+        catalog.as_ref(),
+        flows::speech(&state.engines),
+    )?;
     check_stock_worker(state, flow, worker).await?;
     Ok((written, catalog.map(|c| c.tdarr)))
 }
 
-/// Tdarr's plugin catalog, read now, for the native form's plugins: each at the newest version
-/// the worker runs. Read only.
+/// Tdarr's plugin catalog, read now, for these plugins: each at the newest version the worker
+/// runs. Read only.
 async fn catalog_of(
     state: &AppState,
     worker: Option<&Arc<dyn Processor>>,
+    plugins: &[&str],
 ) -> Result<singularr_core::flow::native::Catalog, String> {
     if !state.config.sync.enabled {
         return Err("Enable sync to read Tdarr's plugin catalog".into());
     }
     let worker = worker.ok_or("Configure Tdarr to read its plugin catalog")?;
     let read = worker
-        .flow_plugins(&singularr_core::flow::native::PLUGINS)
+        .flow_plugins(plugins)
         .await
         .map_err(|e| e.to_string())?;
     Ok(singularr_core::flow::native::Catalog {
@@ -1902,7 +2025,7 @@ async fn flows_adopt(
     if f.version == Some(last.version) {
         let targets = folder_targets(&state, [&f.flow]).await?;
         if !targets.is_empty()
-            && let Some(no) = refusal(&f.flow, folder.as_deref(), &targets)
+            && let Some(no) = refusal(&state, &f.flow, folder.as_deref(), &targets)
         {
             return Ok(no);
         }
@@ -1922,7 +2045,7 @@ async fn flows_adopt(
         Err(why) => return Ok(conflict(&why)),
     };
     let targets = folder_targets(&state, [&edit.flow]).await?;
-    if let Some(no) = refusal(&edit.flow, folder.as_deref(), &targets) {
+    if let Some(no) = refusal(&state, &edit.flow, folder.as_deref(), &targets) {
         return Ok(no);
     }
     let outcome = controller::write(
@@ -2203,6 +2326,7 @@ pub fn router() -> Router<AppState> {
         .route("/processing/flows", get(flows_list))
         .route("/processing/flows/import", post(flows_import))
         .route("/processing/flows/schema", get(flows_schema))
+        .route("/processing/step-runner", get(step_runner))
         .route(
             "/processing/flows/{key}",
             get(flows_one).put(flows_save).delete(flows_remove),
@@ -2220,6 +2344,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(paths(
     flows_list,
     flows_schema,
+    step_runner,
     flows_one,
     flows_save,
     flows_versions,
@@ -2258,15 +2383,24 @@ mod tests {
             "steps":[{"kind":"audio", "codec":"opus", "asr":true}],
             "output":{"to":"manager"}}))
         .unwrap();
-        assert!(controller_view(Some(&folder)).runner);
-        let at = flows::installation(folder.controller.as_ref());
+        let toolkit = controller_view(Some(&folder), None, false);
+        assert!(toolkit.runner && toolkit.speech);
+        let at = flows::installation(folder.controller.as_ref(), false, false);
         assert!(at.runner.speech());
         assert!(flow.check_save(&at).is_ok());
         assert_eq!(flow.draft(&at), None);
         folder.controller = Some(Controller::default());
-        assert!(!controller_view(Some(&folder)).runner);
-        let problem = flows::written(&flow, Some(&folder), None).unwrap_err();
-        assert!(problem.contains("speech recognition"), "{problem}");
+        let none = controller_view(Some(&folder), None, false);
+        assert!(!none.runner && !none.speech);
+        // Tdarr's step runner takes its place, and a connected service names the language.
+        let own = controller_view(Some(&folder), Some("1.0.0".into()), true);
+        assert!(own.runner && own.step_runner.fits && own.speech);
+        let old = controller_view(Some(&folder), Some("0.9.0".into()), false);
+        assert!(!old.runner && !old.step_runner.fits);
+        let problem = flows::written(&flow, Some(&folder), None, false).unwrap_err();
+        assert!(problem.contains("Whisper"), "{problem}");
+        let problem = flows::written(&flow, Some(&folder), None, true).unwrap_err();
+        assert_eq!(problem, singularr_core::flow::NEEDS_RUNNER);
     }
 
     /// Finding 11 of review 1: an apply's read-back holds the documents it wrote; a flow it no

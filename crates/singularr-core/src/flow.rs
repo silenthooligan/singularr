@@ -210,7 +210,8 @@ pub enum Refusal {
     /// saves as a draft, and Apply refuses it ([`Flow::draft`]). `step` counts from 1; `None`
     /// for a step the compiler adds (`join`).
     NeedsRunner { step: Option<usize>, kind: StepKind },
-    /// A stored audio step needs speech recognition the selected worker lacks.
+    /// An audio step confirms a language by speech, and neither the worker nor a connected service
+    /// can.
     NeedsSpeech { step: usize },
     /// A launcher cannot add a compatibility track to copied audio.
     CopyWithCompat { step: usize },
@@ -244,7 +245,7 @@ impl fmt::Display for Refusal {
             Refusal::NeedsRunner { .. } => f.write_str(NEEDS_RUNNER),
             Refusal::NeedsSpeech { step } => write!(
                 f,
-                "Step {step}: `asr` needs an integration that offers speech recognition."
+                "Step {step}: a language confirmed by speech needs a connected Whisper service."
             ),
             Refusal::CopyWithCompat { step } => write!(
                 f,
@@ -983,6 +984,10 @@ pub struct Audio {
     pub never_above_source: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commentary: Option<Tracks>,
+    /// The tracks in other languages beside the original one, where the audio is copied. A track
+    /// whose language is not named stays, and so does every track of a file without the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dubs: Option<Tracks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lossless: Option<Tracks>,
     /// The language of a track is confirmed by speech.
@@ -1474,9 +1479,10 @@ impl To {
     }
 }
 
-/// What follows a confirmed import: the movie's quality profile is set, and the movie is moved
+/// What follows a confirmed import: the movie's quality profile is set, and Radarr moves the movie
 /// to the profile's root folder (the controller file's `profile_roots`; the movie stays where it
-/// is when the file names none).
+/// is when the file names none). In a library Singularr manages that folder is where the movie's
+/// later imports go; its files stay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct After {
@@ -1535,6 +1541,8 @@ pub struct Installation<'a> {
     pub toolkit: bool,
     /// Step execution and optional speech recognition on the selected worker.
     pub runner: StepRunner,
+    /// A speech service is connected: what is said in a track is named before a run is handed over.
+    pub speech: bool,
     /// The queue roots, each with the folders it holds already. A flow may name these alone, and
     /// its key may name none of the folders of a root it serves. An empty list is not checked.
     pub roots: &'a [compile::Root],
@@ -1620,6 +1628,7 @@ impl Step {
                     || a.pass_target.is_some()
                     || a.never_above_source.is_some()
                     || a.commentary.is_some()
+                    || a.dubs.is_some()
                     || a.lossless.is_some()
                     || a.asr.is_some()
             }
@@ -1867,8 +1876,14 @@ impl Flow {
         self.steps.iter().map(|s| s.resolve(height, kind)).collect()
     }
 
-    /// Video and audio are made by steps of their own, so `join` puts them in one file.
+    /// Video and audio are made by steps of their own, so `join` puts them in one file. A step of
+    /// the step runner makes a part, never a whole file: `join` puts it with what the source has.
     pub fn joins(&self) -> bool {
+        self.makes_both() || (!self.native() && self.steps.iter().any(|s| s.kind().makes()))
+    }
+
+    /// Steps of their own make the video and the audio.
+    fn makes_both(&self) -> bool {
         let video = self
             .steps
             .iter()
@@ -1903,8 +1918,8 @@ impl Flow {
     }
 
     /// What the flow's Tdarr graph depends on, hashed: the order and kinds of its steps, and
-    /// the graph revision (the graph's `join` and `result` follow
-    /// from the kinds). Eight hex digits (FNV-1a, a change marker and not a seal). A change of any
+    /// the graph revision (the graph's `join` and `result` follow from the kinds, but for the
+    /// `join` of a flow that makes one part, which is counted: its settings decide it). Eight hex digits (FNV-1a, a change marker and not a seal). A change of any
     /// toolkit setting leaves it as it is. A stock health mode is a compiled plugin input.
     pub fn steps_hash(&self) -> String {
         if let Ok(health) = self.stock_health() {
@@ -1913,7 +1928,10 @@ impl Flow {
                 fnv1a(format!("stock-health-v1:{}", health.id()).as_bytes())
             );
         }
-        let kinds: Vec<&str> = self.steps.iter().map(|s| s.kind().id()).collect();
+        let mut kinds: Vec<&str> = self.steps.iter().map(|s| s.kind().id()).collect();
+        if self.joins() && !self.makes_both() {
+            kinds.push(StepKind::Join.id());
+        }
         format!("{:08x}", fnv1a(kinds.join(",").as_bytes()))
     }
 
@@ -1986,7 +2004,7 @@ impl Flow {
         })
     }
 
-    /// Apply refuses a stored flow if its worker lost speech recognition. Other steps that
+    /// Apply refuses a stored flow that confirms a language by speech when nothing does. Other steps that
     /// need a missing runner save as drafts with [`NEEDS_RUNNER`]. A flow every step of
     /// which runs on Tdarr or in Singularr is no draft: the native form makes it, video, audio
     /// and subtitles in one ffmpeg command, so its parts need no join.
@@ -1994,7 +2012,7 @@ impl Flow {
         if let Some(problem) = self.launcher_audio_refusal(at) {
             return Some(problem);
         }
-        if let Some(problem) = self.speech_refusal(at.runner) {
+        if let Some(problem) = self.speech_refusal(at) {
             return Some(problem);
         }
         if at.runner.available() || (!at.toolkit && self.native()) {
@@ -2017,8 +2035,8 @@ impl Flow {
             .map(|i| Refusal::CopyWithCompat { step: i + 1 })
     }
 
-    fn speech_refusal(&self, runner: StepRunner) -> Option<Refusal> {
-        if runner.speech() {
+    fn speech_refusal(&self, at: &Installation<'_>) -> Option<Refusal> {
+        if at.runner.speech() || at.speech {
             return None;
         }
         self.steps
@@ -2203,7 +2221,7 @@ impl Flow {
                 ));
             }
         }
-        if let Some(problem) = self.speech_refusal(at.runner) {
+        if let Some(problem) = self.speech_refusal(at) {
             return Err(FlowError::At(problem.spot(), problem.to_string()));
         }
         if self.output.to == To::CheckOnly {
@@ -2939,6 +2957,13 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
             // Copied audio may add one compatibility track (Ensure audio stream on Tdarr).
             if codec == AudioCodec::Copy && !a.bitrates.is_empty() {
                 return Err(at("codec", "audio that is copied takes no bitrates."));
+            }
+            // The languages kept say it all: an encode keeps the original's alone without them.
+            if a.dubs.is_some() && (codec != AudioCodec::Copy || a.languages.is_some()) {
+                return Err(at(
+                    "dubs",
+                    "`dubs` goes with copied audio that names no `languages`.",
+                ));
             }
             if a.bitrates.len() > MOST_ITEMS {
                 return Err(at(

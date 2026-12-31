@@ -1,4 +1,4 @@
-//! The Deluge adapter (the Web UI's JSON-RPC), read-only, behind [`DownloadClient`].
+//! The Deluge adapter (the Web UI's JSON-RPC) behind [`DownloadClient`].
 //!
 //! The adapter signs in to the Web UI, reads the torrent list and reads the three settings
 //! that describe the completed download destination. When downloads stay at the default
@@ -10,15 +10,27 @@
 //! owner.
 //!
 //! The category is the Label plugin's label, when that plugin is on.
+//!
+//! The act `grab` adds a release by its web address (`core.add_torrent_url`: Deluge fetches it
+//! before it answers) or its magnet (`core.add_torrent_magnet`), with no option of its own, and
+//! files it under its category's label (`label.set_torrent`), made first when Deluge has none of
+//! that name (`label.add`). A label is in lower case, of letters, digits, `-`, `_` and `.`. A
+//! torrent has one label alone, so none can hold a grab's mark: the answer's id names the
+//! torrent, else the release's hash. The act `remove-download` removes one torrent, by its whole
+//! hash, with its files (`core.remove_torrent`).
 
+use crate::{ADD_LIMIT, GRAB, Held, is_hash};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use singularr_sdk::async_trait;
-use singularr_sdk::http::{BodyRule, Calls, Method};
-use singularr_sdk::kinds::{ClientDownload, DownloadClient, DownloadStatus, EngineError, Protocol};
-use singularr_sdk::manifest::Action;
+use singularr_sdk::http::{BodyRule, Calls, Method, SendCheck};
+use singularr_sdk::kinds::{
+    AddRelease, Added, AddedDownload, AddedLookup, ClientDownload, DownloadClient, DownloadStatus,
+    EngineError, Protocol,
+};
 use singularr_sdk::read::{count, tracker_host, unix};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// The type of the integration.
 pub const KIND: &str = "deluge";
@@ -28,10 +40,17 @@ pub const LOGIN: &str = "auth.login";
 pub const UPDATE_UI: &str = "web.update_ui";
 pub const CONFIG_VALUES: &str = "core.get_config_values";
 pub const DEFAULT_FREE: &str = "core.get_free_space";
+/// The labels of its Label plugin. Unknown to it while the plugin is off.
+pub const GET_LABELS: &str = "label.get_labels";
+/// The methods of the acts.
+pub const ADD_URL: &str = "core.add_torrent_url";
+pub const ADD_MAGNET: &str = "core.add_torrent_magnet";
+pub const ADD_LABEL: &str = "label.add";
+pub const SET_LABEL: &str = "label.set_torrent";
+pub const REMOVE_TORRENT: &str = "core.remove_torrent";
 const FOLDER_KEYS: &[&str] = &["download_location", "move_completed", "move_completed_path"];
 
-/// What Singularr can do to Deluge beyond reading it: nothing.
-pub const ACTIONS: &[Action] = &[];
+pub use crate::{REMOVE, TORRENT_ACTIONS as ACTIONS};
 
 /// The fields `web.update_ui` asks for, each torrent's.
 const KEYS: &[&str] = &[
@@ -58,9 +77,40 @@ const KEYS: &[&str] = &[
     "is_finished",
 ];
 
-/// The Web UI reads and storage RPCs accepted by the outbound policy.
+/// The Web UI's reads and acts accepted by the outbound policy, each in its one form.
 pub fn calls() -> Calls {
-    Calls::default()
+    let of = |method: &str| {
+        BodyRule::new()
+            .one_of("/method", &[method])
+            .only("", &["method", "params", "id"])
+    };
+    let act = |calls: Calls, action: &'static str, rule: BodyRule| {
+        calls.act_with(action, Method::Post, JSON_PATH, rule)
+    };
+    let mut calls = Calls::default();
+    for (method, scheme) in [
+        (ADD_URL, "http://"),
+        (ADD_URL, "https://"),
+        (ADD_MAGNET, "magnet:?"),
+    ] {
+        let rule = of(method)
+            .starts_with("/params/0", scheme)
+            .equals("/params/1", json!({}));
+        calls = act(calls, GRAB, rule);
+    }
+    calls = act(calls, GRAB, of(ADD_LABEL).texts("/params", 1));
+    calls = act(calls, GRAB, of(SET_LABEL).texts("/params", 2));
+    let one = of(REMOVE_TORRENT)
+        .scalars("/params", 2)
+        .text("/params/0")
+        .equals("/params/1", json!(true));
+    calls = act(calls, REMOVE, one);
+    calls
+        .read_with(
+            Method::Post,
+            JSON_PATH,
+            of(GET_LABELS).equals("/params", json!([])),
+        )
         .read_with(
             Method::Post,
             JSON_PATH,
@@ -88,6 +138,18 @@ pub fn calls() -> Calls {
 #[async_trait]
 pub trait Endpoint: Send + Sync {
     async fn authenticated(&self, method: &str, params: Value) -> Result<Value, EngineError>;
+    /// One call of the act `action` with the session of the last read, sent once `check` allows
+    /// it: its result, or the message of its error.
+    async fn act(
+        &self,
+        action: &'static str,
+        method: &str,
+        params: Value,
+        limit: Option<Duration>,
+        check: &dyn SendCheck,
+    ) -> Result<Result<Value, String>, EngineError>;
+    /// Deluge's words fit to keep: no password and nothing of `link`.
+    fn words(&self, said: &str, link: &str) -> String;
 }
 
 pub struct Deluge {
@@ -154,6 +216,29 @@ pub fn status_of(state: &str, finished: bool) -> DownloadStatus {
     }
 }
 
+/// The label a category is filed under: in lower case. `None` for one the Label plugin refuses.
+pub fn label_of(category: &str) -> Option<String> {
+    let label = category.trim().to_lowercase();
+    (!label.is_empty()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b)))
+    .then_some(label)
+}
+
+/// What an error of Deluge says: it wraps the message in the class of the failure and, for some,
+/// a trace. The text after the class, to the end of its line.
+pub fn error_text(message: &str) -> &str {
+    message
+        .split_once("'>: ")
+        .map_or(message, |(_, said)| said)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('.')
+}
+
 /// A number of seconds Deluge writes as a float.
 fn whole(v: Option<f64>) -> Option<i64> {
     v.filter(|n| n.is_finite()).map(|n| n.round() as i64)
@@ -163,11 +248,15 @@ fn download(key: String, t: RawTorrent) -> ClientDownload {
     let hash = t.hash.filter(|h| !h.trim().is_empty()).unwrap_or(key);
     let hash = hash.trim().to_string();
     let progress = (t.progress / 100.0).clamp(0.0, 1.0);
+    let save_path = t
+        .download_location
+        .or(t.save_path)
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
     ClientDownload {
         download_id: hash.to_ascii_uppercase(),
         id: hash,
         protocol: Protocol::Torrent,
-        name: t.name,
         category: t
             .label
             .map(|l| l.trim().to_string())
@@ -184,12 +273,9 @@ fn download(key: String, t: RawTorrent) -> ClientDownload {
         downloaded_bytes: t.total_done.filter(|n| *n >= 0),
         added_at: unix(whole(t.time_added)),
         completed_at: unix(whole(t.completed_time)),
-        save_path: t
-            .download_location
-            .or(t.save_path)
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty()),
-        content_path: None,
+        content_path: crate::own_content(save_path.as_deref(), &t.name, progress),
+        save_path,
+        name: t.name,
         speed: count(whole(t.download_payload_rate)),
         upload_speed: count(whole(t.upload_payload_rate)),
         // Deluge writes 0 for a time left it cannot tell.
@@ -211,6 +297,71 @@ impl Deluge {
             message,
         }
     }
+
+    fn not_sent(&self, message: String) -> EngineError {
+        EngineError::NotSent {
+            engine: self.id.clone(),
+            message,
+        }
+    }
+
+    /// Every torrent of the daemon the web interface is connected to, by its key.
+    async fn torrents(&self) -> Result<BTreeMap<String, RawTorrent>, EngineError> {
+        let data = self
+            .endpoint
+            .authenticated(UPDATE_UI, json!([KEYS, {}]))
+            .await?;
+        let result: UiResult =
+            serde_json::from_value(data).map_err(|e| self.decode_error(e.to_string()))?;
+        if !result.connected {
+            return Err(self.decode_error(
+                "its web interface is not connected to a Deluge daemon".to_string(),
+            ));
+        }
+        // Deluge leaves the list null when its daemon's answer fails.
+        result
+            .torrents
+            .ok_or_else(|| self.decode_error("its answer holds no torrent list".to_string()))
+    }
+
+    /// The label is there: made when Deluge has none of its name. `Err` with why not, in words.
+    async fn ready_label(
+        &self,
+        label: &str,
+        check: &dyn SendCheck,
+    ) -> Result<Result<(), String>, EngineError> {
+        let labels = match self.endpoint.authenticated(GET_LABELS, json!([])).await {
+            Ok(labels) => labels,
+            // It answers a method it does not know with an error.
+            Err(EngineError::Decode { .. }) => {
+                return Ok(Err("Categories need Deluge's Label plugin".to_string()));
+            }
+            Err(e) => return Err(self.not_sent(e.to_string())),
+        };
+        let has = labels
+            .as_array()
+            .is_some_and(|all| all.iter().any(|l| l.as_str() == Some(label)));
+        if has {
+            return Ok(Ok(()));
+        }
+        let made = self
+            .endpoint
+            .act(GRAB, ADD_LABEL, json!([label]), None, check)
+            .await
+            .map_err(|e| self.not_sent(e.to_string()))?;
+        Ok(made
+            .map(|_| ())
+            .map_err(|_| "Deluge did not make the label".to_string()))
+    }
+}
+
+/// The hash a torrent of the list goes by.
+fn hash_of<'a>(key: &'a str, t: &'a RawTorrent) -> &'a str {
+    t.hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or(key)
 }
 #[async_trait]
 impl DownloadClient for Deluge {
@@ -259,24 +410,131 @@ impl DownloadClient for Deluge {
     }
 
     async fn downloads(&self) -> Result<Vec<ClientDownload>, EngineError> {
-        let data = self
-            .endpoint
-            .authenticated(UPDATE_UI, json!([KEYS, {}]))
-            .await?;
-        let result: UiResult =
-            serde_json::from_value(data).map_err(|e| self.decode_error(e.to_string()))?;
-        if !result.connected {
-            return Err(self.decode_error(
-                "its web interface is not connected to a Deluge daemon".to_string(),
-            ));
-        }
-        // Deluge leaves the list null when its daemon's answer fails.
-        let Some(torrents) = result.torrents else {
-            return Err(self.decode_error("its answer holds no torrent list".to_string()));
-        };
-        Ok(torrents
+        Ok(self
+            .torrents()
+            .await?
             .into_iter()
             .map(|(key, t)| download(key, t))
             .collect())
+    }
+
+    fn adds(&self) -> bool {
+        true
+    }
+
+    /// The `grab` act. Its reads come first: the torrents it holds, then its labels. A category
+    /// it cannot file the torrent under is a no before anything is added. The answer names the
+    /// torrent. Its label follows in a call of its own.
+    async fn add(&self, release: &AddRelease, check: &dyn SendCheck) -> Result<Added, EngineError> {
+        let Some(link) = crate::link_of(&release.url, true) else {
+            return Err(self.not_sent("the link is no web address and no magnet".to_string()));
+        };
+        let label = match release.category.as_deref() {
+            None => None,
+            Some(category) => match label_of(category) {
+                Some(label) => Some(label),
+                None => {
+                    return Ok(Added::Refused(
+                        "A Deluge label takes a-z, 0-9, - and _ alone".to_string(),
+                    ));
+                }
+            },
+        };
+        let held = self
+            .torrents()
+            .await
+            .map_err(|e| self.not_sent(e.to_string()))?;
+        if let Some(hash) = &release.info_hash
+            && held
+                .iter()
+                .any(|(key, t)| hash_of(key, t).eq_ignore_ascii_case(hash))
+        {
+            return Ok(Added::Already);
+        }
+        if let Some(label) = &label
+            && let Err(why) = self.ready_label(label, check).await?
+        {
+            return Ok(Added::Refused(why));
+        }
+        let method = if link.starts_with("magnet:") {
+            ADD_MAGNET
+        } else {
+            ADD_URL
+        };
+        let added = self
+            .endpoint
+            .act(GRAB, method, json!([link, {}]), Some(ADD_LIMIT), check)
+            .await?;
+        let id = match added {
+            Ok(Value::String(id)) if is_hash(id.trim()) => id.trim().to_string(),
+            // Deluge 1 answers so for one it did not take.
+            Ok(Value::Null) => return Ok(Added::Refused("Not added".to_string())),
+            Ok(_) => return Ok(Added::Unclear),
+            Err(message) => {
+                let said = error_text(&message);
+                // `Torrent already in session`, `Torrent already being added`.
+                return Ok(if said.starts_with("Torrent already") {
+                    Added::Already
+                } else {
+                    Added::Refused(self.endpoint.words(said, &link))
+                });
+            }
+        };
+        if let Some(label) = label {
+            // The torrent is in. Without its label its import waits for its category.
+            let _ = self
+                .endpoint
+                .act(GRAB, SET_LABEL, json!([id, label]), None, check)
+                .await;
+        }
+        Ok(Added::Taken { id: Some(id) })
+    }
+
+    /// The torrents these grabs became, each by the id its add answered, else by the hash its
+    /// release names. One read for them all.
+    async fn added(
+        &self,
+        lookups: &[AddedLookup],
+    ) -> Result<Vec<Option<AddedDownload>>, EngineError> {
+        if lookups.iter().all(|l| l.id.is_none() && l.hash.is_none()) {
+            return Ok(vec![None; lookups.len()]);
+        }
+        let torrents = self.torrents().await?;
+        let held: Vec<Held<'_>> = torrents
+            .iter()
+            .map(|(key, t)| Held {
+                hash: hash_of(key, t),
+                state: &t.state,
+                words: &[],
+            })
+            .collect();
+        Ok(lookups
+            .iter()
+            .map(|l| crate::torrent_of(&held, l))
+            .collect())
+    }
+
+    fn removes(&self) -> bool {
+        true
+    }
+
+    /// The `remove-download` act: one torrent by its whole hash, its files with it. A read first
+    /// signs in. Anything that is no whole hash is never sent.
+    async fn remove(&self, id: &str, check: &dyn SendCheck) -> Result<(), EngineError> {
+        if !is_hash(id) {
+            return Err(self.not_sent("the download has no torrent hash".to_string()));
+        }
+        self.torrents()
+            .await
+            .map_err(|e| self.not_sent(e.to_string()))?;
+        let removed = self
+            .endpoint
+            .act(REMOVE, REMOVE_TORRENT, json!([id, true]), None, check)
+            .await?;
+        match removed {
+            Ok(Value::Bool(false)) => Err(self.not_sent("it removed nothing".to_string())),
+            Ok(_) => Ok(()),
+            Err(message) => Err(self.not_sent(self.endpoint.words(error_text(&message), ""))),
+        }
     }
 }

@@ -133,7 +133,7 @@ pub(super) async fn deliveries(
         LEFT JOIN downloads d ON d.client=job.client AND d.hash=job.hash AND d.protocol=g.protocol
             AND (d.protocol='usenet' OR d.added_at IS NOT DISTINCT FROM g.download_added_at)
             AND d.owner IS NULL AND (d.title_id IS NULL OR d.title_id=g.title_id)
-            AND nullif(d.category,'') IS NOT DISTINCT FROM nullif(g.category,'')
+            AND lower(nullif(d.category,'')) IS NOT DISTINCT FROM lower(nullif(g.category,''))
             AND g.unique_job
         LEFT JOIN engine_state es ON es.engine=g.client
         LEFT JOIN failed_releases f ON f.act_id=g.act_id AND f.client=g.client AND f.download_id=g.download_id

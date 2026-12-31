@@ -25,7 +25,7 @@ WIDTHS = [int(w) for w in os.environ.get("WIDTHS", "390,1440,1600").split(",")]
 NATIVE_STEPS = ["Management", "Media server", "Download client", "Indexers", "Libraries", "People", "Review"]
 CONNECTED_STEPS = ["Management", "Media server", "Managers", "Libraries", "People", "Review"]
 ROLES = ["Media server", "Download clients", "Indexers", "Catalog", "Search", "Import", "Request sources",
-         "Playback history", "Ratings", "Processing", "Metadata providers"]
+         "Playback history", "Ratings", "Processing", "Subtitles", "Speech recognition", "AI", "Metadata providers"]
 
 
 def capture(page, name, width):
@@ -157,7 +157,7 @@ def setup_native(browser, base, width):
     expect(stack.locator("[data-need='Built in'] dt")).to_have_text(["Catalog", "Search", "Request sources", "Playback history", "Ratings"])
     # Import is Off, as Settings says: only a manager fills it, and a manager leaves Native.
     expect(stack.locator("[data-need='Off'] dt")).to_have_text(["Import"])
-    expect(stack.locator("[data-need='Optional'] dt")).to_have_text(["Processing", "Metadata providers"])
+    expect(stack.locator("[data-need='Optional'] dt")).to_have_text(["Processing", "Subtitles", "Speech recognition", "AI", "Metadata providers"])
     no_sideways(page)
     capture(page, "setup-native-path", width)
     go = page.get_by_role("button", name="Continue")
@@ -643,6 +643,10 @@ def clients_without_grabs(browser, base, width):
     """A Native installation whose download clients cannot take a grab: one of a type that adds no release, then
     one that adds them but has no write access."""
     answers = with_clients(native_installation(), [("transmission", None)])
+    # Every type adds a release today: these three stand for one that does not.
+    for t in answers["integrations"]["types"]:
+        if t["type"] in ("transmission", "deluge", "nzbget"):
+            t["writes"] = []
     answers["home"] = home_answer([{"id": "run-7", "kind": "processing", "title": "Night Harbor", "reason": "Stuck 2 h",
                                     "since": "2026-12-07T10:00:00Z", "tone": "warn"}])
     page, errors = open_page(browser, width, fixture_api(answers))
@@ -719,8 +723,8 @@ def home_connected(browser, base, width):
     expect(panel.locator(".mq-panel-foot")).to_have_text("10 healthy, 3 need attention")
     if width > 900:
         expect(panel.locator(".home-count")).to_have_text("15")
-        expect(panel.get_by_role("link", name="1 optional metadata provider off")).to_have_attribute(
-            "href", "/settings#tab=integrations&role=metadata")
+        expect(panel.get_by_role("link", name="1 optional service off")).to_have_attribute(
+            "href", "/settings#tab=integrations&view=roles")
     needs = attention_rows(page)
     expect(needs).to_have_count(3)
     movie = needs.filter(has_text="Radarr 4K")

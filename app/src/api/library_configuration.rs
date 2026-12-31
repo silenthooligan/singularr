@@ -43,7 +43,7 @@ pub(super) struct Configuration {
 #[serde(rename_all = "camelCase")]
 pub(super) struct LibraryManagementOptions {
     managers: Vec<Manager>,
-    native_profiles: Vec<String>,
+    pub(super) native_profiles: Vec<String>,
 }
 
 #[derive(Deserialize, ToSchema)]

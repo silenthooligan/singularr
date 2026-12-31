@@ -340,7 +340,8 @@ impl Handler for ProcessingJob {
 }
 
 /// `processing.rules`: the processing rules against every import since the last pass
-/// ([`super::rules::import_pass`]). The policy in force at its start holds for it. A rule
+/// ([`super::rules::import_pass`]), then the rules that work through a library
+/// ([`super::rules::library_pass`]). The policy in force at its start holds for it. A rule
 /// claims a file and enqueues its send in one commit: a file goes at most once, across a
 /// restart, a lost lease or a lost answer. Its journal is fenced by the run's lease.
 pub struct RulesJob(pub ProcessingDeps);
@@ -360,24 +361,36 @@ impl Handler for RulesJob {
         {
             tracing::warn!(error = %e, "the protecting tags were not read");
         }
-        match super::rules::import_pass_with(
+        let starter = deps.starter.get().map(|s| s.as_ref());
+        let imported = super::rules::import_pass_with(
             &deps.pool,
             &journal,
             &deps.engines,
             &active.policy,
             true,
             &outbox,
-            deps.starter.get().map(|s| s.as_ref()),
+            starter,
         )
-        .await
-        {
-            Ok(p) => Ok(Done::from(format!(
+        .await;
+        // The library rules have their turn even when the imports could not be read.
+        let worked = super::rules::library_pass(
+            &deps.pool,
+            &journal,
+            &deps.engines,
+            &active.policy,
+            true,
+            &outbox,
+            starter,
+        )
+        .await;
+        match (imported, worked) {
+            (Ok(p), Ok(l)) => Ok(Done::from(format!(
                 "{}, {}, {} queued",
                 units::counted(p.imports as i64, "import", "imports"),
                 units::counted(p.logged as i64, "match", "matches"),
-                units::count(p.sent as i64)
+                units::count((p.sent + l.queued) as i64)
             ))),
-            Err(e) => {
+            (Err(e), _) | (_, Err(e)) => {
                 tracing::warn!(error = %e, "the processing rules pass failed");
                 Err(Failed::from(e))
             }

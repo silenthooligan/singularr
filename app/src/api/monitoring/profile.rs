@@ -1,10 +1,10 @@
 //! What one title has of its own in a Native library: a quality profile in place of the library's,
 //! and the folder its new title folder is made in. Kept beside the choices (0144) and used by every
-//! search, grab and import of the title in that library. Nothing is searched or moved by it: the
-//! library's schedule reads the title again.
+//! search, grab and import of the title in that library. The library's schedule reads the title
+//! again, and its folder goes to the one the library keeps for its profile, where it keeps one.
 use super::*;
 use crate::api::library_configuration::native_lanes;
-use crate::import::destination_path;
+use crate::import::{changes::folder, destination_path};
 
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -29,8 +29,8 @@ pub(super) fn choices(s: &AppState, kind: TitleKind) -> Vec<ProfileChoice> {
 }
 
 /// Give a title a quality profile, or a folder, of its own in one Native library, or let it follow
-/// the library again. Every later search, grab and import of the title there uses it; its files stay
-/// where they are. The same request again writes and journals nothing.
+/// the library again. Every later search, grab and import of the title there uses it. Its files stay
+/// where they are, unless the library keeps a folder for that profile. The same request again writes and journals nothing.
 #[utoipa::path(put, path = "/api/v1/titles/{id}/profile", tag = "acquire",
     params(("id" = String, Path, description = "movie or show and TMDB ID")),
     request_body = TitleProfile,
@@ -54,14 +54,11 @@ pub(super) async fn title_profile_put(
         ));
     }
     let lanes = native_lanes(&s, kind);
-    let label = |id: &Option<String>| {
-        let id = id.as_ref()?;
-        Some(
-            lanes
-                .iter()
-                .find(|(lane, _)| lane == id)
-                .map_or(id.clone(), |(_, label)| label.clone()),
-        )
+    let label = |id: &str| {
+        lanes
+            .iter()
+            .find(|(lane, _)| lane == id)
+            .map_or_else(|| id.to_string(), |(_, label)| label.clone())
     };
     if let Some(profile) = &body.profile
         && !lanes.iter().any(|(id, _)| id == profile)
@@ -134,30 +131,22 @@ pub(super) async fn title_profile_put(
             ),
             (None, None) => format!("TMDB {tmdb}"),
         };
-        let side = |o: &Own| {
-            json!({
-                "profile": o.profile,
-                "label": label(&o.profile),
-                "folder": o.folder(&library.definition.destinations).map(destination_path),
-            })
-        };
-        tx.append_one(event(
-            "title_profile_changed",
-            "title",
-            title_id.map_or_else(|| format!("{}-{tmdb}", kind.as_str()), |id| id.to_string()),
-            &actor,
-            json!({
-                "title_id": title_id,
-                "kind": kind.as_str(),
-                "tmdb_id": tmdb,
-                "title": title,
-                "library": library.id,
-                "library_name": library_name(&library),
-                "before": side(&before),
-                "after": side(&after),
-            }),
-        ))
+        tx.append_one(
+            own::Told {
+                kind: kind.as_str(),
+                title_id,
+                title: &title,
+                library: &library,
+                before: &before,
+                after: &after,
+                actor: &actor,
+                reason: None,
+            }
+            .event(label),
+        )
         .await?;
+        let of = (kind.as_str(), tmdb, title.as_str());
+        folder::follow_profile(tx.conn(), &library.id, of, None, &actor).await?;
     }
     tx.commit().await?;
     let reads = Reads {

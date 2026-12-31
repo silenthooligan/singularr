@@ -749,6 +749,9 @@ pub struct Config {
     /// processing controller's files (`_controller.toml` and the library template it names).
     /// `None`: no folder, and the flows' source is the saved model.
     pub flows_path: Option<String>,
+    /// The step runner's rules, built to WebAssembly: a file the image carries. The plugin a person
+    /// installs in Tdarr is made from it.
+    pub step_runner: String,
     /// Private socket for the separately mounted placement service.
     pub placement_socket: Option<String>,
     /// `rules/editions.toml` in the image: the closed list of editions.
@@ -786,12 +789,15 @@ pub struct Config {
     pub library_scan: Duration,
     pub tmdb_token: Option<String>,
     pub tvdb_key: Option<String>,
-    /// The API key and the account of OpenSubtitles.com. All three, or no subtitle is looked for.
+    /// The account of OpenSubtitles.com, or a key of its own. Without either no subtitle is looked for.
     pub opensubtitles: SubtitleAccount,
     /// A Whisper service the owner runs, which writes down what is spoken in a video.
     pub whisper: Option<WhisperService>,
     /// A language model the owner brings, which translates subtitles.
     pub ai: Option<AiService>,
+    /// Which of the three above the owner connected on the page, by id. The others are the
+    /// environment's, or not connected.
+    pub saved_services: Vec<&'static str>,
     /// What the environment lets the connections without a type of their own do.
     pub own_access: Vec<OwnAccess>,
     /// The two-letter region for release dates, ratings and where to watch
@@ -812,19 +818,36 @@ pub struct Config {
     pub warnings: Vec<String>,
 }
 
-/// What OpenSubtitles.com is called with. Never printed.
+/// What OpenSubtitles.com is called with: an account that signs in, a key of its own, or both. Never
+/// printed.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SubtitleAccount {
+    /// None: the program's own ([`SubtitleAccount::PROGRAM`]).
     pub key: Option<String>,
     pub user: Option<String>,
     pub password: Option<String>,
 }
 
 impl SubtitleAccount {
-    /// The first variable that is not set. None: the account is complete.
+    /// Names this program at OpenSubtitles.com, as every call has to. It gives nobody's account
+    /// away: how much may be downloaded is what the signed-in account has.
+    const PROGRAM: &'static str = "BDEiY5rBq8lIdWfiuQOsSWqsmMjWR5eO";
+
+    pub fn key(&self) -> &str {
+        self.key.as_deref().unwrap_or(Self::PROGRAM)
+    }
+
+    /// Whether an account signs in. A key of its own serves without one, within what the key has.
+    pub fn signs_in(&self) -> bool {
+        self.user.is_some() || self.password.is_some()
+    }
+
+    /// The first variable that is not set. None: it can be called.
     pub fn missing(&self) -> Option<&'static str> {
+        if self.key.is_some() && !self.signs_in() {
+            return None;
+        }
         [
-            (&self.key, "SINGULARR_OPENSUBTITLES_API_KEY"),
             (&self.user, "SINGULARR_OPENSUBTITLES_USER"),
             (&self.password, "SINGULARR_OPENSUBTITLES_PASSWORD"),
         ]
@@ -886,7 +909,7 @@ pub struct WhisperService {
 }
 
 /// The name OpenAI gave its model. Most services with one model of their own take it.
-const WHISPER_MODEL: &str = "whisper-1";
+pub const WHISPER_MODEL: &str = "whisper-1";
 
 impl std::fmt::Debug for WhisperService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -911,6 +934,12 @@ fn service_url(
         warnings.push(format!("{var} is no http or https address: {without}"));
         return None;
     }
+    Some(url.strip_suffix("/v1").unwrap_or(&url).to_string())
+}
+
+/// The same address as the owner gives it on the page. None: it cannot be one.
+pub(crate) fn given_service_url(input: &str) -> Option<String> {
+    let url = plex_base_url(input)?;
     Some(url.strip_suffix("/v1").unwrap_or(&url).to_string())
 }
 
@@ -2068,6 +2097,7 @@ impl Config {
                 .unwrap_or_else(|| "/app/rules/policy.toml".to_string()),
             policy_pinned: set(env, "SINGULARR_POLICY").is_some(),
             flows_path: set(env, "SINGULARR_FLOWS"),
+            step_runner: "/app/step-runner.wasm".to_string(),
             placement_socket: set(env, "SINGULARR_PLACEMENT_SOCKET"),
             editions_path: set(env, "SINGULARR_EDITIONS")
                 .unwrap_or_else(|| "/app/rules/editions.toml".to_string()),
@@ -2100,6 +2130,7 @@ impl Config {
             },
             whisper,
             ai,
+            saved_services: Vec::new(),
             own_access,
             watch_region: watch_region(env),
             connection_key: set(env, "SINGULARR_CONNECTION_KEY"),

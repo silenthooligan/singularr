@@ -35,7 +35,7 @@
     'file.found': ['Untracked file found', 'info'], 'file.gone': ['Untracked file gone', 'mute'], 'file.processed': ['Processed', 'proc'], 'file.listed': ['In the library', 'ok'], 'file.imported': ['Imported', 'ok'],
     'file.renamed': ['File renamed', 'info'], 'file.deleted': ['File deleted', 'warn'], 'file.restored': ['File restored', 'ok'], 'file.purged': ['Deleted file removed', 'mute'],
     'file.returned': ['Original brought back', 'info'], 'file.released': ['Replaced file removed', 'mute'],
-    'integration.down': ['Integration offline', 'bad'], 'integration.up': ['Integration online', 'ok'], 'integration.pruned': ['Integration removed', 'mute'],
+    'integration.down': ['Integration offline', 'bad'], 'integration.up': ['Integration online', 'ok'], 'integration.pruned': ['Integration removed', 'mute'], 'integration.connection': ['Integration connection', 'info'],
     'key.created': ['Key created', 'info'], 'key.used': ['Key used', 'mute'], 'key.revoked': ['Key revoked', 'mute'], 'policy.changed': ['Policy changed', 'proc'], 'policy.saved': ['Profiles saved', 'proc'], 'setting.changed': ['Setting changed', 'proc'],
     'guide.updated': ['Guide catalog updated', 'info'],
     'album.added': ['Album added', 'ok'], 'album.removed': ['Album removed', 'mute'],

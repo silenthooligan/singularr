@@ -415,7 +415,7 @@ fn samples(levels: &[f32]) -> Vec<(f64, f64)> {
 
 /// The language spoken: the one its track names when one sample agrees, else the one most samples
 /// name.
-fn tongue(named: Option<&str>, heard: &[String]) -> Option<String> {
+pub(crate) fn tongue(named: Option<&str>, heard: &[String]) -> Option<String> {
     let own = |l: &str| l.split('-').next().unwrap_or_default().to_string();
     if let Some(named) = named.map(own)
         && heard.contains(&named)

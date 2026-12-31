@@ -865,6 +865,40 @@ fn episodes() {
         assert_eq!(p.title.as_deref(), Some("Show"), "{name}");
         assert_eq!(quality(&p), "Bluray-1080p", "{name}");
     }
+    for (name, first, last) in [
+        ("Show S01-S04 1080p BluRay x265-GRP", 1, Some(4)),
+        ("Show.S01-03.1080p.BluRay.x265-GRP", 1, Some(3)),
+        ("Show S01 S02 S03 1080p BluRay x265-GRP", 1, Some(3)),
+        (
+            "Show Season 1-5 S01-S05 (1080p BluRay x265 HEVC 10bit AAC 5.1 GRP)",
+            1,
+            Some(5),
+        ),
+        (
+            "Show (2018) Complete Series S01-S04 (1080p BluRay x265 HEVC 10bit GRP)",
+            1,
+            Some(4),
+        ),
+        ("Show Seasons 1-2 1080p BluRay x265-GRP", 1, Some(2)),
+        (
+            "Show (2018) Season 2 S02 + Extras (1080p BluRay x265 HEVC 10bit GRP) QxR",
+            2,
+            None,
+        ),
+        ("Show.S02-GRP.1080p.BluRay", 2, None),
+        (
+            "Show SEASON 01 S01 COMPLETE 1080p 10bit WEBRip 6CH x265 HEVC-GRP",
+            1,
+            None,
+        ),
+    ] {
+        let p = read(name);
+        assert_eq!(
+            (p.kind, p.season, p.last_season),
+            (MediaKind::SeasonPack, Some(first), last),
+            "{name}"
+        );
+    }
     // "Season 2" in front of a year is a title.
     let p = read("Open Season 2 (2008) (1080p BluRay x265 HEVC 10bit AAC 5.1 Tigole) [QxR]");
     assert_eq!(

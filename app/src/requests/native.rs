@@ -11,7 +11,8 @@
 //! - **The scope.** Approving monitors the request's scope in the Native library of its kind
 //!   ([`library_of`]): a movie, the seasons the rules approved, or one episode, and nothing else
 //!   of the show. A scope already wanted (approved twice, or asked for by two viewers) is written
-//!   once ([`covered`]).
+//!   once ([`covered`]). One library can take HD and 4K requests, 4K through the profile it keeps
+//!   a folder for: the title takes that profile, and its folder follows ([`served`]).
 //! - **One identity.** The request is the portal intent's id: its searches, the grabs they make
 //!   (`native_grabs.intent_id`) and their imports (`native_imports.intent_id`) carry it.
 //! - **The state** both sides read (`native_request_states`): Requested, Approved, Downloading,
@@ -23,8 +24,10 @@
 use super::model::RequestIntent;
 use super::store;
 use crate::catalog::cuts::{self, Cut};
-use crate::catalog::store as catalog;
+use crate::catalog::own::{self, Own};
+use crate::catalog::{defined, store as catalog};
 use crate::core::journal::{Journal, JournalTx, NewEvent, event};
+use crate::import::changes::folder;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -326,6 +329,9 @@ pub(crate) struct LibraryChoice {
     pub revision: i64,
     pub hash: String,
     pub checked: bool,
+    /// The profile (id and label) the library serves the request's quality with, then the others
+    /// of that quality.
+    pub profiles: Vec<(String, String)>,
 }
 
 /// Hold the definition through the monitoring decision. An unbound receipt can
@@ -781,6 +787,15 @@ pub(crate) async fn approve_edition_in(
             }),
         ));
     }
+    if let Some(c) = choice {
+        // A title in HD that is asked in 4K takes the 4K profile. One in 4K keeps it when it is
+        // asked in HD: its file plays for that viewer too.
+        let take = intent.is_4k || rows.is_empty();
+        let of = (intent.kind.as_str(), intent.tmdb_id, record.title.as_str());
+        if take && let Some(told) = served(tx.conn(), c, of, title_id, actor).await? {
+            events.push(told);
+        }
+    }
     // The edition stays wanted beside the ones the library has until it is there.
     if let Some(cut) = edition.and_then(|e| Cut::read(EditionList::shipped(), e))
         && let Some((before, after)) =
@@ -835,6 +850,65 @@ pub(crate) async fn approve_edition_in(
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     Ok(Decision::Made(Box::new(made)))
+}
+
+/// The title takes the profile its library serves the request's quality with, unless the one it
+/// follows is of that quality already, and its folder goes where the library keeps that profile's
+/// titles. What changed, for the journal.
+async fn served(
+    conn: &mut PgConnection,
+    choice: &LibraryChoice,
+    (kind, tmdb, title): (&str, i64, &str),
+    title_id: Option<i64>,
+    actor: &str,
+) -> Result<Option<NewEvent>, sqlx::Error> {
+    let Some((wanted, _)) = choice.profiles.first() else {
+        return Ok(None);
+    };
+    let Some(library) = defined::read(conn, &choice.id).await? else {
+        return Ok(None);
+    };
+    let default = library.definition.choices.profile.as_deref();
+    let before = own::of(conn, &library.id, kind, &[tmdb])
+        .await?
+        .pop()
+        .unwrap_or_else(|| Own {
+            tmdb,
+            ..Own::default()
+        });
+    let follows = before.profile.as_deref().or(default);
+    if follows.is_some_and(|f| choice.profiles.iter().any(|(id, _)| id == f)) {
+        return Ok(None);
+    }
+    let after = Own {
+        profile: (default != Some(wanted.as_str())).then(|| wanted.clone()),
+        ..before.clone()
+    };
+    let changed = own::set(conn, &library.id, kind, std::slice::from_ref(&after), actor).await?;
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    folder::follow_profile(conn, &library.id, (kind, tmdb, title), None, actor).await?;
+    let label = |id: &str| {
+        choice
+            .profiles
+            .iter()
+            .find(|(known, _)| known == id)
+            .map_or_else(|| id.to_string(), |(_, label)| label.clone())
+    };
+    Ok(Some(
+        own::Told {
+            kind,
+            title_id,
+            title,
+            library: &library,
+            before: &before,
+            after: &after,
+            actor,
+            reason: Some("Requested in this quality"),
+        }
+        .event(label),
+    ))
 }
 
 /// Decline a request with its reason, in the caller's transaction. Only a request waiting for the
@@ -1032,6 +1106,7 @@ pub async fn movie_edition(
 /// (`native_fulfillments`, written when its import closed `imported` on Plex's read-back of the
 /// placed file, import part 3) for a part Singularr imported; or a file of it in the Native
 /// library's Plex section as the server's pass read it, for a title Plex already held (#66).
+/// The library keeps a title in one quality, so its 4K file also meets a request for HD.
 /// A title alone cannot prove the cut. When this request's latest movie grab asks
 /// for an edition, require its import's Plex confirmation, even if the library
 /// already has a different edition or another viewer has grabbed the title.
@@ -1057,7 +1132,7 @@ pub async fn part<'e>(
                    SELECT FROM request_plex_parts p JOIN defined_libraries d ON p.library=d.id
                    WHERE p.library=$1 AND receipt.target_library=$1 AND NOT d.archived
                      AND d.revision=receipt.target_library_revision AND p.kind=$2 AND p.tmdb_id=$3
-                     AND p.is_4k=receipt.is_4k AND ($4::integer IS NULL
+                     AND p.is_4k>=receipt.is_4k AND ($4::integer IS NULL
                           OR (p.season_number=$4 AND $5::integer=ANY(p.episode_numbers)))
                      AND (own.cut IS NULL OR (lower(btrim(p.arr_edition))=lower(own.cut)
                           AND lower(btrim(p.edition))=lower(own.cut)

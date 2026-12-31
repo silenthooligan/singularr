@@ -545,6 +545,7 @@ mod tests {
             name: "Some.Release.2020.1080p".to_string(),
             category: Some("movies".to_string()),
             tags: vec!["singularr".to_string(), MARK.to_string()],
+            mark: MARK.to_string(),
             info_hash: None,
         };
         let check = Go::default();
@@ -611,6 +612,7 @@ mod tests {
             name: "Some.Release.2020.1080p".to_string(),
             category: Some("movies".to_string()),
             tags: vec!["singularr".to_string(), MARK.to_string()],
+            mark: MARK.to_string(),
             info_hash: Some(hash.to_string()),
         };
         let check = Go::default();

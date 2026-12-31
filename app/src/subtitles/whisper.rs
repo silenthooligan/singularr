@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use singularr_core::flow::languages::{LANGUAGES, shortest};
 use singularr_sdk::whisper::{
-    ABOUT_PATH, LANGUAGE_PATH, OPEN_MODELS_PATH, OPEN_TRANSLATE_PATH, OPEN_WRITE_PATH, WRITE_PATH,
-    Whisper, WhisperError,
+    ABOUT_PATH, LANGUAGE_PATH, NAMED_ANSWER, OPEN_MODELS_PATH, OPEN_TRANSLATE_PATH,
+    OPEN_WRITE_PATH, WRITE_PATH, Whisper, WhisperError,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -211,7 +211,7 @@ impl Whisper for Service {
         let body = match self.speaks().await? {
             Speaks::Asr => self.asr(LANGUAGE_PATH, "", speech, NAMING).await?,
             Speaks::Open => {
-                self.open(OPEN_WRITE_PATH, "verbose_json", None, speech, NAMING)
+                self.open(OPEN_WRITE_PATH, NAMED_ANSWER, None, speech, NAMING)
                     .await?
             }
         };

@@ -359,7 +359,7 @@ pub struct Ask<'a> {
     pub flow_version: i32,
     pub steps_hash: &'a str,
     pub class: &'a str,
-    /// Keep a manual native conversion in its own folder after verification.
+    /// Keep a manual conversion in its own folder after verification.
     pub trial: Option<&'a crate::catalog::store::TrialSource>,
     pub plan: &'a Plan,
     /// The settings the person chose, as asked.
@@ -539,15 +539,19 @@ pub fn native_plan(plan: &Value) -> bool {
 }
 
 /// Recheck a resolved plan, including plans saved before the launcher
-/// restriction was enforced. Native runs use Tdarr's own audio plugins.
+/// restriction was enforced. Native runs use Tdarr's own audio plugins, and the step runner adds
+/// the track itself.
 pub fn launcher_audio_issue(plan: &Plan, native: bool) -> Option<&'static str> {
     (!native
+        && !plan.runner
         && plan.steps.iter().any(|s| {
             s.kind == singularr_core::flow::StepKind::Audio
                 && s.settings["codec"] == "copy"
                 && !s.settings["compat"].is_null()
         }))
-    .then_some("Copied audio with a compatibility track needs native Tdarr plugins.")
+    .then_some(
+        "Copied audio with a compatibility track needs native Tdarr plugins or the step runner.",
+    )
 }
 
 /// How a start ended.
@@ -692,12 +696,12 @@ pub(crate) async fn queue_source(
 ) -> Result<Started, sqlx::Error> {
     if a.trial.is_some()
         && (a.class != HAND
-            || !a.plan.native
+            || !(a.plan.native || a.plan.runner)
             || a.plan.output.to == singularr_core::flow::To::CheckOnly
             || placement_plan_issue(a.plan).is_some())
     {
         return Err(sqlx::Error::Protocol(
-            "A trial needs a manual native conversion with verification.".into(),
+            "A trial needs a manual conversion with verification, made without a launcher.".into(),
         ));
     }
     let run = new_run_id(Utc::now());
@@ -1293,6 +1297,17 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         written["trial"] = json!(true);
         written["manager"] = Value::Null;
         written["output"] = json!({"to": "trial"});
+    }
+    // The languages spoken, for a flow that confirms them. A retry keeps what was heard, and asks
+    // again where nothing was.
+    let unheard = written["heard"].as_object().is_none_or(|h| h.is_empty());
+    if plan.runner && unheard {
+        let whisper = deps.engines.subtitles.as_ref();
+        let whisper = whisper.and_then(|s| s.whisper.as_deref());
+        let original = frame["original_language"].as_str();
+        if let Some(heard) = super::speech::heard(whisper, &source, &plan, original).await {
+            written["heard"] = heard;
+        }
     }
     let (top, dir, link, src, doc) = (
         PathBuf::from(&root.path),
@@ -1898,8 +1913,13 @@ pub async fn close(deps: &RunsDeps, run: &Run) -> Result<(), String> {
                 run.state.as_str(),
                 FAILED | CANCELLED | super::model::REFUSED
             );
+            // The owner gave up a trial's files, its output with them.
+            let given_up = run.trial && run.files_unwanted_at.is_some();
             let removed = tokio::task::spawn_blocking(move || {
                 singularr_platform::queue_directory::remove_unless(&root, &flow, &job, |dir| {
+                    if given_up {
+                        return Ok(None);
+                    }
                     recovery_evidence(dir, incomplete)
                 })
             })
@@ -1971,6 +1991,9 @@ pub async fn close(deps: &RunsDeps, run: &Run) -> Result<(), String> {
             act.request["recording"] = json!(true);
             act.request["file"] = Value::Null;
         }
+        if run.trial {
+            act.request["trial"] = json!(true);
+        }
         match deps.outbox().enqueue(&mut tx, act).await {
             Ok(enqueued) => {
                 store::set_run_act(tx.conn(), &run.id, Some(enqueued.act().id))
@@ -2013,6 +2036,42 @@ async fn sweep(deps: &RunsDeps) -> Result<usize, sqlx::Error> {
         }
     }
     Ok(left.len())
+}
+
+/// Remove the files of a closed trial: its run folder with the output, and Tdarr's record of the
+/// queued file. The run stays, with what was measured. What cannot be removed now the sweep tries
+/// again.
+pub async fn remove_trial_files(deps: &RunsDeps, id: &str, actor: &str) -> Result<Run, RetryError> {
+    let run = store::one(&deps.pool, id)
+        .await?
+        .filter(|r| r.controller)
+        .ok_or_else(|| Refused::NotFound(id.to_string()))?;
+    let mut tx = deps.journal.begin(&deps.pool).await?;
+    let Some(given) = store::give_up_trial_files(tx.conn(), id).await? else {
+        return Err(Refused::NotNow(
+            if !run.trial {
+                "Only the files of a trial can be removed"
+            } else if run.is_open() {
+                "The trial is still running"
+            } else {
+                "The files were removed before"
+            }
+            .into(),
+        )
+        .into());
+    };
+    tx.append_one(run_event(
+        CHANGED,
+        &given,
+        actor,
+        json!({"files": "removed"}),
+    ))
+    .await?;
+    tx.commit().await?;
+    if let Err(e) = close(deps, &given).await {
+        tracing::warn!(run = %run.id, error = %e, "a trial's files are not removed, tried again later");
+    }
+    Ok(store::one(&deps.pool, id).await?.unwrap_or(given))
 }
 
 /// Why a retry or a cancel is refused.
@@ -2614,6 +2673,9 @@ pub async fn follow(
                 }
             }
             Some(written)
+        }
+        Some(result) if run.trial && finished => {
+            Some(super::handback::trial_result(deps, run, result).await)
         }
         other => other,
     };

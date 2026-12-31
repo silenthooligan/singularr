@@ -25,7 +25,7 @@
 //! - **Size share** ([`size_share`]): the output's size as a share of the source's. The bound is
 //!   the step's least and most shares.
 
-use super::{Languages, SizeShare, StepKind, Tolerance, Verify, languages, run, share};
+use super::{Languages, SizeShare, StepKind, Tolerance, Tracks, Verify, languages, run, share};
 use serde::{Deserialize, Serialize};
 
 /// The most seconds a tolerance takes.
@@ -308,6 +308,10 @@ fn missing_language(
 ) -> Option<String> {
     let mut selected = std::collections::BTreeSet::new();
     for step in steps.iter().filter(|s| s.kind == StepKind::Audio) {
+        let drops = step.settings.get("dubs").and_then(|d| d.as_str()) == Some(Tracks::Drop.id());
+        if let Some(tag) = original.filter(|_| drops) {
+            selected.insert(one_language(tag));
+        }
         let Some(setting) = step.settings.get("languages") else {
             continue;
         };
@@ -826,6 +830,12 @@ mod tests {
         out.push(t(A, Some("cym"), 60.0));
         assert_eq!(missing_language(&src, &out, &steps, Some("eng")), None);
         assert_eq!(missing_language(&out, &src, &steps, Some("eng")), None);
+        // Where the dubs go, the original's track must still be there.
+        let mut dubs = steps;
+        dubs[0].settings = serde_json::json!({"codec": "copy", "dubs": "drop"});
+        assert_eq!(missing_language(&src, &source(), &dubs, Some("eng")), None);
+        assert!(missing_language(&src, &source(), &dubs, Some("wel")).is_some());
+        assert_eq!(missing_language(&src, &source(), &dubs, None), None);
         assert_eq!(one_language("CY"), one_language("wel"));
         let mut count = 0;
         for a in 'a'..='z' {

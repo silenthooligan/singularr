@@ -488,7 +488,7 @@
      client, refused for its scope (the movie and its cut, or one episode) until the owner allows it again. */
   const fail = { view: null, root: null, busy: false };
   /** A failure's scope in a few words: the episode, the cut; nothing for a movie's any cut. */
-  const failScope = f => (f.episode != null ? fmt.ep(f.season, f.episode) : f.edition || '');
+  const failScope = f => (f.episodes?.length > 1 ? MQ.plural(f.episodes.length, 'episode') + ` of season ${f.season}` : f.episode != null ? fmt.ep(f.season, f.episode) : f.edition || '');
   /** One failed release: the release and where it failed, when, the search it started, and Allow again. */
   function failRow(f) {
     const why = monitorTip();
@@ -1042,7 +1042,7 @@
   const previewButton = hasFiles => MQ.live && hasFiles ? html`<button type="button" class="mq-btn mq-btn--sm" data-rename-preview>Preview names</button>` : '';
   /* Renamed or deleted from here in the libraries Singularr manages: a title they hold, or held. */
   const filesButton = t => (MQ.live && MQ.caller?.kind === 'owner' && monitors(t)
-    ? html`<button type="button" class="mq-btn mq-btn--sm" data-title-files>Rename or delete</button>` : '');
+    ? html`<button type="button" class="mq-btn mq-btn--sm" data-title-files>Rename, move or delete</button>` : '');
 
   /* The server checks neighbors across the title before we filter, so selecting
      a single file cannot hide a conflict. Keep one row per physical copy. */
@@ -1377,7 +1377,7 @@
           <span class="hide-md" style="inline-size:190px">${tracksEpisodes ? MQ.progress(total ? (100 * have) / total : 0, have >= total ? 'ok' : 'info', `${have} of ${total}`) : ''}</span>
           <span class="num muted hide-md" style="inline-size:72px;text-align:end">${size ? fileSize(size) : ''}</span>
           <span class="mq-season-state">${ms ? monCell(s, ms.state ? ms : { ...ms, state: st }, { season: s.number }, `${s.name} monitored`) : st ? MQ.stateDot(st) : html`<span class="faint">${MQ.plural(total, 'episode')}</span>`}</span>
-          <span class="mq-season-actions">${managerControls(t) ? searchButtons('season', t, [seasonScope(s)], true) : ''}${nativeAutoButton(t, { season: s.number, label: s.name }, true)}${s.number > 0 && canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
+          <span class="mq-season-actions">${managerControls(t) ? searchButtons('season', t, [seasonScope(s)], true) : ''}${nativeAutoButton(t, { season: s.number, label: s.name }, true)}${MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="season" aria-label="Choose a release for ${s.name}" data-tip="Choose a release">${icon('table', 'mq-icon--sm')}</button>` : ''}${s.number > 0 && canAsk(s) ? html`<button class="mq-btn mq-btn--sm hide-md" data-reqseason>${icon('plus', 'mq-icon--sm')}Request</button>` : ''}</span>
         </div>
         ${isOpen ? html`<table class="mq-table"><thead><tr><th class="c-check"><span class="sr">Select</span></th><th>Episode</th><th>Status</th><th>Video</th><th class="hide-lg">Audio</th><th class="c-num hide-md">Size</th><th><span class="sr">Actions</span></th></tr></thead>
           <tbody>${(only || s.eps).map(e => episodeRow(s, e))}</tbody></table>` : ''}</div>`;

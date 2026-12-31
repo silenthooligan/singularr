@@ -17,20 +17,38 @@ pub const TRANSLATE_SUBTITLES: &str = "translate-subtitles";
 pub const CHAT_PATH: &str = "/v1/chat/completions";
 pub const MODELS_PATH: &str = "/v1/models";
 
+/// Where the chat's calls are on a server that is another service too, below its address.
+pub const CHAT_BELOW: &str = "/v1/chat";
+
 /// What the service is asked: a rule and a text of ours, and one whole answer.
 pub fn calls() -> Calls {
+    Calls::default()
+        .get(MODELS_PATH)
+        .act_with(TRANSLATE_SUBTITLES, Method::Post, CHAT_PATH, chat())
+}
+
+/// The same below [`CHAT_BELOW`], beside a Whisper service at the same address: LocalAI, or
+/// OpenAI's own. Each keeps its rule, and the owner's word for it. The list of models is asked
+/// under the other's.
+pub fn calls_beside() -> Calls {
+    Calls::default().act_with(
+        TRANSLATE_SUBTITLES,
+        Method::Post,
+        CHAT_PATH.trim_start_matches(CHAT_BELOW),
+        chat(),
+    )
+}
+
+fn chat() -> BodyRule {
     let message = BodyRule::new()
         .only("", &["role", "content"])
         .one_of("/role", &["system", "user"])
         .text("/content");
-    let chat = BodyRule::new()
+    BodyRule::new()
         .only("", &["model", "messages", "stream"])
         .text("/model")
         .each("/messages", 2, message)
-        .equals("/stream", false.into());
-    Calls::default()
-        .get(MODELS_PATH)
-        .act_with(TRANSLATE_SUBTITLES, Method::Post, CHAT_PATH, chat)
+        .equals("/stream", false.into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -43,8 +61,8 @@ pub enum AiError {
     #[error("the address is not an AI service with OpenAI's interface")]
     Another,
     /// Which model is meant is not said, and it has none or several.
-    #[error("SINGULARR_AI_MODEL is not set, and the service has {0} models")]
-    Model(usize),
+    #[error("no model is named, and the service has {}", .0.len())]
+    Model(Vec<String>),
 }
 
 #[async_trait]

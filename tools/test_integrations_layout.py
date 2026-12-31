@@ -98,7 +98,7 @@ def check(browser, base, width):
     # One row per role of the stack (web/js/stack.js), in its order, each filled by the integrations of its groups.
     expect(main.locator("tbody tr a.mq-link")).to_have_text(
         ["Media server", "Download clients", "Indexers", "Catalog", "Search", "Import", "Request sources",
-         "Playback history", "Ratings", "Processing", "Metadata providers"])
+         "Playback history", "Ratings", "Processing", "Subtitles", "Speech recognition", "AI", "Metadata providers"])
     listed = answers["integrations"]["integrations"]
     for role, group, own in (("Media server", "server", False), ("Download clients", "downloads", False),
                              ("Request sources", "requests", True), ("Playback history", "playback", True),

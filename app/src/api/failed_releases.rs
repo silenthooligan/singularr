@@ -38,6 +38,9 @@ pub(super) struct FailedRelease {
     /// A show's season and episode; absent for a movie.
     season: Option<i32>,
     episode: Option<i32>,
+    /// The episodes, when it was a release of several.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    episodes: Vec<i32>,
     /// A movie's edition, as the grab asked it.
     edition: Option<String>,
     release: String,
@@ -74,6 +77,11 @@ impl FailedRelease {
             library: f.library_id,
             season: f.season,
             episode: f.episodes.first().copied().filter(|_| f.kind == "show"),
+            episodes: if f.episodes.len() > 1 {
+                f.episodes
+            } else {
+                Vec::new()
+            },
             edition: f.edition,
             release: f.release,
             indexer: f.indexer,

@@ -64,6 +64,8 @@ pub struct ConnectionUpdates {
     pub pool: PgPool,
     pub requested: tokio::sync::watch::Sender<i64>,
     pub applied: tokio::sync::watch::Sender<i64>,
+    /// The revision of the services in use (`engines::service_connection`).
+    pub services: tokio::sync::watch::Sender<i64>,
 }
 
 impl AppState {
@@ -136,6 +138,22 @@ impl AppState {
             Ok(Ok(_)) => Ok(()),
             _ => Err(crate::core::error::AppError::Upstream(
                 "The Plex change was saved and is waiting to be applied.".to_string(),
+            )),
+        }
+    }
+
+    /// The same for the services connected on the page.
+    pub async fn services_changed(&self, revision: i64) -> AppResult<()> {
+        let Some(updates) = &self.1 else {
+            return Ok(());
+        };
+        let mut services = updates.services.subscribe();
+        updates.requested.send_modify(|_| {});
+        let applied = services.wait_for(|value| *value >= revision);
+        match tokio::time::timeout(std::time::Duration::from_secs(30), applied).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(crate::core::error::AppError::Upstream(
+                "The change was saved and is waiting to be applied.".to_string(),
             )),
         }
     }

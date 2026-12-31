@@ -533,6 +533,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
             name: "Opus audio".to_string(),
             enabled: true,
             when: "request".to_string(),
+            at_once: None,
             conditions: RuleConditions {
                 file: serde_json::from_value(json!({"audio_codec": ["Opus"]})).unwrap(),
                 ..RuleConditions::default()

@@ -2,11 +2,15 @@
 
 use crate::core::config::DownloadClientConfig;
 use crate::core::outbound::Class;
-use crate::core::outbound::{Body, OutRequest, OutResponse, Outbound, basic_auth, expect_ok};
+use crate::core::outbound::{
+    Body, OutRequest, OutResponse, Outbound, SendCheck, basic_auth, expect_ok,
+};
+use crate::engines::clients::own_words;
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{Value, json};
 pub use singularr_connector_downloads::transmission::*;
 use singularr_sdk::kinds::EngineError;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 pub(super) struct Configured {
@@ -36,16 +40,18 @@ impl Configured {
         format!("{}{RPC_PATH}", self.base)
     }
 
-    async fn ask(
+    /// One call of this class with its session id and sign-in, admitted before either is added.
+    fn call(
         &self,
+        class: Class,
         method: &str,
-        fields: &[&str],
+        arguments: &Value,
         session: Option<&str>,
-    ) -> Result<OutResponse, EngineError> {
-        let body = json!({"method": method, "arguments": {"fields": fields}});
+    ) -> Result<OutRequest, EngineError> {
+        let body = json!({"method": method, "arguments": arguments});
         let mut req = OutRequest::post(self.url(), Body::Json(body.to_string()));
         self.out
-            .admit_integration(&req, &self.id, &self.base, Some(Class::Read))?;
+            .admit_integration(&req, &self.id, &self.base, Some(class))?;
         if let Some(id) = session {
             req = req.header(SESSION_HEADER, id);
         }
@@ -58,7 +64,24 @@ impl Configured {
                 ),
             );
         }
+        Ok(req)
+    }
+
+    async fn ask(
+        &self,
+        method: &str,
+        fields: &[&str],
+        session: Option<&str>,
+    ) -> Result<OutResponse, EngineError> {
+        let req = self.call(Class::Read, method, &json!({"fields": fields}), session)?;
         Ok(self.out.send(req).await?)
+    }
+
+    fn wrong_login(&self) -> EngineError {
+        EngineError::Login {
+            engine: self.id.clone(),
+            message: "the user name or password is wrong".to_string(),
+        }
     }
 }
 
@@ -79,13 +102,46 @@ impl Endpoint for Configured {
             res = self.ask(method, fields, session.as_deref()).await?;
         }
         if res.status == 401 {
-            return Err(EngineError::Login {
-                engine: self.id.clone(),
-                message: "the user name or password is wrong".to_string(),
-            });
+            return Err(self.wrong_login());
         }
         expect_ok(&self.url(), &res)?;
         Ok(res.body)
+    }
+
+    async fn act(
+        &self,
+        action: &'static str,
+        method: &str,
+        arguments: Value,
+        limit: Option<Duration>,
+        check: &dyn SendCheck,
+    ) -> Result<Vec<u8>, EngineError> {
+        let send = async |session: Option<&str>| -> Result<OutResponse, EngineError> {
+            let mut req = self.call(Class::Act(action), method, &arguments, session)?;
+            if let Some(limit) = limit {
+                req = req.timeout(limit);
+            }
+            Ok(self.out.send_checked(req, check).await?)
+        };
+        // The lock is let go before the call: an add takes as long as its link's fetch.
+        let session = self.session.lock().await.clone();
+        let mut res = send(session.as_deref()).await?;
+        if res.status == 409
+            && let Some(fresh) = res.header(SESSION_HEADER).map(str::to_string)
+        {
+            // A 409 did nothing: the id had changed. Once more with the one it names.
+            *self.session.lock().await = Some(fresh.clone());
+            res = send(Some(&fresh)).await?;
+        }
+        if res.status == 401 {
+            return Err(self.wrong_login());
+        }
+        expect_ok(&self.url(), &res)?;
+        Ok(res.body)
+    }
+
+    fn words(&self, said: &str, link: &str) -> String {
+        own_words(said, &[self.pass.as_deref().unwrap_or_default(), link])
     }
 }
 
@@ -93,7 +149,9 @@ impl Endpoint for Configured {
 mod tests {
     use super::*;
     use crate::core::outbound::Method;
-    use singularr_sdk::kinds::{DownloadClient, DownloadStatus, Protocol};
+    use singularr_sdk::kinds::{
+        AddRelease, Added, AddedLookup, DownloadClient, DownloadStatus, Protocol,
+    };
 
     fn bound(config: &DownloadClientConfig, out: Outbound) -> Option<Transmission> {
         Some(Transmission::new(
@@ -128,6 +186,230 @@ mod tests {
             secret: login.then(|| "fxpass".to_string()),
         };
         bound(&config, Outbound::with_transport(allow(), recorded)).unwrap()
+    }
+
+    struct Go;
+    #[async_trait]
+    impl SendCheck for Go {
+        async fn allows(&self) -> bool {
+            true
+        }
+    }
+
+    const MARK: &str = "singularr-0123456789abcdef";
+    const HASH: &str = "2222222222222222222222222222222222222222";
+
+    fn release(url: &str, category: Option<&str>) -> AddRelease {
+        AddRelease {
+            url: url.to_string(),
+            name: "Some.Release.2020.1080p".to_string(),
+            category: category.map(str::to_string),
+            tags: vec!["singularr".to_string(), MARK.to_string()],
+            mark: MARK.to_string(),
+            info_hash: None,
+        }
+    }
+
+    /// The JSON bodies sent, in order.
+    fn bodies(recorded: &Recorded) -> Vec<Value> {
+        recorded
+            .calls_sent()
+            .iter()
+            .map(|c| match &c.body {
+                Body::Json(text) => serde_json::from_str(text).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Transmission as a grab finds it: the RPC of this version, the torrents, and an answer to
+    /// the add.
+    fn taking(version: i64, added: &str) -> Arc<Recorded> {
+        let recorded = Recorded::new();
+        for (method, answer) in [
+            (
+                SESSION_GET,
+                format!(r#"{{"result":"success","arguments":{{"rpc-version":{version}}}}}"#),
+            ),
+            (TORRENT_GET, TORRENTS.to_string()),
+            (TORRENT_ADD, added.to_string()),
+            (
+                TORRENT_SET,
+                r#"{"result":"success","arguments":{}}"#.to_string(),
+            ),
+            (
+                TORRENT_REMOVE,
+                r#"{"result":"success","arguments":{}}"#.to_string(),
+            ),
+        ] {
+            recorded.answer_body(Method::Post, RPC_PATH, method, 200, &answer);
+        }
+        recorded
+    }
+
+    fn acting(recorded: Arc<Recorded>) -> Transmission {
+        let allow = allow();
+        allow
+            .switch(KIND)
+            .unwrap()
+            .set_actions(["grab", "remove-download"]);
+        let config = DownloadClientConfig {
+            id: KIND.to_string(),
+            kind: ClientKind::Transmission,
+            url: Some(BASE.to_string()),
+            user: None,
+            secret: Some("fxpass".to_string()),
+        };
+        bound(&config, Outbound::with_transport(allow, recorded)).unwrap()
+    }
+
+    fn added(hash: &str) -> String {
+        json!({"result": "success", "arguments":
+            {"torrent-added": {"hashString": hash, "id": 9, "name": "x"}}})
+        .to_string()
+    }
+
+    /// Transmission 4 takes the labels with the add: the category first, then the grab's mark.
+    /// Version 3 takes them in a call of their own, older ones not at all.
+    #[tokio::test]
+    async fn a_release_is_added_with_its_labels() {
+        let link = "https://indexer.example/dl/7?key=L1NK";
+        let labels = json!(["movies", "singularr", MARK]);
+        let taken = Added::Taken {
+            id: Some(HASH.to_string()),
+        };
+        let recorded = taking(18, &added(HASH));
+        let got = acting(recorded.clone())
+            .add(&release(link, Some("movies")), &Go)
+            .await;
+        assert_eq!(got.unwrap(), taken);
+        assert_eq!(
+            bodies(&recorded).last().unwrap(),
+            &json!({"method": TORRENT_ADD, "arguments": {"filename": link, "labels": labels}})
+        );
+        let recorded = taking(16, &added(HASH));
+        let got = acting(recorded.clone())
+            .add(&release(link, Some("movies")), &Go)
+            .await;
+        assert_eq!(got.unwrap(), taken);
+        assert_eq!(
+            bodies(&recorded).last().unwrap(),
+            &json!({"method": TORRENT_SET, "arguments": {"ids": [HASH], "labels": labels}})
+        );
+        let recorded = taking(15, &added(HASH));
+        let got = acting(recorded.clone())
+            .add(&release(link, Some("movies")), &Go)
+            .await;
+        assert!(matches!(got.unwrap(), Added::Refused(why) if why.contains("Transmission 3")));
+        assert_eq!(bodies(&recorded).len(), 1, "the version alone was read");
+    }
+
+    /// A torrent held already is never added again. Its words are kept without the link. A name
+    /// that is no web address would be a file on Transmission's own disk: never sent.
+    #[tokio::test]
+    async fn a_held_torrent_and_a_refusal_are_told_apart() {
+        let link = "https://indexer.example/dl/7?key=L1NK";
+        let held = AddRelease {
+            info_hash: Some("1218A374ECBEFEE1CE843AE15C9F6B06C4E1CDF5".to_string()),
+            ..release(link, None)
+        };
+        let recorded = taking(18, &added(HASH));
+        let got = acting(recorded.clone()).add(&held, &Go).await;
+        assert_eq!(got.unwrap(), Added::Already);
+        assert!(bodies(&recorded).iter().all(|b| b["method"] != TORRENT_ADD));
+        let duplicate = json!({"result": "success", "arguments":
+            {"torrent-duplicate": {"hashString": HASH, "id": 9, "name": "x"}}});
+        let unclear = json!({"result": "success", "arguments": {}});
+        let gone = json!({"result": "Couldn't fetch torrent: Not Found (404)"});
+        let echoed = json!({"result": format!("Couldn't fetch {link}")});
+        for (answer, expected) in [
+            (duplicate, Added::Already),
+            (unclear, Added::Unclear),
+            (
+                gone,
+                Added::Refused("Couldn't fetch torrent: Not Found (404)".to_string()),
+            ),
+            (echoed, Added::Refused("Couldn't fetch".to_string())),
+        ] {
+            let recorded = taking(18, &answer.to_string());
+            let got = acting(recorded).add(&release(link, None), &Go).await;
+            assert_eq!(got.unwrap(), expected, "{answer}");
+        }
+        for url in ["/etc/passwd", "file:///etc/passwd", "movie.torrent", ""] {
+            let recorded = taking(18, &added(HASH));
+            let err = acting(recorded.clone())
+                .add(&release(url, None), &Go)
+                .await
+                .unwrap_err();
+            assert!(err.act_settled_no(), "{url}: {err}");
+            assert!(recorded.calls_sent().is_empty(), "{url}");
+        }
+    }
+
+    /// The torrent of a grab is found by its mark, by the id its add answered or by the hash its
+    /// release names. Its mark goes, and every other label stays.
+    #[tokio::test]
+    async fn a_grab_is_found_and_its_mark_taken_off() {
+        let torrent = |hash: &str, labels: &[&str]| json!({"hashString": hash, "status": 4, "labels": labels});
+        let other = "3333333333333333333333333333333333333333";
+        let list = json!({"result": "success", "arguments": {"torrents": [
+            torrent(HASH, &["movies", "mine", "singularr", MARK]),
+            torrent(other, &["tv"]),
+        ]}});
+        let recorded = taking(18, "{}");
+        recorded.answer_body(Method::Post, RPC_PATH, TORRENT_GET, 200, &list.to_string());
+        let t = acting(recorded.clone());
+        let by = |mark: Option<&str>, id: Option<&str>, hash: Option<&str>| AddedLookup {
+            mark: mark.map(str::to_string),
+            id: id.map(str::to_string),
+            hash: hash.map(str::to_string),
+            ..AddedLookup::default()
+        };
+        let found = t
+            .added(&[
+                by(Some(MARK), None, Some(other)),
+                by(Some("singularr-ffffffffffffffff"), Some(other), None),
+                by(None, None, Some(other)),
+                by(Some("singularr-ffffffffffffffff"), None, None),
+            ])
+            .await
+            .unwrap();
+        let ids: Vec<Option<&str>> = found
+            .iter()
+            .map(|f| f.as_ref().map(|d| d.download_id.as_str()))
+            .collect();
+        assert_eq!(ids, [Some(HASH), Some(other), Some(other), None]);
+        assert_eq!(bodies(&recorded).len(), 1, "one read for them all");
+        // The category is a word of the owner's, never the mark's.
+        let mut listed = t.downloads().await.unwrap();
+        listed.truncate(1);
+        assert_eq!(listed[0].category.as_deref(), Some("movies"));
+        t.unmark(MARK, &Go).await.unwrap();
+        assert_eq!(
+            bodies(&recorded).last().unwrap(),
+            &json!({"method": TORRENT_SET, "arguments":
+                {"ids": [HASH], "labels": ["movies", "mine", "singularr"]}})
+        );
+        let before = bodies(&recorded).len();
+        assert!(t.unmark("mine", &Go).await.is_err());
+        assert_eq!(bodies(&recorded).len(), before);
+    }
+
+    /// One torrent goes, by its whole hash, its files with it.
+    #[tokio::test]
+    async fn a_download_is_removed_by_its_whole_hash() {
+        let recorded = taking(18, "{}");
+        let t = acting(recorded.clone());
+        for id in ["", "all", "9", &HASH[1..]] {
+            assert!(t.remove(id, &Go).await.unwrap_err().act_settled_no());
+        }
+        assert!(recorded.calls_sent().is_empty());
+        t.remove(HASH, &Go).await.unwrap();
+        assert_eq!(
+            bodies(&recorded).last().unwrap(),
+            &json!({"method": TORRENT_REMOVE, "arguments":
+                {"ids": [HASH], "delete-local-data": true}})
+        );
     }
 
     /// Transmission as it guards its RPC: 409 with the session id for a call without it, the
@@ -237,6 +519,7 @@ mod tests {
         );
         assert_eq!(iso.tracker.as_deref(), Some("tracker.invalid"));
         assert_eq!(iso.save_path.as_deref(), Some("/downloads/complete"));
+        assert_eq!(iso.content_path, None, "not finished");
         assert!(iso.added_at.is_some() && iso.completed_at.is_none());
         let film = &all[1];
         assert_eq!(film.category.as_deref(), Some("radarr"), "the first label");
@@ -395,6 +678,72 @@ mod tests {
                 "{url}"
             );
         }
-        assert!(ACTIONS.is_empty());
+        // Each act in its one form: a web address or a magnet with its labels, the labels or the
+        // removal of one torrent named by a text.
+        let act = |method: &str, arguments: Value| {
+            Body::Json(json!({"method": method, "arguments": arguments}).to_string())
+        };
+        a.switch(KIND)
+            .unwrap()
+            .set_actions(["grab", "remove-download"]);
+        for (method, arguments) in [
+            (
+                TORRENT_ADD,
+                json!({"filename": "https://a.example/1", "labels": ["singularr"]}),
+            ),
+            (
+                TORRENT_ADD,
+                json!({"filename": "magnet:?xt=urn:btih:AB", "labels": ["singularr"]}),
+            ),
+            (TORRENT_SET, json!({"ids": [HASH], "labels": ["movies"]})),
+            (
+                TORRENT_REMOVE,
+                json!({"ids": [HASH], "delete-local-data": true}),
+            ),
+        ] {
+            let body = act(method, arguments);
+            assert!(
+                a.check_call(Method::Post, &rpc, &body).is_ok(),
+                "{method} {body:?}"
+            );
+        }
+        for (method, arguments) in [
+            (
+                TORRENT_ADD,
+                json!({"filename": "/etc/passwd", "labels": ["singularr"]}),
+            ),
+            (
+                TORRENT_ADD,
+                json!({"filename": "https://a.example/1", "labels": ["x"], "download-dir": "/"}),
+            ),
+            (TORRENT_ADD, json!({"metainfo": "ZDg=", "labels": ["x"]})),
+            (
+                TORRENT_SET,
+                json!({"ids": [HASH, HASH], "labels": ["movies"]}),
+            ),
+            (TORRENT_SET, json!({"ids": [], "labels": ["movies"]})),
+            (
+                TORRENT_SET,
+                json!({"ids": [HASH], "labels": ["movies"], "location": "/"}),
+            ),
+            (TORRENT_REMOVE, json!({"delete-local-data": true})),
+            (
+                TORRENT_REMOVE,
+                json!({"ids": [], "delete-local-data": true}),
+            ),
+            (TORRENT_REMOVE, json!({"ids": [HASH]})),
+            (
+                TORRENT_REMOVE,
+                json!({"ids": "recently-active", "delete-local-data": true}),
+            ),
+        ] {
+            let body = act(method, arguments);
+            assert!(
+                a.check_call(Method::Post, &rpc, &body).is_err(),
+                "{method} {body:?}"
+            );
+        }
+        let ids: Vec<&str> = ACTIONS.iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["grab", "remove-download"]);
     }
 }

@@ -2,12 +2,14 @@
 
 use crate::core::config::DownloadClientConfig;
 use crate::core::outbound::Class;
-use crate::core::outbound::{Body, OutRequest, OutResponse, Outbound, expect_ok};
+use crate::core::outbound::{Body, OutRequest, OutResponse, Outbound, SendCheck, expect_ok};
+use crate::engines::clients::own_words;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 pub use singularr_connector_downloads::deluge::*;
 use singularr_sdk::kinds::EngineError;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 /// Deluge's error code for a call without a session.
@@ -78,20 +80,32 @@ impl Configured {
         }
     }
 
+    /// One call of this class with its session, admitted before the session is added.
+    fn call(
+        &self,
+        class: Class,
+        method: &str,
+        params: Value,
+        cookie: Option<&str>,
+    ) -> Result<OutRequest, EngineError> {
+        let body = json!({"method": method, "params": params, "id": 1});
+        let mut req = OutRequest::post(self.url(), Body::Json(body.to_string()))
+            .header("Accept", "application/json");
+        self.out
+            .admit_integration(&req, &self.id, &self.base, Some(class))?;
+        if let Some(cookie) = cookie {
+            req = req.header("Cookie", cookie);
+        }
+        Ok(req)
+    }
+
     async fn rpc(
         &self,
         method: &str,
         params: Value,
         cookie: Option<&str>,
     ) -> Result<(OutResponse, Answer), EngineError> {
-        let body = json!({"method": method, "params": params, "id": 1});
-        let mut req = OutRequest::post(self.url(), Body::Json(body.to_string()))
-            .header("Accept", "application/json");
-        self.out
-            .admit_integration(&req, &self.id, &self.base, Some(Class::Read))?;
-        if let Some(cookie) = cookie {
-            req = req.header("Cookie", cookie);
-        }
+        let req = self.call(Class::Read, method, params, cookie)?;
         let res = self.out.send(req).await?;
         expect_ok(&self.url(), &res)?;
         let answer: Answer = res.json().map_err(|e| self.decode_error(e.to_string()))?;
@@ -136,13 +150,47 @@ impl Endpoint for Configured {
         }
         Ok(answer.result.unwrap_or(Value::Null))
     }
+
+    async fn act(
+        &self,
+        action: &'static str,
+        method: &str,
+        params: Value,
+        limit: Option<Duration>,
+        check: &dyn SendCheck,
+    ) -> Result<Result<Value, String>, EngineError> {
+        let cookie = self.session.lock().await.clone();
+        let mut req = self.call(Class::Act(action), method, params, cookie.as_deref())?;
+        if let Some(limit) = limit {
+            req = req.timeout(limit);
+        }
+        let res = self.out.send_checked(req, check).await?;
+        expect_ok(&self.url(), &res)?;
+        let answer: Answer = res.json().map_err(|e| self.decode_error(e.to_string()))?;
+        Ok(match answer.error {
+            // The session ended since the read before this act: nothing was done.
+            Some(e) if e.code == NOT_AUTHENTICATED => {
+                *self.session.lock().await = None;
+                return Err(EngineError::NotSent {
+                    engine: self.id.clone(),
+                    message: "its session ended".to_string(),
+                });
+            }
+            Some(e) => Err(e.message),
+            None => Ok(answer.result.unwrap_or(Value::Null)),
+        })
+    }
+
+    fn words(&self, said: &str, link: &str) -> String {
+        own_words(said, &[&self.password, link])
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::outbound::Method;
-    use singularr_sdk::kinds::{DownloadClient, DownloadStatus};
+    use singularr_sdk::kinds::{AddRelease, Added, AddedLookup, DownloadClient, DownloadStatus};
 
     fn bound(config: &DownloadClientConfig, out: Outbound) -> Option<Deluge> {
         Some(Deluge::new(
@@ -265,6 +313,7 @@ mod tests {
             "the Label plugin's label"
         );
         assert_eq!(film.save_path.as_deref(), Some("/downloads/radarr"));
+        assert_eq!(film.content_path, None, "not finished");
         assert_eq!((film.eta, film.ratio), (None, None));
         assert_eq!(film.tracker.as_deref(), Some("tracker.invalid"));
         let seeding = &all[1];
@@ -339,6 +388,217 @@ mod tests {
         assert!(matches!(err, EngineError::Login { .. }), "{err}");
         assert!(err.to_string().contains("password is wrong"), "{err}");
         assert_eq!(recorded.calls_sent().len(), 1);
+    }
+
+    struct Go;
+    #[async_trait]
+    impl SendCheck for Go {
+        async fn allows(&self) -> bool {
+            true
+        }
+    }
+
+    const MARK: &str = "singularr-0123456789abcdef";
+    const HASH: &str = "2222222222222222222222222222222222222222";
+
+    fn release(url: &str, category: Option<&str>) -> AddRelease {
+        AddRelease {
+            url: url.to_string(),
+            name: "Some.Release.2020.1080p".to_string(),
+            category: category.map(str::to_string),
+            tags: vec!["singularr".to_string(), MARK.to_string()],
+            mark: MARK.to_string(),
+            info_hash: None,
+        }
+    }
+
+    /// The JSON bodies sent, in order.
+    fn bodies(recorded: &Recorded) -> Vec<Value> {
+        recorded
+            .calls_sent()
+            .iter()
+            .map(|c| match &c.body {
+                Body::Json(text) => serde_json::from_str(text).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn said(result: Value) -> String {
+        json!({"result": result, "error": null, "id": 1}).to_string()
+    }
+
+    fn failed(message: &str, code: i64) -> String {
+        json!({"result": null, "error": {"message": message, "code": code}, "id": 1}).to_string()
+    }
+
+    /// Deluge as a grab finds it: signed in to, its torrents, its labels, and the answer to an
+    /// add.
+    fn taking(labels: &str, added: &str) -> (Arc<Recorded>, Deluge) {
+        let recorded = Recorded::new();
+        login(&recorded);
+        let ok = said(Value::Null);
+        let torrents = fixture("update_ui.json");
+        for (method, answer) in [
+            (UPDATE_UI, torrents.as_str()),
+            (GET_LABELS, labels),
+            (ADD_URL, added),
+            (ADD_MAGNET, added),
+            (ADD_LABEL, ok.as_str()),
+            (SET_LABEL, ok.as_str()),
+            (REMOVE_TORRENT, said(json!(true)).as_str()),
+        ] {
+            recorded.answer_body(Method::Post, JSON_PATH, method, 200, answer);
+        }
+        let allow = allow();
+        allow
+            .switch(KIND)
+            .unwrap()
+            .set_actions(["grab", "remove-download"]);
+        let config = DownloadClientConfig {
+            id: KIND.to_string(),
+            kind: ClientKind::Deluge,
+            url: Some(BASE.to_string()),
+            user: None,
+            secret: Some("deluge".to_string()),
+        };
+        let d = bound(&config, Outbound::with_transport(allow, recorded.clone())).unwrap();
+        (recorded, d)
+    }
+
+    /// The method and the parameters of each call after the sign-in and the listing.
+    fn acts(recorded: &Recorded) -> Vec<(String, Value)> {
+        bodies(recorded)
+            .into_iter()
+            .skip(2)
+            .map(|b| {
+                (
+                    b["method"].as_str().unwrap().to_string(),
+                    b["params"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// A release goes in with no option of its own, then under its category's label: made first
+    /// when Deluge has none of that name, in lower case.
+    #[tokio::test]
+    async fn a_release_is_added_and_filed_under_its_label() {
+        let link = "https://indexer.example/dl/7?key=L1NK";
+        let (recorded, d) = taking(&said(json!(["tv"])), &said(json!(HASH)));
+        let taken = Added::Taken {
+            id: Some(HASH.to_string()),
+        };
+        let got = d.add(&release(link, Some("Movies")), &Go).await;
+        assert_eq!(got.unwrap(), taken);
+        let call = |method: &str, params: Value| (method.to_string(), params);
+        assert_eq!(
+            acts(&recorded),
+            [
+                call(GET_LABELS, json!([])),
+                call(ADD_LABEL, json!(["movies"])),
+                call(ADD_URL, json!([link, {}])),
+                call(SET_LABEL, json!([HASH, "movies"])),
+            ]
+        );
+        // A magnet has a method of its own. Without a category no label is asked for.
+        let magnet = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222";
+        let (recorded, d) = taking(&said(json!([])), &said(json!(HASH)));
+        assert_eq!(d.add(&release(magnet, None), &Go).await.unwrap(), taken);
+        assert_eq!(acts(&recorded), [call(ADD_MAGNET, json!([magnet, {}]))]);
+        // The answer's id finds it again, and so does the hash its release names.
+        let lookup = |id: Option<&str>, hash: Option<&str>| AddedLookup {
+            id: id.map(str::to_string),
+            hash: hash.map(str::to_string),
+            mark: Some(MARK.to_string()),
+            ..AddedLookup::default()
+        };
+        let film = "CCF371C1D9835F9889212FDF033D29E605D91C22";
+        let found = d
+            .added(&[
+                lookup(Some(film), None),
+                lookup(None, Some(film)),
+                lookup(None, None),
+            ])
+            .await
+            .unwrap();
+        let ids: Vec<Option<&str>> = found
+            .iter()
+            .map(|f| f.as_ref().map(|d| d.download_id.as_str()))
+            .collect();
+        assert_eq!(ids, [Some(film), Some(film), None]);
+    }
+
+    /// A category it cannot file the torrent under is a no before anything is added, and so is a
+    /// torrent it holds already. Its own errors are told apart, without the link.
+    #[tokio::test]
+    async fn what_deluge_does_not_take_is_said_before_or_in_its_words() {
+        let link = "https://indexer.example/dl/7?key=L1NK";
+        let ok = said(json!(HASH));
+        let (recorded, d) = taking(&failed("Unknown method", 2), &ok);
+        let got = d.add(&release(link, Some("movies")), &Go).await.unwrap();
+        assert!(matches!(got, Added::Refused(why) if why.contains("Label plugin")));
+        assert_eq!(acts(&recorded).len(), 1, "the labels alone were read");
+        let (recorded, d) = taking(&said(json!([])), &ok);
+        let got = d.add(&release(link, Some("My films")), &Go).await.unwrap();
+        assert!(matches!(got, Added::Refused(_)));
+        assert!(recorded.calls_sent().is_empty());
+        let held = AddRelease {
+            info_hash: Some("CCF371C1D9835F9889212FDF033D29E605D91C22".to_string()),
+            ..release(link, None)
+        };
+        let (recorded, d) = taking(&said(json!([])), &ok);
+        assert_eq!(d.add(&held, &Go).await.unwrap(), Added::Already);
+        assert!(acts(&recorded).is_empty());
+        let wrapped = |text: &str| {
+            failed(
+                &format!(
+                    "Failure: [Failure instance: <class 'deluge.error.AddTorrentError'>: {text}.\nTraceback x"
+                ),
+                4,
+            )
+        };
+        for (answer, expected) in [
+            (
+                wrapped(&format!("Torrent already in session ({HASH})")),
+                Added::Already,
+            ),
+            (
+                wrapped("404 Not Found"),
+                Added::Refused("404 Not Found".to_string()),
+            ),
+            (
+                wrapped(&format!("Could not fetch {link}")),
+                Added::Refused("Could not fetch".to_string()),
+            ),
+            (said(Value::Null), Added::Refused("Not added".to_string())),
+            (said(json!(7)), Added::Unclear),
+        ] {
+            let (_, d) = taking(&said(json!([])), &answer);
+            let got = d.add(&release(link, None), &Go).await.unwrap();
+            assert_eq!(got, expected, "{answer}");
+        }
+    }
+
+    /// One torrent goes, by its whole hash, its files with it. One it does not hold is a no.
+    #[tokio::test]
+    async fn a_download_is_removed_by_its_whole_hash() {
+        let (recorded, d) = taking(&said(json!([])), &said(Value::Null));
+        for id in ["", "all", &HASH[1..]] {
+            assert!(d.remove(id, &Go).await.unwrap_err().act_settled_no());
+        }
+        assert!(recorded.calls_sent().is_empty());
+        d.remove(HASH, &Go).await.unwrap();
+        assert_eq!(
+            acts(&recorded),
+            [(REMOVE_TORRENT.to_string(), json!([HASH, true]))]
+        );
+        let gone = failed(
+            "Failure: [Failure instance: Traceback: <class 'deluge.error.InvalidTorrentError'>: torrent_id 2 not in session.",
+            4,
+        );
+        recorded.answer_body(Method::Post, JSON_PATH, REMOVE_TORRENT, 200, &gone);
+        assert!(d.remove(HASH, &Go).await.unwrap_err().act_settled_no());
     }
 
     /// A web interface connected to no daemon has no torrent list to give. Its listing is an
@@ -452,6 +712,44 @@ mod tests {
                 "{get}"
             );
         }
-        assert!(ACTIONS.is_empty());
+        // Each act in its one form: a web address or a magnet without options, one label, one
+        // torrent under one label, one torrent out with its files.
+        let act = |method: &str, params: Value| {
+            Body::Json(json!({"method": method, "params": params, "id": 1}).to_string())
+        };
+        a.switch(KIND)
+            .unwrap()
+            .set_actions(["grab", "remove-download"]);
+        for (method, params) in [
+            (ADD_URL, json!(["https://a.example/1", {}])),
+            (ADD_MAGNET, json!(["magnet:?xt=urn:btih:AB", {}])),
+            (ADD_LABEL, json!(["movies"])),
+            (SET_LABEL, json!([HASH, "movies"])),
+            (REMOVE_TORRENT, json!([HASH, true])),
+            (GET_LABELS, json!([])),
+        ] {
+            let body = act(method, params);
+            assert!(a.check_call(Method::Post, &url, &body).is_ok(), "{body:?}");
+        }
+        for (method, params) in [
+            (ADD_URL, json!(["file:///etc/passwd", {}])),
+            (
+                ADD_URL,
+                json!(["https://a.example/1", {"download_location": "/"}]),
+            ),
+            (ADD_URL, json!(["magnet:?xt=urn:btih:AB", {}])),
+            (ADD_MAGNET, json!(["magnet:?xt=urn:btih:AB"])),
+            (ADD_LABEL, json!(["movies", "tv"])),
+            (REMOVE_TORRENT, json!([HASH])),
+            (REMOVE_TORRENT, json!([[HASH, HASH], true])),
+            (GET_LABELS, json!(["x"])),
+            ("core.remove_torrents", json!([[HASH], true])),
+            ("label.remove", json!(["movies"])),
+        ] {
+            let body = act(method, params);
+            assert!(a.check_call(Method::Post, &url, &body).is_err(), "{body:?}");
+        }
+        let ids: Vec<&str> = ACTIONS.iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["grab", "remove-download"]);
     }
 }

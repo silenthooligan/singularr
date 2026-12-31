@@ -106,7 +106,7 @@ pub struct Run {
     /// A run of the processing controller's own (`super::runs`). The fields below are its alone.
     #[sqlx(default)]
     pub controller: bool,
-    /// A manual native conversion whose output must remain in its run folder.
+    /// A manual conversion whose output must remain in its run folder.
     pub trial: bool,
     /// A recording's evidence and file paths belong to the owner alone.
     pub recording: bool,
@@ -149,6 +149,9 @@ pub struct Run {
     pub folder_removed_at: Option<DateTime<Utc>>,
     #[sqlx(default)]
     pub record_removed_at: Option<DateTime<Utc>>,
+    /// When the owner said the files of a closed trial can go.
+    #[sqlx(default)]
+    pub files_unwanted_at: Option<DateTime<Utc>>,
     /// A retry: Tdarr's record of the file is removed before the run is handed over again.
     #[sqlx(default)]
     pub record_first: bool,
@@ -202,6 +205,7 @@ impl Run {
             cancel_asked_at: None,
             folder_removed_at: None,
             record_removed_at: None,
+            files_unwanted_at: None,
             record_first: false,
         }
     }

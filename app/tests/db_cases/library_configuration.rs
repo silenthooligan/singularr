@@ -428,6 +428,30 @@ async fn owned_libraries_round_trip_without_changing_files_or_discovered_section
     .await;
     assert_eq!(created.0, StatusCode::CREATED);
     assert_ne!(created.2["id"], id);
+    // How imports arrive: said, kept when a client leaves it out, and a copy is no choice at all.
+    let shows = format!("{base}/{}", created.2["id"].as_str().unwrap());
+    let mut revision = json!(1);
+    for (said, kept) in [
+        (Some("hardlink"), json!("hardlink")),
+        (None, json!("hardlink")),
+        (Some("copy"), json!(null)),
+        (Some("copy"), json!(null)),
+    ] {
+        let mut definition = show.clone();
+        if let Some(said) = said {
+            definition["importMode"] = json!(said);
+        }
+        let body = json!({"revision": revision, "definition": definition}).to_string();
+        let (status, _, now) = call(&app, "PATCH", &shows, OWNER, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{said:?}: {now}");
+        assert_eq!(now["definition"]["importMode"], kept, "{said:?}");
+        revision = now["revision"].clone();
+    }
+    assert_eq!(revision, 3, "the same choice again is no change");
+    show["importMode"] = json!("move");
+    let body = json!({"revision": revision, "definition": show}).to_string();
+    let refused = call(&app, "PATCH", &shows, OWNER, Some(&body)).await.0;
+    assert!(refused.is_client_error(), "{refused}");
     assert_eq!(
         call(&app, "DELETE", &format!("{path}?revision=1"), OWNER, None)
             .await

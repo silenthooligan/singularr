@@ -1,4 +1,5 @@
-//! A title's files in a Native library, renamed to the naming convention or deleted by the owner.
+//! A title's files in a Native library, renamed to the naming convention or deleted by the owner,
+//! and its folder moved to another folder of the library ([`folder`]).
 //!
 //! - **The review** ([`read`]): the files as they are on disk now, each with the name the
 //!   convention gives it, the files that carry its name (subtitles, artwork) and why it cannot be
@@ -22,6 +23,7 @@ use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::file_releases;
 use crate::catalog::model::TitleKind;
+use crate::catalog::own;
 use crate::catalog::store::{self as catalog, Choice};
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::event;
@@ -31,12 +33,14 @@ use crate::core::outbox::{
     Plan, REFUSED, UNAVAILABLE,
 };
 use crate::core::units::counted;
-use crate::engines::access::{AccessBook, DELETE_FILES, PLACEMENT, RENAME_FILES, UNDO_FILES};
+use crate::engines::access::{
+    AccessBook, DELETE_FILES, MOVE_FOLDERS, PLACEMENT, RENAME_FILES, UNDO_FILES,
+};
 use crate::metadata::MetadataProvider;
 use crate::processing::protections::replacement_blocked;
 use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use singularr_core::convention::clean_title;
@@ -54,8 +58,11 @@ use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub mod folder;
+
 pub const RENAME: &str = "rename";
 pub const DELETE: &str = "delete";
+pub const MOVE: &str = "move";
 const SUBJECT: &str = "native_files";
 /// Files one request changes at most.
 const FILES: usize = 500;
@@ -84,6 +91,10 @@ pub struct LibraryFiles {
     pub seasons: Vec<i32>,
     /// The title's folder. None: the library has none.
     pub folder: Option<String>,
+    /// The library's other folders, where the title's folder can go with everything in it.
+    pub folders: Vec<String>,
+    /// Why the folder cannot be moved now.
+    pub folder_kept: Option<String>,
     pub files: Vec<LibraryFile>,
     /// Other files and folders beside them, which no change touches.
     pub others: usize,
@@ -92,6 +103,8 @@ pub struct LibraryFiles {
     /// The placement worker may rename, and delete.
     pub can_rename: bool,
     pub can_delete: bool,
+    /// It may move the title's folder.
+    pub can_move: bool,
     /// Days a deleted file is kept. None: it is never removed.
     pub keep_days: Option<i32>,
 }
@@ -318,18 +331,12 @@ impl Blocks {
         .bind(tmdb)
         .fetch_all(&mut *conn)
         .await?;
-        let under_way = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM native_file_changes c JOIN acts a ON a.id=c.act_id
-                LEFT JOIN acts u ON u.id=c.undo_act_id
-             WHERE c.library_id=$1 AND c.kind=$2 AND c.tmdb_id=$3
-               AND ((c.done_at IS NULL AND a.state NOT IN ('failed','cancelled'))
-                 OR (c.undone_at IS NULL AND u.state NOT IN ('failed','cancelled'))))",
-        )
-        .bind(library)
-        .bind(kind)
-        .bind(tmdb)
-        .fetch_one(&mut *conn)
-        .await?;
+        let of = folder::Of {
+            library,
+            kind,
+            tmdb,
+        };
+        let under_way = folder::under_way(conn, of, None).await?;
         let protected = replacement_blocked(conn, kind, tmdb, deps.media.as_deref()).await?;
         Ok(Blocks {
             imports,
@@ -453,11 +460,14 @@ async fn look(
             season,
             seasons: Vec::new(),
             folder: None,
+            folders: Vec::new(),
+            folder_kept: None,
             files: Vec::new(),
             others: 0,
             problem: None,
             can_rename: allows(RENAME_FILES),
             can_delete: allows(DELETE_FILES),
+            can_move: allows(MOVE_FOLDERS),
             keep_days: keep_days.flatten(),
         },
         local: Vec::new(),
@@ -481,6 +491,7 @@ async fn look(
         .or_else(|| known.imdb_id.clone());
     let title = Title {
         wanted: Wanted {
+            season: None,
             title: known.title.clone(),
             year: known.year,
             tmdb: Some(tmdb),
@@ -512,7 +523,19 @@ async fn look(
             return Ok(looked);
         }
     };
-    looked.view.folder = Some(format!("{}/{}", folder.root, folder.below));
+    let at = format!("{}/{}", folder.root, folder.below);
+    looked.view.folders = folder::others(destinations, &at);
+    if !looked.view.folders.is_empty() {
+        let of = folder::Of {
+            library: id,
+            kind: kind.as_str(),
+            tmdb,
+        };
+        let mut conn = deps.pool.acquire().await?;
+        let kept = folder::busy(&mut conn, of, &at).await?;
+        looked.view.folder_kept = kept.map(str::to_string);
+    }
+    looked.view.folder = Some(at);
     let same: Vec<Option<i32>> =
         catalog::namesake_years(&deps.pool, kind.as_str(), tmdb, &known.title).await?;
     if same.contains(&known.year) && !decide::tagged(&folder.name) {
@@ -845,10 +868,16 @@ pub struct FileChangeAsk {
     /// The season that was reviewed.
     #[serde(default)]
     pub season: Option<i32>,
-    /// `rename` or `delete`.
+    /// `rename`, `delete`, or `move` for the title's folder with everything in it.
     pub action: String,
-    /// 1 to 500 files of the review.
+    /// 1 to 500 files of the review. None for a move.
+    #[serde(default)]
     pub files: Vec<ReviewedFile>,
+    /// Of a move: the title's folder as the review gave it, and one of the review's `folders`.
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
     /// After a deletion, stop looking for what the library no longer holds.
     #[serde(default)]
     pub stop_looking: bool,
@@ -862,7 +891,7 @@ pub struct ReviewedFile {
     pub review: String,
 }
 
-/// A file as a change records it.
+/// A file as a change records it. Of a move: the title's folder, by its full path.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangedFile {
@@ -895,19 +924,19 @@ struct Set {
     bytes: i64,
 }
 
-fn no_access(delete: bool) -> AppError {
-    AppError::Forbidden(
-        if delete {
-            "In Settings, open Integrations and allow the placement worker to delete a library's files."
-        } else {
-            "In Settings, open Integrations and allow the placement worker to rename a library's files."
-        }
-        .into(),
-    )
+fn no_access(action: &str) -> AppError {
+    let what = match action {
+        DELETE => "delete a library's files",
+        MOVE => "move a title's folder",
+        _ => "rename a library's files",
+    };
+    AppError::Forbidden(format!(
+        "In Settings, open Integrations and allow the placement worker to {what}."
+    ))
 }
 
-/// Rename or delete the files the owner reviewed. The worker moves each set together; a title's
-/// many files can take several. Answers the changes queued, by id.
+/// Rename or delete the files the owner reviewed, or move the title's folder. The worker moves
+/// each set together; a title's many files can take several. Answers the changes queued, by id.
 pub async fn ask(
     deps: &ImportDeps,
     library: &str,
@@ -922,8 +951,12 @@ pub async fn ask(
     let delete = match ask.action.as_str() {
         RENAME => false,
         DELETE => true,
-        _ => return Err(AppError::bad_request("Choose rename or delete.")),
+        MOVE => return Ok(vec![folder::ask(deps, library, kind, &ask, actor).await?]),
+        _ => return Err(AppError::bad_request("Choose rename, delete or move.")),
     };
+    if ask.folder.is_some() || ask.to.is_some() {
+        return Err(AppError::bad_request("Only a move names folders."));
+    }
     let named: HashMap<&str, &str> = ask
         .files
         .iter()
@@ -938,7 +971,7 @@ pub async fn ask(
     } else {
         looked.view.can_rename
     }) {
-        return Err(no_access(delete));
+        return Err(no_access(&ask.action));
     }
     let changed = || AppError::bad_request(CHANGED);
     let folder = looked.folder.as_ref().ok_or_else(changed)?;
@@ -1179,6 +1212,7 @@ async fn sets(
             id: Uuid::new_v4(),
             files: moved,
             folders,
+            folder: None,
         };
         if !change.fits() {
             return Err(AppError::bad_request(format!(
@@ -1218,6 +1252,25 @@ struct Row {
     asked_by: String,
 }
 
+impl Row {
+    fn of(&self) -> folder::Of<'_> {
+        folder::Of {
+            library: &self.library_id,
+            kind: &self.kind,
+            tmdb: self.tmdb_id,
+        }
+    }
+}
+
+/// A path in the title's folder as a change left it, or the folder itself after its move.
+fn stood(change: &FileChange) -> String {
+    let path = match &change.folder {
+        Some(folder) => Some(&folder.to),
+        None => change.files.first().map(|f| &f.from),
+    };
+    path.map(|p| p.display().to_string()).unwrap_or_default()
+}
+
 const ROW: &str = "c.id,c.library_id,c.kind,c.tmdb_id,c.title,c.action,c.files,c.bytes,c.change,
     c.stop,c.stopped,c.asked_by";
 
@@ -1230,24 +1283,22 @@ pub async fn restore(deps: &ImportDeps, id: &str, actor: &str) -> AppResult<()> 
         .fetch_optional(&deps.pool)
         .await?
         .ok_or_else(missing)?;
-    let delete = action == DELETE;
     deps.access.refresh_actions(&deps.pool, PLACEMENT).await?;
     if deps.socket.is_none() || !deps.access.allows(PLACEMENT, switch(&action)) {
-        return Err(no_access(delete));
+        return Err(no_access(&action));
     }
     let mut tx = deps.journal.begin(&deps.pool).await?;
-    let (done, undone, purged, asked): (bool, bool, bool, Option<String>) = sqlx::query_as(
-        "SELECT c.done_at IS NOT NULL,c.undone_at IS NOT NULL,c.purged_at IS NOT NULL,
+    let (done, undone, purged, asked): (Option<DateTime<Utc>>, bool, bool, Option<String>) =
+        sqlx::query_as(
+            "SELECT c.done_at,c.undone_at IS NOT NULL,c.purged_at IS NOT NULL,
             (SELECT state FROM acts WHERE id=c.undo_act_id)
          FROM native_file_changes c WHERE c.id=$1 FOR UPDATE OF c",
-    )
-    .bind(id)
-    .fetch_optional(tx.conn())
-    .await?
-    .ok_or_else(missing)?;
-    if !done {
-        return Err(AppError::bad_request("This change was not made."));
-    }
+        )
+        .bind(id)
+        .fetch_optional(tx.conn())
+        .await?
+        .ok_or_else(missing)?;
+    let done = done.ok_or_else(|| AppError::bad_request("This change was not made."))?;
     if undone {
         return Err(AppError::bad_request("The files are back already."));
     }
@@ -1263,6 +1314,15 @@ pub async fn restore(deps: &ImportDeps, id: &str, actor: &str) -> AppResult<()> 
     .bind(id)
     .fetch_one(tx.conn())
     .await?;
+    let of = row.of();
+    let stood = stood(&row.change);
+    let kept = match folder::in_the_way(tx.conn(), of, &stood, done).await? {
+        None if action == MOVE => folder::busy(tx.conn(), of, &stood).await?,
+        kept => kept,
+    };
+    if let Some(why) = kept {
+        return Err(AppError::bad_request(why));
+    }
     let tries: i64 =
         sqlx::query_scalar("SELECT count(*) FROM acts WHERE action=$1 AND subject_id=$2")
             .bind(UNDO_FILES)
@@ -1301,7 +1361,8 @@ pub async fn restore(deps: &ImportDeps, id: &str, actor: &str) -> AppResult<()> 
 
 // After a change -----------------------------------------------------------------------------------
 
-/// What the worker finished since, and the deleted files whose days have passed.
+/// What the worker finished since, the moves flows asked for, and the deleted files whose days
+/// have passed.
 pub(super) async fn pass(deps: &ImportDeps) -> Result<(), sqlx::Error> {
     for (undo, due) in [
         (false, "c.done_at IS NULL AND a.id=c.act_id"),
@@ -1317,6 +1378,7 @@ pub(super) async fn pass(deps: &ImportDeps) -> Result<(), sqlx::Error> {
             finish(deps, row, undo).await?;
         }
     }
+    folder::wanted(deps).await?;
     if crate::core::hold::held(&deps.pool).await?.is_some()
         || deps.socket.is_none()
         || !deps.access.allows(PLACEMENT, DELETE_FILES)
@@ -1326,13 +1388,17 @@ pub(super) async fn pass(deps: &ImportDeps) -> Result<(), sqlx::Error> {
     purge(deps).await
 }
 
-/// The folders to look at: each file's own, or the nearest above it that is still there.
+/// The folders to look at: each file's own, or the nearest above it that is still there. Of a
+/// move, both places.
 async fn folders(library: &DefinedLibrary, change: &FileChange) -> BTreeSet<String> {
-    let parents: BTreeSet<PathBuf> = change
+    let mut parents: BTreeSet<PathBuf> = change
         .files
         .iter()
         .filter_map(|f| f.from.parent().map(Path::to_path_buf))
         .collect();
+    if let Some(folder) = &change.folder {
+        parents.extend([folder.from.clone(), folder.to.clone()]);
+    }
     let tops: Vec<PathBuf> = library
         .definition
         .destinations
@@ -1385,7 +1451,7 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
         || format!("{}-{}", row.kind, row.tmdb_id),
         |id| id.to_string(),
     );
-    if let Some(title) = title_id {
+    if let Some(title) = title_id.filter(|_| row.action != MOVE) {
         for f in &row.files {
             let Some(to) = &f.to else { continue };
             let (from, to) = if undo { (to, &f.name) } else { (&f.name, to) };
@@ -1606,15 +1672,15 @@ async fn purge(deps: &ImportDeps) -> Result<(), sqlx::Error> {
 
 /// The switch a change needs, and its way back with it.
 fn switch(action: &str) -> &'static str {
-    if action == DELETE {
-        DELETE_FILES
-    } else {
-        RENAME_FILES
+    match action {
+        DELETE => DELETE_FILES,
+        MOVE => MOVE_FOLDERS,
+        _ => RENAME_FILES,
     }
 }
 
-/// The delivery of the acts `rename-files`, `delete-files` and `undo-files`, to the placement
-/// worker on its socket.
+/// The delivery of the acts `rename-files`, `delete-files`, `move-folders` and `undo-files`, to the
+/// placement worker on its socket.
 struct Changing {
     deps: ImportDeps,
     access: Arc<AccessBook>,
@@ -1630,7 +1696,7 @@ pub(super) fn with(acts: Outbox, deps: &ImportDeps, sync: bool) -> Outbox {
         socket: deps.socket.clone(),
         sync,
     });
-    [RENAME_FILES, DELETE_FILES, UNDO_FILES]
+    [RENAME_FILES, DELETE_FILES, MOVE_FOLDERS, UNDO_FILES]
         .into_iter()
         .fold(acts, |acts, action| {
             acts.deliver(PLACEMENT, action, delivery.clone())
@@ -1765,6 +1831,8 @@ impl Deliver for Changing {
         let files = act.request["files"].as_array().map_or(0, Vec::len);
         let files = counted(files as i64, "file", "files");
         let label = match (act.action.as_str(), of(act)) {
+            (UNDO_FILES, MOVE) => "Return of a folder".to_string(),
+            (_, MOVE) => "Move of a folder".to_string(),
             (UNDO_FILES, _) => format!("Restore of {files}"),
             (_, DELETE) => format!("Deletion of {files}"),
             _ => format!("Rename of {files}"),

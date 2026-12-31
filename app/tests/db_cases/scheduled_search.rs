@@ -241,6 +241,165 @@ async fn a_trial_sends_nothing_and_on_sends_once() {
     fx.t.drop_db().await;
 }
 
+/// The first reading of a large library takes many passes: the titles without a file come first.
+#[tokio::test]
+async fn titles_without_a_file_are_read_first() {
+    let Some(fx) = setup("scheduled_first").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    auto::linked(pool).await;
+    for tmdb in [4242, 4343, 4444, 9001] {
+        monitor(pool, "linked", "movie", tmdb, true).await;
+    }
+    let due = schedule::titles_due(pool, "linked", "movie", 2).await;
+    let due: Vec<i64> = due.unwrap().iter().map(|d| d.tmdb).collect();
+    assert_eq!(due, [4343, 9001]);
+    fx.t.drop_db().await;
+}
+
+/// What changes while a title is read is not lost for the hours until its next reading.
+#[tokio::test]
+async fn a_change_while_a_title_is_read_has_it_read_again() {
+    let Some(fx) = setup("scheduled_reread").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    auto::linked(pool).await;
+    monitor(pool, "linked", "movie", 4343, true).await;
+    plan(&fx, "linked", "trial", "none", 50).await;
+    let names = schedule::Names {
+        title: "Quiet Shore".into(),
+        ..schedule::Names::default()
+    };
+    let later = chrono::Utc::now() + chrono::Duration::hours(6);
+    let due = || async {
+        let due = schedule::titles_due(pool, "linked", "movie", 5).await;
+        due.unwrap().first().copied()
+    };
+    let kept = |due: schedule::Due, upgrades: bool| {
+        let names = names.clone();
+        async move {
+            schedule::read_title(pool, "linked", &due, upgrades, &names, &[], later)
+                .await
+                .unwrap()
+        }
+    };
+
+    // Read for upgrades, which the schedule leaves out by now: nothing is kept.
+    let first = due().await.unwrap();
+    assert_eq!((first.tmdb, first.next_at), (4343, None));
+    assert!(!kept(first, true).await);
+    let again = due().await.unwrap();
+    assert_eq!(again.next_at, None);
+    assert!(kept(again, false).await);
+    assert_eq!(due().await, None);
+
+    // An import ends while it is read: what was read is kept, and it is due at once.
+    schedule::title_due(pool, "linked", 4343).await.unwrap();
+    let before = due().await.unwrap();
+    schedule::title_due(pool, "linked", 4343).await.unwrap();
+    assert!(kept(before, false).await);
+    let once_more = due().await.unwrap();
+    assert!(kept(once_more, false).await);
+    assert_eq!(due().await, None);
+    fx.t.drop_db().await;
+}
+
+/// A movie with its file is read without TMDB. One without is asked for once, for its date and its
+/// names. Between two passes the titles are read on and nothing is searched.
+#[tokio::test]
+async fn only_what_is_missing_is_asked_for() {
+    let Some(fx) = setup("scheduled_asked").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    auto::linked(pool).await;
+    for tmdb in [4242, 4343, 4444] {
+        monitor(pool, "linked", "movie", tmdb, true).await;
+    }
+    // Listed by no server either: nothing of it is held.
+    sqlx::query("DELETE FROM title_server WHERE rating_key='4343'")
+        .execute(pool)
+        .await
+        .unwrap();
+    movie_record(&fx.recorded, 4343, "Quiet Shore");
+    let shore = "Quiet.Shore.2020.1080p.BluRay.REMUX.x265-GRP";
+    found(&fx, vec![offer("shore", shore, Some(4343), None)]).await;
+    plan(&fx, "linked", "trial", "none", 50).await;
+    let asked = || {
+        let calls = fx.recorded.calls_sent();
+        let tmdb = calls
+            .iter()
+            .filter(|c| c.url.contains("api.themoviedb.org"));
+        tmdb.count()
+    };
+    let before = asked();
+    let read = scheduled::read_on(&fx.st).await.unwrap();
+    assert_eq!((read.titles, read.more), (3, false), "{read:?}");
+    assert_eq!((read.collected, read.live), (0, 0), "{read:?}");
+    assert_eq!(asked() - before, 1);
+    let wanted: Vec<i64> =
+        sqlx::query_scalar("SELECT tmdb_id FROM native_search_checks WHERE wanted")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(wanted, [4343]);
+    let next = pass_once(&fx).await;
+    assert_eq!((next.titles, next.collected, next.trial), (0, 1, 1));
+    fx.t.drop_db().await;
+}
+
+/// A title TMDB has nothing for counts as not read and is listed with why: nothing of it is
+/// searched, and that is said.
+#[tokio::test]
+async fn a_title_without_data_is_listed_with_why() {
+    let Some(fx) = setup("scheduled_unread").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let mut show: Value = serde_json::from_str(&fixture("tmdb_tv_1396.json")).unwrap();
+    show["seasons"] = json!([]);
+    fx.recorded
+        .answer(Method::Get, TMDB_TV, 200, &show.to_string());
+    monitor(pool, "series", "show", 1396, true).await;
+    plan(&fx, "series", "trial", "none", 50).await;
+    let read = pass_once(&fx).await;
+    assert_eq!((read.titles, read.more), (0, false), "{read:?}");
+    let page = get_ok(&fx.app, SCHEDULES).await;
+    let series = page["libraries"].as_array().unwrap().iter();
+    let series = series.clone().find(|l| l["library"] == "series").unwrap();
+    assert_eq!(
+        (&series["counts"]["read"], &series["counts"]["unread"]),
+        (&json!(1), &json!(1))
+    );
+    let list = format!("{SCHEDULES}/series/results");
+    let unread = get_ok(&fx.app, &format!("{list}?outcome=unread")).await;
+    let rows = unread["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{unread}");
+    assert_eq!(
+        (&rows[0]["tmdb"], &rows[0]["outcome"], &rows[0]["reason"]),
+        (
+            &json!(1396),
+            &json!("unread"),
+            &json!("TMDB lists no episodes of show 1396.")
+        )
+    );
+    // Not a search's result: the whole list leaves it out.
+    assert_eq!(get_ok(&fx.app, &list).await["rows"], json!([]));
+
+    // TMDB has them now.
+    sqlx::raw_sql("DELETE FROM metadata_cache; UPDATE native_search_titles SET next_at=now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    show_record(&fx);
+    assert_eq!(pass_once(&fx).await.titles, 1);
+    let unread = get_ok(&fx.app, &format!("{list}?outcome=unread")).await;
+    assert_eq!(unread["rows"], json!([]));
+    fx.t.drop_db().await;
+}
+
 /// A held movie is searched for only when the schedule covers upgrades, and then only one below its
 /// target: not a finished one, one whose file is unread or a protected title.
 #[tokio::test]

@@ -4,15 +4,14 @@
 //! | Type | Protocol | Calls | Sign-in |
 //! |---|---|---|---|
 //! | qBittorrent | torrent | `GET /api/v2/torrents/info`, `/api/v2/torrents/categories`; the act `POST /api/v2/torrents/add`, `/api/v2/torrents/deleteTags` | `POST /api/v2/auth/login`, a cookie |
-//! | Transmission | torrent | `POST /transmission/rpc` with `torrent-get` | basic, and the `X-Transmission-Session-Id` handshake |
-//! | Deluge | torrent | `POST /json` with `web.update_ui` | `auth.login` on the same path, a cookie |
+//! | Transmission | torrent | `POST /transmission/rpc` with `torrent-get`, `session-get`; the acts `torrent-add`, `torrent-set` (labels), `torrent-remove` | basic, and the `X-Transmission-Session-Id` handshake |
+//! | Deluge | torrent | `POST /json` with `web.update_ui`, `label.get_labels`; the acts `core.add_torrent_url`, `core.add_torrent_magnet`, `label.add`, `label.set_torrent`, `core.remove_torrent` | `auth.login` on the same path, a cookie |
 //! | SABnzbd | usenet | `GET /api` with `mode` `queue`, `history` or `get_cats`; the act `mode=addurl` | the API key in the query |
-//! | NZBGet | usenet | `POST /jsonrpc` with `listgroups`, `history`, `status` | basic |
+//! | NZBGet | usenet | `POST /jsonrpc` with `listgroups`, `history`, `status`; the act `append` | basic |
 //!
-//! qBittorrent and SABnzbd declare one act, `grab`: adding a release the client fetches by its
-//! link, passed only while that action's access is `act` (`access`). Every other call
-//! reads. Transmission, Deluge and NZBGet declare no act: they are read-only whatever their
-//! access says.
+//! Every client declares the act `grab`: adding a release the client fetches by its link. A
+//! torrent client declares `remove-download` too: one torrent by its hash, with its files. Each
+//! passes only while that action's access is `act` (`access`). Every other call reads.
 //!
 //! A usenet client's history is read over a window: the jobs that finished in the last
 //! [`HISTORY_DAYS`] days, at most a limit of them ([`history_window`]). The listing carries the
@@ -59,6 +58,20 @@ pub fn adapter(config: &DownloadClientConfig, out: &Outbound) -> Option<Arc<dyn 
     }
     let endpoints = Configured(config, out);
     (registration(config.kind).connect)(config.id.clone(), &endpoints)
+}
+
+/// A service's words fit to keep: one line of 160 characters at most, with no address, no key
+/// and no link in it. `Refused` when nothing fit is left.
+pub(super) fn own_words(said: &str, secrets: &[&str]) -> String {
+    let mut line = said.to_string();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        line = line.replace(secret, "");
+    }
+    let has_address = line.contains("://") || line.to_ascii_lowercase().contains("magnet:");
+    match crate::core::outbox::said(&line) {
+        Some(words) if !has_address && !words.to_ascii_lowercase().contains("apikey") => words,
+        _ => "Refused".to_string(),
+    }
 }
 
 struct Configured<'a>(&'a DownloadClientConfig, &'a Outbound);
@@ -286,11 +299,10 @@ mod tests {
         assert_eq!(edge, start);
     }
 
-    /// Each type's adapter is made only once it can be asked. qBittorrent and SABnzbd add a
-    /// release, each in one declared action (qBittorrent's in two calls: the add and the
-    /// deletion of its mark). The others are read-only.
+    /// Each type's adapter is made only once it can be asked. Every one adds a release in one
+    /// declared action. A torrent client removes a download in another.
     #[test]
-    fn an_adapter_is_made_per_configured_client_and_two_can_add() {
+    fn an_adapter_is_made_per_configured_client_and_each_can_add() {
         let out = Outbound::with_transport(
             Allowlist::default(),
             crate::core::outbound::recorded::Recorded::new(),
@@ -319,15 +331,15 @@ mod tests {
                 "{}",
                 kind.as_str()
             );
-            let adds = matches!(kind, ClientKind::Qbittorrent | ClientKind::Sabnzbd);
-            assert_eq!(made.adds(), adds, "{}", kind.as_str());
+            assert!(made.adds(), "{}", kind.as_str());
+            assert_eq!(made.removes(), !kind.usenet(), "{}", kind.as_str());
             let declared: Vec<&str> = actions(kind).iter().map(|a| a.id).collect();
             let mut acts: Vec<&str> = calls(kind).acts.iter().map(|a| a.action).collect();
             acts.dedup();
-            let expected: &[&str] = match kind {
-                ClientKind::Qbittorrent => &["grab", "remove-download"],
-                ClientKind::Sabnzbd => &["grab"],
-                _ => &[],
+            let expected: &[&str] = if kind.usenet() {
+                &["grab"]
+            } else {
+                &["grab", "remove-download"]
             };
             assert_eq!(
                 (declared.as_slice(), acts.as_slice()),

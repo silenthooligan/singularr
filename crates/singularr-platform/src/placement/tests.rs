@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+mod folders;
 mod moves;
 mod subtitles;
 mod way_back;
@@ -41,6 +42,7 @@ fn fixture() -> (Library, WriterRoots, Placement) {
         staged,
         original,
         folders: 0,
+        link: false,
     };
     (
         Library(root),
@@ -1144,7 +1146,7 @@ fn a_ping_answers_while_four_connections_send_nothing() {
     // An import check and a status read have their own turn too.
     let staged = roots.staging[0].join("processed.mkv");
     let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
-    super::socket::check_import(&socket, staged, slot, 24, 1).unwrap();
+    super::socket::check_import(&socket, staged, slot, 24, 1, false).unwrap();
     let never = import_job(&roots, "Other (2003)/Other (2003).mkv", 0);
     assert_eq!(
         super::socket::receipt(&socket, &never).unwrap_err().kind(),
@@ -1326,7 +1328,7 @@ fn a_place_queued_behind_four_copies_reads_pending_while_reads_answer() {
     super::socket::ping(&socket).unwrap();
     let staged = roots.staging[0].join("processed.mkv");
     let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
-    super::socket::check_import(&socket, staged, slot, 24, 1).unwrap();
+    super::socket::check_import(&socket, staged, slot, 24, 1, false).unwrap();
     let never = import_job(&roots, "Other (2003)/Other (2003).mkv", 0);
     assert_eq!(
         super::socket::receipt(&socket, &never).unwrap_err().kind(),
@@ -1561,7 +1563,8 @@ fn an_import_check_refuses_a_real_mount_inside_the_library() {
     );
     roots.libraries = vec![PathBuf::from("/")];
     let slot = Path::new("/proc/Film.mkv");
-    let refused = super::filesystem::check_import(&roots, &job.staged, slot, 24, 0).unwrap_err();
+    let refused =
+        super::filesystem::check_import(&roots, &job.staged, slot, 24, 0, false).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(
         refused.to_string(),
@@ -1581,7 +1584,7 @@ fn an_accept_that_fails_ends_no_later_connection() {
     super::socket::ping(&socket).unwrap();
     let staged = roots.staging[0].join("processed.mkv");
     let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
-    super::socket::check_import(&socket, staged, slot, 24, 1).unwrap();
+    super::socket::check_import(&socket, staged, slot, 24, 1, false).unwrap();
 }
 
 #[test]
@@ -1592,4 +1595,147 @@ fn a_place_whose_download_is_gone_names_the_download_in_its_refusal() {
     let refused = place(&roots, &job).unwrap_err().to_string();
     assert!(refused.starts_with("Source unreadable"), "{refused}");
     assert!(!job.destination.exists());
+}
+
+/// An import placed as a hard link: `import_job`, one more name of the download's file.
+fn link_job(roots: &WriterRoots, below: &str, folders: u8) -> Placement {
+    let mut wire = serde_json::to_value(import_job(roots, below, folders)).unwrap();
+    assert!(
+        wire.get("link").is_none(),
+        "a copy's intent stays as it was"
+    );
+    wire["link"] = true.into();
+    serde_json::from_value(wire).unwrap()
+}
+
+/// What a client sees of its download's file: the inode, its names, owner, mode and bytes.
+fn seen(path: &Path) -> (u64, u64, u32, u32, u32, Vec<u8>) {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).unwrap();
+    (
+        m.ino(),
+        m.nlink(),
+        m.uid(),
+        m.gid(),
+        m.mode() & 0o7777,
+        fs::read(path).unwrap(),
+    )
+}
+
+#[test]
+fn a_hard_linked_import_is_the_download_s_file_and_changes_nothing_of_it() {
+    let (_area, roots, _) = fixture();
+    let staged = roots.staging[0].join("processed.mkv");
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o604)).unwrap();
+    let before = seen(&staged);
+    let job = link_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    let receipt = place(&roots, &job).unwrap();
+    let after = seen(&staged);
+    assert_eq!(after.1, 2, "the download's name and the library's");
+    assert_eq!(
+        (after.0, after.2, after.3, after.4, &after.5),
+        (before.0, before.2, before.3, before.4, &before.5)
+    );
+    assert_eq!(seen(&job.destination), after);
+    assert!(!job_dir(&roots, &job).join("ready").exists());
+    assert_eq!(place(&roots, &job).unwrap(), receipt);
+    // The client removes its download: the library's name keeps the bytes and the receipt holds.
+    fs::remove_file(&staged).unwrap();
+    assert_eq!(digest(&job.destination), job.output);
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap(),
+        Some(receipt)
+    );
+}
+
+#[test]
+fn a_hard_linked_replacement_keeps_its_original_and_is_taken_back_without_the_download() {
+    let (_area, roots, mut job) = fixture();
+    job.link = true;
+    let before = seen(&job.staged);
+    let original = fs::read(&job.original).unwrap();
+    place(&roots, &job).unwrap();
+    let after = seen(&job.staged);
+    assert_eq!(
+        (after.0, after.4),
+        (before.0, before.4),
+        "its mode is its own"
+    );
+    assert_eq!(seen(&job.destination).0, before.0);
+    assert_eq!(
+        fs::read(job_dir(&roots, &job).join("original")).unwrap(),
+        original
+    );
+    super::filesystem::undo(&roots, &job, None, true).unwrap();
+    assert_eq!(fs::read(&job.original).unwrap(), original);
+    assert_eq!(seen(&job.staged).5, before.5);
+    // The release drops the journal's names, never the download's.
+    super::filesystem::release(&roots, &job, None).unwrap();
+    assert_eq!(seen(&job.staged), before);
+}
+
+#[test]
+fn a_hard_link_not_placed_leaves_the_download_one_name() {
+    let (_area, roots, _) = fixture();
+    let staged = roots.staging[0].join("processed.mkv");
+    let before = seen(&staged);
+    let job = link_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    super::filesystem::look_before_link(Box::new(|_, request| {
+        fs::write(&request.destination, b"a file of the owner's").unwrap();
+    }));
+    place(&roots, &job).unwrap_err();
+    assert_eq!(seen(&staged), before);
+    // A stop after the journal's name was made: the worker's start removes it.
+    fs::remove_file(&job.destination).unwrap();
+    let ready = job_dir(&roots, &job).join("ready");
+    fs::hard_link(&staged, &ready).unwrap();
+    super::filesystem::recover(&roots).unwrap();
+    assert!(!ready.exists());
+    assert_eq!(seen(&staged), before);
+    // The download is gone meanwhile: the journal's name is the last one, and stays.
+    fs::hard_link(&staged, &ready).unwrap();
+    fs::remove_file(&staged).unwrap();
+    super::filesystem::recover(&roots).unwrap();
+    assert_eq!(digest(&ready), job.output);
+    place(&roots, &job).unwrap();
+    assert_eq!(digest(&job.destination), job.output);
+}
+
+#[test]
+fn a_hard_link_across_mounts_is_refused_before_and_by_the_placement_and_never_copied() {
+    use std::os::unix::fs::MetadataExt;
+    let (_area, mut roots, _) = fixture();
+    assert_ne!(
+        fs::metadata(&roots.libraries[0]).unwrap().dev(),
+        fs::metadata("/proc").unwrap().dev()
+    );
+    let mut job = link_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    roots.staging = vec![PathBuf::from("/proc")];
+    job.staged = PathBuf::from("/proc/version");
+    let check = |link: bool| {
+        super::filesystem::check_import(&roots, &job.staged, &job.destination, 24, 1, link)
+    };
+    check(false).unwrap();
+    let refused = check(true).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(refused.to_string(), LINK_MOUNT);
+    assert_eq!(place(&roots, &job).unwrap_err().to_string(), LINK_MOUNT);
+    assert!(!job.destination.exists());
+    assert!(!job_dir(&roots, &job).join("ready").exists());
+    // Only an import is placed so.
+    job.mode = Destination::CopyToFolder;
+    assert!(place(&roots, &job).is_err());
+}
+
+#[test]
+fn the_check_of_a_hard_link_asks_for_no_room() {
+    let (_area, roots, _) = fixture();
+    let (_ipc, socket) = served(&roots);
+    let staged = roots.staging[0].join("processed.mkv");
+    let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
+    let check = |link: bool| {
+        super::socket::check_import(&socket, staged.clone(), slot.clone(), u64::MAX / 2, 1, link)
+    };
+    assert_eq!(check(false).unwrap_err().to_string(), "Not enough space");
+    check(true).unwrap();
 }

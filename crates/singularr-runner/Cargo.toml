@@ -1,0 +1,18 @@
+[package]
+name = "singularr-runner"
+description = "The rules of the step runner: what each step of a flow does to a file, as data. No IO, no clock; built to WebAssembly for the Tdarr plugin."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+singularr-core.workspace = true
+
+[dev-dependencies]
+sha2 = "0.11"

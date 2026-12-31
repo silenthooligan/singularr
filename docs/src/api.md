@@ -65,9 +65,25 @@ To decline, post `{"reason": "Already on its way"}` to `/api/v1/requests/intents
 2. Post the files you choose to `/api/v1/acquire/libraries/films/files/changes`, each with the `path` and `review` of that answer, and `"action": "delete"`. A file that changed since is refused.
 3. To undo it, post to `/api/v1/acquire/file-changes/{id}/undo`. This works for as long as the library keeps deleted files.
 
+## Start a processing rule
+
+A rule set to **On request** waits for a call. A home automation, a script or a phone shortcut can start it:
+
+```sh
+curl -X POST -H "Authorization: Bearer $SINGULARR_KEY" \
+  https://singularr.example.com/api/v1/processing/rules/7/run
+```
+
+The number is the rule's. **Automations** shows the finished call for each rule, ready to copy. The key needs **Processing**. A narrower key needs the rule's own access, `runs` for Singularr and `enqueue` for the processor.
+
+One call starts up to 50 files. The answer counts what matched, what was started (`sent`), what was skipped or held and why, and what is left to check (`left`). Call again to go on. A file that is already being processed is not started twice.
+
 ## Hear about changes
 
-Do not poll for events. Add a **Webhook** channel in **Settings → Notifications** and choose the events. [Receive webhook events](webhooks.md) describes the message and its signature.
+Do not poll for events. Two ways tell a tool what happened:
+
+- **Webhook**: Singularr calls the tool. Add a **Webhook** channel in **Settings → Notifications** and choose the events. [Receive webhook events](webhooks.md) describes the message and its signature.
+- **Event stream**: the tool stays connected. `GET /api/v1/events/stream` sends every new journal entry as a server-sent event. After a break, send the last event's id as `Last-Event-ID`, and the stream goes on from there.
 
 ## When a call is refused
 

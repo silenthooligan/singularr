@@ -47,6 +47,7 @@ fn of(folder: &Path, rename: bool) -> FileChange {
                 moved(&folder.join(old), rename.then_some(new.as_path()))
             })
             .collect(),
+        folder: None,
         folders: if rename { 0 } else { 1 },
     }
 }
@@ -150,6 +151,7 @@ fn files_set_aside_take_their_empty_folder_along_and_bring_it_back() {
     let alone = FileChange {
         id: Uuid::new_v4(),
         files: vec![moved(&top, None)],
+        folder: None,
         folders: 2,
     };
     change(&roots, &alone, true).unwrap();

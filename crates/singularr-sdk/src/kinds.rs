@@ -1011,6 +1011,9 @@ pub struct AddRelease {
     pub category: Option<String>,
     /// The tags a torrent carries: `singularr`, and the mark of its grab, which alone names it.
     pub tags: Vec<String>,
+    /// The grab's mark, `singularr-` and 16 hexadecimal digits: what names the download in its
+    /// client, for a client that keeps such a word with it.
+    pub mark: String,
     /// A torrent's info hash, upper case, when its magnet or its indexer names it: a torrent of
     /// that hash the client holds already is not added again.
     pub info_hash: Option<String>,
@@ -1030,7 +1033,8 @@ impl std::fmt::Debug for AddRelease {
 /// What a download client answered when it was given a release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Added {
-    /// It took it. `id`: the id it gave the download (SABnzbd's `nzo_id`), when it gave one.
+    /// It took it. `id`: the id its downloads list names the download by (SABnzbd's `nzo_id`, a
+    /// torrent's hash), when the answer gives one.
     Taken { id: Option<String> },
     /// It holds the release already: nothing was sent.
     Already,
@@ -1045,8 +1049,11 @@ pub enum Added {
 pub struct AddedLookup {
     /// The id the client returned for it.
     pub id: Option<String>,
-    /// The tag every torrent of a grab carries: it alone names the torrent.
+    /// The mark a grab's download carries: it alone names the download in a client that keeps it.
     pub mark: Option<String>,
+    /// A torrent's info hash, for a client that keeps no mark. The client did not hold a torrent
+    /// of that hash right before the send ([`DownloadClient::add`]).
+    pub hash: Option<String>,
     /// The exact name and category a usenet job was given, when the client returned no id.
     pub name: Option<String>,
     pub category: Option<String>,
@@ -1068,9 +1075,9 @@ pub struct AddedDownload {
 
 /// A download client: torrents (qBittorrent, Transmission, Deluge) or usenet downloads
 /// (SABnzbd, NZBGet). It lists its downloads. Each adapter declares the calls it sends
-/// ([`crate::http::Calls`]). qBittorrent and SABnzbd declare one action, `grab`: adding a
-/// release the client fetches itself, passed only while that action's access is `act`.
-/// qBittorrent declares `remove-download` too. The others declare none.
+/// ([`crate::http::Calls`]). Each declares the action `grab`: adding a release the client fetches
+/// itself, passed only while that action's access is `act`. The torrent clients declare
+/// `remove-download` too.
 #[async_trait]
 pub trait DownloadClient: Send + Sync {
     /// Whether the adapter adds releases ([`DownloadClient::add`]): it declares `grab`.
@@ -1391,6 +1398,17 @@ pub struct ServerFile {
     pub frame_rate: Option<String>,
     /// The languages of the audio and subtitle streams, where the listing gives them.
     pub audio_languages: Vec<String>,
+    /// The languages of the sound tracks that are no commentary or description, where Singularr read
+    /// the file itself.
+    pub main_audio_languages: Option<Vec<String>>,
+    /// The codec of each audio track with its profile, commentary and the like aside; none: not read.
+    pub main_audio: Option<Vec<(String, Option<String>)>>,
+    /// A language may have a forced track that is not marked as one, where Singularr read the file
+    /// itself.
+    pub unmarked_forced: Option<bool>,
+    /// The language of the audio track that plays by default, where Singularr read the file itself or
+    /// the listing says it.
+    pub default_audio_language: Option<String>,
     pub subtitle_languages: Vec<String>,
     pub subtitle_tracks: Option<Vec<SubtitleTrack>>,
     pub bit_depth: Option<i64>,
@@ -2312,6 +2330,8 @@ pub struct WorkerSetup {
     /// The same libraries and flows, each document whole as the service holds it: what a
     /// controller of the service compares with what it writes.
     pub documents: SetupDocuments,
+    /// The newest version of Singularr's step runner the service has. `None`: it has none.
+    pub step_runner: Option<String>,
 }
 
 /// A worker service's configuration documents, whole, as its record store gave them.
@@ -2633,6 +2653,9 @@ pub enum WorkerAct {
     Enqueue { library: String, paths: Vec<String> },
     /// Forget the service's record of one file of a controller's library.
     RecordRemove { path: String },
+    /// Have every node copy the plugins the service holds now, before a flow that needs a new one
+    /// is written. A node does it by itself once an hour.
+    PluginSync,
 }
 
 impl WorkerAct {
@@ -2652,6 +2675,8 @@ impl WorkerAct {
             WorkerAct::LibraryRemove { .. } => "library-remove",
             WorkerAct::Enqueue { .. } => "enqueue",
             WorkerAct::RecordRemove { .. } => "record-remove",
+            // A part of writing a flow, with its access.
+            WorkerAct::PluginSync => "flow-write",
         }
     }
 }

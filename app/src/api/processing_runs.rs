@@ -14,6 +14,7 @@
 //! - `GET /processing/queue` shows the queue by class with its limits and pauses; `PATCH` changes
 //!   them (settings of the installation: the owner's, or a key's whose `processing` grant covers
 //!   Singularr's `queue`).
+//! - `POST /processing/runs/{id}/remove-files` (the owner's) removes a closed trial's files.
 //! - `POST /processing/runs/{id}/retry` and `/cancel` (the owner's) retry a failed run and cancel
 //!   an open one before its hand-back.
 //! - A run's detail (`GET /processing/runs/{id}`) carries its plan, its steps with their evidence
@@ -26,7 +27,7 @@ use super::processing::{
 use super::processing_flows::needs_access;
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
-use crate::catalog::store as catalog_store;
+use crate::catalog::{own, store as catalog_store};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, Need, SINGULARR};
@@ -34,7 +35,7 @@ use crate::core::schema::ProblemDoc;
 use crate::engines::Processor;
 use crate::processing::controller::{Documents, WORKER};
 use crate::processing::flows;
-use crate::processing::handback::{LIBRARY, LibraryFile};
+use crate::processing::handback::{Follow, LIBRARY, LibraryFile, folder_at, named_profile};
 use crate::processing::model::{Run, file_name};
 use crate::processing::rules::RuleFile;
 use crate::processing::runs::{self, Ask, QueueSettings, Refused, RetryError, RunsDeps, Started};
@@ -51,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use singularr_core::flow::compile::{Controller, Root};
 use singularr_core::flow::run::{self as flow_run, Chosen, Facts, Plan};
-use singularr_core::flow::{Flow, Kind, Refusal, StepKind, StepRunner};
+use singularr_core::flow::{Flow, Kind, Refusal, StepKind};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -140,7 +141,7 @@ pub struct PlanTitle {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanView {
-    /// This caller can choose a retained native trial for this plan.
+    /// This caller can choose a retained trial for this plan.
     pub can_trial: bool,
     pub service: String,
     pub file: PlanFile,
@@ -320,6 +321,7 @@ async fn read_copy(
             season: copy.season_number,
             episodes: copy.episode_numbers.clone(),
             edition: copy.edition_marked.then(|| copy.edition_label.clone()),
+            after: None,
         });
     let mut facts = Facts {
         name: name.clone(),
@@ -368,6 +370,51 @@ async fn read_copy(
     })
 }
 
+/// The profile a flow's `after` names, for a movie of a library Singularr manages, with the folder
+/// the library keeps for that profile, or else the one the controller's `profile_roots` gives it
+/// when the library has that folder. None: the library's kind has no such profile.
+async fn follow_of(
+    state: &AppState,
+    installed: &Installed,
+    file: &LibraryFile,
+    path: &str,
+    asked: &str,
+) -> AppResult<Option<Follow>> {
+    let active = state.policy.current();
+    let kind_of = crate::policy::saved::kind_of(&state.config);
+    let lanes: Vec<_> = active
+        .policy
+        .lanes
+        .iter()
+        .filter(|l| kind_of(l) == singularr_core::profile::TitleKind::Movie)
+        .collect();
+    let Some(lane) = named_profile(&lanes, asked) else {
+        return Ok(None);
+    };
+    let root = installed.controller.as_ref().and_then(|c| {
+        c.profile_roots
+            .get(asked)
+            .or_else(|| c.profile_roots.get(&lane.label))
+    });
+    let library = {
+        let mut conn = state.pool.acquire().await?;
+        crate::catalog::defined::read(&mut conn, &file.library).await?
+    };
+    let folder = library.and_then(|library| {
+        let destinations = &library.definition.destinations;
+        if own::by_profile(destinations) {
+            return own::belongs(destinations, Some(&lane.id), path)
+                .map(|d| (d.root.clone(), d.relative.clone()));
+        }
+        root.and_then(|root| folder_at(&library, root))
+    });
+    Ok(Some(Follow {
+        profile: lane.id.clone(),
+        label: lane.label.clone(),
+        folder,
+    }))
+}
+
 /// The flows in force and the installation's queue roots, read once for the plans of a file.
 struct Installed {
     source_unread: bool,
@@ -387,7 +434,7 @@ async fn installed(state: &AppState) -> AppResult<Installed> {
     let all = flows::in_force(&state.pool, origin, folder.as_deref()).await?;
     let own = crate::processing::handback::own_groups(all.iter().map(|f| &f.flow));
     let controller = folder.as_ref().and_then(|f| f.controller.clone());
-    let root_ids = flows::installation(controller.as_ref())
+    let root_ids = flows::installation(controller.as_ref(), false, false)
         .roots
         .iter()
         .map(|r| r.id.clone())
@@ -441,6 +488,7 @@ async fn recording_placement(
     {
         flow_run::hold_native(&mut plan, facts);
     }
+    plan.runner = at.in_runner();
     if plan.outcome != flow_run::RUN {
         return Ok(Err("flow_refused"));
     }
@@ -582,7 +630,8 @@ pub(super) async fn recording_flows(
 /// flow's steps, and the queue root the file would be staged under.
 struct Standing {
     toolkit: bool,
-    runner: StepRunner,
+    /// The language of a track can be confirmed by its speech.
+    hears: bool,
     draft: Option<Refusal>,
     apply: Option<store::FlowApply>,
     /// The last apply wrote the flow's steps as they are.
@@ -591,6 +640,15 @@ struct Standing {
     root: Option<Root>,
     /// The last apply wrote that root's library.
     root_applied: bool,
+}
+
+impl Standing {
+    /// The last apply wrote the flow for the step runner.
+    fn in_runner(&self) -> bool {
+        self.apply
+            .as_ref()
+            .is_some_and(|a| Documents::of_apply(a).runner())
+    }
 }
 
 async fn standing(
@@ -608,7 +666,13 @@ async fn standing(
     // every variant it makes now is written with the same plugins and inputs (S3 of #254). The
     // description holds only the steps' kinds, so a quality saved since reads the same there.
     let controller = installed.controller.as_ref();
-    let at = flows::installation(controller);
+    // A flow written for the step runner has it, unless the worker was seen without it since.
+    let runner = apply
+        .as_ref()
+        .is_some_and(|a| Documents::of_apply(a).runner())
+        && flows::runner_fits(&state.engines, service) != Some(false);
+    let speech = flows::speech(&state.engines);
+    let at = flows::installation(controller, runner, speech);
     let launcher = controller.and_then(|c| c.launcher.as_deref());
     let applied = apply.as_ref().is_some_and(|a| {
         let documents = Documents::of_apply(a);
@@ -646,7 +710,7 @@ async fn standing(
     let applied = applied && paths_match;
     Ok(Standing {
         toolkit: at.toolkit,
-        runner: at.runner,
+        hears: at.runner.speech() || at.speech,
         draft: flow.draft(&at),
         apply,
         applied,
@@ -795,7 +859,7 @@ fn misfit(plan: &Plan, manager: Option<&str>) -> Option<Misfit> {
 /// stored steps so choosing audio settings for one run cannot add unsupported speech.
 fn worker_refusal(
     plan: &Plan,
-    runner: StepRunner,
+    hears: bool,
     toolkit: bool,
     draft: Option<&Refusal>,
 ) -> Option<(&'static str, &'static str)> {
@@ -805,17 +869,20 @@ fn worker_refusal(
     {
         return Some((
             "flow_refused",
-            "Copied audio with a compatibility track needs native Tdarr plugins.",
+            "Copied audio with a compatibility track needs native Tdarr plugins or the step runner.",
         ));
     }
     if matches!(draft, Some(Refusal::NeedsSpeech { .. }))
-        || !runner.speech()
+        || !hears
             && plan
                 .steps
                 .iter()
                 .any(|s| s.kind == StepKind::Audio && s.settings["asr"] == true)
     {
-        return Some(("flow_refused", "Audio needs speech recognition."));
+        return Some((
+            "flow_refused",
+            "Confirming a language by speech needs a connected Whisper service.",
+        ));
     }
     if draft.is_some() {
         return Some(("flow_refused", singularr_core::flow::NEEDS_RUNNER));
@@ -840,7 +907,7 @@ fn unready(
         Some(("not_applied", NEEDS_APPLY))
     } else if let Some(reason) = worker_refusal(
         plan,
-        standing.runner,
+        standing.hears,
         standing.toolkit,
         standing.draft.as_ref(),
     ) {
@@ -951,9 +1018,21 @@ async fn plan_read(
     if native {
         flow_run::hold_native(&mut plan, facts);
     }
+    plan.runner = standing.in_runner();
 
     let integration = state.config.integration(&copy.engine);
-    let own = read.own.as_ref();
+    let mut file_of = read.own.clone();
+    let mut no_profile = None;
+    if let Some(file) = &mut file_of
+        && read.kind == Kind::Movie
+        && let Some(next) = plan.output.after.first()
+    {
+        match follow_of(state, &installed, file, path, &next.profile).await? {
+            Some(found) => file.after = Some(found),
+            None => no_profile = Some(format!("No quality profile {}", next.profile)),
+        }
+    }
+    let own = file_of.as_ref();
     let manager_type = integration
         .filter(|_| own.is_none())
         .map(|i| i.kind.as_str().to_string());
@@ -1107,7 +1186,9 @@ async fn plan_read(
             } else {
                 crate::processing::handback::not_allowed(&state.engines)
             }
-        });
+        })
+        .map(str::to_string)
+        .or(no_profile);
     // A flow for some managers alone; an empty list takes folder libraries only.
     let manager_refused = flow
         .managers
@@ -1159,7 +1240,7 @@ async fn plan_read(
     } else if let Some((words, status, code)) = misfit(&plan, None) {
         (Some(words), Some((status, code)))
     } else if let Some(reason) = own_refused {
-        (Some(reason.to_string()), Some(conflict))
+        (Some(reason), Some(conflict))
     } else if let Err(reason) =
         super::processing_flows::check_stock_worker(state, &flow, state.engines.processor(service))
             .await
@@ -1342,6 +1423,7 @@ pub(super) async fn options(
         if native {
             flow_run::hold_native(&mut plan, &read.facts);
         }
+        plan.runner = at.in_runner();
         let unfit = misfit(&plan, off_manager.then_some(manager.as_str()));
         // Why a run of a flow that takes the file would not start now, by code and in words. A
         // run that would stop at staged is none: Tdarr's `enqueue` is the act that starts it.
@@ -1599,6 +1681,8 @@ pub struct ControllerDetail {
     pub handback: Option<Value>,
     /// What the run can be asked now.
     pub can_retry: bool,
+    /// A closed trial whose files are still kept.
+    pub can_remove_files: bool,
     /// Why a retry is unavailable after a protection change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_blocked: Option<String>,
@@ -1654,7 +1738,8 @@ pub(super) async fn detail(
         && (!run.trial
             || (run.failure.as_deref() == Some(crate::processing::handback::VERIFY)
                 && run.cancel_asked_at.is_none()
-                && run.act_id.is_none()));
+                && run.act_id.is_none()
+                && run.files_unwanted_at.is_none()));
     let blocked = eligible
         && protections::retry_protected(&mut *state.pool.acquire().await?, &state.engines, run)
             .await?;
@@ -1704,6 +1789,10 @@ pub(super) async fn detail(
             .filter(|j| j.get("schema").is_some()),
         handback: papers.as_ref().and_then(|p| p.handback.clone()),
         can_retry: eligible && !blocked && retry_access && !worker_read_only,
+        can_remove_files: run.trial
+            && !run.is_open()
+            && run.files_unwanted_at.is_none()
+            && trial_access(caller).is_ok(),
         retry_blocked: if blocked {
             Some(protections::PROTECTED.to_string())
         } else if eligible && worker_read_only {
@@ -1734,7 +1823,7 @@ fn trial_for(p: &Planned) -> Option<&catalog_store::TrialSource> {
     p.trial_source.as_ref().filter(|_| {
         p.view.can_run
             && p.view.enqueue
-            && plan.native
+            && (plan.native || plan.runner)
             && plan.output.to != singularr_core::flow::To::CheckOnly
             && runs::placement_plan_issue(plan).is_none()
     })
@@ -1959,7 +2048,7 @@ impl Starter for RuleStarter {
         )
         .await;
         let origin = crate::processing::flows::origin(&state.settings);
-        triggers::ready(&state.pool, origin, Some(&*folder), key)
+        triggers::ready(&state.pool, origin, Some(&*folder), &state.engines, key)
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
     }
@@ -2354,6 +2443,32 @@ async fn processing_cancel(
     }
 }
 
+/// Remove the files of a closed trial: its run folder with the output, and the worker's record of
+/// the queued file. The run stays, with what was measured. The library's file is never touched.
+#[utoipa::path(post, path = "/api/v1/processing/runs/{id}/remove-files", tag = "processing",
+    params(("id" = String, Path, description = "The run's id")),
+    responses((status = 200, body = ControllerRunView),
+        (status = 403, description = "Not the owner", body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 409, description = "No trial, still running, or removed before", body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn processing_remove_files(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Response, AppError> {
+    let run = store::one(&state.pool, &id)
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
+    // Any other run is refused below: its files are not a person's to remove here.
+    if run.trial {
+        trial_access(&caller)?;
+    }
+    match runs::remove_trial_files(&deps(&state), &id, &caller.actor()).await {
+        Ok(run) => Ok(Json(ControllerRunView::of(&run)).into_response()),
+        Err(e) => refused(e),
+    }
+}
+
 /// The controller's run routes, relative to `/api/v1`. `POST /processing/runs` is the processing
 /// routes' own, and hands a run of the controller's worker to [`start`].
 pub fn router() -> Router<AppState> {
@@ -2365,6 +2480,10 @@ pub fn router() -> Router<AppState> {
         )
         .route("/processing/runs/{id}/retry", post(processing_retry))
         .route("/processing/runs/{id}/cancel", post(processing_cancel))
+        .route(
+            "/processing/runs/{id}/remove-files",
+            post(processing_remove_files),
+        )
 }
 
 #[derive(OpenApi)]
@@ -2373,7 +2492,8 @@ pub fn router() -> Router<AppState> {
     processing_queue,
     processing_queue_patch,
     processing_retry,
-    processing_cancel
+    processing_cancel,
+    processing_remove_files
 ))]
 struct RunsDoc;
 
@@ -2487,16 +2607,16 @@ mod native_tests {
         )
         .flow;
         let at = singularr_core::flow::Installation {
-            runner: StepRunner::Steps,
+            runner: singularr_core::flow::StepRunner::Steps,
             ..Default::default()
         };
-        let worker = at.runner;
+        let worker = at.runner.speech();
         let absent = singularr_core::flow::Installation::default();
         let plan = flow_run::plan(&flow, &Facts::default(), &Chosen::new()).unwrap();
         assert!(worker_refusal(&plan, worker, at.toolkit, flow.draft(&at).as_ref()).is_none());
         let lost = worker_refusal(
             &plan,
-            absent.runner,
+            absent.runner.speech(),
             absent.toolkit,
             flow.draft(&absent).as_ref(),
         )
@@ -2508,8 +2628,8 @@ mod native_tests {
         )]);
         let spoken = flow_run::plan(&flow, &Facts::default(), &chosen).unwrap();
         let problem = worker_refusal(&spoken, worker, false, None).unwrap();
-        assert!(problem.1.contains("speech recognition"));
-        assert!(worker_refusal(&spoken, StepRunner::WithSpeech, true, None).is_none());
+        assert!(problem.1.contains("Whisper"));
+        assert!(worker_refusal(&spoken, true, true, None).is_none());
         let mut copy = plan.clone();
         copy.steps
             .iter_mut()
@@ -2518,12 +2638,12 @@ mod native_tests {
             .settings =
             json!({"codec":"copy","compat":{"codec":"aac","channels":"2.0","kbps":192}});
         assert!(
-            worker_refusal(&copy, StepRunner::WithSpeech, true, None)
+            worker_refusal(&copy, true, true, None)
                 .unwrap()
                 .1
                 .contains("compatibility")
         );
-        assert!(worker_refusal(&copy, StepRunner::Unavailable, false, None).is_none());
+        assert!(worker_refusal(&copy, false, false, None).is_none());
     }
 
     /// Finding 6 of review 1: a run of a flow applied in the native form takes no chosen

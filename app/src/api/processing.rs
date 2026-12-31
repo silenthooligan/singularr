@@ -1247,7 +1247,7 @@ pub struct SendRequest {
     /// Optional catalog copy selected on this title. A stale selection is refused.
     #[serde(rename = "copyId")]
     pub copy_id: Option<i64>,
-    /// Owner action. Retain a manual native conversion without handing it back.
+    /// Owner action. Retain a manual conversion without handing it back.
     #[serde(default)]
     pub trial: bool,
     /// The title's id: `movie-603`.
@@ -2321,7 +2321,7 @@ async fn processing_options(
 /// in a five minute window. A controller start checks for an open run on the source and
 /// returns the queued run and plan. It does not use the bridge idempotency key.
 /// An owner can request a trial with an explicit worker and `"trial": true`. An eligible
-/// native conversion keeps the trial output in the run folder. The library stays unchanged.
+/// conversion keeps the trial output in the run folder. The library stays unchanged.
 #[utoipa::path(post, path = "/api/v1/processing/runs", tag = "processing", request_body = SendRequest,
     params(("Idempotency-Key" = Option<String>, Header, description = "Bridge sends only. The same key is the same send. 1 to 255 visible ASCII characters")),
     responses((status = 201, body = StartAnswer),

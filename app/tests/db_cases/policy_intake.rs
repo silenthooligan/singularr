@@ -1175,16 +1175,24 @@ async fn request_targets_render_and_check_the_form_again_before_recording() {
     portal.close(fx.t).await;
 }
 
-#[tokio::test]
-async fn request_targets_real_4k_route_searches_once_and_waits_for_a_matching_plex_part() {
+/// The movie library with this quality profile and these folders, each kept for a profile or for
+/// any title, ready to search, download and place; and two viewers whose 4K requests are approved
+/// at once.
+async fn household(
+    name: &str,
+    profile: &str,
+    folders: &[(&str, Option<&str>)],
+) -> Option<(super::super::Folder, auto::Fx, Portal, [String; 2])> {
     use super::super::Folder;
     let dir = Folder::new("target_mounts");
     let movie_dir = dir.0.join("movies");
     let downloads = dir.0.join("downloads");
-    std::fs::create_dir_all(movie_dir.join("Films")).unwrap();
+    for folder in folders {
+        std::fs::create_dir_all(movie_dir.join(folder.0)).unwrap();
+    }
     std::fs::create_dir_all(&downloads).unwrap();
-    let Some(fx) = auto::setup_with(
-        "target_fulfillment",
+    let fx = auto::setup_with(
+        name,
         &[
             ("SINGULARR_NATIVE_MOVIE_ROOT", movie_dir.to_str().unwrap()),
             (
@@ -1195,10 +1203,7 @@ async fn request_targets_real_4k_route_searches_once_and_waits_for_a_matching_pl
             ("SINGULARR_SYNC_ENABLED", "true"),
         ],
     )
-    .await
-    else {
-        return;
-    };
+    .await?;
     let pool = &fx.t.pool;
     let portal = Portal::open(&fx.t).await;
     let first = portal.viewer(pool, 5001, "First", false).await;
@@ -1232,14 +1237,31 @@ async fn request_targets_real_4k_route_searches_once_and_waits_for_a_matching_pl
         ON CONFLICT(engine) DO UPDATE SET ok=true,last_sync_at=now(),last_ok_at=now();
         INSERT INTO libraries(id,name,kind,integration,section_key,machine_id) VALUES ('s1','Cinema','movie','plex-a','1','m1');")
         .execute(pool).await.unwrap();
-    let mut library = auto::native("movie", "Films", "movies-uhd", "movies");
+    let mut library = auto::native("movie", "Films", profile, "movies");
     library["plexSource"] = json!({"source":"plex-a","machine":"m1","section":"1","kind":"movie"});
-    library["destinations"] = json!([{"root":movie_dir,"relative":"Films"}]);
+    library["destinations"] = folders
+        .iter()
+        .map(|(folder, kept)| match kept {
+            Some(profile) => json!({"root":movie_dir,"relative":folder,"profile":profile}),
+            None => json!({"root":movie_dir,"relative":folder}),
+        })
+        .collect();
     sqlx::query("UPDATE defined_libraries SET definition=$1,revision=2 WHERE id='films'")
         .bind(library)
         .execute(pool)
         .await
         .unwrap();
+    Some((dir, fx, portal, [first, second]))
+}
+
+#[tokio::test]
+async fn request_targets_real_4k_route_searches_once_and_waits_for_a_matching_plex_part() {
+    let Some((_dir, fx, portal, [first, second])) =
+        household("target_fulfillment", "movies-uhd", &[("Films", None)]).await
+    else {
+        return;
+    };
+    let pool = &fx.t.pool;
     let hd = auto::offer("rel-2", WEB_DL, Some(603), None);
     let uhd = auto::offer(
         "rel-1",
@@ -1339,6 +1361,146 @@ async fn request_targets_real_4k_route_searches_once_and_waits_for_a_matching_pl
     portal.close(fx.t).await;
 }
 
+/// One library, HD by its own profile, with a folder kept for the 4K one, takes requests for both.
+/// A movie it holds in HD takes the 4K profile with the approval: its folder is to move, and the
+/// search takes the 4K release. A viewer who asks for HD then has it.
+#[tokio::test]
+async fn request_targets_one_library_takes_hd_and_4k_by_the_folder_kept_for_the_profile() {
+    let Some((dir, fx, portal, [first, second])) = household(
+        "target_one_library",
+        "movies-hd",
+        &[("Films", None), ("Films 4K", Some("movies-uhd"))],
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let uhd_name = "Fixture.Film.1999.2160p.WEB-DL.x265-GRP";
+    let hd = auto::offer("rel-2", WEB_DL, Some(603), None);
+    let uhd = auto::offer("rel-1", uhd_name, Some(603), None);
+    auto::found(&fx, vec![hd, uhd]).await;
+    let _ = get_ok(&fx.app, "/api/v1/storage/preflight").await;
+    let list = get_ok(&fx.app, "/api/v1/requests/targets").await;
+    let offered: Vec<(&str, &str, bool)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["library"] == "films")
+        .map(|r| {
+            (
+                r["quality"].as_str().unwrap(),
+                r["profile"].as_str().unwrap(),
+                r["ready"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        offered,
+        [("hd", "movies-hd", true), ("4k", "movies-uhd", true)],
+        "{list}"
+    );
+    let hash = &list[0]["profileHash"];
+    for quality in ["hd", "4k"] {
+        let select = json!({"kind":"movie","quality":quality,"confirm":true,"revision":1,
+            "selection":{"library":"films","revision":2,"profileHash":hash}});
+        let (status, _, body) = call(
+            &fx.app,
+            "PUT",
+            "/api/v1/requests/targets/bindings",
+            &OWNER,
+            Some(&select.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // Held in HD, in the folder for any title.
+    let wanted = json!({"library": "films", "changes": [{"monitored": true}]});
+    let (status, answer) = monitoring::put_as(&fx.app, &OWNER, "movie-603", &wanted).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    file(pool, 603, "s1", 9603, None, WEB_DL).await;
+    readable(pool, 603, &[9603]).await;
+    sqlx::query("UPDATE copies SET media_info='{\"resolution\":\"1920x1080\"}'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let held = dir.0.join("movies/Films/Fixture Film (1999)");
+    sqlx::query(
+        "WITH l AS (INSERT INTO library_folders(library_id,folder,tmdb_id,named_by)
+                    VALUES('films',$1,603,'id'))
+         INSERT INTO library_files(library_id,path,folder,size_bytes,modified_at)
+         VALUES('films',$1||'/film.mkv',$1,1,now())",
+    )
+    .bind(held.display().to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let movie = asked("movie", 603, &[], None);
+    let sent = rs::submit_for_quality(&portal.face, &first, &movie, 30, Some(2))
+        .await
+        .unwrap();
+    assert_eq!(sent, rs::Submitted::Recorded);
+    intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap();
+    assert_eq!(native_requests::approve_automatic(&fx.st).await.unwrap(), 1);
+    let profile: Option<String> = sqlx::query_scalar(
+        "SELECT profile FROM native_title_profiles WHERE library_id='films' AND tmdb_id=603",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(profile.as_deref(), Some("movies-uhd"));
+    let told = bodies(pool, "title_profile_changed").await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["reason"], "Requested in this quality");
+    let moving: Vec<String> = sqlx::query_scalar(
+        "SELECT change::text FROM native_file_changes WHERE action='move' AND tmdb_id=603",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(
+        moving.len() == 1 && moving[0].contains("Films 4K"),
+        "{moving:?}"
+    );
+
+    let running = acts_runtime(&fx.st);
+    pass(&fx.st).await;
+    super::super::acts_rest(pool).await;
+    running.stop().await;
+    let taken: Vec<String> =
+        sqlx::query_scalar("SELECT release FROM native_grabs WHERE tmdb_id=603")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        taken,
+        [uhd_name],
+        "{:?}",
+        bodies(pool, "search_decided").await
+    );
+
+    // The 4K file is there: both viewers have the movie, and nothing is left to ask.
+    let id = rs::face_my_requests(&portal.face, &first).await.unwrap()[0].id;
+    assert_ne!(portal.both(&fx.app, &first, id).await, "available");
+    sqlx::query("UPDATE copies SET media_info='{\"resolution\":\"3840x2160\"}'")
+        .execute(pool)
+        .await
+        .unwrap();
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, id).await, "available");
+    for four_k in [false, true] {
+        let seen = rs::targets::viewer(&portal.face, &second, "movie", 603, four_k)
+            .await
+            .unwrap();
+        assert_eq!(seen.movie(), Some("available"), "4K: {four_k}");
+    }
+    drop(dir);
+    portal.close(fx.t).await;
+}
+
 #[tokio::test]
 async fn request_targets_manual_hd_choice_is_bound_and_cannot_reopen_after_library_change() {
     let Some((fx, _dir)) = ready("request_checked_hd").await else {
@@ -1373,6 +1535,17 @@ async fn request_targets_manual_hd_choice_is_bound_and_cannot_reopen_after_libra
     .await;
     readable(pool, 603, &[9603]).await;
     sqlx::query("UPDATE copies SET media_info='{\"resolution\":\"3840x2160\"}'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        native::part(pool, "films", "movie", 603, None, None, id)
+            .await
+            .unwrap(),
+        native::Part::Listed,
+        "the library keeps one file of a title: its 4K file meets a request for HD"
+    );
+    sqlx::query("DELETE FROM copies")
         .execute(pool)
         .await
         .unwrap();

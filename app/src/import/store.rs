@@ -45,7 +45,7 @@ pub async fn start(conn: &mut PgConnection) -> Result<Vec<ImportRow>, sqlx::Erro
              AND r.revision = g.library_revision
          WHERE g.download_id IS NOT NULL
            AND (d.owner IS NULL OR d.owner_source IS DISTINCT FROM 'queue')
-           AND nullif(d.category, '') IS NOT DISTINCT FROM nullif(g.category, '')
+           AND lower(nullif(d.category, '')) IS NOT DISTINCT FROM lower(nullif(g.category, ''))
            AND r.definition->'choices'->>'mode' = 'native'
            AND (CASE WHEN d.protocol = 'usenet' THEN coalesce(d.status = 'completed', false)
                 ELSE d.progress >= 1 END)
@@ -507,6 +507,18 @@ pub async fn slot_held(pool: &PgPool, open_key: &str) -> Result<bool, sqlx::Erro
         .await
 }
 
+/// Whether a library's imports are hard links of the download's files.
+pub async fn links_files(pool: &PgPool, library: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(definition->>'importMode','copy')='hardlink'
+         FROM defined_libraries WHERE id=$1",
+    )
+    .bind(library)
+    .fetch_optional(pool)
+    .await
+    .map(Option::unwrap_or_default)
+}
+
 /// A download as the client last listed it, for an import that reads it.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Listed {
@@ -517,7 +529,8 @@ pub struct Listed {
     pub status: Option<String>,
     /// The manager whose queue claims it: its grab history alone claims nothing.
     pub owner: Option<String>,
-    /// In the category the grab sent it to.
+    /// In the category the grab sent it to. A client may write it in another case: a Deluge
+    /// label is in lower case, NZBGet writes the name its own settings give.
     pub category_kept: bool,
     /// The instance the grab named, or the one listed when the owner started the import: for a
     /// torrent, added when that listing said. A time that reads as none on one side only is
@@ -532,7 +545,8 @@ pub async fn listed(pool: &PgPool, row: &ImportRow) -> Result<Option<Listed>, sq
         "SELECT d.content_path, d.save_path, d.size_bytes, d.state, d.status,
                 CASE WHEN d.owner_source = 'queue' THEN d.owner END AS owner,
                 (g.act_id IS NULL
-                 OR nullif(d.category, '') IS NOT DISTINCT FROM nullif(g.category, ''))
+                 OR lower(nullif(d.category, ''))
+                    IS NOT DISTINCT FROM lower(nullif(g.category, '')))
                     AS category_kept,
                 (d.protocol = 'usenet'
                  OR CASE WHEN g.act_id IS NOT NULL

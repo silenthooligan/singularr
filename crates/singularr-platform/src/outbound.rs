@@ -361,8 +361,8 @@ pub struct Outbound {
     allow: Arc<Allowlist>,
     targets: Targets,
     transport: Arc<dyn Transport>,
-    /// An integration that needs a direct connection with its own address policy.
-    direct_integration: Option<(String, Arc<dyn Transport>)>,
+    /// The integrations that need a direct connection with an address policy of its own, by label.
+    direct: HashMap<String, Arc<dyn Transport>>,
     admission: Option<(String, Arc<dyn DispatchAdmission>)>,
     /// Each integration's guard, by the label it is called under.
     guards: Arc<Mutex<HashMap<String, Arc<Guard>>>>,
@@ -688,14 +688,18 @@ impl Outbound {
         resolver: impl reqwest::dns::Resolve + 'static,
     ) -> Result<Self, OutboundError> {
         let builder = reqwest::Client::builder().no_proxy().dns_resolver(resolver);
-        self.direct_integration = Some((
-            label.to_owned(),
-            Arc::new(ReqwestTransport {
-                client: reqwest_client(builder, timeout)?,
-                timeout,
-            }),
-        ));
+        let direct = ReqwestTransport {
+            client: reqwest_client(builder, timeout)?,
+            timeout,
+        };
+        self.direct.insert(label.to_owned(), Arc::new(direct));
         Ok(self)
+    }
+
+    /// The same way out held to another allowlist, for a connection that is tried before it is
+    /// saved: no direct connections, and no admission of the running one's.
+    pub fn relisted(&self, allow: Allowlist) -> Self {
+        Self::with_transport(allow, self.transport.clone())
     }
 
     /// A client for one address of this machine and one GET there, past any proxy: a proxy
@@ -739,7 +743,7 @@ impl Outbound {
             allow: Arc::new(allow),
             targets: Targets::default(),
             transport,
-            direct_integration: None,
+            direct: HashMap::new(),
             admission: None,
             guards: Arc::default(),
         }
@@ -1135,8 +1139,8 @@ impl Outbound {
         if check.is_some_and(|caller| !caller.granted_at_dispatch()) {
             return Err(OutboundError::AuthorityUnavailable);
         }
-        let transport = match &self.direct_integration {
-            Some((id, direct)) if !checked.target && id == &label => direct,
+        let transport = match self.direct.get(&label) {
+            Some(direct) if !checked.target => direct,
             _ => &self.transport,
         };
         let started = Instant::now();

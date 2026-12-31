@@ -57,6 +57,7 @@ pub const SEALED: &[&str] = &[
     "owner_account.totp_pending_sealed",
     "plex_connection.sealed_token",
     "release_links.sealed",
+    "service_connections.sealed",
 ];
 
 /// What a restore check reads back, by group: one line each with its tables' rows.
@@ -69,6 +70,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "integration_access",
             "integration_actions",
             "manager_connections",
+            "service_connections",
         ],
     ),
     ("Keys and grants", &["api_keys"]),
@@ -1421,6 +1423,12 @@ pub(crate) async fn open_sealed(
     if store::has_table(conn, "manager_connections").await? {
         for row in store::manager_keys(conn).await? {
             sealed.push((row.context(), row.sealed_key));
+        }
+    }
+    if store::has_table(conn, "service_connections").await? {
+        for row in crate::engines::service_connection::all(&mut *conn).await? {
+            let context = row.context();
+            sealed.extend(row.sealed.map(|value| (context, value)));
         }
     }
     if store::has_table(conn, "plex_connection").await? {

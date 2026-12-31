@@ -157,6 +157,7 @@ fn without_runner(roots: &[Root]) -> Installation<'_> {
     Installation {
         toolkit: false,
         runner: singularr_core::flow::StepRunner::Unavailable,
+        speech: false,
         roots,
         folder_libraries: &[],
     }
@@ -391,6 +392,10 @@ fn a_setting_the_native_form_cannot_express_keeps_the_step_runner() {
             json!({"kind": "audio", "codec": "copy", "never_above_source": true}),
         ),
         (
+            "dubs",
+            json!({"kind": "audio", "codec": "copy", "dubs": "drop"}),
+        ),
+        (
             "keep_text",
             json!({"kind": "subtitles", "keep_text": ["eng"]}),
         ),
@@ -586,6 +591,7 @@ fn variants_are_counted_at_save_named_by_their_settings_and_planned() {
     let toolkit = Installation {
         toolkit: true,
         runner: singularr_core::flow::StepRunner::WithSpeech,
+        speech: false,
         roots: &r,
         folder_libraries: &[],
     };

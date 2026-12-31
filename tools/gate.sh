@@ -273,6 +273,9 @@ step build "singularr-core builds for wasm32-unknown-unknown" \
 # The request and response types the server and the browser share build for the browser too.
 step build "singularr-api builds for wasm32-unknown-unknown" \
   cargo build --locked -p singularr-api --target wasm32-unknown-unknown
+# The step runner's rules run in Tdarr as WebAssembly, inside the plugin the image offers.
+step build "singularr-runner builds for wasm32-unknown-unknown" \
+  cargo build --locked -p singularr-runner --target wasm32-unknown-unknown
 # The interface's browser side, as cargo leptos builds it: singularr-ui with `hydrate` alone, for
 # wasm32. The WebAssembly itself and its size budget (tools/leptos_budget.sh) are the image's
 # build (the Dockerfile's builder stage), not this script's: the public tree's check stage runs

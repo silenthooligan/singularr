@@ -213,6 +213,13 @@ fn every_kind() -> Vec<Event> {
             json!({"integration": "radarr", "name": "Radarr HD", "from": "read", "to": "act"}),
         ),
         ev(
+            "service_connection_changed",
+            "integration",
+            "opensubtitles",
+            "user:owner@example.org",
+            json!({"name": "OpenSubtitles.com", "revision": 1, "connected": true}),
+        ),
+        ev(
             "processing_sent",
             "title",
             "7",
@@ -1344,6 +1351,17 @@ fn lines_name_what_happened() {
     assert_eq!(
         (allowed.actor.kind.as_str(), allowed.actor.id.as_str()),
         ("user", "owner@example.org")
+    );
+    // A service the owner connected on the page.
+    let connected = by("service_connection_changed");
+    assert_eq!(connected.kind, "integration.connection");
+    assert_eq!(connected.summary, "Connected");
+    assert_eq!(
+        (
+            connected.subject.kind.as_str(),
+            connected.subject.id.as_str()
+        ),
+        ("integration", "opensubtitles")
     );
     // A file the owner sent to a flow: about the title, by the person, naming the file.
     // An act of the outbox: about its subject, in its integration's name, naming what it asked.

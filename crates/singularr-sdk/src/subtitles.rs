@@ -24,6 +24,8 @@ pub const SUBTITLE_MAX: usize = 5 * 1024 * 1024;
 
 pub const SEARCH_PATH: &str = "/api/v1/subtitles";
 pub const ACCOUNT_PATH: &str = "/api/v1/infos/user";
+/// The formats a subtitle can have: asked only to see whether a key is taken.
+pub const FORMATS_PATH: &str = "/api/v1/infos/formats";
 pub const LOGIN_PATH: &str = "/api/v1/login";
 pub const DOWNLOAD_PATH: &str = "/api/v1/download";
 /// A file's address: an identifier, then its name.
@@ -34,6 +36,7 @@ pub fn calls() -> Calls {
     Calls::default()
         .get(SEARCH_PATH)
         .get(ACCOUNT_PATH)
+        .get(FORMATS_PATH)
         .read(Method::Post, LOGIN_PATH)
         .act(DOWNLOAD_SUBTITLES, Method::Post, DOWNLOAD_PATH)
 }
@@ -136,9 +139,10 @@ pub trait SubtitleProvider: Send + Sync {
     /// Everything it has for a video, in no order. Spends nothing.
     async fn search(&self, wanted: &SubtitleQuery) -> Result<Vec<SubtitleOffer>, SubtitleError>;
     /// The allowance after a new sign-in, also when the last one was refused. For the owner's test.
-    async fn check(&self) -> Result<Allowance, SubtitleError>;
-    /// What the account may still download. Spends nothing.
-    async fn allowance(&self) -> Result<Allowance, SubtitleError>;
+    async fn check(&self) -> Result<Option<Allowance>, SubtitleError>;
+    /// What the account may still download. Spends nothing. None: a key without an account, whose
+    /// allowance is named only with a download.
+    async fn allowance(&self) -> Result<Option<Allowance>, SubtitleError>;
     /// One subtitle. Spends one download.
     async fn download(&self, file: i64) -> Result<Downloaded, SubtitleError>;
 }

@@ -61,6 +61,7 @@ mod tests {
                 destinations: vec![],
                 plex_source: None,
                 download_category: None,
+                import_mode: None,
             },
         }
     }

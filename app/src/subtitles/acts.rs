@@ -24,6 +24,7 @@ use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use singularr_core::dialogue;
 use singularr_core::subtitle::length_differs;
 use singularr_platform::placement::{is_text_subtitle, subtitle_format};
 use singularr_sdk::subtitles::{SubtitleError, SubtitleFile};
@@ -202,6 +203,15 @@ fn checked(
     }
 }
 
+/// A subtitle with its dialogue alone. `None`: a format that is kept as it came, or a text that
+/// would lose too much.
+fn dialogue_of(format: &str, content: &[u8]) -> Option<Vec<u8>> {
+    if !["srt", "vtt"].contains(&format) {
+        return None;
+    }
+    dialogue::alone(std::str::from_utf8(content).ok()?).map(String::into_bytes)
+}
+
 struct Download {
     pool: PgPool,
     engines: Arc<EngineSet>,
@@ -307,6 +317,13 @@ impl Download {
                 return Ok(Err(why.to_string()));
             }
         };
+        // A library that wants the dialogue gets it without the sounds and the speakers' names.
+        let plain = match asked.want.form == schedule::FULL {
+            true => dialogue_of(format, &content),
+            false => None,
+        };
+        let sdh = asked.sdh && plain.is_none();
+        let content = plain.unwrap_or(content);
         let found = FoundSubtitle {
             source: FROM_PROVIDER.to_string(),
             library_id: video.library_id,
@@ -320,7 +337,7 @@ impl Download {
             video_bytes: video.bytes,
             language: asked.language,
             forced,
-            sdh: asked.sdh,
+            sdh,
             release: asked.release,
             file_id: Some(asked.file),
             score: Some(asked.score),
@@ -472,6 +489,18 @@ mod tests {
         assert!(checked(file("a.srt", &lines(20)), hour, true).is_ok());
         // Without a length there is nothing to hold it against.
         assert!(checked(file("a.srt", &lines(20)), None, false).is_ok());
+    }
+
+    #[test]
+    fn the_dialogue_is_kept_alone_where_the_format_is_read() {
+        let one = |text: &str| format!("1\n00:00:01,000 --> 00:00:02,000\n{text}\n\n");
+        let said = |format, text: &str| {
+            dialogue_of(format, one(text).as_bytes()).map(|b| String::from_utf8(b).unwrap())
+        };
+        assert_eq!(said("srt", "[thunder] Run!"), Some(one("Run!")));
+        assert_eq!(said("srt", "Run!"), Some(one("Run!")));
+        assert_eq!(said("srt", "[thunder]"), None);
+        assert_eq!(said("ass", "[thunder] Run!"), None);
     }
 
     #[test]

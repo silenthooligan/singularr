@@ -108,7 +108,9 @@ impl Caps {
                 out.push(id);
                 if let Some((s, e)) = q.episode {
                     out.push(("season", s.to_string()));
-                    out.push(("ep", e.to_string()));
+                    if !q.season {
+                        out.push(("ep", e.to_string()));
+                    }
                 }
                 if q.movie
                     && mode.has("year")

@@ -97,7 +97,7 @@ async fn protocol_selection_does_not_fall_back_to_a_different_client() {
     let report = get_ok(&app, PATH).await;
     assert_eq!(
         report["library"]["submission"]["torrent"]["reason"],
-        "clientReadOnly"
+        "submissionAllowed"
     );
     let clients = report["native"]["clients"].as_array().unwrap();
     assert_eq!(clients.len(), 3);
@@ -107,10 +107,11 @@ async fn protocol_selection_does_not_fall_back_to_a_different_client() {
             .find(|row| row["client"]["service"] == id)
             .unwrap()
     };
-    assert_eq!(client("reader")["adds"], false);
-    assert_eq!(client("first")["selected"], true);
-    assert_eq!(client("first")["client"]["state"], "unavailable");
-    assert_eq!(client("second")["selected"], false);
+    // Of the clients that add, the first the owner allows to is the one.
+    assert_eq!(client("reader")["adds"], true);
+    assert_eq!(client("reader")["selected"], false);
+    assert_eq!(client("first")["selected"], false);
+    assert_eq!(client("second")["selected"], true);
     assert_eq!(client("second")["serviceGranted"], true);
     assert_eq!(client("second")["client"]["state"], "observed");
     assert!(!report.to_string().contains("client-fixture"));
@@ -126,6 +127,17 @@ async fn protocol_selection_does_not_fall_back_to_a_different_client() {
         )
         .await
         .unwrap();
+    // The first is allowed too now, and is the one although it does not answer: no release goes to
+    // another client because one is down.
+    let report = get_ok(&app, PATH).await;
+    let clients = report["native"]["clients"].as_array().unwrap();
+    let chosen: Vec<&serde_json::Value> = clients
+        .iter()
+        .filter(|row| row["selected"] == true)
+        .collect();
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0]["client"]["service"], "first");
+    assert_eq!(chosen[0]["client"]["state"], "unavailable");
     let (_, _, key) = call(&app, "GET", PATH, &[("authorization", &read_key)], None).await;
     assert_eq!(
         key["library"]["submission"]["torrent"]["state"],
@@ -196,6 +208,18 @@ async fn protocol_selection_does_not_fall_back_to_a_different_client() {
             &journal,
             "user:owner@example.com",
             "first",
+            Access::Read,
+        )
+        .await
+        .unwrap();
+    state
+        .engines
+        .access
+        .set(
+            &t.pool,
+            &journal,
+            "user:owner@example.com",
+            "second",
             Access::Read,
         )
         .await
@@ -277,7 +301,7 @@ async fn client_and_category_requirements_are_independent_of_catalog_access() {
     let report = get_ok(&routes::router(queue), PATH).await;
     assert_eq!(
         report["library"]["submission"]["torrent"]["reason"],
-        "queueOnly"
+        "clientReadOnly"
     );
     assert!(r.calls_sent().is_empty());
     t.drop_db().await;

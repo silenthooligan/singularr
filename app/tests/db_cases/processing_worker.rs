@@ -25,7 +25,7 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
     let at = |path: &str| format!("/api/v1/processing/workers/tdarr{path}");
     // The calls that would change something in the worker, with their bodies: every POST that
-    // is none of its reads (its record store in a reading mode, a table).
+    // is none of its reads (its record store in a reading mode, a table, its plugin list).
     let changes = |recorded: &Recorded| -> Vec<(String, serde_json::Value)> {
         recorded
             .calls_sent()
@@ -38,6 +38,7 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
                 let body: serde_json::Value = serde_json::from_str(text).ok()?;
                 if matches!(body["data"]["mode"].as_str(), Some("getAll" | "getById"))
                     || body["data"]["opts"].is_object()
+                    || c.url.ends_with("/api/v2/search-flow-plugins")
                 {
                     return None;
                 }

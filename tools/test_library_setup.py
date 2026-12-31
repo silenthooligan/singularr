@@ -195,6 +195,11 @@ def exercise(browser, base, width, theme):
     form.locator("[data-native-library]").press("Enter")
     form.locator('[name="profile"]').select_option("standard")
     form.locator('[name="downloadCategory"]').fill("series")
+    imports, note = form.locator('[name="importMode"]'), form.locator("[data-import-note]")
+    expect(imports).to_have_value("copy")
+    copied = note.inner_text()
+    imports.select_option("hardlink")
+    expect(note).not_to_have_text(copied)
     form.locator("[data-pick]").press("Enter")
     form.locator('[data-plex-folder]').select_option("/catalog/tv")
     page.locator("[data-save-library]").press("Enter")
@@ -203,7 +208,7 @@ def exercise(browser, base, width, theme):
     expect(page.locator("[data-save-library]")).to_be_disabled()
     route, method, body, key = writes[0]
     assert (route, method) == ("libraries", "POST") and key
-    assert body == dict(kind="show", plexSource=binding, downloadCategory="series",
+    assert body == dict(kind="show", plexSource=binding, downloadCategory="series", importMode="hardlink",
                         choices=dict(displayName="Series", mode="native", manager=None, profile="standard", visible=False),
                         destinations=[dict(root="/media/tv", relative="", plexFolder="/catalog/tv")])
     page.keyboard.press("Escape")

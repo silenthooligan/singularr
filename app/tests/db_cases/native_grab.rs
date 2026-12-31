@@ -462,6 +462,7 @@ impl IndexerSource for Offers {
 
 fn query(indexer: i64) -> IndexerQuery {
     IndexerQuery {
+        season: false,
         indexer,
         text: "Fixture Film 1999".into(),
         title: "Fixture Film".into(),
@@ -673,6 +674,7 @@ async fn enqueued(fx: &Fx, feed: &Feed, tmdb: i64, release: &str, actor: &str) -
         .unwrap();
     let mark = grabs::new_mark();
     let g = Grab {
+        asked: None,
         library: LibraryRef {
             id: fx.library["id"].as_str().unwrap().to_string(),
             revision: fx.library["revision"].as_i64().unwrap(),

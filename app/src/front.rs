@@ -264,7 +264,8 @@ async fn hand_off(current: &RwLock<Current>, req: Request) -> Response {
         || matches!(
             path,
             "/api/v1/integrations/plex/connection" | "/api/v1/whoami" | "/api/v1/health"
-        );
+        )
+        || path.starts_with("/api/v1/service-connections/");
     let guard = current.read().await;
     if !independent && guard.replacing {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();

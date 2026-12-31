@@ -182,6 +182,18 @@ fn unmatch(f: &mut FileRow, why: &str) {
     f.reason = Some(why.to_string());
 }
 
+/// Why a movie's download is refused as too short, with both running times in minutes.
+pub fn too_short(files: &[FileRow], runtime: Option<i32>) -> String {
+    let longest = files
+        .iter()
+        .filter_map(|f| f.probed().and_then(|p| p.seconds))
+        .fold(0.0, f64::max);
+    match runtime {
+        Some(minutes) => format!("{TOO_SHORT}: {:.0} of {minutes} minutes", longest / 60.0),
+        None => TOO_SHORT.to_string(),
+    }
+}
+
 /// Match the examined files of an import.
 pub fn match_files(
     row: &ImportRow,
@@ -404,6 +416,13 @@ fn episodes(
         f.episodes = numbers;
         f.matched_by = Some(by.to_string());
         taken += 1;
+    }
+    // One file of several that cannot be told waits for nobody: the others come in, and its
+    // episode stays missing.
+    if row.episodes.len() > 1 && taken > 0 {
+        for f in files.iter_mut().filter(|f| f.state == "unmatched") {
+            f.state = "skipped".to_string();
+        }
     }
     if files.iter().any(|f| f.state == "unmatched") || taken == 0 {
         return Matched::Unmatched(NEEDS_MATCH, files);

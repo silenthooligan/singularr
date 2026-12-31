@@ -188,6 +188,7 @@ async fn plex_connection_acknowledges_only_the_revision_still_current() {
         pool: t.pool.clone(),
         requested,
         applied: applied.clone(),
+        services: watch::channel(0).0,
     });
     let slow = routes::router(first.with_connection_updates(updates));
     let initial = r#"{"revision":0,"url":"http://plex-home","token":"test-secret-one"}"#;

@@ -85,6 +85,7 @@ pub mod search;
 pub mod sections;
 #[cfg(feature = "ssr")]
 pub mod server;
+pub mod service_connection;
 #[cfg(feature = "ssr")]
 pub mod setup;
 #[cfg(feature = "ssr")]

@@ -18,6 +18,28 @@ Expand **Monitoring and files** on a title. A missing explicit choice may inheri
 
 For an identified movie file or single episode with a bound profile, choose **Compare scores**. The manager supplies totals, formats and rejection reasons. Singularr uses the destination's configured profile when available. Without a selected Singularr destination, only a simulation under an explicit manager profile binding is shown. A missing or incomplete Plex snapshot cannot prove a title is absent. An accepted listing keeps up to 5,000 unlinked observations per section outside the catalog. To supply candidates, run an interactive search with the external manager for that file and scope first. The preview reuses up to 20 recent results for 30 minutes, skips unsafe response text and never searches or sends a grab. A restart clears the sample. Review competing queue claims, active schedules, category and destination ownership before changing anything.
 
+### After the titles moved
+
+A manager can stay connected for a while and only show what it would have done:
+
+1. In Radarr or Sonarr, switch off its download client and add **Torrent Blackhole** or **Usenet Blackhole** with an empty folder that no download client watches. Switch on **Save Magnet Files** for torrents. Give the manager's container read-only access to the media folders. It then takes releases, but nothing is downloaded, renamed or deleted.
+2. Switch off its import lists and its notifications. Otherwise it still adds titles and reports downloads that never happened.
+3. Open **Downloads → Compare**. The tab is there once a title has moved and its manager is still connected.
+
+Each movie and episode shows the newest release either side took since the move, with its quality and its points in the title's quality profile. A title the library is given later counts as soon as the manager lists it too.
+
+| Result | What it means |
+| --- | --- |
+| Same release | Both took the same one |
+| Same worth | Another release of the same quality and points |
+| Singularr better, Manager better | One is of a better quality, or has more points |
+| Manager only | Singularr took nothing. **Reason** says what its profile or its last search found |
+| Singularr only | The manager took nothing |
+
+A manager reads its folders on its own schedule, so it can take a release that Singularr has already imported. It also takes the same release again as long as nothing arrives; the drawer says how often. The line above the list says when each manager's history was last read. Scripts can read `GET /api/v1/activity/compared?days=30`.
+
+Remove the manager when the list holds no surprises. Its history stays.
+
 ## Rehearse a return to the previous manager
 
 Under **Compare with Singularr**, select one Plex section and open **Monitoring transfer**. Read the workflow checks for the saved mode. A successful search says nothing about download, import or playback. Missing credentials, unreadable files and delegated steps need separate attention. Counts in this panel describe the current selection on this page. A single matching identifier is only a starting point.
@@ -179,6 +201,8 @@ Open **Downloads → Wanted**. **Automatic search** lists each library Singularr
 | Hours between repeats | The shortest wait before the live source is asked for the same title again. Titles out for up to three days repeat after 6 hours, and up to two weeks after 24 hours, unless your setting is shorter. |
 | Search for | Missing titles alone, or upgrades too: held movies and episodes below the cutoff quality or the cutoff score of the library's quality profile. A profile with no cutoff looks for its best quality only. A file whose quality is not in the profile counts when its resolution is below every quality in it. Missing titles always go first. Protected titles are never searched for upgrades. |
 
+When a season has aired and the library lacks two or more of its episodes, releases of the whole season are judged too. The best one is taken once and brings every episode the library lacks. Episodes it already has stay as they are, unless the release is better and may replace them. While a season is still running, its episodes are looked for one at a time.
+
 A search never replaces a file. A better file waits until you confirm it, or the library [replaces it automatically](#replace-files-automatically). A title already in the queue, sent within a day or just imported is skipped. So is a release that was taken before and refused, failed or removed at import. Searches stop while integration sync is off, after a restore until you resume the workspace, and for an archived library. Choosing **Off** also stops a search that is on its way before it sends anything.
 
 Scripts can read `GET /api/v1/acquire/schedules` and `GET /api/v1/acquire/schedules/{library}/results`, and save with `PUT /api/v1/acquire/schedules/{library}` and the revision last read. An API key needs the `files` grant for them.
@@ -211,7 +235,7 @@ Scripts can read `GET /api/v1/acquire/schedules/{library}/replacements` and brin
 
 ## Rename or delete files
 
-In a library Singularr manages, open the title and choose **Rename or delete** beside **Files**. The placement worker makes the change. Switch on its **Rename a library's files** or **Delete a library's files** in **Settings → Integrations** first. Both are off until you do.
+In a library Singularr manages, open the title and choose **Rename, move or delete** beside **Files**. The placement worker makes the change. Switch on its **Rename a library's files** or **Delete a library's files** in **Settings → Integrations** first. Both are off until you do.
 
 1. Choose **Rename** or **Delete**. For a show, choose the season.
 2. Check the list and select the files. **Rename** starts with every file whose name differs from your saved file rule. **Delete** starts with none.
@@ -228,6 +252,26 @@ In a library Singularr manages, open the title and choose **Rename or delete** b
 **Downloads → Wanted → Deleted files** lists every deletion a library still keeps.
 
 Scripts can read `GET /api/v1/acquire/libraries/{library}/files` and send the files with their `review` to `POST /api/v1/acquire/libraries/{library}/files/changes`, with the owner's session or a key with the `files` grant. `POST /api/v1/acquire/file-changes/{id}/undo` takes a change back.
+
+### Keep a folder for a quality profile
+
+One library can hold HD and 4K titles in separate folders. In **Settings → Libraries**, open the library and give each folder its **Titles**: any quality profile, or one of them.
+
+- A new title is made in the folder of its profile. Without one, it goes to a folder for any profile.
+- When a title takes another profile, its folder moves. Switch on **Move a title's folder to another folder of its library** under the placement worker for that.
+- A title with a folder chosen for it alone stays there.
+- A folder kept for a 4K profile lets the library take [4K requests](household-requests.md#choose-separate-hd-and-4k-libraries) beside HD ones.
+
+### Move a title to another folder
+
+A library with several folders, such as one for HD and one for 4K, can move a title from one to the other. Switch on **Move a title's folder to another folder of its library** under the placement worker first. Then choose **Move** in the same window, and the folder it goes to.
+
+- The title's whole folder moves in one step, with everything in it. If a folder of the same name is already there, nothing moves.
+- **Undo move** takes it back. A file replaced or deleted before the move returns only once the folder is back.
+- An open import of the title, or a file of it in processing, holds the move until it is done.
+- Both folders must lie under one mount of the placement worker. Two mounts count as two disks, even when they are folders of the same one. Mount their common parent once.
+- A flow that [gives a movie another quality profile](configuration.md#a-smaller-file-under-another-quality-profile) moves its folder too, when that profile has a folder of its own.
+- Scripts send `action` as `move`, with the `folder` and one of the `folders` the files' list gives as `to`.
 
 ## Import a finished download by hand
 

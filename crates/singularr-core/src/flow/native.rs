@@ -172,6 +172,8 @@ pub fn cannot(step: &Step) -> Option<&'static str> {
                 Some("languages")
             } else if a.commentary == Some(Tracks::Drop) {
                 Some("commentary")
+            } else if a.dubs == Some(Tracks::Drop) {
+                Some("dubs")
             } else if a.asr == Some(true) {
                 Some("asr")
             } else if a.never_above_source == Some(true) {

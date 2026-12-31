@@ -72,6 +72,8 @@ pub struct IndexerQuery {
     pub title: String,
     pub year: Option<i32>,
     pub episode: Option<(i32, i32)>,
+    /// Every release of that episode's season, not of the episode alone.
+    pub season: bool,
     pub tmdb: i64,
     pub tvdb: Option<i64>,
     pub imdb: Option<i64>,

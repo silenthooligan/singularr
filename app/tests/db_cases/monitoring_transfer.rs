@@ -508,6 +508,26 @@ async fn numbers_have_to_match_only_where_they_decide_something() {
         left(&review().await),
         [(50, "TMDB links another TVDB series".to_string())]
     );
+    // The number belongs to an empty record: the show stays, or nothing of it is ever looked for.
+    for empty in [&[][..], &[(0, 0), (1, 0)]] {
+        tmdb(json!(null), empty);
+        assert_eq!(
+            left(&review().await),
+            [(50, "TMDB lists no episodes of this show".to_string())]
+        );
+    }
+    // Two seasons TMDB does not have yet: the show moves, and the review names them.
+    sonarr(&[
+        (1, true, &[true]),
+        (2, true, &[true]),
+        (3, true, &[true]),
+        (4, true, &[]),
+    ]);
+    tmdb(json!(700), &[(1, 1)]);
+    let plan = review().await;
+    assert_eq!(choices(&plan), [(None, true), (Some(1), true)]);
+    assert_eq!(plan["notes"][0]["reason"], "Not on TMDB yet: season 2, 3");
+    sonarr(&[(0, false, &[true, false]), (1, true, &[true])]);
 
     // One series without an answer stays for the next review, and the others move. Without an
     // answer for any of them the review names the service.

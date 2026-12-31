@@ -5,7 +5,7 @@ use crate::core::journal::{JournalTx, event};
 use crate::requests::policy::RequestQuality;
 use crate::{catalog::defined::DefinedLibrary, policy::ActivePolicy};
 use serde::{Deserialize, Serialize};
-use singularr_core::{Quality, Resolution};
+use singularr_core::{Quality, Resolution, policy::Lane};
 use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 
@@ -117,15 +117,34 @@ pub(crate) fn resolution(ladder: &[Vec<String>]) -> Result<RequestQuality, Ladde
     selection.ok_or(LadderIssue::ProfileMissing)
 }
 
+/// The qualities a library takes requests for, each with the profile that serves it: the
+/// library's own first, then the profiles it keeps a folder for. One library can hold HD and 4K
+/// titles, each title in one quality.
+pub(crate) fn offered<'a>(
+    library: &DefinedLibrary,
+    policy: &'a ActivePolicy,
+) -> Vec<(RequestQuality, &'a Lane)> {
+    let definition = &library.definition;
+    let mut out: Vec<(RequestQuality, &Lane)> = Vec::new();
+    let kept = definition.destinations.iter().map(|d| d.profile.as_deref());
+    for id in std::iter::once(definition.choices.profile.as_deref())
+        .chain(kept)
+        .flatten()
+    {
+        if let Some(lane) = policy.policy.lane(id)
+            && let Ok(quality) = resolution(&lane.ladder)
+            && !out.iter().any(|(q, _)| *q == quality)
+        {
+            out.push((quality, lane));
+        }
+    }
+    out
+}
+
 pub(crate) fn legacy_hd(library: &DefinedLibrary, policy: &ActivePolicy) -> bool {
-    library
-        .definition
-        .choices
-        .profile
-        .as_deref()
-        .and_then(|id| policy.policy.lane(id))
-        .and_then(|lane| resolution(&lane.ladder).ok())
-        == Some(RequestQuality::Hd)
+    offered(library, policy)
+        .iter()
+        .any(|(quality, _)| *quality == RequestQuality::Hd)
 }
 
 /// None means a legacy, unbound request. Never turn stale proof into an unbound request.
@@ -136,10 +155,11 @@ pub(crate) struct Pin {
     pub profile_hash: String,
     pub current: bool,
     pub checked: bool,
+    pub is_4k: bool,
 }
 pub(crate) async fn pin(pool: &PgPool, id: i64) -> Result<Option<Pin>, sqlx::Error> {
     sqlx::query_as("SELECT i.target_library AS id, i.target_library_revision AS revision,
-            i.target_profile_hash AS profile_hash, i.target_revision IS NOT NULL AS checked,
+            i.target_profile_hash AS profile_hash, i.target_revision IS NOT NULL AS checked, i.is_4k,
             coalesce(i.target_revision,0)=0 OR EXISTS (
               SELECT FROM request_targets t WHERE t.kind=i.kind AND t.is_4k=i.is_4k
               AND t.revision=i.target_revision AND t.library_id=i.target_library

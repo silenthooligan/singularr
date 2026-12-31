@@ -134,7 +134,8 @@
 
     function counts(l) {
       const c = l.counts;
-      return [l.mode === 'off' && !l.revision ? '' : `${fmt.num(c.read)} of ${fmt.num(c.videos)} videos read`, MQ.plural(c.missing, 'missing', 'missing'),
+      const read = c.videos ? `${fmt.num(c.read)} of ${fmt.num(c.videos)} videos read` : 'No video files yet';
+      return [l.mode === 'off' && !l.revision ? '' : read, MQ.plural(c.missing, 'missing', 'missing'),
         c.waiting ? `${fmt.num(c.waiting)} not searched` : '', c.unclear ? `${fmt.num(c.unclear)} not known` : '',
         c.trial ? MQ.plural(c.trial, 'trial choice') : '', c.taken ? `${fmt.num(c.taken)} added in 7 d` : '',
         c.made ? `${fmt.num(c.made)} made with Whisper` : '', c.translated ? `${fmt.num(c.translated)} translated with AI` : '', c.moved ? `${fmt.num(c.moved)} retimed` : '', c.working ? `${fmt.num(c.working)} in progress` : '',
@@ -147,15 +148,17 @@
       return [PROVIDER, `${fmt.num(p.remaining)}${p.allowed ? ' of ' + fmt.num(p.allowed) : ''} downloads left`,
         p.resetsAt ? `Resets ${fmt.datetime(p.resetsAt)}` : ''].filter(Boolean).join(' · ');
     }
+    /* The owner connects a service in Settings. */
+    const connect = type => (MQ.caller?.kind === 'owner' ? html`<a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', configure: type })}">Connect</a>` : '');
     function problems(l) {
       const p = data.provider, stop = (state, text, link) => html`<p class="ss-problem" role="status">${MQ.stateDot('failed', state)} ${text} ${link ? settings : ''}</p>`;
       return html`${!l.linked ? html`<p class="ss-problem" role="status">${MQ.stateDot('failed', 'Not searching')} No linked media server library
           <a class="mq-link" href="${MQ.to('settings', null, { tab: 'libraries' })}">Library settings</a></p>` : ''}
-        ${p.needs ? stop('Not configured', html`${PROVIDER} needs <code>${p.needs}</code>`) : ''}
+        ${p.needs ? stop('Not connected', html`Searching needs ${PROVIDER}. ${connect('opensubtitles')}`) : ''}
         ${!p.needs && !data.canDownload ? stop('Not downloading', `Downloads from ${PROVIDER} are read-only.`, true) : ''}
-        ${l.whisper !== 'off' && data.whisperNeeds ? stop('Not configured', html`Whisper needs <code>${data.whisperNeeds}</code>`) : ''}
+        ${l.whisper !== 'off' && data.whisperNeeds ? stop('Not connected', html`Making subtitles needs a Whisper service. ${connect('whisper')}`) : ''}
         ${l.whisper !== 'off' && !data.whisperNeeds && !data.canMake ? stop('Not making', 'Whisper may not make subtitles.', true) : ''}
-        ${l.ai && data.aiNeeds ? stop('Not configured', html`The AI service needs <code>${data.aiNeeds}</code>`) : ''}
+        ${l.ai && data.aiNeeds ? stop('Not connected', html`Translating needs an AI service. ${connect('ai')}`) : ''}
         ${l.ai && !data.aiNeeds && !data.canTranslate ? stop('Not translating', 'The AI service may not translate subtitles.', true) : ''}
         ${!data.canWrite ? stop('Not writing', 'The placement worker may not write subtitles.', true) : ''}
         ${p.problem ? stop('Paused', p.problem + (p.holdUntil ? ` · Until ${fmt.datetime(p.holdUntil)}` : '')) : ''}

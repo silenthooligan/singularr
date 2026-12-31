@@ -130,7 +130,9 @@ fn route(b: &TargetBinding, list: &[RequestTarget], settings: &ApprovalSettings)
     } else {
         RequestQuality::Hd
     };
-    let mut same = list.iter().filter(|t| t.kind == b.kind);
+    let mut same = list
+        .iter()
+        .filter(|t| t.kind == b.kind && t.quality == Some(quality));
     let active = b.library.as_ref().filter(|_| settings.enabled);
     let chosen = if let Some(id) = active {
         same.find(|t| {
@@ -139,12 +141,13 @@ fn route(b: &TargetBinding, list: &[RequestTarget], settings: &ApprovalSettings)
                 && Some(t.profile_hash.as_str()) == b.profile_hash.as_deref()
         })
     } else {
+        // Automatic is the only library of its kind, whatever qualities it takes.
         let first = same.next();
-        if b.is_4k || same.next().is_some() {
-            None
-        } else {
-            first
-        }
+        let only = list
+            .iter()
+            .filter(|t| t.kind == b.kind)
+            .all(|t| first.is_some_and(|f| f.library == t.library));
+        first.filter(|_| only && !b.is_4k)
     };
     CutoverRoute {
         kind: b.kind.clone(),
@@ -268,23 +271,18 @@ mod tests {
         };
         let hd = route(&b, &[target(RequestQuality::Hd)], &settings);
         assert!(hd.ready && hd.offered && !hd.explicit);
-        assert!(
-            !route(
-                &b,
-                &[target(RequestQuality::Hd), target(RequestQuality::FourK)],
-                &settings
-            )
-            .ready
-        );
+        // One library that takes both stays the automatic one; a second library needs a choice.
+        let both = [target(RequestQuality::Hd), target(RequestQuality::FourK)];
+        assert!(route(&b, &both, &settings).ready);
+        let mut second = target(RequestQuality::FourK);
+        second.library = "film-4k".into();
+        let two = [target(RequestQuality::Hd), second];
+        assert!(!route(&b, &two, &settings).ready);
         b.library = Some("film".into());
         b.library_revision = Some(1);
         b.profile_hash = Some("hash".into());
         settings.enabled = false;
-        let dormant = route(
-            &b,
-            &[target(RequestQuality::Hd), target(RequestQuality::FourK)],
-            &settings,
-        );
+        let dormant = route(&b, &two, &settings);
         assert!(dormant.inactive_binding && !dormant.ready && !dormant.explicit && dormant.offered);
         let single = route(&b, &[target(RequestQuality::Hd)], &settings);
         assert!(single.inactive_binding && single.ready && !single.explicit);

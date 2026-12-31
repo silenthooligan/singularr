@@ -172,6 +172,11 @@ button.fl-cell:hover { background: var(--head); }
 .fl-form { display: grid; gap: 12px; }
 .fl-toml { inline-size: 100%; font-size: var(--fs-sm); }
 .fl-export { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.fl-runner { display: grid; gap: 12px; }
+.fl-runner p, .fl-runner ol { margin: 0; }
+.fl-runner ol { display: grid; gap: 8px; padding-inline-start: 20px; list-style: decimal; }
+.fl-runner code { display: block; margin-block-start: 4px; overflow-wrap: anywhere; }
+.fl-runner-state { color: var(--tone); font-weight: 600; }
 .fl-export li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 
 @media (max-width: 900px) {

@@ -82,6 +82,10 @@ pub struct Wanted {
     pub known: Option<Known>,
     /// A show's season and one episode of it. `None`: a movie.
     pub episode: Option<(i32, i32)>,
+    /// The season of that episode, when a release that brings others of it too may be taken.
+    /// `None`: a release of that episode alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<Season>,
     /// The movie edition asked for, as written: `Director's Cut`, `directors-cut`.
     pub edition: Option<String>,
     /// The title's original language, an English name.
@@ -124,6 +128,37 @@ impl Wanted {
         editions
             .key_for(text)
             .or_else(|| editions.read_text(text).map(|r| r.key))
+    }
+}
+
+/// A season as a library sees it, so a release that brings several of its episodes is judged for
+/// each of them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Season {
+    /// Every episode the season lists, by its number.
+    pub episodes: BTreeMap<i32, Slot>,
+    /// A better file of the release may take the place of one held.
+    pub better: bool,
+}
+
+/// One episode of a [`Season`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Slot {
+    pub aired: bool,
+    /// The library wants it: monitored, or asked for.
+    pub wanted: bool,
+    pub held: Holding,
+}
+
+impl Season {
+    /// What was known of the season, as a fingerprint: [`Holding::fingerprint`] of each episode.
+    pub fn fingerprint(&self) -> String {
+        let mut lines = vec![self.better.to_string()];
+        for (n, slot) in &self.episodes {
+            let held = slot.held.fingerprint();
+            lines.push(format!("{n} {} {} {held}", slot.aired, slot.wanted));
+        }
+        crate::guide::blob::sha1_hex(lines.join("\n").as_bytes())
     }
 }
 
@@ -288,6 +323,8 @@ pub struct Identity {
     pub episodes: Vec<i32>,
     /// The name is a season pack.
     pub pack: bool,
+    /// The episodes it brings, when it brings others than the one searched for ([`Wanted::season`]).
+    pub covers: Vec<i32>,
     /// The cut the name names, with the words that named it.
     pub edition: EditionRead,
     /// Every reason against the identity.
@@ -475,6 +512,7 @@ pub fn identify(
         season: parsed.season.map(i32::from),
         episodes: parsed.episodes.iter().copied().map(i32::from).collect(),
         pack: parsed.kind == MediaKind::SeasonPack,
+        covers: Vec::new(),
         edition: editions.read_release(parsed),
         reasons: Vec::new(),
         asks: None,
@@ -567,6 +605,9 @@ pub fn identify(
         }
     }
     if let Some((season, episode)) = wanted.episode {
+        if parsed.last_season.is_some() {
+            return mismatch(identity, "several_seasons", "Several seasons");
+        }
         match EpisodeCoverage::compare(
             season,
             Some(episode),
@@ -579,7 +620,19 @@ pub fn identify(
                 return mismatch(identity, "other_episode", "Other episode");
             }
             EpisodeCoverage::IncludesOtherEpisodes => {
-                return mismatch(identity, "episode_bundle", "Includes other episodes");
+                let Some(season) = &wanted.season else {
+                    return mismatch(identity, "episode_bundle", "Includes other episodes");
+                };
+                let mut covers = identity.episodes.clone();
+                if identity.pack {
+                    covers = season.episodes.keys().copied().collect();
+                }
+                covers.sort_unstable();
+                covers.dedup();
+                if covers.iter().any(|n| !season.episodes.contains_key(n)) {
+                    return mismatch(identity, "unlisted_episode", "Episode not listed");
+                }
+                identity.covers = covers;
             }
             EpisodeCoverage::Unconfirmed => {
                 ambiguous(&mut identity, "unconfirmed_episode", "Episode unconfirmed");
@@ -753,6 +806,9 @@ pub struct Candidate {
     pub reasons: Vec<Reason>,
     /// What taking it would do to the current file: `No file held`, `Better quality`.
     pub outcome: Option<Reason>,
+    /// The episodes a grab of it is for: the one searched for, and of a release of several those
+    /// it fills or betters; every one it brings while it is not taken. None: a movie.
+    pub episodes: Vec<i32>,
     /// Taken by the profile, from a matched identity, over the current file.
     pub accepted: bool,
     /// The policy and the files it was judged against.
@@ -1021,8 +1077,15 @@ fn assess_in(
     } = *judge;
     let cuts = wanted_cuts(wanted, holding, editions);
     let identity = identify(wanted, offer, &parsed, editions, &cuts);
+    let episodes = match wanted.episode {
+        Some((_, n)) if identity.covers.is_empty() => vec![n],
+        _ => identity.covers.clone(),
+    };
     let ctx = EvalContext {
-        size_bytes: offer.size,
+        // A release of several episodes is judged by the size of one.
+        size_bytes: offer
+            .size
+            .map(|n| n / u64::try_from(episodes.len().max(1)).unwrap_or(1)),
         title_tags: wanted.tags.clone(),
         original_language: wanted.language.clone(),
         indexer_flags: offer.flags.clone(),
@@ -1042,6 +1105,7 @@ fn assess_in(
         floor: None,
         parts: Vec::new(),
         outcome: None,
+        episodes,
         accepted: false,
         basis: Basis {
             policy: policy_hash.to_string(),
@@ -1079,26 +1143,20 @@ fn assess_in(
             _ => &[],
         };
         if !matches!(holding, Holding::Unread) {
-            let held = against(policy, lane, files, &c.identity, wanted.episode.is_some());
-            let margin = held
-                .as_ref()
-                .map(|(_, v)| v.score.saturating_add(lane.upgrade_step));
-            let d = compare(
-                policy,
-                lane,
-                held.as_ref().map(|(f, v)| (&f.parsed, &f.ctx, v.clone())),
-                &c.parsed,
-                &c.ctx,
-                scored.verdict,
-            );
-            let (reason, taken) = compared(&d, lane, held.is_none() && !files.is_empty());
-            // An upgrade by its score alone holds only if it keeps the margin over the current
-            // file with every undecided rule against it.
-            if reason.code == "better_score" && margin.is_some_and(|m| floor < m) {
-                not_passed(Kind::Current, &scored.undecided, &mut refused, &mut c.parts);
-            } else if taken {
-                c.outcome = Some(reason);
-            } else {
+            match versus(policy, lane, files, &c, wanted.episode.is_some(), &scored) {
+                Versus::Taken(reason) => c.outcome = Some(reason),
+                Versus::Doubtful => {
+                    not_passed(Kind::Current, &scored.undecided, &mut refused, &mut c.parts);
+                }
+                Versus::Refused(reason) => refused.push(reason),
+            }
+        }
+    }
+    if refused.is_empty() && !c.identity.covers.is_empty() {
+        match several(judge, &c, &scored) {
+            Ok(episodes) => c.episodes = episodes,
+            Err(reason) => {
+                c.outcome = None;
                 refused.push(reason);
             }
         }
@@ -1108,10 +1166,90 @@ fn assess_in(
     c
 }
 
+/// A release against the files held for one movie or episode.
+enum Versus {
+    Taken(Reason),
+    /// Better by its score alone, without the margin once every undecided rule is held against it.
+    Doubtful,
+    Refused(Reason),
+}
+
+fn versus(
+    policy: &Policy,
+    lane: &Lane,
+    files: &[HeldFile],
+    c: &Candidate,
+    episode: bool,
+    scored: &Scored,
+) -> Versus {
+    let held = against(policy, lane, files, &c.identity, episode);
+    let margin = held
+        .as_ref()
+        .map(|(_, v)| v.score.saturating_add(lane.upgrade_step));
+    let d = compare(
+        policy,
+        lane,
+        held.as_ref().map(|(f, v)| (&f.parsed, &f.ctx, v.clone())),
+        &c.parsed,
+        &c.ctx,
+        scored.verdict.clone(),
+    );
+    let (reason, taken) = compared(&d, lane, held.is_none() && !files.is_empty());
+    if reason.code == "better_score" && margin.is_some_and(|m| scored.floor() < m) {
+        Versus::Doubtful
+    } else if taken {
+        Versus::Taken(reason)
+    } else {
+        Versus::Refused(reason)
+    }
+}
+
+/// The episodes a release of several fills or betters, the one searched for among them, or why it
+/// is not taken: one of them has not aired, or more than half of them would be of no use.
+fn several(judge: &Judge<'_>, c: &Candidate, scored: &Scored) -> Result<Vec<i32>, Reason> {
+    let covers = &c.identity.covers;
+    let (Some((_, asked)), Some(season)) = (judge.wanted.episode, &judge.wanted.season) else {
+        return Ok(covers.clone());
+    };
+    if covers.iter().any(|n| !season.episodes[n].aired) {
+        return Err(Reason::new(Kind::Current, "not_all_aired", "Not all aired"));
+    }
+    let used = |n: &i32| {
+        let slot = &season.episodes[n];
+        *n == asked
+            || slot.wanted
+                && match &slot.held {
+                    Holding::Nothing => true,
+                    Holding::Unread => false,
+                    // No release takes the place of several files, or of one that holds others too.
+                    Holding::Files(files) => {
+                        season.better
+                            && files.len() == 1
+                            && files[0].parsed.episodes.len() <= 1
+                            && matches!(
+                                versus(judge.policy, judge.lane, files, c, true, scored),
+                                Versus::Taken(_)
+                            )
+                    }
+                }
+    };
+    let used: Vec<i32> = covers.iter().copied().filter(used).collect();
+    if used.len() * 2 < covers.len() {
+        return Err(
+            Reason::new(Kind::Current, "few_episodes", "Few episodes wanted").with(format!(
+                "{} of {}",
+                used.len(),
+                covers.len()
+            )),
+        );
+    }
+    Ok(used)
+}
+
 /// The order of preference: the releases that are taken, or that only an ambiguous identity
 /// stops, first, by their step on the ladder, their score with every undecided rule against
 /// them held (a release that may lose 60 points to what its name leaves open does not pass a
-/// known one for them), the source's priority, the seeders; then the rest by that score. The
+/// known one for them), the episodes they bring, the source's priority, the seeders; then the rest by that score. The
 /// name and the source settle the rest, so the order never depends on the order the sources
 /// answered in.
 pub fn prefer(a: &Candidate, b: &Candidate) -> Ordering {
@@ -1126,6 +1264,7 @@ pub fn prefer(a: &Candidate, b: &Candidate) -> Ordering {
     };
     first
         .then(by_profile)
+        .then_with(|| b.episodes.len().cmp(&a.episodes.len()))
         .then_with(|| a.offer.priority.cmp(&b.offer.priority))
         .then_with(|| b.offer.seeders.cmp(&a.offer.seeders))
         .then_with(|| a.offer.name.cmp(&b.offer.name))

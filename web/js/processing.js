@@ -255,6 +255,13 @@
     if (s.state === 'skipped') return Array.isArray(notes) && typeof notes[0] === 'string' && notes[0] ? notes[0] : 'Skipped';
     return typeof reason === 'string' ? reason : '';
   };
+  /* What an audio step was told of its tracks: each one's tag beside the language heard in it. */
+  const speechBlock = heard => {
+    const rows = (Array.isArray(heard) ? heard : []).filter(t => t && Number.isInteger(t.index)).map(t => [`Track ${t.index}`,
+      MQ.join([!t.tagged || t.tagged === 'und' ? 'No language tag' : `Tagged ${fmt.lang(t.tagged)}`,
+        !t.heard ? 'Not listened to' : t.heard === 'und' ? 'No language heard' : `${fmt.lang(t.heard)} heard`], ' · ')]);
+    return rows.length ? MQ.kv(rows) : '';
+  };
   const code = v => html`<pre class="mq-code">${JSON.stringify(v, null, 2)}</pre>`;
   /* The checks the hand-back made of a verify step's output (tracks agree, video coverage, size share), each with
      its verdict, its value and its bound, and why one failed. A share is written as a percentage, a tolerance in
@@ -295,7 +302,7 @@
   const IDENTITY = { match: 'Same file', match_content: 'Same content', imported: 'Imported', unreadable: 'Not readable', size_changed: 'Size changed', another_file: 'Another file', no_file: 'No file', unverified: 'Not verified' };
   const stateMark = (word, tone) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${word}</span>`;
   /* The profile change's end: done, failed, canceled, else on its way. */
-  const afterMark = a => (a.done ? stateMark('Completed', 'ok') : a.state === 'failed' ? stateMark('Failed', 'bad') : a.state === 'cancelled' ? stateMark('Canceled', 'mute') : stateMark(a.state === 'unknown' ? 'Unconfirmed' : 'Awaiting confirmation', a.state === 'unknown' ? 'warn' : 'proc'));
+  const afterMark = a => (a.done ? stateMark('Completed', 'ok') : a.state === 'returned' ? stateMark('Undone', 'mute') : a.state === 'failed' ? stateMark('Failed', 'bad') : a.state === 'cancelled' ? stateMark('Canceled', 'mute') : stateMark(a.state === 'unknown' ? 'Unconfirmed' : 'Awaiting confirmation', a.state === 'unknown' ? 'warn' : 'proc'));
   /* The original the placement worker keeps for a replaced file: its size, its release, or why it is held. */
   const originalKept = h => h.released?.held ? html`Kept <span class="muted">${h.released.held}</span>`
     : h.released ? html`Released${h.released.at ? html` <span class="muted">${fmt.datetime(h.released.at)}</span>` : ''}`
@@ -322,10 +329,11 @@
     return html`
       ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : /by_condition$/.test(k.what) ? 'Settings by condition' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
       ${c.run?.trial ? '' : outputBlock(c.plan?.output, c.handback?.naming)}
-      ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${s.kind === 'verify' ? checksBlock(s.evidence?.handback) : ''}${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
+      ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${s.kind === 'verify' ? checksBlock(s.evidence?.handback) : ''}${s.kind === 'audio' ? speechBlock(s.evidence?.measured?.speech) : ''}${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
       ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
       ${c.run?.trial ? '' : handbackBlock(c.handback)}
       ${c.retryBlocked ? html`<p class="muted">${c.retryBlocked}. Retry is unavailable.</p>` : ''}
+      ${c.canRemoveFiles ? html`<div class="mq-row" style="margin-top:12px"><button type="button" class="mq-btn mq-btn--sm" data-remove-files>${icon('trash', 'mq-icon--sm')}Remove files</button></div>` : c.run?.trial && c.run.folderRemoved ? html`<p class="muted">Files removed</p>` : ''}
       ${c.canRetry || c.canCancel ? restricted ? html`<p class="muted">Retry and cancellation require Processing runs access.</p>` : html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>${c.run?.trial ? 'Retry verification' : 'Retry'}</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
   }
   function controllerActions(el, run, d, opts, refreshTrial) {
@@ -337,9 +345,11 @@
         return;
       }
       if (r.ok) { MQ.toast(typeof word === 'function' ? word(r.data || {}) : word, 'ok'); d.close?.(); drawer(r.data && r.data.id ? { ...run, state: r.data.state, detail: r.data.detail } : run, opts); }
-      else MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn't ${path} run</span>` : `Couldn't ${path} run`, 'bad');
+      else MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn't ${path === 'remove-files' ? 'remove files' : `${path} run`}</span>` : `Couldn't ${path === 'remove-files' ? 'remove files' : `${path} run`}`, 'bad');
     };
     const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', run.controller?.run?.trial ? 'Verifying trial' : ['import', 'after', 'confirm', 'verify'].includes(run.controller?.run?.failure) ? 'Importing' : 'Queued'));
+    const remove = $('[data-remove-files]', el);
+    if (remove) remove.addEventListener('click', () => MQ.ask('Remove the trial files?', 'The library file stays.', 'Remove files', { danger: true }).then(yes => { if (yes) again('remove-files', 'Removed'); }));
     const cancel = $('[data-cancel]', el);
     /* A run that closes at once is Canceled; one whose act settles first, or whose import went through, goes on. */
     if (cancel) cancel.addEventListener('click', () => MQ.ask('Cancel this run?', '', 'Cancel run', { danger: true }).then(yes => { if (yes) again('cancel', a => (a.state === 'cancelled' ? 'Canceled' : 'Cancel asked')); }));

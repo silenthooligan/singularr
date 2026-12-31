@@ -1,12 +1,14 @@
 /* A title's files in a library Singularr manages, on its title page: read from the disk, then renamed to the naming
    convention or deleted, the picked ones together. A subtitle or an artwork file with a video's name goes with it.
+   In a library with several folders the title's folder can move to another one, with everything in it.
    Below, what was changed, each with the way back. The owner's. Nothing moves before the button in the footer, and
    the server refuses a file that is not as it was shown. */
 (() => {
   'use strict';
   const { $, $$, html, raw, fmt } = MQ;
   const STATE = { waiting: ['Waiting', 'info'], failed: ['Failed', 'bad'], restoring: ['Restoring', 'info'], restored: ['Restored', 'ok'], removed: ['Removed for good', 'mute'], lost: ['Cannot be restored', 'bad'] };
-  const DONE = { rename: ['Renamed', 'ok'], delete: ['Deleted', 'warn'] };
+  const DONE = { rename: ['Renamed', 'ok'], delete: ['Deleted', 'warn'], move: ['Moved', 'ok'] };
+  const BACK = { rename: 'Undo rename', move: 'Undo move', delete: 'Restore' };
   const open = c => c.state === 'waiting' || c.state === 'restoring';
   const dot = ([label, tone]) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${label}</span>`;
   /* What follows the video's own name: `.en.srt`, `-poster.jpg`. */
@@ -17,15 +19,15 @@
   MQ.fileChange = c => {
     const first = c.files[0];
     return { state: dot(STATE[c.state] || DONE[c.action] || [c.state, 'mute']),
-      what: c.files.length > 1 ? html`${MQ.plural(c.files.length, 'file')}<small>${first.name} and ${fmt.num(c.files.length - 1)} more</small>`
+      what: c.action === 'move' ? html`${first?.to || ''}<small>From ${first?.name || ''}</small>` : c.files.length > 1 ? html`${MQ.plural(c.files.length, 'file')}<small>${first.name} and ${fmt.num(c.files.length - 1)} more</small>`
         : html`${first?.name || ''}${first?.to ? html`<small>New name: ${first.to}</small>` : ''}`,
       until: c.goesAt ? `Kept until ${fmt.datetime(c.goesAt)}` : c.action === 'delete' && c.state === 'done' && !c.problem ? 'Kept' : '',
-      back: c.state === 'done' ? (c.action === 'rename' ? 'Undo rename' : 'Restore') : '' };
+      back: c.state === 'done' ? BACK[c.action] || '' : '' };
   };
 
   MQ.titleFiles = ({ kind, tmdb, title, library, season = null, libraries }) => {
     const show = kind === 'show';
-    const st = { library: libraries.some(l => l.id === library) ? library : libraries[0].id, season, action: 'rename', picked: new Set(), view: null, changes: [], stop: true, sending: false };
+    const st = { library: libraries.some(l => l.id === library) ? library : libraries[0].id, season, action: 'rename', to: '', picked: new Set(), view: null, changes: [], stop: true, sending: false };
     let reads = 0, timer = 0, closed = false;
     const dlg = MQ.dialog({
       title: `Files · ${title}`, wide: true, canClose: () => !st.sending,
@@ -36,7 +38,9 @@
     const host = $('[data-title-files]', dlg.el), go = $('[data-tf-go]', dlg.el);
     const path = (rest = '') => `/acquire/libraries/${encodeURIComponent(st.library)}/files${rest}`;
     const able = f => (st.action === 'rename' ? f.status === 'changed' : !f.kept);
-    const allowed = () => (st.action === 'rename' ? st.view.canRename : st.view.canDelete);
+    const moving = () => st.action === 'move';
+    const movable = () => Boolean(st.view?.folder && !st.view.problem && st.view.folders?.length);
+    const allowed = () => (moving() ? st.view.canMove : st.action === 'rename' ? st.view.canRename : st.view.canDelete);
     const picked = () => (st.view?.files || []).filter(f => st.picked.has(f.path));
 
     /* A rename starts with every file it would change; a deletion with none. */
@@ -62,11 +66,17 @@
         <tbody>${v.files.map(file)}</tbody></table></div>
         ${v.others ? html`<p class="muted">${MQ.plural(v.others, 'other file')} in the folder ${v.others === 1 ? 'stays' : 'stay'}</p>` : ''}`;
     }
+    /* Where the title's folder can go. */
+    function places() {
+      const v = st.view;
+      return html`<div class="tf-move"><label>Move to <select class="mq-select" data-tf-to${raw(allowed() && !v.folderKept ? '' : ' disabled')}>${v.folders.map(f => html`<option value="${f}"${raw(f === st.to ? ' selected' : '')}>${f}</option>`)}</select></label>
+        ${v.folderKept ? html`<p role="status"><b>Cannot move now</b> ${v.folderKept}</p>` : html`<p class="muted">Everything in the folder moves along</p>`}</div>`;
+    }
     function rules() {
       const v = st.view;
-      if (!allowed()) return html`<p class="tf-access" role="status">${dot(['Read-only', 'warn'])} Needs write access to ${st.action} files
+      if (!allowed()) return html`<p class="tf-access" role="status">${dot(['Read-only', 'warn'])} Needs write access to ${moving() ? 'move folders' : `${st.action} files`}
         <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations' })}">Open Integrations</a></p>`;
-      if (st.action === 'rename' || !v.files.length) return '';
+      if (st.action !== 'delete' || !v.files.length) return '';
       return html`${v.files.some(f => f.monitored) ? html`<label class="tf-stop"><input type="checkbox" data-tf-stop${raw(st.stop ? ' checked' : '')}><span>${show ? 'Unmonitor these episodes' : 'Unmonitor this movie'}<small>Otherwise searched for again</small></span></label>` : ''}
         <p>${v.keepDays ? `Can be restored for ${MQ.plural(v.keepDays, 'day')}, then removed for good` : 'Can be restored. Disk space is not freed without a retention time'}
           <a class="mq-link" href="${MQ.to('activity', null, { tab: 'wanted' })}">Retention</a></p>`;
@@ -83,11 +93,16 @@
     }
     /* The footer's button: what it does, to how many files. */
     function count() {
+      go.classList.toggle('mq-btn--danger', st.action === 'delete');
+      go.classList.toggle('mq-btn--primary', st.action !== 'delete');
+      if (moving()) {
+        go.textContent = 'Move folder';
+        go.disabled = st.sending || !allowed() || Boolean(st.view.folderKept) || !st.to;
+        return;
+      }
       const files = picked(), n = files.length;
       const verb = st.action === 'rename' ? 'Rename' : 'Delete';
       go.textContent = n ? `${verb} ${MQ.plural(n, 'file')}${st.action === 'delete' ? `, ${fmt.size(files.reduce((sum, f) => sum + f.size + f.companions.reduce((s, c) => s + c.size, 0), 0))}` : ''}` : verb;
-      go.classList.toggle('mq-btn--danger', st.action === 'delete');
-      go.classList.toggle('mq-btn--primary', st.action === 'rename');
       go.disabled = !n || st.sending || !allowed();
       const all = $('[data-tf-all]', host), can = $$('[data-tf-pick]:not(:disabled)', host).length;
       if (all) { all.checked = n > 0 && n === can; all.indeterminate = n > 0 && n < can; all.disabled = !can; }
@@ -95,14 +110,15 @@
       if (stop) stop.hidden = !files.some(f => f.monitored);
     }
     function body() {
-      $('[data-tf-body]', host).innerHTML = String(html`${list()}${rules()}`);
+      $('[data-tf-body]', host).innerHTML = String(html`${moving() ? places() : list()}${rules()}`);
       count();
     }
     function draw() {
       const v = st.view;
+      const actions = [['rename', 'Rename'], ['delete', 'Delete'], ...(movable() ? [['move', 'Move']] : [])];
       const option = (value, now, label) => html`<option value="${value}"${raw(String(value) === String(now) ? ' selected' : '')}>${label}</option>`;
       host.innerHTML = String(html`<div class="tf-bar">
-          <div class="mq-seg" role="group" aria-label="Action">${[['rename', 'Rename'], ['delete', 'Delete']].map(([a, label]) => html`<button type="button" data-tf-action="${a}" aria-pressed="${a === st.action}">${label}</button>`)}</div>
+          <div class="mq-seg" role="group" aria-label="Action">${actions.map(([a, label]) => html`<button type="button" data-tf-action="${a}" aria-pressed="${a === st.action}">${label}</button>`)}</div>
           ${libraries.length > 1 ? html`<label>Library <select class="mq-select" data-tf-library>${libraries.map(l => option(l.id, st.library, MQ.choiceName(l, libraries)))}</select></label>` : ''}
           ${v.seasons.length > 1 ? html`<label>Season <select class="mq-select" data-tf-season>${v.seasons.map(n => option(n, v.season, n === 0 ? 'Specials' : `Season ${n}`))}</select></label>` : ''}
           <button type="button" class="mq-btn mq-btn--sm" data-tf-refresh>Refresh</button></div>
@@ -153,6 +169,8 @@
       }
       st.view = r.data;
       st.season = r.data.season;
+      if (moving() && !movable()) st.action = 'rename';
+      if (!st.view.folders?.includes(st.to)) st.to = st.view.folders?.[0] || '';
       st.changes = rows || st.changes;
       const focus = host.contains(document.activeElement) || !quiet ? document.activeElement?.dataset?.tfAction : null;
       pick();
@@ -161,17 +179,18 @@
       watch();
     }
     async function send() {
-      const files = picked().map(f => ({ path: f.path, review: f.review }));
-      if (!files.length || st.sending) return;
+      const files = moving() ? [] : picked().map(f => ({ path: f.path, review: f.review }));
+      if ((!files.length && !moving()) || st.sending) return;
       const { action } = st;
+      const what = action === 'move' ? { folder: st.view.folder, to: st.to } : { files, ...(action === 'delete' ? { stopLooking: st.stop } : {}) };
       st.sending = true;
       go.disabled = true;
       go.setAttribute('aria-busy', 'true');
-      const r = await MQ.send('POST', path('/changes'), { kind, tmdb, season: st.view.season, action, files, ...(action === 'delete' ? { stopLooking: st.stop } : {}) });
+      const r = await MQ.send('POST', path('/changes'), { kind, tmdb, season: st.view.season, action, ...what });
       st.sending = false;
       go.removeAttribute('aria-busy');
-      const doing = action === 'rename' ? 'Renaming' : 'Deleting';
-      MQ.toast(r.ok ? `${doing} ${MQ.plural(files.length, 'file')}` : r.data?.detail || r.data?.title || `Couldn't ${action} the files`, r.ok ? 'ok' : 'bad');
+      const doing = action === 'move' ? 'Moving the folder' : `${action === 'rename' ? 'Renaming' : 'Deleting'} ${MQ.plural(files.length, 'file')}`;
+      MQ.toast(r.ok ? doing : r.data?.detail || r.data?.title || `Couldn't ${action} the ${action === 'move' ? 'folder' : 'files'}`, r.ok ? 'ok' : 'bad');
       if (!closed) load({ quiet: true });
     }
     async function back(button) {
@@ -199,6 +218,7 @@
         $$('[data-tf-pick]:not(:disabled)', host).forEach(c => { c.checked = x.checked; if (x.checked) st.picked.add(c.dataset.tfPick); else st.picked.delete(c.dataset.tfPick); });
         count();
       } else if (x.matches('[data-tf-stop]')) st.stop = x.checked;
+      else if (x.matches('[data-tf-to]')) st.to = x.value;
       else if (x.matches('[data-tf-library]')) { Object.assign(st, { library: x.value, season: null, changes: [] }); load(); }
       else if (x.matches('[data-tf-season]')) { st.season = Number(x.value); load(); }
     });

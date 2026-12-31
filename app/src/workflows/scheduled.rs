@@ -9,6 +9,9 @@
 //!    searched among the collected releases: no indexer is asked.
 //! 3. The scope whose turn it is goes to the live source, within the day's limit.
 //!
+//! Between two passes the titles still due are read on, without a search ([`read_on`]): the first
+//! reading of a large library waits for nothing.
+//!
 //! Each search is the one a press starts, with its decision, checks and grab
 //! (`automatic::for_schedule`). A trial sends nothing, and a better file it sent for still asks at
 //! its import, unless the library replaces by itself (`import::replacements`). They run
@@ -17,7 +20,7 @@ use super::Runtime;
 use super::automatic as native_auto;
 use super::search::target;
 use crate::acquire::eligibility;
-use crate::acquire::schedule::{self, Check, Missing, NONE, Names, Schedule, TRIAL, Turn};
+use crate::acquire::schedule::{self, Check, Due, Missing, NONE, Names, Schedule, TRIAL, Turn};
 use crate::acquire::wanted::{self, Chosen, below_target, holding, show_holding};
 use crate::catalog::cuts;
 use crate::catalog::defined::{self, DefinedLibrary};
@@ -27,6 +30,7 @@ use crate::catalog::store::show_choices;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use chrono::{DateTime, NaiveDate, Utc};
+use futures::StreamExt;
 use singularr_core::airing::{begins, day, ended};
 use singularr_core::decision::Holding;
 use singularr_core::edition::EditionList;
@@ -38,11 +42,14 @@ use tokio::time::Instant;
 pub const SCHEDULE: &str = "scheduled-search";
 /// Between two passes.
 const EVERY: Duration = Duration::from_secs(60);
-/// How long one pass reads titles of one library: the first pass of a large one goes on in the
-/// next ones, and searches meanwhile.
+/// How long the titles of one library are read before the searches and the next library have their
+/// turn.
 const READING: Duration = Duration::from_secs(20);
-/// The titles and the searches of the collected releases one pass takes in one library.
+/// The titles looked up together, and those read at a time: fewer than the calls TMDB takes at
+/// once, so a page keeps its turn.
 const TITLES: i64 = 200;
+const AT_ONCE: usize = 6;
+/// The searches of the collected releases one pass takes in one library.
 const COLLECTED: i64 = 20;
 /// The scopes one pass looks at for its one live search: one held uses no turn.
 const LIVE: i64 = 10;
@@ -53,8 +60,9 @@ const UNREAD_AGAIN: chrono::Duration = chrono::Duration::minutes(30);
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Passed {
-    /// Titles read.
+    /// Titles read, and whether more are due.
     pub titles: usize,
+    pub more: bool,
     /// Searches of the collected releases, and of the live source.
     pub collected: usize,
     pub live: usize,
@@ -71,8 +79,17 @@ fn searcher() -> Caller {
 
 /// One pass over every library with a schedule. A library that fails does not stop the next.
 pub async fn pass(s: &impl Runtime) -> AppResult<Passed> {
-    let mut out = Passed::default();
     schedule::prune(s.pool()).await?;
+    round(s, true).await
+}
+
+/// Read the titles still due, in every library with a schedule. Nothing is searched.
+pub async fn read_on(s: &impl Runtime) -> AppResult<Passed> {
+    round(s, false).await
+}
+
+async fn round(s: &impl Runtime, searches: bool) -> AppResult<Passed> {
+    let mut out = Passed::default();
     let schedules = schedule::active(s.pool()).await?;
     if schedules.is_empty() {
         return Ok(out);
@@ -81,7 +98,7 @@ pub async fn pass(s: &impl Runtime) -> AppResult<Passed> {
         return Ok(out);
     }
     for schedule in schedules {
-        let problem = match one_library(s, &schedule, &mut out).await {
+        let problem = match one_library(s, &schedule, searches, &mut out).await {
             Ok(problem) => problem,
             Err(e) => {
                 tracing::warn!(library = %schedule.library_id, error = %e, "a library's scheduled searches did not run");
@@ -97,6 +114,7 @@ pub async fn pass(s: &impl Runtime) -> AppResult<Passed> {
 async fn one_library(
     s: &impl Runtime,
     schedule: &Schedule,
+    searches: bool,
     out: &mut Passed,
 ) -> AppResult<Option<String>> {
     let library = {
@@ -125,6 +143,9 @@ async fn one_library(
     }
     schedule::settle_failed(s.pool(), &library.id).await?;
     let problem = read_titles(s, &library, kind, schedule.upgrades, out).await?;
+    if !searches {
+        return Ok(problem);
+    }
     schedule::match_collected(s.pool(), schedule).await?;
     for check in schedule::collected_due(s.pool(), &library.id, COLLECTED).await? {
         if schedule::claim_collected(s.pool(), check.id).await? {
@@ -184,8 +205,8 @@ async fn search(
 
 // What is wanted -----------------------------------------------------------------------------------
 
-/// Read the titles due, for [`READING`] at most. Stops when TMDB does not answer: the rest would
-/// only wait for it one by one. The reason, then.
+/// Read the titles due, a few at a time, for [`READING`] at most. Stops when TMDB does not answer:
+/// the rest would only wait for it one by one. The reason, then.
 async fn read_titles(
     s: &impl Runtime,
     library: &DefinedLibrary,
@@ -196,35 +217,92 @@ async fn read_titles(
     let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
     let until = Instant::now() + READING;
-    for tmdb in schedule::titles_due(s.pool(), &library.id, kind.as_str(), TITLES).await? {
-        if Instant::now() >= until {
-            break;
+    loop {
+        let due = schedule::titles_due(s.pool(), &library.id, kind.as_str(), TITLES).await?;
+        if due.is_empty() {
+            return Ok(None);
         }
-        let seen = {
-            let mut conn = s.pool().acquire().await?;
-            own::seen_by(&mut conn, library.clone(), kind.as_str(), tmdb).await?
-        };
-        match read_title(s, &seen, kind, tmdb, upgrades, &editions.list).await {
-            Ok((mut names, missing, next)) => {
-                if !missing.is_empty() {
-                    let records = s.metadata().records(s.pool());
-                    names.known = records.names(kind, tmdb, &names.title, names.year).await;
+        let editions = &editions.list;
+        let reads: Vec<_> = due
+            .into_iter()
+            .map(|title| async move {
+                if Instant::now() >= until {
+                    return Ok(One::Late);
                 }
-                schedule::read_title(s.pool(), &library.id, tmdb, &names, &missing, next).await?;
-                out.titles += 1;
-            }
-            Err(e @ (AppError::Db(_) | AppError::Internal(_))) => return Err(e),
-            Err(e) => {
-                let why = e.to_string();
-                let next = Utc::now() + UNREAD_AGAIN;
-                schedule::unread_title(s.pool(), &library.id, tmdb, &why, next).await?;
-                if matches!(e, AppError::Upstream(_)) {
-                    return Ok(Some("Metadata unavailable".into()));
+                one_title(s, library, kind, &title, upgrades, editions).await
+            })
+            .collect();
+        let mut late = false;
+        let mut reads = futures::stream::iter(reads).buffer_unordered(AT_ONCE);
+        while let Some(read) = reads.next().await {
+            match read? {
+                One::Read => out.titles += 1,
+                One::Unread => {}
+                One::NoAnswer => return Ok(Some("Metadata unavailable".into())),
+                One::Late => late = true,
+                One::Changed => {
+                    out.more = true;
+                    return Ok(None);
                 }
             }
+        }
+        if late {
+            out.more = true;
+            return Ok(None);
         }
     }
-    Ok(None)
+}
+
+/// What came of reading one title.
+enum One {
+    Read,
+    /// It could not be read, and waits.
+    Unread,
+    /// TMDB did not answer.
+    NoAnswer,
+    /// Its turn came after the time was up: it stays due.
+    Late,
+    /// The schedule was changed meanwhile: it stays due, and the next round reads by the new one.
+    Changed,
+}
+
+/// Read one title and keep what is missing of it.
+async fn one_title(
+    s: &impl Runtime,
+    library: &DefinedLibrary,
+    kind: TitleKind,
+    due: &Due,
+    upgrades: bool,
+    editions: &EditionList,
+) -> AppResult<One> {
+    let tmdb = due.tmdb;
+    let seen = {
+        let mut conn = s.pool().acquire().await?;
+        own::seen_by(&mut conn, library.clone(), kind.as_str(), tmdb).await?
+    };
+    match read_title(s, &seen, kind, tmdb, upgrades, editions).await {
+        Ok((mut names, missing, next)) => {
+            if !missing.is_empty() {
+                let records = s.metadata().records(s.pool());
+                let known = records.names_alone(kind, tmdb, &names.title, names.year);
+                names.known = known.await;
+            }
+            let id = &library.id;
+            let kept =
+                schedule::read_title(s.pool(), id, due, upgrades, &names, &missing, next).await?;
+            Ok(if kept { One::Read } else { One::Changed })
+        }
+        Err(e @ (AppError::Db(_) | AppError::Internal(_))) => Err(e),
+        Err(e) => {
+            let why = e.to_string();
+            let next = Utc::now() + UNREAD_AGAIN;
+            schedule::unread_title(s.pool(), &library.id, tmdb, &why, next).await?;
+            Ok(match e {
+                AppError::Upstream(_) => One::NoAnswer,
+                _ => One::Unread,
+            })
+        }
+    }
 }
 
 /// When something dated `on` counts as out: at 12:00 UTC the day after (`singularr_core::airing`).
@@ -268,25 +346,31 @@ async fn read_title(
     };
     if kind == TitleKind::Movie {
         if schedule::movie_monitored(s.pool(), &library.id, tmdb).await? {
-            let record = records.title(kind, tmdb).await?;
-            let on = wanted::out_on(&record.dates);
-            if on.is_some_and(|d| ended(d, now)) {
-                let held = holding(s.pool(), library, title_id, None, editions, &named.tags);
-                let held = held.await?;
-                let wanted = cuts::of(s.pool(), &library.id, tmdb).await?;
-                for part in wanted::parts(&wanted, &held) {
-                    let below = better.and_then(|l| part.below(&policy.policy, l));
-                    if below.is_some() || matches!(part.held, Holding::Nothing) {
-                        missing.push(Missing {
-                            scope: None,
-                            cut: part.cut,
-                            out_on: on,
-                            below,
-                        });
+            let held = holding(s.pool(), library, title_id, None, editions, &named.tags);
+            let held = held.await?;
+            let wanted = cuts::of(s.pool(), &library.id, tmdb).await?;
+            for part in wanted::parts(&wanted, &held) {
+                let below = better.and_then(|l| part.below(&policy.policy, l));
+                if below.is_some() || matches!(part.held, Holding::Nothing) {
+                    missing.push(Missing {
+                        scope: None,
+                        cut: part.cut,
+                        out_on: None,
+                        below,
+                    });
+                }
+            }
+            // When it comes out matters only while something of it is missing.
+            if !missing.is_empty() {
+                let on = wanted::out_on(&records.movie_dates(tmdb).await?);
+                if on.is_some_and(|d| ended(d, now)) {
+                    missing.iter_mut().for_each(|m| m.out_on = on);
+                } else {
+                    missing.clear();
+                    if let Some(at) = on.and_then(out_at) {
+                        next = next.min(at);
                     }
                 }
-            } else if let Some(at) = on.and_then(out_at) {
-                next = next.min(at);
             }
         }
         return Ok((names, missing, next));
@@ -300,6 +384,12 @@ async fn read_title(
         return Ok((names, missing, next));
     }
     let record = records.title(kind, tmdb).await?;
+    // Nothing of it could ever be found missing: said, instead of read as complete.
+    if !record.seasons.iter().flatten().any(|s| s.total > 0) {
+        return Err(AppError::not_found(format!(
+            "TMDB lists no episodes of show {tmdb}."
+        )));
+    }
     let held = show_holding(s.pool(), library, title_id, editions, &named.tags).await?;
     for season in record.seasons.iter().flatten() {
         // A season with a file of every episode it lists misses nothing: its episodes are not
@@ -355,23 +445,39 @@ pub(super) async fn protected(s: &impl Runtime, kind: TitleKind, tmdb: i64) -> A
     .await?)
 }
 
-/// The scheduled searches: a pass every [`EVERY`]. Stop them by aborting the handle.
+/// The scheduled searches: a pass every [`EVERY`], and the titles still due read in between. Stop
+/// them by aborting the handle.
 pub fn spawn(s: impl Runtime) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
+            let mut more = false;
             match pass(&s).await {
-                Ok(p) if p.collected + p.live > 0 => tracing::info!(
-                    titles = p.titles,
-                    collected = p.collected,
-                    live = p.live,
-                    taken = p.taken,
-                    trial = p.trial,
-                    "the scheduled searches ran"
-                ),
-                Ok(_) => {}
+                Ok(p) => {
+                    more = p.more;
+                    if p.collected + p.live > 0 {
+                        tracing::info!(
+                            titles = p.titles,
+                            collected = p.collected,
+                            live = p.live,
+                            taken = p.taken,
+                            trial = p.trial,
+                            "the scheduled searches ran"
+                        );
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "the scheduled searches did not run"),
             }
-            tokio::time::sleep(EVERY).await;
+            let turn = Instant::now() + EVERY;
+            while more && Instant::now() < turn {
+                more = match read_on(&s).await {
+                    Ok(p) => p.more,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "the titles due were not read");
+                        false
+                    }
+                };
+            }
+            tokio::time::sleep_until(turn).await;
         }
     })
 }

@@ -501,6 +501,10 @@ pub async fn release_links(conn: &mut PgConnection) -> Result<Vec<ReleaseLink>, 
 // name the roles of the cluster the backup came from. 0062's first block takes an insert from
 // the roles an earlier role script gave it: after a load with no grant there is none to take.
 const PRIVILEGES: &[(i64, &[&str])] = &[
+    (
+        159,
+        &[r#"REVOKE ALL ON TABLE service_connections FROM PUBLIC;"#],
+    ),
     (40, &[r#"REVOKE ALL ON TABLE plex_connection FROM PUBLIC;"#]),
     (
         42,
@@ -720,6 +724,7 @@ const CLOSED_RELATIONS: &[&str] = &[
     "section_evidence",
     "native_decisions",
     "manager_connections",
+    "service_connections",
     "plex_connection",
     "episode_fulfillments",
     "episode_fulfillment_facts",

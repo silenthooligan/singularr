@@ -6,7 +6,8 @@
 //! Every step becomes a node that runs the toolkit (`runCli` with the launcher): it finds its
 //! run folder from the queue path and its settings in `run.json`, so the graph depends on the
 //! order and kinds of the steps alone (the flow's `steps_hash`), and a save that changes only
-//! settings writes the same documents. Each node passes the launcher `step <index> --file <queue
+//! settings writes the same documents. The step runner's form ([`Form::Runner`]) is the same graph
+//! with Singularr's own plugin in each node ([`STEP_PLUGIN`]), which reads the same `run.json`. Each node passes the launcher `step <index> --file <queue
 //! path>` and nothing else, the one form the launcher takes. No step makes an output file of
 //! Tdarr's: Tdarr's working file stays the queue file from the first node to the last. The
 //! compiler adds `join` when video and audio are made apart, `result` after the flow's steps,
@@ -174,12 +175,17 @@ impl Controller {
     }
 }
 
-/// The toolkit runs arbitrary supported flows. Stock health uses two verified Community plugins.
-/// Native compiles the steps Tdarr's Community plugins make with fixed inputs, one flow per
-/// variant.
+/// The flow plugin of the step runner, in Tdarr's folder of local plugins: one step of a run.
+pub const STEP_PLUGIN: &str = "singularrStep";
+
+/// The toolkit runs arbitrary supported flows, and so does the step runner. Stock health uses two
+/// verified Community plugins. Native compiles the steps Tdarr's Community plugins make with fixed
+/// inputs, one flow per variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     Toolkit,
+    /// Each step is Singularr's own plugin, installed in Tdarr.
+    Runner,
     StockHealth,
     Native,
 }
@@ -195,8 +201,8 @@ pub struct Target<'a> {
     /// The installation's queue roots; the flow serves those it names, or all of them.
     pub roots: &'a [Root],
     /// Tdarr's catalog of Community flow plugins: the native form writes each node at its
-    /// plugin's version there, and is refused for a plugin it lacks. The other forms write
-    /// `1.0.0`.
+    /// plugin's version there, and is refused for a plugin it lacks. The step runner's form
+    /// takes its own plugin's version from it. The other forms write `1.0.0`.
     pub catalog: Option<&'a Catalog>,
 }
 
@@ -374,6 +380,21 @@ fn toolkit_node(launcher: &str, s: &RunStep, name: &str, row: usize) -> Value {
         "userOutputFilePath": "",
     });
     node(&node_id(s.index, s.kind), name, "runCli", inputs, row)
+}
+
+/// A step the step runner makes. Its working file stays the queue file too: the plugin finds the
+/// run beside it, and the step's settings in `run.json`.
+fn runner_node(version: &str, s: &RunStep, name: &str, row: usize) -> Value {
+    let inputs = json!({"step": s.index.to_string()});
+    let id = node_id(s.index, s.kind);
+    let mut node = versioned(&id, name, STEP_PLUGIN, version, inputs, row);
+    node["sourceRepo"] = json!("Local");
+    node
+}
+
+/// The node is a step the step runner makes.
+pub fn is_step(node: &Value) -> bool {
+    node["pluginName"] == STEP_PLUGIN && node["sourceRepo"] == "Local"
 }
 
 /// The schedule as Tdarr writes it: a slot per hour of the week, `Sun:00-01` to `Sat:23-00`.
@@ -623,10 +644,32 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
                 "Check only uses the stock Tdarr health check.".into(),
             ));
         }
-        if let Some(i) = flow
-            .steps
-            .iter()
-            .position(|s| s.kind() == StepKind::Container)
+        if target.form == Form::Runner
+            && let Some(i) = flow
+                .steps
+                .iter()
+                .position(|s| s.kind() == StepKind::QualitySearch)
+        {
+            return Err(FlowError::At(
+                Spot::step(i + 1),
+                format!(
+                    "Step {}: the step runner makes no quality search. Use Choose by probe, or a fixed quality.",
+                    i + 1
+                ),
+            ));
+        }
+        // The toolkit's join holds what its steps made and nothing else: without a step for the sound,
+        // the output would have none.
+        if target.form == Form::Toolkit && flow.joins() && !flow.makes_both() {
+            return Err(FlowError::Invalid(
+                "The toolkit needs a video step and an audio step. Add the missing one as a copy, or use the step runner.".into(),
+            ));
+        }
+        if target.form == Form::Toolkit
+            && let Some(i) = flow
+                .steps
+                .iter()
+                .position(|s| s.kind() == StepKind::Container)
         {
             return Err(FlowError::At(
                 Spot::step(i + 1),
@@ -637,6 +680,15 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
             ));
         }
         None
+    };
+    let version = match target.form {
+        Form::Runner => Some(
+            target
+                .catalog
+                .and_then(|c| c.plugins.get(STEP_PLUGIN))
+                .ok_or_else(|| FlowError::Invalid("Tdarr has no step runner.".into()))?,
+        ),
+        _ => None,
     };
     let steps_hash = flow.steps_hash();
     let steps = flow.run_steps();
@@ -662,7 +714,10 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
                 json!({"type":health.id(), "gpuAcceleration":"none"}),
                 row,
             ),
-            None => toolkit_node(target.launcher, s, name, row),
+            None => match version {
+                Some(version) => runner_node(version, s, name, row),
+                None => toolkit_node(target.launcher, s, name, row),
+            },
         });
     }
     let edges = edges(&nodes);
@@ -700,6 +755,9 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
         steps_hash,
         more: Vec::new(),
         variants: Vec::new(),
-        plugins: BTreeMap::new(),
+        plugins: version
+            .map(|v| (STEP_PLUGIN.to_string(), v.clone()))
+            .into_iter()
+            .collect(),
     })
 }

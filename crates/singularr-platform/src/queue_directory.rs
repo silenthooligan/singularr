@@ -14,19 +14,40 @@ pub fn with_job<T>(
         .ok_or_else(|| Error::new(ErrorKind::NotFound, "missing queue directory"))
 }
 
-/// Open one regular output in a directory supplied by `with_job`. A link to the
-/// staged input or to a different run cannot be a trial's independent output.
-pub fn trial_output(dir: &Path, name: &std::ffi::OsStr) -> Result<std::fs::File> {
-    if Path::new(name).file_name() != Some(name) {
+/// Open one regular output below a directory supplied by `with_job`: in it, or in a folder of it. A
+/// link to the staged input or to a different run cannot be a trial's independent output, and no
+/// folder on the way may be a link.
+pub fn trial_output(dir: &Path, output: &Path) -> Result<std::fs::File> {
+    let parts: Vec<_> = output.components().collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts
+            .iter()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
         return Err(Error::other("Invalid trial output name"));
     }
     #[cfg(target_os = "linux")]
     {
-        use rustix::fs::{Mode, OFlags, open};
+        use rustix::fs::{Mode, OFlags, open, openat};
         use std::os::unix::fs::MetadataExt;
 
-        let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::RDONLY;
-        let file = std::fs::File::from(open(dir.join(name), flags, Mode::empty())?);
+        let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+        // `dir` is a link of `/proc` to the folder `with_job` holds open: it is followed, once.
+        let mut at = open(
+            dir,
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::RDONLY,
+            Mode::empty(),
+        )?;
+        for (i, part) in parts.iter().enumerate() {
+            let kind = if i + 1 < parts.len() {
+                OFlags::DIRECTORY
+            } else {
+                OFlags::NONBLOCK
+            };
+            at = openat(&at, part.as_os_str(), flags | kind, Mode::empty())?;
+        }
+        let file = std::fs::File::from(at);
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.nlink() != 1 {
             return Err(Error::other("Expected an independent trial output"));

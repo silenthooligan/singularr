@@ -149,6 +149,15 @@ impl Documents {
         })
     }
 
+    /// The step runner's form wrote these: Singularr's own plugin makes each step.
+    pub fn runner(&self) -> bool {
+        self.flows().all(|f| {
+            f["flowPlugins"]
+                .as_array()
+                .is_some_and(|nodes| nodes.iter().any(singularr_core::flow::compile::is_step))
+        })
+    }
+
     /// A toolkit Apply keeps its launcher path even when the same steps could run
     /// natively. Every such node must still have its original launcher. Native and
     /// stock graphs have no toolkit nodes.
@@ -360,12 +369,13 @@ pub(super) async fn applied_graph(pool: &PgPool, run: &Run) -> Result<Option<Val
     };
     let docs = Documents::of_apply(&applied);
     // A reapply between planning and delivery must not switch a saved
-    // run between a native graph and the launcher, even for a non-trial.
+    // run between a native graph, the launcher's and the step runner's, even for a non-trial.
     let papers = store::papers(pool, &run.id).await?;
     let saved = papers.as_ref().and_then(|p| p.plan.as_ref());
-    if saved.is_some_and(|p| super::runs::native_plan(p) != docs.native())
-        || (run.trial || saved.is_some_and(super::runs::native_plan))
-            && (!docs.native() || !docs.launcher_matches(None))
+    if saved.is_some_and(|p| {
+        super::runs::native_plan(p) != docs.native() || (p["runner"] == true) != docs.runner()
+    }) || (run.trial || saved.is_some_and(super::runs::native_plan))
+        && (!(docs.native() || docs.runner()) || !docs.launcher_matches(None))
     {
         return Ok(None);
     }

@@ -282,9 +282,8 @@ async fn search(s: &impl Runtime, taken: &NativeRow) -> AppResult<()> {
                         || pin.revision != library.revision
                         || pin.profile_hash != active.hash
                         || pin.checked
-                            && !super::request_targets::inspect(s, &fulfiller(), &library, true)
+                            && !super::request_targets::ready(s, &fulfiller(), &library, pin.is_4k)
                                 .await?
-                                .ready
                 }
             };
             if stale {

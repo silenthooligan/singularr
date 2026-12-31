@@ -1,4 +1,4 @@
-/* A title's files, renamed or deleted: the dialog on the title page. */
+/* A title's files, renamed, moved or deleted: the dialog on the title page. */
 @layer pages {
   .mq-dialog:has(.tf) { inline-size: min(1200px, calc(100vw - 48px)); }
   .tf { display: grid; gap: 12px; font-size: var(--fs-md); min-inline-size: 0; }
@@ -8,6 +8,9 @@
   .tf-bar [data-tf-refresh] { margin-inline-start: auto; }
   .tf-folder { color: var(--text-2); overflow-wrap: anywhere; }
   [data-tf-body] { display: grid; gap: 12px; min-inline-size: 0; }
+  .tf-move { display: grid; gap: 8px; padding-block: 4px; min-inline-size: 0; }
+  .tf-move label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-inline-size: 0; }
+  .tf-move select { min-inline-size: 0; max-inline-size: 100%; }
   .tf-list { max-block-size: min(44dvh, 560px); overflow: auto; border-block: 1px solid var(--line); }
   .tf table { inline-size: 100%; table-layout: fixed; border-collapse: collapse; }
   .tf :is(th, td) { padding: 10px 12px; text-align: start; vertical-align: top; overflow-wrap: anywhere; border-block-end: 1px solid var(--line); }
@@ -26,7 +29,7 @@
   .tf .tf-problem { color: var(--bad); }
   @media (max-width: 900px) {
     .mq-dialog:has(.tf) { inline-size: 100%; }
-    .tf-bar :is(select, .mq-btn), .tf-bar .mq-seg button, .tf-changes .mq-btn { block-size: 44px; }
+    .tf-bar :is(select, .mq-btn), .tf-bar .mq-seg button, .tf-move select, .tf-changes .mq-btn { block-size: 44px; }
     .tf-list { max-block-size: none; overflow: visible; }
     /* A row becomes a block beside its box: the file, its new name, its status. */
     .tf thead th:not(:first-child) { display: none; }

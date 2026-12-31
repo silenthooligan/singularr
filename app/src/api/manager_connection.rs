@@ -257,18 +257,7 @@ async fn save(
             .ok_or_else(|| AppError::Internal("Connection revision exhausted.".into()))?,
         sealed_key: vec![],
     };
-    // Verify existing ciphertext with the same key used for the replacement.
-    // Losing the key after a restore must not silently split the installation.
-    let installation_key = sealer.key(false);
-    let (opened, total) = crate::backup::open_sealed(tx.conn(), installation_key.as_ref()).await?;
-    if opened != total {
-        return Err(AppError::Internal(
-            "Restore the original installation key before saving.".into(),
-        ));
-    }
-    let credential = installation_key
-        .or_else(|| sealer.key(total == 0))
-        .ok_or_else(|| AppError::Internal("The installation key is unavailable.".into()))?;
+    let credential = manager_connection::installation_key(tx.conn(), sealer).await?;
     row.sealed_key = credential
         .seal(row.context().as_bytes(), key.as_bytes())
         .map_err(|_| AppError::Internal("Could not protect the manager credential.".into()))?;

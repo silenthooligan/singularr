@@ -30,6 +30,9 @@ enum Request {
         bytes: u64,
         #[serde(default)]
         folders: u8,
+        /// The download is to be linked, not copied.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        link: bool,
     },
     Place {
         placement: Placement,
@@ -242,13 +245,15 @@ pub fn check_paths(
 }
 
 /// An import's check: `Ok` when the worker can place `bytes` from `source` at `destination`,
-/// making at most `folders` missing folders. A refusal is `InvalidInput` with the worker's words.
+/// making at most `folders` missing folders, as a hard link with `link`. A refusal is
+/// `InvalidInput` with the worker's words.
 pub fn check_import(
     socket: &Path,
     source: PathBuf,
     destination: PathBuf,
     bytes: u64,
     folders: u8,
+    link: bool,
 ) -> io::Result<()> {
     match request(
         socket,
@@ -257,6 +262,7 @@ pub fn check_import(
             destination,
             bytes,
             folders,
+            link,
         },
     )? {
         Reply::Ready => Ok(()),
@@ -553,12 +559,22 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
             destination,
             bytes,
             folders,
-        } => match super::filesystem::check_import(roots, &source, &destination, bytes, folders) {
-            Ok(()) => Reply::Ready,
-            Err(e) => Reply::Review {
-                message: e.to_string(),
-            },
-        },
+            link,
+        } => {
+            match super::filesystem::check_import(
+                roots,
+                &source,
+                &destination,
+                bytes,
+                folders,
+                link,
+            ) {
+                Ok(()) => Reply::Ready,
+                Err(e) => Reply::Review {
+                    message: e.to_string(),
+                },
+            }
+        }
         Request::Place { placement } => match super::place(roots, &placement) {
             Ok(receipt) => Reply::Placed { receipt },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,

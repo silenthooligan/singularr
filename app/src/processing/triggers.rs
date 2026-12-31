@@ -22,6 +22,7 @@ use super::runs::{self, Ask, RULE};
 use super::store;
 use crate::core::model::{Area, Need};
 use crate::core::outbox::Outbox;
+use crate::engines::service::EngineSet;
 use async_trait::async_trait;
 use serde_json::Value;
 use singularr_core::flow::compile::{Root, description};
@@ -66,6 +67,7 @@ pub async fn ready(
     pool: &PgPool,
     origin: Origin,
     folder: Option<&Folder>,
+    engines: &EngineSet,
     key: &str,
 ) -> Result<Result<Ready, String>, sqlx::Error> {
     let all = flows::in_force(pool, origin, folder).await?;
@@ -73,14 +75,22 @@ pub async fn ready(
         return Ok(Err(FLOW_MISSING.to_string()));
     };
     let controller = folder.and_then(|f| f.controller.as_ref());
-    if let Some(draft) = found.flow.draft(&flows::installation(controller)) {
+    let apply = store::last_apply(pool, key).await?;
+    // The step runner is there when the flow was written for it, and the worker that has the flow
+    // was not seen without it since.
+    let runner = apply.as_ref().is_some_and(|a| {
+        Documents::of_apply(a).runner()
+            && flows::runner_fits(engines, &a.integration) != Some(false)
+    });
+    let at = flows::installation(controller, runner, flows::speech(engines));
+    if let Some(draft) = found.flow.draft(&at) {
         return Ok(Err(draft.to_string()));
     }
     let Some(version) = found.version else {
         return Ok(Err(NOT_RECORDED.to_string()));
     };
     let expected = description(key, &found.flow.steps_hash());
-    let Some(apply) = store::last_apply(pool, key).await? else {
+    let Some(apply) = apply else {
         return Ok(Err(NEEDS_APPLY.to_string()));
     };
     let launcher = controller.and_then(|c| c.launcher.as_deref());

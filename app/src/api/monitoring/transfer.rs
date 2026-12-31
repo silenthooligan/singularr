@@ -157,7 +157,8 @@ fn named(item: &Item) -> String {
 
 /// What a title brings from its manager: the quality profile the owner matched its manager's with,
 /// where it is not the library's own, and the library folder its folder lies in, where that is not
-/// the first. Every other title follows the library.
+/// the first. Every other title follows the library, and so does the folder of each where the
+/// library keeps folders for its profiles.
 fn brought(target: &DefinedLibrary, item: &Item, profiles: &BTreeMap<String, String>) -> Own {
     let definition = &target.definition;
     let profile = item
@@ -165,7 +166,8 @@ fn brought(target: &DefinedLibrary, item: &Item, profiles: &BTreeMap<String, Str
         .as_ref()
         .and_then(|name| profiles.get(name))
         .filter(|id| Some(*id) != definition.choices.profile.as_ref());
-    let folder = item.path.as_deref().and_then(|path| {
+    let followed = own::by_profile(&definition.destinations);
+    let folder = item.path.as_deref().filter(|_| !followed).and_then(|path| {
         definition
             .destinations
             .iter()
@@ -372,6 +374,10 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
             return Err(unread());
         }
     }
+    // An empty record, or another show's under this number: nothing of it would be looked for.
+    if listed.values().all(|count| *count == 0) {
+        return Err(stays("TMDB lists no episodes of this show"));
+    }
     let regular = |n: &&i32| **n > 0;
     let same_seasons = seasons
         .keys()
@@ -379,6 +385,7 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
         .eq(listed.keys().filter(regular));
     let mut plan = vec![root(tmdb, future)];
     let mut note = None;
+    let mut unlisted = Vec::new();
     let mut used = BTreeSet::new();
     for (n, season) in seasons {
         let scope = |on: bool| Watch {
@@ -394,7 +401,11 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
                 Some(count) if same_seasons || count == season.episodes.len() => {
                     plan.push(scope(season.on));
                 }
-                None if follows => {}
+                None if follows => {
+                    if season.on && !season.episodes.is_empty() {
+                        unlisted.push(n.to_string());
+                    }
+                }
                 _ => {
                     return Err(stays(format!("Season {n} differs between TVDB and TMDB")));
                 }
@@ -418,6 +429,10 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
                 )));
             }
         }
+    }
+    if !unlisted.is_empty() {
+        let missing = format!("Not on TMDB yet: season {}", unlisted.join(", "));
+        note = Some(note.map_or(missing.clone(), |n| format!("{n}. {missing}")));
     }
     Ok((plan, note))
 }

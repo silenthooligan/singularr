@@ -2,7 +2,10 @@
 
 use crate::core::config::DownloadClientConfig;
 use crate::core::outbound::Class;
-use crate::core::outbound::{Body, OutRequest, Outbound, basic_auth, expect_ok};
+use crate::core::outbound::{
+    Body, OutRequest, OutResponse, Outbound, SendCheck, basic_auth, expect_ok,
+};
+use crate::engines::clients::own_words;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 pub use singularr_connector_downloads::nzbget::*;
@@ -26,16 +29,17 @@ impl Configured {
             out,
         })
     }
-}
 
-#[async_trait]
-impl Endpoint for Configured {
-    async fn request(&self, method: &str, params: Value) -> Result<Value, EngineError> {
-        let url = format!("{}{RPC_PATH}", self.base);
+    fn url(&self) -> String {
+        format!("{}{RPC_PATH}", self.base)
+    }
+
+    /// One call of this class with its sign-in, admitted before the sign-in is added.
+    fn call(&self, class: Class, method: &str, params: Value) -> Result<OutRequest, EngineError> {
         let body = json!({"method": method, "params": params, "id": 1});
-        let mut req = OutRequest::post(&url, Body::Json(body.to_string()));
+        let mut req = OutRequest::post(self.url(), Body::Json(body.to_string()));
         self.out
-            .admit_integration(&req, &self.id, &self.base, Some(Class::Read))?;
+            .admit_integration(&req, &self.id, &self.base, Some(class))?;
         if self.user.is_some() || self.pass.is_some() {
             req = req.header(
                 "Authorization",
@@ -45,15 +49,41 @@ impl Endpoint for Configured {
                 ),
             );
         }
-        let res = self.out.send(req).await?;
+        Ok(req)
+    }
+
+    fn answer(&self, res: &OutResponse) -> Result<Value, EngineError> {
         if res.status == 401 || res.status == 403 {
             return Err(EngineError::Login {
                 engine: self.id.clone(),
                 message: "the user name or password is wrong".to_string(),
             });
         }
-        expect_ok(&url, &res)?;
+        expect_ok(&self.url(), res)?;
         Ok(res.json()?)
+    }
+}
+
+#[async_trait]
+impl Endpoint for Configured {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, EngineError> {
+        let req = self.call(Class::Read, method, params)?;
+        self.answer(&self.out.send(req).await?)
+    }
+
+    async fn act(
+        &self,
+        action: &'static str,
+        method: &str,
+        params: Value,
+        check: &dyn SendCheck,
+    ) -> Result<Value, EngineError> {
+        let req = self.call(Class::Act(action), method, params)?;
+        self.answer(&self.out.send_checked(req, check).await?)
+    }
+
+    fn words(&self, said: &str, link: &str) -> String {
+        own_words(said, &[self.pass.as_deref().unwrap_or_default(), link])
     }
 }
 
@@ -62,7 +92,9 @@ mod tests {
     use super::*;
     use crate::core::outbound::Method;
     use chrono::{DateTime, Utc};
-    use singularr_sdk::kinds::{ClientDownload, DownloadClient, DownloadStatus, Protocol};
+    use singularr_sdk::kinds::{
+        AddRelease, Added, AddedLookup, ClientDownload, DownloadClient, DownloadStatus, Protocol,
+    };
 
     fn bound(config: &DownloadClientConfig, out: Outbound) -> Option<Nzbget> {
         Some(Nzbget::new(
@@ -224,6 +256,10 @@ mod tests {
             done.save_path.as_deref(),
             Some("/downloads/completed/Movies/Sintel.2010.720p.BluRay.x264-FX")
         );
+        assert_eq!(
+            done.content_path, done.save_path,
+            "a finished job's own folder"
+        );
         // A failed job is past its download too; what arrived of it is its downloaded bytes.
         let failed = &all[6];
         assert_eq!(failed.download_id, "C0FFEE11D2E34A5B9C8D7E6F5A4B3C21");
@@ -271,6 +307,149 @@ mod tests {
             later,
         );
         assert_eq!(listing.downloads.len(), 2);
+    }
+
+    struct Go;
+    #[async_trait]
+    impl SendCheck for Go {
+        async fn allows(&self) -> bool {
+            true
+        }
+    }
+
+    const MARK: &str = "singularr-0123456789abcdef";
+
+    fn release(url: &str, category: Option<&str>) -> AddRelease {
+        AddRelease {
+            url: url.to_string(),
+            name: "Some.Release.2020.1080p".to_string(),
+            category: category.map(str::to_string),
+            tags: vec!["singularr".to_string(), MARK.to_string()],
+            mark: MARK.to_string(),
+            info_hash: None,
+        }
+    }
+
+    /// The JSON bodies sent, in order.
+    fn bodies(recorded: &Recorded) -> Vec<Value> {
+        recorded
+            .calls_sent()
+            .iter()
+            .map(|c| match &c.body {
+                Body::Json(text) => serde_json::from_str(text).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+    fn acting(recorded: Arc<Recorded>) -> Nzbget {
+        let allow = allow();
+        allow.switch(KIND).unwrap().set_actions(["grab"]);
+        let config = DownloadClientConfig {
+            id: KIND.to_string(),
+            kind: ClientKind::Nzbget,
+            url: Some(BASE.to_string()),
+            user: Some("fxuser".to_string()),
+            secret: Some("fxpass".to_string()),
+        };
+        let mut client = bound(&config, Outbound::with_transport(allow, recorded)).unwrap();
+        client.now = captured;
+        client
+    }
+
+    /// A release goes in with its category and the grab's mark as its `drone` parameter: the
+    /// mark names the job from then on, whatever number NZBGet gave it.
+    #[tokio::test]
+    async fn a_release_is_added_and_its_job_found_by_its_mark() {
+        let link = "https://indexer.example/api?t=get&id=7&apikey=L1NK";
+        let answer = |body: Value| {
+            let recorded = recorded();
+            recorded.answer_body(Method::Post, RPC_PATH, "\"append\"", 200, &body.to_string());
+            recorded
+        };
+        let r = answer(json!({"version": "1.1", "id": 1, "result": 12}));
+        let quoted = AddRelease {
+            name: "Some \"Release\" 2020\\1080p".to_string(),
+            ..release(link, Some("movies"))
+        };
+        assert_eq!(
+            acting(r.clone()).add(&quoted, &Go).await.unwrap(),
+            Added::Taken {
+                id: Some(MARK.to_string())
+            }
+        );
+        let sent = bodies(&r);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            json!({"id": 1, "method": "append", "params": [
+                "Some  Release  2020 1080p.nzb", link, "movies", 0, false, false, "", 0,
+                "force", "drone", MARK]})
+        );
+        for (body, expected) in [
+            (
+                json!({"result": 0}),
+                Added::Refused("Not added".to_string()),
+            ),
+            (json!({"result": true}), Added::Unclear),
+            (
+                json!({"error": {"code": 2, "message": "Invalid parameter"}}),
+                Added::Refused("Invalid parameter".to_string()),
+            ),
+            (
+                json!({"error": {"code": 2, "message": format!("Bad {link}")}}),
+                Added::Refused("Bad".to_string()),
+            ),
+        ] {
+            let got = acting(answer(body.clone()))
+                .add(&release(link, None), &Go)
+                .await;
+            assert_eq!(got.unwrap(), expected, "{body}");
+        }
+        // A magnet is no job of its, and nothing is sent for one.
+        let r = recorded();
+        let err = acting(r.clone())
+            .add(&release("magnet:?xt=urn:btih:AB", None), &Go)
+            .await
+            .unwrap_err();
+        assert!(err.act_settled_no() && r.calls_sent().is_empty(), "{err}");
+        // The job is there while NZBGet still fetches its link, and in the history after.
+        let job = |id: i64, kind: &str, status: &str, mark: &str| {
+            json!({"NZBID": id, "NZBName": "x", "Name": "x", "Kind": kind, "Status": status,
+                "Parameters": [{"Name": "drone", "Value": mark}]})
+        };
+        let other = "singularr-ffffffffffffffff";
+        for (list, status) in [("listgroups", "FETCHING"), ("history", "FAILURE/FETCH")] {
+            let r = Recorded::new();
+            for method in ["listgroups", "history"] {
+                let jobs = if method == list {
+                    json!([
+                        job(11, "NZB", "QUEUED", other),
+                        job(12, "URL", status, MARK)
+                    ])
+                } else {
+                    json!([])
+                };
+                r.answer_body(
+                    Method::Post,
+                    RPC_PATH,
+                    &format!("\"{method}\""),
+                    200,
+                    &json!({"result": jobs}).to_string(),
+                );
+            }
+            let by = |mark: &str| AddedLookup {
+                mark: Some(mark.to_string()),
+                ..AddedLookup::default()
+            };
+            let found = acting(r)
+                .added(&[by(MARK), by("singularr-1111111111111111")])
+                .await
+                .unwrap();
+            let first = found[0].as_ref().unwrap();
+            assert_eq!(first.download_id, MARK.to_ascii_uppercase());
+            assert_eq!(first.state, status);
+            assert_eq!(found[1], None);
+        }
     }
 
     #[tokio::test]
@@ -327,6 +506,14 @@ mod tests {
         assert!(history_job(&manual).is_none());
         let url = json!({"NZBID": 9, "Name": "x", "Status": "FAILURE/FETCH", "Kind": "URL"});
         assert!(history_job(&url).is_none());
+        // A link of a grab that gave no NZB is its download, failed.
+        let mut grabbed = url.clone();
+        grabbed["Parameters"] = json!([{"Name": "drone", "Value": MARK}]);
+        let failed = history_job(&grabbed).unwrap();
+        assert_eq!(
+            (failed.download_id, failed.status),
+            (MARK.to_ascii_uppercase(), DownloadStatus::Failed)
+        );
         // Post-processing, as NZBGet lists it in its queue: the data is all there.
         let groups: Value =
             serde_json::from_str(&fixture("listgroups_post_processing.json")).unwrap();
@@ -349,9 +536,9 @@ mod tests {
         );
     }
 
-    /// Only the three reading methods pass, and no GET at all.
+    /// Only the three reading methods and the add in its one form pass, and no GET at all.
     #[test]
-    fn the_rpc_passes_with_its_three_reads_alone_and_no_get() {
+    fn the_rpc_passes_with_its_three_reads_its_add_and_no_get() {
         let a = allow();
         let rpc = format!("{BASE}{RPC_PATH}");
         let body = |method: &str| Body::Json(json!({"method": method, "params": []}).to_string());
@@ -424,6 +611,28 @@ mod tests {
             a.check_call(Method::Post, &format!("{BASE}/xmlrpc"), &body("listgroups"))
                 .is_err()
         );
-        assert!(ACTIONS.is_empty());
+        // The add in its one form: a web address, no look for duplicates, one parameter that is
+        // a grab's mark.
+        a.switch(KIND).unwrap().set_actions(["grab"]);
+        let add = |url: &str, mode: &str, name: &str, value: &str| {
+            let params = json!([
+                "x.nzb", url, "movies", 0, false, false, "", 0, mode, name, value
+            ]);
+            Body::Json(json!({"method": "append", "params": params, "id": 1}).to_string())
+        };
+        let link = "https://a.example/1";
+        let good = add(link, "force", "drone", MARK);
+        assert!(a.check_call(Method::Post, &rpc, &good).is_ok());
+        for bad in [
+            add("/etc/passwd", "force", "drone", MARK),
+            add("PG56Yj4=", "force", "drone", MARK),
+            add(link, "all", "drone", MARK),
+            add(link, "force", "*Unpack:Password", MARK),
+            add(link, "force", "drone", "3d5c0a8be2f14c6e9b7a0d4f61e2c8a1"),
+        ] {
+            assert!(a.check_call(Method::Post, &rpc, &bad).is_err(), "{bad:?}");
+        }
+        let ids: Vec<&str> = ACTIONS.iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["grab"]);
     }
 }

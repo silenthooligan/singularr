@@ -23,8 +23,8 @@ pub const SEVERAL: &str = "Several titles have this name";
 pub const NO_ANSWER: &str = "TMDB did not answer";
 
 /// The folders one run asks TMDB for, how many at a time, and after how many failures it stops.
-const ASKED: usize = 300;
-const AT_ONCE: usize = 4;
+const ASKED: usize = 3000;
+const AT_ONCE: usize = 6;
 const REFUSED: usize = 4;
 
 /// How a library's folders stand after a run.

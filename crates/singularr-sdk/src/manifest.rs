@@ -29,11 +29,15 @@ pub enum Group {
     Processing,
     Requests,
     Metadata,
+    Subtitles,
+    /// Speech recognition.
+    Speech,
+    Ai,
 }
 
 impl Group {
     /// Every group, in the order Settings lists them.
-    pub const ALL: [Group; 8] = [
+    pub const ALL: [Group; 11] = [
         Group::Server,
         Group::Playback,
         Group::Managers,
@@ -42,6 +46,9 @@ impl Group {
         Group::Processing,
         Group::Requests,
         Group::Metadata,
+        Group::Subtitles,
+        Group::Speech,
+        Group::Ai,
     ];
 
     /// The group's id: `server`, `downloads`.
@@ -55,6 +62,9 @@ impl Group {
             Group::Processing => "processing",
             Group::Requests => "requests",
             Group::Metadata => "metadata",
+            Group::Subtitles => "subtitles",
+            Group::Speech => "speech",
+            Group::Ai => "ai",
         }
     }
 
@@ -69,6 +79,9 @@ impl Group {
             Group::Processing => "Processing",
             Group::Requests => "Request sources",
             Group::Metadata => "Metadata providers",
+            Group::Subtitles => "Subtitle providers",
+            Group::Speech => "Speech recognition",
+            Group::Ai => "AI",
         }
     }
 
@@ -83,6 +96,9 @@ impl Group {
             Group::Processing => "Workers that process files after import",
             Group::Requests => "Requests made in another request service",
             Group::Metadata => "Titles, artwork, ratings and episode order",
+            Group::Subtitles => "Subtitles that videos are missing",
+            Group::Speech => "Subtitles written from speech, and the language of a track",
+            Group::Ai => "Subtitles translated into other languages",
         }
     }
 }

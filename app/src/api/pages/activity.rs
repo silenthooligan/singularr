@@ -338,7 +338,7 @@ async fn grab_rows(
                 }),
                 None,
             ),
-            (Some(season), []) if g.kind == "show" => (None, Some(Pack { season })),
+            (Some(season), _) if g.kind == "show" => (None, Some(Pack { season })),
             _ => (None, None),
         };
         out.push(Queued {

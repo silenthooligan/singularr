@@ -242,6 +242,7 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
     assert_ne!(a.is_ok(), b.is_ok());
     let chosen = if a.is_ok() { left } else { right };
     let query = IndexerQuery {
+        season: false,
         indexer: 1,
         text: "Film".into(),
         title: "Film".into(),

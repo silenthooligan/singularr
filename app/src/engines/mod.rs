@@ -56,6 +56,8 @@ pub mod seerr;
 #[cfg(feature = "ssr")]
 pub mod service;
 #[cfg(feature = "ssr")]
+pub mod service_connection;
+#[cfg(feature = "ssr")]
 pub mod storage;
 /// The integrations' rows: the platform's (`singularr_platform::integrations`).
 #[cfg(feature = "ssr")]

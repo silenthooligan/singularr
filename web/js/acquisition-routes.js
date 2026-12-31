@@ -15,7 +15,7 @@
       <div class="ar-install-title"><h3 id="ar-guide">Installation guide</h3>
         <span>${managed ? 'Server setup' : 'In-app setup'}</span></div>
       <ol class="ar-steps">
-        <li><b>Run a download client</b><p>Use qBittorrent for torrents or SABnzbd for Usenet. Run it separately and enable its web interface.</p></li>
+        <li><b>Run a download client</b><p>Use qBittorrent, Transmission or Deluge for torrents, SABnzbd or NZBGet for Usenet. Run it separately and enable its web interface.</p></li>
         <li><b>${managed ? 'Configure on the server' : 'Connect to Singularr'}</b><p>${managed ?
           'Choose a client below for its configuration. Apply it to the workspace, then return here and run Test.' :
           'Choose a client below. Enter its address and credentials, save the connection and run Test.'}</p></li>

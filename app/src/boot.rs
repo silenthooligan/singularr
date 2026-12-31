@@ -219,15 +219,19 @@ async fn serve_owner() -> Result<(), String> {
     );
     let (requested, mut requests) = tokio::sync::watch::channel(0);
     let (applied, _) = tokio::sync::watch::channel(-1);
+    let (services, _) = tokio::sync::watch::channel(-1);
     let updates = Arc::new(ConnectionUpdates {
         bootstrap: config,
         pool: pool.clone(),
         requested,
         applied,
+        services,
     });
-    let (revision, effective, trusted) = effective_connection(&pool, &updates.bootstrap).await?;
+    let first = effective_connection(&pool, &updates.bootstrap).await?;
+    let (revision, trusted) = (first.revision, first.trusted);
+    let mut loaded = (first.revision, first.services);
     let initial = owner_generation(
-        effective,
+        first.config,
         revision,
         trusted,
         true,
@@ -241,6 +245,7 @@ async fn serve_owner() -> Result<(), String> {
     updates
         .applied
         .send_replace(if trusted { revision } else { -1 });
+    updates.services.send_replace(loaded.1);
     let live = current.clone();
     let database_ready = db::ready_check(pool.clone());
     let control = pool.clone();
@@ -278,7 +283,6 @@ async fn serve_owner() -> Result<(), String> {
     }));
     let mut shutdown = std::pin::pin!(http::shutdown_signal());
     let mut installed = Some(initial);
-    let mut loaded = revision;
     let mut check = tokio::time::interval(std::time::Duration::from_secs(4));
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -298,8 +302,8 @@ async fn serve_owner() -> Result<(), String> {
                 None => true,
             };
             let durable = if live {
-                match singularr::engines::connection::revision(&pool).await {
-                    Ok(revision) => Some(revision),
+                match saved_revisions(&pool).await {
+                    Ok(revisions) => Some(revisions),
                     Err(_) => continue,
                 }
             } else {
@@ -308,10 +312,9 @@ async fn serve_owner() -> Result<(), String> {
             // Restore a repaired key without another save or a process restart.
             if durable == Some(loaded)
                 && (installed.lease.is_some()
-                    || !matches!(
-                        effective_connection(&pool, &updates.bootstrap).await,
-                        Ok((_, _, true))
-                    ))
+                    || !effective_connection(&pool, &updates.bootstrap)
+                        .await
+                        .is_ok_and(|next| next.trusted))
             {
                 continue;
             }
@@ -321,17 +324,19 @@ async fn serve_owner() -> Result<(), String> {
         // HTTP handlers before replacing the read model or acknowledging the new revision.
         current.write().await.replacing = true;
         updates.applied.send_replace(-1);
+        updates.services.send_replace(-1);
         if let Some(old) = installed.take()
             && !old.drain(&mut shutdown).await
         {
             break;
         }
         let result = async {
-            let (next, config, trusted) = effective_connection(&pool, &updates.bootstrap).await?;
+            let next = effective_connection(&pool, &updates.bootstrap).await?;
+            let saved = (next.revision, next.services);
             let generation = owner_generation(
-                config,
-                next,
-                trusted,
+                next.config,
+                next.revision,
+                next.trusted,
                 false,
                 journal.clone(),
                 updates.clone(),
@@ -339,7 +344,7 @@ async fn serve_owner() -> Result<(), String> {
                 sign_in.clone(),
             )
             .await?;
-            Ok::<_, String>((next, generation))
+            Ok::<_, String>((saved, generation))
         }
         .await;
         match result {
@@ -350,8 +355,13 @@ async fn serve_owner() -> Result<(), String> {
                 loaded = next;
                 updates
                     .applied
-                    .send_replace(if effective { next } else { -1 });
-                tracing::info!(revision = next, "Plex connection applied");
+                    .send_replace(if effective { next.0 } else { -1 });
+                updates.services.send_replace(next.1);
+                tracing::info!(
+                    revision = next.0,
+                    services = next.1,
+                    "Saved connections applied"
+                );
             }
             Err(e) => tracing::warn!(error = %e, "owner runtime could not be started; retrying"),
         }
@@ -371,7 +381,44 @@ async fn serve_owner() -> Result<(), String> {
     Ok(())
 }
 
+/// The configuration with what is saved laid over it.
+struct Effective {
+    /// Of the media server's connection, and of the services' together.
+    revision: i64,
+    services: i64,
+    config: Config,
+    /// False: the saved media server cannot be used. What stands without it goes on.
+    trusted: bool,
+}
+
+/// What is saved now, as [`Effective`] counts it.
+async fn saved_revisions(
+    pool: &sqlx::PgPool,
+) -> Result<(i64, i64), singularr::core::error::AppError> {
+    use singularr::engines::{connection, service_connection};
+    Ok((
+        connection::revision(pool).await?,
+        service_connection::revision(pool).await?,
+    ))
+}
+
 async fn effective_connection(
+    pool: &sqlx::PgPool,
+    bootstrap: &Config,
+) -> Result<Effective, String> {
+    let (revision, config, trusted) = effective_server(pool, bootstrap).await?;
+    let (services, config) = singularr::engines::service_connection::apply(pool, config)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Effective {
+        revision,
+        services,
+        config,
+        trusted,
+    })
+}
+
+async fn effective_server(
     pool: &sqlx::PgPool,
     bootstrap: &Config,
 ) -> Result<(i64, Config, bool), String> {

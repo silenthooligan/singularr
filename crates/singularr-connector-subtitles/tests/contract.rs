@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Answers {
+    /// Only a key: no account signs in.
+    keyed: bool,
     list: Mutex<Vec<(u16, Value)>>,
     asked: Mutex<Vec<String>>,
 }
@@ -19,7 +21,7 @@ impl Answers {
     fn of(list: Vec<(u16, Value)>) -> Arc<Answers> {
         Arc::new(Answers {
             list: Mutex::new(list),
-            asked: Mutex::default(),
+            ..Answers::default()
         })
     }
 
@@ -41,6 +43,9 @@ impl Answers {
 #[async_trait]
 impl Endpoint for Answers {
     async fn renew(&self) {}
+    fn signs_in(&self) -> bool {
+        !self.keyed
+    }
     async fn get(&self, path: &str, signed: bool) -> Result<OutResponse, SubtitleError> {
         self.next(format!("{}{path}", if signed { "signed " } else { "" }))
     }
@@ -291,11 +296,11 @@ async fn the_allowance_is_the_account_s() {
         got
     };
     let of = |remaining| {
-        Ok(Allowance {
+        Ok(Some(Allowance {
             remaining,
             allowed: Some(20),
             resets_at: None,
-        })
+        }))
     };
     assert_eq!(
         read(json!({"data":{"allowed_downloads":20,"remaining_downloads":19,"downloads_count":1}}))
@@ -310,4 +315,15 @@ async fn the_allowance_is_the_account_s() {
         read(json!({"data":{}})).await,
         Err(SubtitleError::Decode(_))
     ));
+}
+
+#[tokio::test]
+async fn a_key_without_an_account_is_only_seen_to_be_taken() {
+    let answers = Arc::new(Answers {
+        keyed: true,
+        list: Mutex::new(vec![(200, json!({"data":{"output_formats":["srt"]}}))]),
+        ..Answers::default()
+    });
+    assert_eq!(OpenSubtitles(answers.clone()).check().await, Ok(None));
+    assert_eq!(answers.asked(), ["/api/v1/infos/formats"]);
 }

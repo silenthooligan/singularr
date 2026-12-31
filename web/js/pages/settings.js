@@ -780,6 +780,9 @@
         let fields = (det.settings || []).map(f => ({ ...f }));
         if (!fields.length && base.demo) fields = (t.fields || []).map(f => ({ ...f, key: `integrations.${id}.${f.key}`, value: demo.all()[`integrations.${id}.${f.key}`] ?? null, set: !!demo.all()[`integrations.${id}.${f.key}`], source: 'saved', editable: true }));
         MQ.cfg.applyDemo(fields);
+        /* What is saved for one of these is changed in the dialog of its own. */
+        const service = MQ.serviceConnection.handles(i.type);
+        if (service && i.source !== 'environment') fields = [];
         const conn = { id: `int-${id}-connection`, label: 'Connection', help: i.source === 'environment' ? 'Set in the environment' : i.source === 'file' ? 'Set in the instance file' : '', fields: fields.filter(f => (f.part || 'connection') === 'connection') };
         const sched = { id: `int-${id}-schedule`, label: 'Sync schedule', fields: fields.filter(f => f.part === 'schedule') };
         const local = action => !MQ.live || MQ.permits('settings', 'singularr', action);
@@ -798,24 +801,27 @@
           head: html`<div class="mq-row st-dhead">${MQ.badge(MQ.stack.stateOf(null, i))}<span class="muted">${i.configured === false ? 'Not configured' : i.detail || ''}</span></div>`,
           body: html`<div data-result></div>
             ${i.error ? html`<div>${MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.detail || '', i.state === 'down' ? 'bad' : 'warn')}<details class="mq-why"><summary>Details</summary><code>${i.error}</code></details></div>` : ''}
-            ${desktop ? connectionHelp(i, conn.fields, plexManage, locked) : ''}
+            ${service ? MQ.serviceConnection.section(i, MQ.live && MQ.caller?.kind === 'owner') : desktop ? connectionHelp(i, conn.fields, plexManage, locked) : ''}
             ${plexManage ? html`<a class="mq-btn" href="#tab=general&panel=plex" data-pc-manage>Manage Plex connection</a>` : ''}
             ${MQ.INDEXER_MANAGERS[i.type] && MQ.live && i.configured ? html`<section class="st-indexers" aria-label="${MQ.INDEXER_MANAGERS[i.type]} indexers" data-indexers><header><h4>Indexers</h4><button type="button" class="mq-btn mq-btn--ghost">Refresh indexers</button></header><div data-indexer-list aria-live="polite"></div></section>` : ''}
             ${!local('access') && i.actions?.length ? html`<p class="st-fine">Your account cannot change action permissions.</p>` : ''}
             ${accessBlock(i)}
             ${locked && editor.length ? html`<p class="st-fine">Your account can view connection settings. Saving requires settings access.</p>` : ''}
             <div class="st-dgroups">${editor.map(g => group(g, { flush: true, locked }))}</div>
-            ${i.type !== 'placement' && !conn.fields.length && !sched.fields.length ? html`<p class="st-fine mt-3">${MQ.live ? 'No connection fields' : ''}</p>` : ''}
+            ${i.type !== 'placement' && !service && !conn.fields.length && !sched.fields.length ? html`<p class="st-fine mt-3">${MQ.live ? 'No connection fields' : ''}</p>` : ''}
             ${i.type === 'placement' && i.actions?.length ? '' : html`<div class="st-dgrid">
               <div><h4>Reads</h4>${(i.reads || []).length ? html`<ul class="st-ticks">${i.reads.map(r => html`<li>${icon('eye', 'mq-icon--sm')}${r}</li>`)}</ul>` : html`<p class="muted">None</p>`}</div>
               <div><h4>Writes</h4>${writes.length ? html`<ul class="st-ticks st-ticks--off">${writes.map(r => html`<li>${icon('lock', 'mq-icon--sm')}${r}</li>`)}</ul>${readOnly ? html`<p class="st-fine">Read-only</p>` : ''}` : html`<p class="muted">None</p>`}</div>
             </div>`}
             <h4>Recent checks</h4><div data-log></div>
             <h4>Details</h4>${MQ.facts([['Type', i.typeLabel], ['ID', html`<code>${i.id}</code>`], ['Version', i.version], ['Items', countsText(i)], ['Last synced', i.lastSync ? ago(i.lastSync) : ''], ['Last checked', i.lastCheck ? ago(i.lastCheck) : ''], ['Latency', i.latencyMs != null ? html`<span class="st-lat">${spark(i.latency)}<span class="num">${fmt.num(i.latencyMs)} ms</span></span>` : '']], 'st-dfacts')}`,
-          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${['prowlarr', 'jackett', 'placement'].includes(i.type) ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${canSync ? checkAvailability : raw(' disabled title="Sync requires permission to run jobs"')}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
+          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${service || ['prowlarr', 'jackett', 'placement'].includes(i.type) ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${canSync ? checkAvailability : raw(' disabled title="Sync requires permission to run jobs"')}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
           onClose,
         });
         dr.el.dataset.integration = id;
+        $('[data-service-connect]', dr.el)?.addEventListener('click', () => MQ.serviceConnection.open(i.type, {
+          onSaved: view => { dr.close(); connectionChanged(i.type, view); },
+        }));
         $('[data-maintain-manager]', dr.el)?.addEventListener('click', () => MQ.managerConnection.open(i, conn.fields, dr.el));
         $('[data-connection-fields]', dr.el)?.addEventListener('click', () => {
           const group = $('.st-dgroups .st-group', dr.el);
@@ -843,7 +849,7 @@
         });
         const acc = accessOf(i);
         if (acc) {
-          const needsOwner = id => ['manage-folders', 'request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'replace-import', 'replace-processed', 'rename-files', 'delete-files', 'write-subtitles', 'download-subtitles', 'make-subtitles', 'translate-subtitles', 'remove-download', 'place'].includes(id);
+          const needsOwner = id => ['manage-folders', 'request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'replace-import', 'replace-processed', 'rename-files', 'delete-files', 'move-folders', 'write-subtitles', 'download-subtitles', 'make-subtitles', 'translate-subtitles', 'remove-download', 'place'].includes(id);
           const ownerOnly = id => MQ.live && needsOwner(id) && MQ.caller?.kind !== 'owner';
           const set = async (action, v) => {
             if (!MQ.live || !local('access') || acc.fixed || (v === 'act' && ownerOnly(action.id))) return false;
@@ -1059,7 +1065,18 @@
         });
         $('[data-template]', dlg.el).onclick = () => MQ.copy(config, 'Configuration');
       }
+      /* A service connected or disconnected: the frame, the list and its page read it again. */
+      async function connectionChanged(type, view) {
+        try { localStorage.removeItem('mq:ws'); } catch { /* private mode */ }
+        cache.delete('integrations.json');
+        await draw();
+        if (view.connected) openIntegration(type);
+      }
       async function integrationForm(d, t) {
+        if (MQ.live && MQ.serviceConnection.handles(t.type)) {
+          MQ.serviceConnection.open(t.type, { onSaved: view => connectionChanged(t.type, view) });
+          return;
+        }
         if (t.type === 'plex' && MQ.plexConnection.available()) {
           try { if (await MQ.plexConnection.read()) { MQ.hash.set({ tab: 'general', panel: 'plex', open: null, configure: null }); return; } }
           catch { MQ.hash.set({ tab: 'general', panel: 'plex', open: null, configure: null }); return; }
@@ -1368,7 +1385,8 @@
               ${!owned && !forced && canGuide(l) ? html`<div class="st-folder-actions">${guideButton(l)}<small>Choose a profile and destination for this section.</small></div>` : ''}
               <label class="mq-field" data-manager-field><span id="lc-manager-label">Manager</span><select class="mq-input" aria-labelledby="lc-manager-label" name="manager"></select></label>
               <label class="mq-field" data-profile-field><span id="lc-profile-label">Default quality profile</span><select class="mq-input" aria-labelledby="lc-profile-label" name="profile"></select></label>
-              ${owned ? html`<label class="mq-field" data-category-field>Download category<input class="mq-input" name="downloadCategory" maxlength="64" list="lc-categories" autocomplete="off" value="${current.definition?.downloadCategory || ''}" aria-describedby="lc-category-note"><datalist id="lc-categories"></datalist><small id="lc-category-note" data-category-note></small></label>` : ''}
+              ${owned ? html`<label class="mq-field" data-category-field>Download category<input class="mq-input" name="downloadCategory" maxlength="64" list="lc-categories" autocomplete="off" value="${current.definition?.downloadCategory || ''}" aria-describedby="lc-category-note"><datalist id="lc-categories"></datalist><small id="lc-category-note" data-category-note></small></label>
+              <label class="mq-field" data-import-field><span id="lc-import-label">Imported files</span><select class="mq-input" name="importMode" aria-labelledby="lc-import-label" aria-describedby="lc-import-note"><option value="copy">Copy</option><option value="hardlink">Hard link</option></select><small id="lc-import-note" data-import-note></small></label>` : ''}
               ${owned ? html`<div data-library-folders></div>` : ''}
               <label><input type="checkbox" class="mq-check" name="visible"> Show in the workspace sidebar</label>
               ${!owned && !forced && current.revision ? html`<button type="button" class="mq-btn mq-btn--ghost" data-library-defaults>Use discovery defaults</button>` : ''}
@@ -1463,6 +1481,7 @@
             if (desktop) $('#lc-profile-label',form).textContent = connected ? 'Mapped quality profile' : 'Default quality profile';
             const profiles = connected ? available.managers.find(m => m.id === manager.value)?.profiles || [] : available.nativeProfiles;
             populate(profile, profiles.map(id => ({id, label: profName(id)})), preferred, 'Choose a profile');
+            folderPicker?.setProfiles(mode.value === 'native' ? available.nativeProfiles.map(id => ({id, label: profName(id)})) : []);
             const description = {
               discovery: current.discoveredManager ? 'Discovery currently matches ' + intName(current.discoveredManager) + '.' : 'Discovery has no matching manager for this section.',
               catalog: FOLDER_KINDS.includes(kind) ? '' : 'Organize this library without assigning a manager.',
@@ -1490,7 +1509,16 @@
             category.addEventListener('input', check);
             check();
           }
-          const nativeFields = () => { const f = $('[data-category-field]', form); if (f) f.hidden = mode.value !== 'native';
+          /* A hard link is one more name of the download's file: no space of its own, but one mount for both. */
+          const imports = form.elements.importMode;
+          if (imports) {
+            const says = () => { $('[data-import-note]', form).textContent = imports.value === 'hardlink'
+              ? 'No extra space while seeding. Downloads and library need one mount' : 'A file of its own beside the download'; };
+            imports.value = current.definition?.importMode || 'copy';
+            imports.addEventListener('change', says);
+            says();
+          }
+          const nativeFields = () => { $$('[data-category-field], [data-import-field]', form).forEach(f => { f.hidden = mode.value !== 'native'; });
             const folders = $('[data-library-folders]',form);
             if (folders && desktop) folders.hidden = mode.value === 'connected'; };
           fields(forced ? c.profile : c.profile || l?.profile);
@@ -1547,7 +1575,8 @@
               save.disabled = false;
               return;
             }
-            const definition = owned ? {kind, choices, destinations, downloadCategory: retained ? prior?.downloadCategory || '' : category && !FOLDER_KINDS.includes(kind) ? category.value.trim() : ''} : null;
+            const definition = owned ? {kind, choices, destinations, downloadCategory: retained ? prior?.downloadCategory || '' : category && !FOLDER_KINDS.includes(kind) ? category.value.trim() : '',
+              ...(imports && !FOLDER_KINDS.includes(kind) ? {importMode: retained ? prior?.importMode || 'copy' : imports.value} : {})} : null;
             if (sourceSelect?.value) {
               definition.plexSource = sources.find(o => sourceKey(o.binding) === sourceSelect.value)?.binding || savedSource;
             }

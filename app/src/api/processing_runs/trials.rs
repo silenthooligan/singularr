@@ -155,7 +155,9 @@ pub(super) async fn compare(
     );
     let verified =
         saved && output.seconds.is_some() && output.streams.iter().any(|s| s.starts_with("Video"));
-    let reason = if verified {
+    let reason = if verified && run.files_unwanted_at.is_some() {
+        "Verification passed. The files of the trial were removed."
+    } else if verified {
         "Verification passed. The output stays in the run folder."
     } else if checked {
         "Verification evidence is missing or incomplete."

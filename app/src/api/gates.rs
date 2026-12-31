@@ -271,6 +271,12 @@ pub const GATES: &[Gate] = &[
         Does::Change("runs"),
     ),
     gate_of(
+        "post",
+        "/processing/runs/{id}/remove-files",
+        PROCESSING,
+        Does::Change("runs"),
+    ),
+    gate_of(
         "patch",
         "/processing/queue",
         PROCESSING,
@@ -873,6 +879,9 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/manager-folders/{id}/save"),
     ("get", "/manager-connections/{id}"),
     ("put", "/manager-connections/{id}"),
+    ("get", "/service-connections/{id}"),
+    ("put", "/service-connections/{id}"),
+    ("delete", "/service-connections/{id}"),
     ("get", "/integrations/plex/connection"),
     ("put", "/integrations/plex/connection"),
     ("delete", "/integrations/plex/connection"),
@@ -1225,6 +1234,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Manager folders"
         } else if path == "/manager-connections/{id}" {
             "Manager connection credentials"
+        } else if path == "/service-connections/{id}" {
+            "Service connection credentials"
         } else if path == "/integrations/plex/connection" {
             "Plex connection credentials"
         } else if matches!(
@@ -1322,6 +1333,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path == "/manager-connections/{id}" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner alone can maintain a workspace manager credential."
             .to_owned();
+    }
+    if path == "/service-connections/{id}" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone can connect a service or disconnect it.".to_owned();
     }
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."
@@ -1459,7 +1473,7 @@ pub fn grant_line(method: &str, path: &str) -> String {
 fn also(path: &str) -> Option<&'static str> {
     Some(match path {
         "/acquire/libraries/{library}/files/changes" | "/acquire/file-changes/{id}/undo" => {
-            "The placement worker needs `rename-files` or `delete-files`."
+            "The placement worker needs `rename-files`, `delete-files` or `move-folders`."
         }
         "/acquire/replacements/{act}/undo" => {
             "The placement worker needs `place` and `replace-import`."

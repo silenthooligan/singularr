@@ -66,6 +66,7 @@ use crate::core::outbox::{ACT_CONFIRMED, ACT_FAILED};
 use crate::core::runtime::{self, Cx, Done, Failed, Handler};
 use crate::core::units;
 use crate::engines::access::PLACEMENT;
+use crate::lifecycle::client_folders;
 use crate::metadata::MetadataProvider;
 use crate::metadata::service::ProviderSet;
 use crate::policy::PolicyHandle;
@@ -622,6 +623,16 @@ async fn commit(
     if next.fulfill {
         // The library holds it now: the scheduled search reads the title again.
         schedule::title_due(tx.conn(), &row.library_id, row.tmdb_id).await?;
+        // Its folder goes where its quality profile has one.
+        let placed = next
+            .files
+            .iter()
+            .find_map(|f| f.destination.as_deref().filter(|_| f.state == "in_server"));
+        if let Some(file) = placed {
+            let of = (row.kind.as_str(), row.tmdb_id, row.title.as_str());
+            changes::folder::follow_profile(tx.conn(), &row.library_id, of, Some(file), actor)
+                .await?;
+        }
         let (written, gone) = fulfill(&mut tx, row, &next.files).await?;
         next.events.extend(written);
         if gone {
@@ -736,6 +747,31 @@ async fn fulfill(
         }
     }
     Ok((events, gone))
+}
+
+/// The download of an import that is still to be examined, as its client lists it. When nothing
+/// lies where the client's path says, the client may name its folders by paths of its own: the
+/// download is looked for in the completed downloads folder, and found, it is listed there.
+async fn listed_here(
+    deps: &ImportDeps,
+    row: &ImportRow,
+) -> Result<Option<store::Listed>, sqlx::Error> {
+    let listed = store::listed(&deps.pool, row).await?;
+    if let Some(l) = listed.as_ref().filter(|l| l.same && l.state != "moving")
+        && let Some((root, path)) = deps.downloads.as_deref().zip(l.content_path.as_deref())
+        && client_folders::find(
+            &deps.pool,
+            root,
+            &row.client,
+            path,
+            l.size_bytes,
+            row.protocol == "torrent",
+        )
+        .await?
+    {
+        return store::listed(&deps.pool, row).await;
+    }
+    Ok(listed)
 }
 
 /// Where a download's content lies below the download root: the root, and the path below it.
@@ -873,7 +909,11 @@ async fn plan(
         "placed" => return server::placed(deps, row, next).await,
         _ => {}
     }
-    let listed = store::listed(&deps.pool, row).await?;
+    let listed = if row.state == "found" {
+        listed_here(deps, row).await?
+    } else {
+        store::listed(&deps.pool, row).await?
+    };
     // Until it is examined, the grab's download is read where its client lists it now.
     if row.state == "found"
         && let Some(l) = listed.as_ref().filter(|l| l.same)
@@ -1179,6 +1219,7 @@ async fn title_of(
     Ok(Ok((
         Title {
             wanted: Wanted {
+                season: None,
                 title: row.title.clone(),
                 year: row.year,
                 tmdb: Some(row.tmdb_id),
@@ -1234,10 +1275,32 @@ async fn match_step(deps: &ImportDeps, row: &ImportRow, next: Next) -> Result<Ne
                 "files matched",
             ))
         }
+        // A video far shorter than the movie is another film under its name: the release is
+        // refused and the search goes on. Once a retry finds it so again, a person says what it is.
+        Matched::Unmatched(matching::TOO_SHORT, mut files)
+            if first_refusal(&deps.pool, row).await? =>
+        {
+            let why = matching::too_short(&files, title.runtime);
+            for f in files.iter_mut().filter(|f| f.state == "unmatched") {
+                f.refuse(matching::TOO_SHORT);
+            }
+            Next { files, ..next }.closed("refused", &why)
+        }
         Matched::Unmatched(why, files) => Next { files, ..next }
             .to("unmatched")
             .waiting(Wait::of("unmatched", why)),
     })
+}
+
+/// Whether an import comes from a grab whose release is not recorded as failed yet.
+async fn first_refusal(pool: &PgPool, row: &ImportRow) -> Result<bool, sqlx::Error> {
+    let Some(act) = row.grab_act_id else {
+        return Ok(false);
+    };
+    sqlx::query_scalar("SELECT NOT EXISTS (SELECT FROM failed_releases WHERE act_id = $1)")
+        .bind(act)
+        .fetch_one(pool)
+        .await
 }
 
 async fn decide_step(
@@ -1417,13 +1480,21 @@ async fn name_step(
                 .pop()
         };
         let chosen = own.as_ref().and_then(|o| o.folder(&library.destinations));
+        let profile = own
+            .as_ref()
+            .and_then(|o| o.profile.as_deref())
+            .or(library.choices.profile.as_deref());
+        let folders = chosen.map_or_else(
+            || own::folders_for(&library.destinations, profile),
+            |d| vec![d.clone()],
+        );
         let ctx = name::Context {
             row,
             title: &title,
             record: &record,
             conventions: &conventions,
             editions: &deps.editions,
-            destinations: chosen.map_or(&library.destinations[..], std::slice::from_ref),
+            destinations: &folders,
             found: &found,
         };
         let mut files = next.files.clone();

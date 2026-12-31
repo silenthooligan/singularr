@@ -17,7 +17,7 @@
 //!   The title page formats the time from the failure record. Only the owner can confirm
 //!   a grab despite a refusal. Each list covers a movie and its cut or one episode.
 //!   Creating a grab from an accepted offer rechecks the list inside the journal transaction.
-//! - **The hold.** A recorded failure no longer holds its scope (`grabs::store::named_of_scope`).
+//! - **The hold.** A recorded failure no longer holds its scope (`grabs::store::named_of`).
 //!   Activity shows the failure until a later import of that grab takes over the row.
 //! - **The search again** (`workflows::recovery`): one automatic search of the scope a failure,
 //!   while the scope is wanted; [`SEARCHES_PER_DAY`] a scope in a day at most, then the failure
@@ -29,7 +29,8 @@
 //! - **Given up.** A torrent without progress for the owner's hours counts as Failed here
 //!   (`super::cleanup`): the same record, refusal and search again, with `stuck_hours`.
 //! - **Refused for what it holds** ([`refused`]): a download whose import found a program, no
-//!   video, an unreadable one, a disc image, an archive or a container its library does not accept.
+//!   video, an unreadable one, a disc image, an archive or a container its library does not accept,
+//!   or a video far too short for the movie: another film of the same name.
 //!   The same record, refusal and search again. The client calls the download healthy, so its state
 //!   neither lifts the record nor counts it as trouble of the client.
 //! - Connected libraries are their managers': nothing here reads a grab of a library that is not
@@ -38,12 +39,14 @@
 use crate::core::journal::{Journal, event};
 use crate::engines::{ClientDownload, DownloadStatus};
 use crate::import::examine::{ARCHIVE, CONTAINER, DISC, EXECUTABLE, NO_VIDEO, UNREADABLE};
+use crate::import::matching::TOO_SHORT;
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use singularr_core::decision::{self, Kind, Reason};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 
+use super::grabs::Part;
 use super::native::Results;
 
 /// How long a download stays Failed, from the first read that listed it so to a later one, before
@@ -67,11 +70,13 @@ pub(crate) const FAKE: [&str; 3] = [EXECUTABLE, NO_VIDEO, UNREADABLE];
 /// Why it refuses one that may be, in a form it cannot take. [`CONTAINER`] can name the container
 /// after these words.
 const FORM: [&str; 3] = [DISC, ARCHIVE, CONTAINER];
+/// Why it refuses a movie that is another one, with both running times after it.
+const OTHER: [&str; 1] = [TOO_SHORT];
 /// Whether a grab an import refused for `why` is recorded here as a failed release: its refusal
 /// is told once, as that.
 pub(crate) fn takes_over(why: &str) -> bool {
     let said = why.split(':').next().unwrap_or(why);
-    FAKE.contains(&said) || FORM.contains(&said)
+    FAKE.contains(&said) || FORM.contains(&said) || OTHER.contains(&said)
 }
 
 /// How long after an import closed its refusal is still recorded: one older than Singularr's record
@@ -584,7 +589,7 @@ pub async fn refused(pool: &PgPool, journal: &Journal, client: &str) -> Result<u
            AND NOT EXISTS (SELECT FROM failed_releases f WHERE f.act_id = g.act_id)
            AND NOT EXISTS (SELECT FROM native_import_files n
                            WHERE n.import_id = i.id AND n.state = ANY($4))";
-    let reasons: Vec<&str> = FAKE.iter().chain(&FORM).copied().collect();
+    let reasons: Vec<&str> = FAKE.iter().chain(&FORM).chain(&OTHER).copied().collect();
     let pending: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 {FOUND})"
     )))
@@ -672,17 +677,13 @@ pub(super) async fn links(
 
 /// The release that failed for a scope, refused in a search of it: the reason first among its
 /// reasons, and not accepted. The offers are ordered again (`decision::prefer`), so a refused one
-/// goes after every release that can be taken. `open_key`: the scope, as a grab of it names it
-/// (`grabs::open_key_of`).
-pub async fn refuse(
-    pool: &PgPool,
-    results: &mut Results,
-    open_key: &str,
-) -> Result<(), sqlx::Error> {
+/// goes after every release that can be taken. `part`: the scope; a failure of several episodes
+/// is one of each.
+pub async fn refuse(pool: &PgPool, results: &mut Results, part: &Part) -> Result<(), sqlx::Error> {
     if results.offers.is_empty() {
         return Ok(());
     }
-    let mut failures = refusal_page(pool, open_key, None).await?;
+    let mut failures = refusal_page(pool, part, None).await?;
     if failures.is_empty() {
         return Ok(());
     }
@@ -725,7 +726,7 @@ pub async fn refuse(
         {
             break;
         }
-        failures = refusal_page(pool, open_key, failures.last().map(|f| f.id)).await?;
+        failures = refusal_page(pool, part, failures.last().map(|f| f.id)).await?;
     }
     if refused {
         results
@@ -742,12 +743,12 @@ const REFUSAL_PAGE: usize = 200;
 /// Check a saved selection on the same connection as its grab.
 pub async fn refuses(
     conn: &mut sqlx::PgConnection,
-    open_key: &str,
+    part: &Part,
     offered: &Offered<'_>,
 ) -> Result<bool, sqlx::Error> {
     let mut before = None;
     loop {
-        let page = refusal_page(&mut *conn, open_key, before).await?;
+        let page = refusal_page(&mut *conn, part, before).await?;
         if page.iter().any(|f| f.matches(offered)) {
             return Ok(true);
         }
@@ -762,15 +763,20 @@ pub async fn refuses(
 /// history window does not set the lifetime of a refusal.
 async fn refusal_page<'e>(
     db: impl sqlx::PgExecutor<'e>,
-    open_key: &str,
+    part: &Part,
     before: Option<i64>,
 ) -> Result<Vec<Failure>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM failed_releases
-         WHERE open_key = $1 AND allowed_at IS NULL AND ($2::bigint IS NULL OR id < $2)
-         ORDER BY id DESC LIMIT {REFUSAL_PAGE}"
+        "SELECT {COLUMNS} FROM failed_releases f
+         WHERE {} AND allowed_at IS NULL AND ($6::bigint IS NULL OR id < $6)
+         ORDER BY id DESC LIMIT {REFUSAL_PAGE}",
+        super::grabs::store::about("f", "f.open_key")
     )))
-    .bind(open_key)
+    .bind(part.open_key())
+    .bind(&part.library)
+    .bind(part.tmdb)
+    .bind(part.season)
+    .bind(&part.episodes)
     .bind(before)
     .fetch_all(db)
     .await

@@ -1090,7 +1090,7 @@ async fn queue_roots_saved_in_settings_are_the_next_apply_s() {
     }))
     .unwrap();
     let folder = flows::setup(None, &state.settings, false).await;
-    let written = flows::written(&health, Some(&folder), None).unwrap();
+    let written = flows::written(&health, Some(&folder), None, false).unwrap();
     let library = &written.libraries[0].library;
     assert_eq!(written.libraries[0].root, "media");
     assert_eq!(

@@ -338,6 +338,15 @@
   /* Native search: each offer's verdict, the score's parts, and the automatic choice. */
   const lower = s => s ? s[0].toLowerCase() + s.slice(1) : '';
   const episodeWords = r => episodes(r);
+  /** The episodes a grab of a season release takes, in runs: `S01E01-E08, E10`. */
+  function takesWords(r) {
+    const n = r.takes || [];
+    if (r.season == null || n.length < 2) return '';
+    const e = x => 'E' + String(x).padStart(2, '0');
+    const runs = [];
+    for (const x of n) { const last = runs.at(-1); if (last && last[1] === x - 1) last[1] = x; else runs.push([x, x]); }
+    return `S${String(r.season).padStart(2, '0')}` + runs.map(([a, b]) => (a === b ? e(a) : `${e(a)}-${e(b)}`)).join(', ');
+  }
   const reasonText = x => x.detail ? `${x.label} · ${x.detail}` : x.label;
   // Only an ambiguous identity stops it: it is scored and every reason is about the identity.
   const unconfirmed = r => !r.accepted && r.score != null && r.reasons?.length > 0 && r.reasons.every(x => x.kind === 'identity');
@@ -410,7 +419,7 @@
       title: 'Release details', wide: true,
       body: html`<div class="mq-release-name"><code>${r.name}</code>${copy(r)}</div>
         ${MQ.kv([['Source', r.source], ['Size', r.size == null ? 'Unknown' : fmt.size(r.size)], ['Seeders', r.seeders == null ? '' : fmt.num(r.seeders)],
-          ['Quality', r.quality ? fmt.quality(r.quality) : 'Unknown'], ['Match', r.identity], ['Episodes', episodes(r)],
+          ['Quality', r.quality ? fmt.quality(r.quality) : 'Unknown'], ['Match', r.identity], ['Episodes', episodes(r)], ['Takes', takesWords(r)],
           ['Edition', data.episode == null ? (r.edition || 'None named') : ''], ['Edition evidence', r.editionEvidence],
           ['Library change', movieChange(r, data)], ['Current file', currentText(data.current)],
           ['Library', selection], ['Library folders', movie ? nativeFolders(data) : '']])}
@@ -494,6 +503,8 @@
     const selectedLibrary = new URLSearchParams(location.search).get('library');
     if (libraries.some(l => l.id === selectedLibrary)) form.elements.library.value = selectedLibrary;
     const ready = () => !!form.elements.library.value && (!show || !!form.elements.episode.value);
+    /** The season's releases, not one episode's. */
+    const wholeSeason = () => show && form.elements.episode.value === 'season';
     submit.disabled = !ready();
     let version = 0, seasonVersion = 0;
     let timer, shown = null;
@@ -517,10 +528,12 @@
         try { rows = (await MQ.season(t.id, number))?.episodes; } catch { rows = null; }
       }
       if (!drawer.el.isConnected || token !== seasonVersion) return;
+      if (rows?.some(e => e.number > 0 && !e.placeholder)) control.add(new Option('Whole season', 'season'));
       for (const e of rows || []) if (e.number > 0 && !e.placeholder) {
         control.add(new Option(`${fmt.ep(number, e.number)}${e.title ? ' · ' + e.title : ''}`, e.number));
       }
       if (selected != null) control.value = selected;
+      else if (control.options.length > 1) control.selectedIndex = 1;
       submit.disabled = !ready();
       out.textContent = !control.value ? 'Episode information is unavailable for this season.' : '';
       readCollected();
@@ -544,7 +557,7 @@
       const params = new URLSearchParams({ library: lib.id, revision: lib.nativeSearchRevision });
       const local=form.elements.source.value==='collected';
       params.set('source',form.elements.source.value);
-      if (show) { params.set('season', form.elements.season.value); params.set('episode', form.elements.episode.value); }
+      if (show) { params.set('season', form.elements.season.value); if (!wholeSeason()) params.set('episode', form.elements.episode.value); }
       else if (form.elements.edition.value.trim()) params.set('edition', form.elements.edition.value.trim());
       const token = ++version;
       submit.disabled = true; out.textContent = 'Searching indexers…';
@@ -554,7 +567,7 @@
         const { sources } = data.results;
         const offers = data.results.offers.map((o, id) => ({ ...o, id }));
         const grab = data.grab || null;
-        const ask = { library: lib.id, revision: lib.nativeSearchRevision, season: show ? Number(form.elements.season.value) : null, episode: show ? Number(form.elements.episode.value) : null, edition: show ? null : form.elements.edition.value.trim() || null };
+        const ask = { library: lib.id, revision: lib.nativeSearchRevision, season: show ? Number(form.elements.season.value) : null, episode: show ? data.episode : null, edition: show ? null : form.elements.edition.value.trim() || null };
         const openElsewhere = grab?.open && !offers.some(o => sameOffer(grab.open, o)) ? grab.open : null;
         const chosen = data.decision?.action === 'take' ? data.decision.offer : null;
         shown = { data, offers, library: lib };
@@ -577,7 +590,7 @@
           rowAttrs:r => r.id === chosen ? ' data-choice="take"' : '',
           onRow:r => nativeDetails(r, data, lib),
           columns:[
-            {key:'name',label:'Release',always:true,td:'c-wrap',m:'main',render:r=>html`<div class="mq-release-name"><span>${r.id === chosen ? html`<strong class="mq-release-current">Automatic choice</strong>` : ''}<button type="button" class="mq-release-detail" data-native-detail="${r.id}"><code>${r.name}</code></button><small>${[fmt.quality(r.quality),r.edition,episodeWords(r),r.size && fmt.size(r.size)].filter(Boolean).join(' · ')}</small></span></div>`},
+            {key:'name',label:'Release',always:true,td:'c-wrap',m:'main',render:r=>html`<div class="mq-release-name"><span>${r.id === chosen ? html`<strong class="mq-release-current">Automatic choice</strong>` : ''}<button type="button" class="mq-release-detail" data-native-detail="${r.id}"><code>${r.name}</code></button><small>${[fmt.quality(r.quality),r.edition,takesWords(r) || episodeWords(r),r.size && fmt.size(r.size)].filter(Boolean).join(' · ')}</small></span></div>`},
             {key:'source',label:'Source',m:'sub'},
             {key:'identity',label:'Match',m:'sub'},
             {key:'score',label:'Score',type:'num',m:'sub',value:r=>r.score,render:r=>r.score == null ? html`<span class="muted">Not scored</span>` : fmt.num(r.score)},

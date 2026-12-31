@@ -2873,7 +2873,7 @@
      "type": "text"
     }
    ],
-   "help": "The quality profile and its root folder, once imported",
+   "help": "The movie's quality profile and its folder, once imported",
    "key": "after",
    "label": "After import",
    "type": "list",
@@ -4361,6 +4361,22 @@
          "value": "keep"
         }
        ],
+       "help": "Copied audio in other languages beside the original one",
+       "key": "dubs",
+       "label": "Dubs",
+       "type": "choice"
+      },
+      {
+       "choices": [
+        {
+         "label": "Drop",
+         "value": "drop"
+        },
+        {
+         "label": "Keep",
+         "value": "keep"
+        }
+       ],
        "key": "lossless",
        "label": "Lossless",
        "type": "choice"
@@ -4417,6 +4433,15 @@
     {
      "path": [
       "commentary"
+     ],
+     "runs": "runner",
+     "values": [
+      "drop"
+     ]
+    },
+    {
+     "path": [
+      "dubs"
      ],
      "runs": "runner",
      "values": [

@@ -3,12 +3,12 @@ use super::grab::{
     self as native_grab, GrabOptions, Offered, Reason, Rejection, Taken, client_name, conflict,
     not_taken,
 };
-use super::search::{Found, Search, discover, target};
+use super::search::{Found, Search, Whole, discover, target};
 use super::{Runtime, SEND_WAIT};
 use crate::acquire::eligibility::{self, Block};
 use crate::acquire::explanation;
 use crate::acquire::failed::{self, Retry, RetryCheck};
-use crate::acquire::grabs::{self, GRAB, scope_of};
+use crate::acquire::grabs::{self, GRAB, Part, scope_of};
 use crate::acquire::native::{self, Asked, DecisionView, Results};
 use crate::acquire::schedule::{self, Came, Schedule};
 use crate::acquire::wanted::{self, aired, holding, search_holding};
@@ -33,7 +33,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use serde::Serialize;
 use serde_json::json;
-use singularr_core::decision::{Holding, Profile};
+use singularr_core::decision::{Holding, Profile, Season};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -165,6 +165,9 @@ pub(super) struct AutoRelease {
     quality: Option<String>,
     /// Its score in the library's quality profile.
     score: Option<i32>,
+    /// The episodes taken from it. Empty for a movie.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    episodes: Vec<i32>,
 }
 
 impl AutoRelease {
@@ -179,6 +182,7 @@ impl AutoRelease {
             size: f.candidate.offer.size,
             quality: f.candidate.quality.clone(),
             score: f.candidate.score,
+            episodes: f.candidate.episodes.clone(),
         }
     }
 }
@@ -582,6 +586,8 @@ struct Ask {
     retry: Option<Retry>,
     /// The library's schedule, when nobody pressed (`workflows::scheduled`).
     planned: Option<Arc<Planned>>,
+    /// An episode's release may bring others of its season too.
+    whole: Option<Whole>,
 }
 
 /// A scheduled search: the schedule as its pass read it, the scope's row, and what the search
@@ -643,20 +649,10 @@ impl Ask {
         Some(Cut { key, label })
     }
 
-    /// The open key of a grab of the movie or of one episode ([`grabs::open_key_of`]).
-    fn open_key(&self, episode: Option<(i32, i32)>) -> String {
-        let (season, episodes) = match episode {
-            Some((season, number)) => (Some(season), vec![number]),
-            None => (None, Vec::new()),
-        };
-        grabs::open_key_of(
-            &self.library.id,
-            self.k(),
-            self.tmdb,
-            season,
-            &episodes,
-            self.cut.as_deref(),
-        )
+    /// The movie or the one episode, as its grabs are found.
+    fn part(&self, episode: Option<(i32, i32)>) -> Part {
+        let library = &self.library.id;
+        Part::of(library, self.k(), self.tmdb, episode, self.cut.as_deref())
     }
 
     /// A run as it begins.
@@ -815,9 +811,21 @@ async fn season_run(s: &impl Runtime, caller: &Caller, ask: &Ask, season: i32, r
         }
     };
     run.update(|v| v.episodes = Some(episodes.clone()));
+    // A release of several may come first: the live source is asked for the season once.
+    let several = episodes.len() > 1;
     let parts = episodes
         .into_iter()
-        .map(|number| (ask.clone(), Some((season, number))))
+        .enumerate()
+        .map(|(i, number)| {
+            let part = Ask {
+                whole: several.then(|| Whole {
+                    ask: i == 0,
+                    ..Whole::default()
+                }),
+                ..ask.clone()
+            };
+            (part, Some((season, number)))
+        })
         .collect();
     in_turn(s, caller, parts, run).await;
 }
@@ -933,10 +941,15 @@ async fn check_episode(
         }
     }
     if let Some(retry) = &ask.retry {
-        let saved:Option<i64>=sqlx::query_scalar(
-            "SELECT g.episode_tmdb_id FROM failed_releases f JOIN native_grabs g ON g.act_id=f.act_id WHERE f.id=$1")
-            .bind(retry.failure).fetch_one(s.pool()).await?;
-        if saved.is_none() || saved != id {
+        // Of a failed release of several episodes, the identity of the one searched for is kept.
+        let (saved, asked): (Option<i64>, Option<i32>) = sqlx::query_as(
+            "SELECT g.episode_tmdb_id, g.asked_episode FROM failed_releases f
+             JOIN native_grabs g ON g.act_id=f.act_id WHERE f.id=$1",
+        )
+        .bind(retry.failure)
+        .fetch_one(s.pool())
+        .await?;
+        if asked.is_none_or(|asked| asked == number) && (saved.is_none() || saved != id) {
             return Ok(Err(ORDER));
         }
     }
@@ -1003,26 +1016,24 @@ fn status_word(status: DownloadStatus) -> &'static str {
     }
 }
 
-/// What holds a title's scope (its grab's open key), so that nothing is searched or sent for
+/// What holds a part of a title, by a grab of it or of several episodes with it, so that nothing is searched or sent for
 /// it: a grab of it open; else a grab of it confirmed whose download its client still lists, in
 /// whatever status, or whose client cannot be read. A grab no read named, done by hand, holds
 /// nothing, nor one whose client is no longer configured, nor one whose import has ended in the
 /// library. Each hold names the act and its release.
-async fn held(s: &impl Runtime, open_key: &str) -> AppResult<Option<NotSent>> {
+async fn held(s: &impl Runtime, part: &Part) -> AppResult<Option<NotSent>> {
     let open = {
         let mut conn = s.pool().acquire().await?;
-        outbox::store::open_by_key(&mut conn, open_key).await?
+        grabs::store::open_of(&mut conn, part, None).await?
     };
     if let Some(act) = open {
-        return NotSent::naming(s, GRAB_OPEN.to_string(), Some(act.id))
+        return NotSent::naming(s, GRAB_OPEN.to_string(), Some(act))
             .await
             .map(Some);
     }
     // Each client read once: its downloads, or none when it cannot be read.
     let mut lists: HashMap<String, Option<Vec<crate::engines::ClientDownload>>> = HashMap::new();
-    for (act, client_id, download, release) in
-        grabs::store::named_of_scope(s.pool(), open_key).await?
-    {
+    for (act, client_id, download, release) in grabs::store::named_of(s.pool(), part).await? {
         let Some(client) = s.engines().download_client(&client_id) else {
             continue;
         };
@@ -1191,7 +1202,7 @@ async fn search_one(
         None
     };
     // A grab of it open, or its download in its client: nothing is searched.
-    if let Some(why) = held(s, &ask.open_key(episode)).await? {
+    if let Some(why) = held(s, &ask.part(episode)).await? {
         out.held = Some(why);
         return Ok(out);
     }
@@ -1238,6 +1249,7 @@ async fn search_one(
         });
         return Ok(out);
     }
+    let whole = whole_of(s, ask, monitoring.as_ref()).await?;
     let Found {
         wanted,
         title_id,
@@ -1255,6 +1267,7 @@ async fn search_one(
         ask.edition.clone(),
         &ask.source,
         Asked::Automatic,
+        whole.as_ref(),
     )
     .await?;
     if let Some(planned) = &ask.planned {
@@ -1320,6 +1333,7 @@ async fn search_one(
             category: library.definition.download_category.as_deref(),
             episode,
             cut: ask.cut.as_deref(),
+            season_held: wanted.season.as_ref().map(Season::fingerprint),
         },
         &mut results,
     )
@@ -1373,7 +1387,7 @@ async fn search_one(
             caller,
             ask,
             episode,
-            monitoring.as_ref(),
+            (monitoring.as_ref(), whole.as_ref()),
             offer,
             &options,
             (lane, policy_now.hash.as_str()),
@@ -1426,6 +1440,32 @@ async fn search_one(
     Ok(out)
 }
 
+/// How an episode's search looks at the rest of its season, as the search now stands: the choices
+/// it goes by, no better file for a protected title, and the season asked for in a schedule's turn
+/// when others of it wait too.
+async fn whole_of(
+    s: &impl Runtime,
+    ask: &Ask,
+    evidence: Option<&native_grab::EpisodeEvidence>,
+) -> AppResult<Option<Whole>> {
+    let (Some(whole), Some(evidence)) = (&ask.whole, evidence) else {
+        return Ok(None);
+    };
+    let mut whole = whole.clone();
+    // As the episode itself: a request wants what it names, a press what nothing speaks against.
+    if ask.request.is_none() && (ask.planned.is_some() || !evidence.choices.is_empty()) {
+        whole.choices = Some(evidence.choices.clone());
+    }
+    whole.better = whole.better && !super::scheduled::protected(s, ask.kind, ask.tmdb).await?;
+    if let Some(planned) = &ask.planned
+        && ask.source != "collected"
+    {
+        let repeat = planned.schedule.repeat_hours;
+        whole.ask = schedule::ask_season(s.pool(), planned.check, repeat).await?;
+    }
+    Ok(Some(whole))
+}
+
 /// A grab's refusal in a status's few words: its title, unless the title only says what to do.
 /// `client`: the name of the client the release would go to.
 fn refusal(p: &Rejection, client: Option<&str>) -> String {
@@ -1452,7 +1492,7 @@ async fn send(
     caller: &Caller,
     ask: &Ask,
     episode: Option<(i32, i32)>,
-    monitoring: Option<&native_grab::EpisodeEvidence>,
+    (monitoring, whole): (Option<&native_grab::EpisodeEvidence>, Option<&Whole>),
     offer: &native::Found,
     options: &GrabOptions,
     (lane, policy): (&singularr_core::policy::Lane, &str),
@@ -1473,11 +1513,12 @@ async fn send(
         return not(why);
     }
     // What holds the scope now: a grab of it confirmed while the search ran, its download listed.
-    if let Some(why) = held(s, &ask.open_key(episode)).await? {
+    if let Some(why) = held(s, &ask.part(episode)).await? {
         return Ok(Err(why));
     }
     let offered = Offered {
         monitoring,
+        whole,
         kind: ask.kind,
         k: ask.k(),
         tmdb: ask.tmdb,
@@ -1532,7 +1573,10 @@ async fn record(
         "kind": ask.k(),
         "tmdb_id": ask.tmdb,
         "season": out.season,
-        "episodes": out.episode.map(|e| vec![e]).unwrap_or_default(),
+        "episodes": match (&out.release, out.episode) {
+            (Some(r), _) if !r.episodes.is_empty() => r.episodes.clone(),
+            (_, episode) => episode.into_iter().collect(),
+        },
         "edition": ask.edition,
         "library": ask.library.id,
         "library_name": ask.library.definition.choices.display_name,
@@ -1656,6 +1700,10 @@ pub(super) async fn for_schedule(
             upgrade: check.upgrade,
             last: check.last(),
         })),
+        whole: check.scope().map(|_| Whole {
+            better: schedule.upgrades,
+            ..Whole::default()
+        }),
     };
     let failed = |why: &str| Came {
         outcome: "error".into(),
@@ -1813,6 +1861,7 @@ pub(super) async fn for_request(
         request: Some(request),
         retry: None,
         planned: None,
+        whole: None,
     };
     let begun = begin_request(s, caller, &ask, request, &taken.seasons, taken.episode)?;
     begun.ending.await;
@@ -1848,7 +1897,7 @@ pub(super) async fn for_failure(
     library: DefinedLibrary,
     tmdb: i64,
     edition: Option<String>,
-    episode: Option<(i32, i32)>,
+    scope: Option<(i32, &[i32])>,
     retry: Retry,
 ) -> AppResult<FailureSearch> {
     let skipped = |why: &str| Ok(FailureSearch::Skipped(why.to_string()));
@@ -1857,7 +1906,7 @@ pub(super) async fn for_failure(
             "Integration sync is off".to_string(),
         ));
     }
-    let kind = if episode.is_some() {
+    let kind = if scope.is_some() {
         TitleKind::Show
     } else {
         TitleKind::Movie
@@ -1925,26 +1974,39 @@ pub(super) async fn for_failure(
     // A failed upgrade is not tried again. A different movie cut cannot
     // satisfy a request for a specific edition. Only a clear reading of
     // every held cut allows that replacement to proceed.
-    let (wanted, title_id) = target(s, kind, tmdb, episode, edition.clone()).await?;
+    // Of a release of several episodes, the first still missing is searched for, with the others.
+    let candidates: Vec<Option<(i32, i32)>> = match scope {
+        Some((season, numbers)) => numbers.iter().map(|n| Some((season, *n))).collect(),
+        None => vec![None],
+    };
+    let several = candidates.len() > 1;
     let cut = grabs::cut_of(&editions.list, edition.as_deref());
     let replacement = cut
         .as_deref()
         .filter(|_| retry.request.is_some() && kind == TitleKind::Movie);
-    let holds = search_holding(
-        s.pool(),
-        &library,
-        title_id,
-        episode,
-        &editions.list,
-        &wanted.tags,
-        replacement,
-    )
-    .await?;
-    match holds {
-        Holding::Nothing => {}
-        Holding::Files(_) if replacement.is_some() => {}
-        _ => return skipped("In the library"),
+    let mut missing = None;
+    for episode in candidates {
+        let (wanted, title_id) = target(s, kind, tmdb, episode, edition.clone()).await?;
+        let holds = search_holding(
+            s.pool(),
+            &library,
+            title_id,
+            episode,
+            &editions.list,
+            &wanted.tags,
+            replacement,
+        )
+        .await?;
+        if matches!(holds, Holding::Nothing)
+            || (matches!(holds, Holding::Files(_)) && replacement.is_some())
+        {
+            missing = Some(episode);
+            break;
+        }
     }
+    let Some(episode) = missing else {
+        return skipped("In the library");
+    };
     let ask = Ask {
         choices: None,
         kind,
@@ -1958,6 +2020,10 @@ pub(super) async fn for_failure(
         request: retry.request,
         retry: Some(retry),
         planned: None,
+        whole: several.then(|| Whole {
+            ask: true,
+            ..Whole::default()
+        }),
     };
     // Worker runs join the queue independently of the per-caller limit on presses.
     let Some(begun) = begin_one(s, caller, &ask, episode, Duration::ZERO, false) else {
@@ -2175,6 +2241,7 @@ pub(crate) async fn start(s: &impl Runtime, caller: &Caller, body: Search) -> Ap
         request: None,
         retry: None,
         planned: None,
+        whole: None,
     };
     // No edition named: those chosen for the movie, each by a search of its own.
     let chosen = if kind == TitleKind::Movie && ask.edition.is_none() {

@@ -20,7 +20,7 @@ const SELECT: &str = "SELECT r.id, r.integration, r.job_id, r.flow, r.trigger_te
         r.first_seen_at, r.last_seen_at, r.controller, r.trial, r.flow_key, r.flow_name, r.flow_version, r.class,
         r.run_folder, r.root, r.library, r.requested_by, r.handed_at, r.seen_in_tdarr_at,
         r.failed_step, r.failure, r.act_id, r.cancel_asked_at, r.folder_removed_at,
-        r.record_removed_at, r.record_first,
+        r.record_removed_at, r.files_unwanted_at, r.record_first,
         r.plan #> '{frame,recording}' IS NOT NULL AS recording
      FROM processing_runs r";
 
@@ -574,7 +574,7 @@ pub async fn flow_stats(
 
 // Rules --------------------------------------------------------------------------------------
 
-const RULE: &str = "SELECT id, name, enabled, run_on, conditions, service, flow, version,
+const RULE: &str = "SELECT id, name, enabled, run_on, at_once, conditions, service, flow, version,
         created_at, created_by, updated_at, updated_by
      FROM processing_rules";
 
@@ -594,6 +594,43 @@ pub async fn import_rules(conn: &mut PgConnection) -> Result<Vec<RuleRow>, sqlx:
     )))
     .fetch_all(conn)
     .await
+}
+
+/// The rules that work through a library and are on, oldest first.
+pub async fn library_rules(pool: &PgPool) -> Result<Vec<RuleRow>, sqlx::Error> {
+    sqlx::query_as::<_, RuleRow>(sqlx::AssertSqlSafe(format!(
+        "{RULE} WHERE run_on = 'library' AND enabled AND removed_at IS NULL ORDER BY id"
+    )))
+    .fetch_all(pool)
+    .await
+}
+
+/// The files of rules still open, by rule: a send without its answer, and a run that is open. A
+/// run the service has not listed yet counts for an hour.
+const OPEN_FILES: &str = "SELECT l.rule_id, count(*) FROM processing_rule_log l
+      LEFT JOIN processing_runs r ON r.id = l.run_id
+     WHERE (l.outcome = 'sending' OR (l.outcome IN ('sent', 'queued')
+            AND (r.state = ANY($1) OR (r.id IS NULL AND l.at > now() - interval '1 hour'))))
+       AND l.rule_id = ANY($2)
+     GROUP BY l.rule_id";
+
+/// How many files each of these rules has open. A rule with none is left out.
+pub async fn open_of_rules(pool: &PgPool, rules: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(OPEN_FILES)
+        .bind(&crate::processing::model::OPEN_STATES[..])
+        .bind(rules)
+        .fetch_all(pool)
+        .await
+}
+
+/// How many files a rule has open.
+pub async fn open_of_rule(conn: &mut PgConnection, rule: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_as::<_, (i64, i64)>(OPEN_FILES)
+        .bind(&crate::processing::model::OPEN_STATES[..])
+        .bind(&[rule][..])
+        .fetch_optional(conn)
+        .await
+        .map(|found| found.map_or(0, |(_, open)| open))
 }
 
 /// One rule that is not removed.
@@ -638,8 +675,9 @@ pub async fn insert_rule(
     let rule = sqlx::query_as::<_, RuleRow>(sqlx::AssertSqlSafe(format!(
         "WITH new AS (
              INSERT INTO processing_rules
-                 (name, enabled, run_on, conditions, service, flow, created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+                 (name, enabled, run_on, conditions, service, flow, created_by, updated_by,
+                  at_once)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8)
              RETURNING *
          ) {}",
         rule_from("new")
@@ -651,6 +689,7 @@ pub async fn insert_rule(
     .bind(&body.service)
     .bind(&body.flow)
     .bind(actor)
+    .bind(body.at_once.and_then(|n| i32::try_from(n).ok()))
     .fetch_one(&mut *conn)
     .await?;
     save_version(conn, &rule, actor).await?;
@@ -669,7 +708,8 @@ pub async fn update_rule(
         "WITH changed AS (
              UPDATE processing_rules
              SET name = $2, enabled = $3, run_on = $4, conditions = $5, service = $6,
-                 flow = $7, version = version + 1, updated_at = now(), updated_by = $8
+                 flow = $7, version = version + 1, updated_at = now(), updated_by = $8,
+                 at_once = $9
              WHERE id = $1 AND removed_at IS NULL
              RETURNING *
          ) {}",
@@ -683,6 +723,7 @@ pub async fn update_rule(
     .bind(&body.service)
     .bind(&body.flow)
     .bind(actor)
+    .bind(body.at_once.and_then(|n| i32::try_from(n).ok()))
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(rule) = &rule {
@@ -1967,10 +2008,14 @@ const CLEANABLE: &str = "r.controller AND NOT r.trial AND NOT (r.state = ANY($1)
          OR r.handback #>> '{import,act}' IS NOT NULL
          OR COALESCE(r.failure IN ('identity', 'import', 'verify', 'confirm', 'after'), false)))";
 
+/// A closed trial whose files the owner no longer wants. Nothing else releases a trial's folder.
+const UNWANTED: &str =
+    "r.controller AND r.trial AND r.files_unwanted_at IS NOT NULL AND NOT (r.state = ANY($1))";
+
 /// Re-read eligibility under a lock held until removal and its journal update finish.
 pub async fn lock_cleanup(conn: &mut PgConnection, id: &str) -> Result<Option<Run>, sqlx::Error> {
     sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
-        "{SELECT} WHERE {CLEANABLE} AND r.id = $2 FOR UPDATE"
+        "{SELECT} WHERE (({CLEANABLE}) OR ({UNWANTED})) AND r.id = $2 FOR UPDATE"
     )))
     .bind(open_states())
     .bind(id)
@@ -1986,9 +2031,9 @@ pub async fn controller_leftovers(
     limit: i64,
 ) -> Result<Vec<Run>, sqlx::Error> {
     sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
-        "{SELECT} WHERE {CLEANABLE}
+        "{SELECT} WHERE (({CLEANABLE}) OR ({UNWANTED}))
            AND (r.folder_removed_at IS NULL OR r.record_removed_at IS NULL)
-           AND (r.state NOT IN ('failed', 'refused') OR r.finished_at < $2)
+           AND (r.trial OR r.state NOT IN ('failed', 'refused') OR r.finished_at < $2)
            AND COALESCE(r.updated_at, r.created_at) < $3
          ORDER BY r.finished_at NULLS FIRST, r.id LIMIT $4"
     )))
@@ -2077,7 +2122,7 @@ pub async fn kept_outputs(pool: &PgPool) -> Result<(i64, i64), sqlx::Error> {
            FROM processing_runs r
           WHERE r.controller AND (r.state IN ('failed', 'refused', 'cancelled')
                                  OR (r.trial AND r.state = 'checked'))
-            AND r.folder_removed_at IS NULL
+            AND r.folder_removed_at IS NULL AND r.files_unwanted_at IS NULL
             AND (r.output_path IS NOT NULL OR r.result #>> '{output,path}' IS NOT NULL
                  OR r.handback #>> '{output,path}' IS NOT NULL)",
     )
@@ -2248,13 +2293,34 @@ pub async fn retry_trial(
              SET state = 'verifying', updated_at = now(), finished_at = NULL, requested_by = $2,
                  failed_step = NULL, failure = NULL, detail = NULL
              WHERE id = $1 AND trial AND state = 'failed' AND failure = 'verify'
-               AND cancel_asked_at IS NULL AND act_id IS NULL
+               AND cancel_asked_at IS NULL AND act_id IS NULL AND files_unwanted_at IS NULL
              RETURNING *
          ) {}",
         SELECT.replace("FROM processing_runs r", "FROM moved r")
     )))
     .bind(id)
     .bind(actor)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The owner no longer wants the files of a closed trial: the run after, `None` when it is open,
+/// no trial, or its files were given up before.
+pub async fn give_up_trial_files(
+    conn: &mut PgConnection,
+    id: &str,
+) -> Result<Option<Run>, sqlx::Error> {
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "WITH given AS (
+             UPDATE processing_runs SET files_unwanted_at = now()
+             WHERE id = $2 AND controller AND trial AND NOT (state = ANY($1))
+               AND files_unwanted_at IS NULL
+             RETURNING *
+         ) {}",
+        SELECT.replace("FROM processing_runs r", "FROM given r")
+    )))
+    .bind(open_states())
+    .bind(id)
     .fetch_optional(conn)
     .await
 }

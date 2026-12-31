@@ -2,7 +2,7 @@
 //! offers a search or a collection kept, the offers each search returned for its title, and what
 //! each grab was for. The saved access of an action, read again at a send.
 
-use super::Grab;
+use super::{Grab, Part};
 use chrono::{DateTime, Utc};
 use singularr_platform::credentials::CredentialKey;
 use singularr_sdk::indexers::IndexerOffer;
@@ -213,6 +213,11 @@ pub struct SearchedOffer<'a> {
     pub verdict: &'static str,
     pub policy: &'a str,
     pub held: &'a str,
+    /// The episodes a grab of it is for; empty for a movie.
+    pub episodes: &'a [i32],
+    /// What the library held of the season, when others of it were judged too
+    /// (`singularr_core::decision::Season::fingerprint`).
+    pub season_held: Option<&'a str>,
 }
 
 /// How far a verdict holds a release back: an offer the same search gave twice keeps the
@@ -251,15 +256,17 @@ pub async fn remember_search(
     sqlx::query(
         "INSERT INTO native_search_offers
              (library_id, library_revision, kind, tmdb_id, scope, source, indexer, item_key,
-              verdict, policy_hash, held)
+              verdict, policy_hash, held, episodes, season_held)
          SELECT $1, $2, $3, $4, $5, o.source, o.indexer, o.item_key, o.verdict, o.policy_hash,
-                o.held
-         FROM unnest($6::text[], $7::bigint[], $8::text[], $9::text[], $10::text[], $11::text[])
-              AS o(source, indexer, item_key, verdict, policy_hash, held)
+                o.held, string_to_array(o.episodes, ',')::integer[], nullif(o.season_held, '')
+         FROM unnest($6::text[], $7::bigint[], $8::text[], $9::text[], $10::text[], $11::text[],
+                     $12::text[], $13::text[])
+              AS o(source, indexer, item_key, verdict, policy_hash, held, episodes, season_held)
          ON CONFLICT (library_id, library_revision, kind, tmdb_id, scope, source, indexer,
                       item_key)
          DO UPDATE SET searched_at = now(), verdict = excluded.verdict,
-                       policy_hash = excluded.policy_hash, held = excluded.held",
+                       policy_hash = excluded.policy_hash, held = excluded.held,
+                       episodes = excluded.episodes, season_held = excluded.season_held",
     )
     .bind(&searched.library)
     .bind(searched.revision)
@@ -272,6 +279,11 @@ pub async fn remember_search(
     .bind(column(|o| o.verdict.to_string()))
     .bind(column(|o| o.policy.to_string()))
     .bind(column(|o| o.held.to_string()))
+    .bind(column(|o| {
+        let numbers: Vec<String> = o.episodes.iter().map(i32::to_string).collect();
+        numbers.join(",")
+    }))
+    .bind(column(|o| o.season_held.unwrap_or_default().to_string()))
     .execute(pool)
     .await
     .map(|_| ())
@@ -285,6 +297,9 @@ pub struct SearchTie {
     pub verdict: String,
     pub policy_hash: String,
     pub held: String,
+    /// As [`SearchedOffer`] has them.
+    pub episodes: Vec<i32>,
+    pub season_held: Option<String>,
 }
 
 /// The search's last word on this offer for this title, library and revision. `None`: no such
@@ -297,7 +312,8 @@ pub async fn searched(
     key: &str,
 ) -> Result<Option<SearchTie>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT searched_at, verdict, policy_hash, held FROM native_search_offers
+        "SELECT searched_at, verdict, policy_hash, held, episodes, season_held
+         FROM native_search_offers
          WHERE library_id = $1 AND library_revision = $2 AND kind = $3 AND tmdb_id = $4
            AND scope = $5 AND source = $6 AND indexer = $7 AND item_key = $8",
     )
@@ -321,9 +337,9 @@ pub async fn insert(conn: &mut PgConnection, act: i64, g: &Grab) -> Result<(), s
              (act_id, library_id, library_revision, library_name, kind, tmdb_id, title_id, title,
               year, season, episodes, edition, profile, request_id, source, indexer_id, indexer,
               release_key, release, size_bytes, protocol, info_hash, client, category, mark,
-              searched_at, verdict)
+              searched_at, verdict, asked_episode)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                 $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+                 $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
          ON CONFLICT (act_id) DO NOTHING",
     )
     .bind(act)
@@ -353,6 +369,7 @@ pub async fn insert(conn: &mut PgConnection, act: i64, g: &Grab) -> Result<(), s
     .bind(&g.mark)
     .bind(g.searched_at)
     .bind(&g.verdict)
+    .bind(g.asked)
     .execute(conn)
     .await
     .map(|_| ())
@@ -512,27 +529,66 @@ pub async fn unsettled(pool: &PgPool, client: &str) -> Result<Vec<GrabRow>, sqlx
     .await
 }
 
-/// The grabs of a title's scope (their act's open key) confirmed with their download named,
+/// Whether a row `r` with a grab's columns and the open key `key` is about a [`Part`]: the same
+/// one, or several episodes of its season with one of its own. Bound from $1: the part's open key,
+/// library, TMDB id, season and episodes.
+pub(crate) fn about(r: &str, key: &str) -> String {
+    format!(
+        "({key} = $1 OR ({r}.kind = 'show' AND {r}.library_id = $2 AND {r}.tmdb_id = $3
+                         AND {r}.season = $4 AND {r}.episodes && $5))"
+    )
+}
+
+/// The grab open now for a part of a title: of that part, or of several episodes with one of it.
+/// `but`: the act that asks.
+pub async fn open_of(
+    conn: &mut PgConnection,
+    part: &Part,
+    but: Option<i64>,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT a.id FROM acts a JOIN native_grabs g ON g.act_id = a.id
+         WHERE {} AND a.state = ANY($6) AND a.id IS DISTINCT FROM $7
+         ORDER BY a.id DESC LIMIT 1",
+        about("g", "a.open_key")
+    )))
+    .bind(part.open_key())
+    .bind(&part.library)
+    .bind(part.tmdb)
+    .bind(part.season)
+    .bind(&part.episodes)
+    .bind(OPEN.to_vec())
+    .bind(but)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The grabs about a part of a title ([`about`]) confirmed with their download named,
 /// newest first, by act, client, download and release name: each holds the scope while its
 /// client lists the download (`workflows::automatic`). A grab no read named, done by hand, holds
 /// nothing, nor one whose download's failure is recorded (`acquire::failed`), nor one whose files
 /// are in the library or were not needed there: a torrent seeds on for weeks, and its title can be
 /// upgraded meanwhile.
-pub async fn named_of_scope(
+pub async fn named_of(
     pool: &PgPool,
-    open_key: &str,
+    part: &Part,
 ) -> Result<Vec<(i64, String, String, String)>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT g.act_id, g.client, g.download_id, g.release
          FROM acts a JOIN native_grabs g ON g.act_id = a.id
-         WHERE a.open_key = $1 AND a.state = 'confirmed' AND g.download_id IS NOT NULL
+         WHERE {} AND a.state = 'confirmed' AND g.download_id IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM failed_releases f WHERE f.act_id = g.act_id)
            AND NOT EXISTS (SELECT 1 FROM native_imports i
                            WHERE i.grab_act_id = g.act_id AND i.state IN ('imported', 'not_needed'))
          ORDER BY a.id DESC
          LIMIT 20",
-    )
-    .bind(open_key)
+        about("g", "a.open_key")
+    )))
+    .bind(part.open_key())
+    .bind(&part.library)
+    .bind(part.tmdb)
+    .bind(part.season)
+    .bind(&part.episodes)
     .fetch_all(pool)
     .await
 }

@@ -14,7 +14,7 @@ use super::model::{self, HAND};
 use super::upgrade::CHANGED;
 use super::{
     FileRow, ImportDeps, ImportRow, JOB, NOT_NATIVE, Next, Title, Verified, commit, decide,
-    decide_step, ev, hold, mapped, name_step, nameable, store, title_of, verify,
+    decide_step, ev, hold, listed_here, mapped, name_step, nameable, store, title_of, verify,
 };
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined;
@@ -273,7 +273,7 @@ pub async fn start(deps: &ImportDeps, mut ask: ImportAsk, actor: &str) -> AppRes
         None => Vec::new(),
     };
     let now = Utc::now();
-    let row = ImportRow {
+    let mut row = ImportRow {
         id: 0,
         grab_act_id: None,
         client: ask.client,
@@ -308,7 +308,11 @@ pub async fn start(deps: &ImportDeps, mut ask: ImportAsk, actor: &str) -> AppRes
         replace_problem: None,
         matched_by: None,
     };
-    let listed = store::listed(&deps.pool, &row).await?;
+    let listed = listed_here(deps, &row).await?;
+    if let Some(l) = &listed {
+        row.content_path = l.content_path.clone();
+        row.save_path = l.save_path.clone();
+    }
     hold(deps, &row, listed.as_ref(), row.content_path.as_deref())
         .await?
         .map_err(|w| AppError::bad_request(w.reason))?;

@@ -166,14 +166,7 @@ pub(crate) fn address(config: &Config, input: &str) -> AppResult<reqwest::Url> {
         // Some feeds give their trailing slash a distinct, non-redirecting endpoint.
         url.set_path(&format!("{}/", url.path()));
     }
-    let mut reserved = super::service::allowlist(config).map_err(|_| key_error())?;
-    for i in &config.integrations {
-        if let Some(base) = &i.url {
-            reserved
-                .allow_engine(&i.id, base, &[])
-                .map_err(|_| key_error())?;
-        }
-    }
+    let reserved = super::service::reserved(config).map_err(|_| key_error())?;
     if reserved.overlaps(url.as_str()) {
         return Err(AppError::bad_request(
             "Use the indexer's own endpoint. This address belongs to a configured integration.",

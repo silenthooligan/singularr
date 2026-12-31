@@ -700,6 +700,7 @@ fn audio_form() -> StepForm {
             to_runner(vec!["default"], vec![value(AudioDefault::Original)]),
             set_but(vec!["languages"], Vec::new(), Runs::Runner),
             to_runner(vec!["commentary"], vec![value(Tracks::Drop)]),
+            to_runner(vec!["dubs"], vec![value(Tracks::Drop)]),
             to_runner(vec!["asr"], vec![json!(true)]),
             to_runner(vec!["never_above_source"], vec![json!(true)]),
         ],
@@ -784,6 +785,10 @@ fn audio_form() -> StepForm {
                     "Never above the source track's bitrate",
                 ),
                 tracks("commentary", "Commentary"),
+                help(
+                    tracks("dubs", "Dubs"),
+                    "Copied audio in other languages beside the original one",
+                ),
                 tracks("lossless", "Lossless"),
                 help(
                     yes_no("asr", "Language by speech"),
@@ -1083,7 +1088,7 @@ fn output() -> Vec<Field> {
                 ..field("profile", "Quality profile", "text")
             })],
             with: Some(manager()),
-            help: Some("The quality profile and its root folder, once imported"),
+            help: Some("The movie's quality profile and its folder, once imported"),
             ..field("after", "After import", "list")
         },
     ]

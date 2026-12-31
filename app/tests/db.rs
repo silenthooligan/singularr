@@ -90,6 +90,9 @@ mod failed_downloads_down;
 #[path = "db_cases/library_retention.rs"]
 mod library_retention;
 
+#[cfg(target_os = "linux")]
+#[path = "db_cases/compared.rs"]
+mod compared;
 #[path = "db_cases/comparison.rs"]
 mod comparison;
 #[path = "db_cases/connected_requests.rs"]
@@ -106,6 +109,8 @@ mod library_readiness;
 mod library_reading;
 #[path = "db_cases/library_routes.rs"]
 mod library_routes;
+#[path = "db_cases/library_rules_down.rs"]
+mod library_rules_down;
 #[path = "db_cases/library_types.rs"]
 mod library_types;
 #[path = "db_cases/manager_acts.rs"]
@@ -144,6 +149,9 @@ mod native_decision;
 mod native_files;
 #[path = "db_cases/native_flows_down.rs"]
 mod native_flows_down;
+#[cfg(target_os = "linux")]
+#[path = "db_cases/native_folder_moves.rs"]
+mod native_folder_moves;
 #[path = "db_cases/native_fulfillments_down.rs"]
 mod native_fulfillments_down;
 #[path = "db_cases/native_grab.rs"]
@@ -224,6 +232,10 @@ mod requests_speed;
 mod restore_hold;
 #[path = "db_cases/rollbacks.rs"]
 mod rollbacks;
+#[path = "db_cases/runner_trials_down.rs"]
+mod runner_trials_down;
+#[path = "db_cases/service_connection.rs"]
+mod service_connection;
 #[path = "db_cases/settings.rs"]
 mod settings;
 #[path = "db_cases/show_browse.rs"]

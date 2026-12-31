@@ -156,7 +156,7 @@
       const scope = (binding.kind === 'movie' ? 'Movies' : 'Shows') + (binding.is4k ? ' · 4K' : ' · HD');
       const options = targets.filter(t => t.kind === binding.kind && t.quality === quality && t.ready);
       const saved = options.find(t => t.library === binding.library && t.revision === binding.libraryRevision && t.profileHash === binding.profileHash);
-      const current = binding.library ? saved : !binding.is4k && options.length === 1 && targets.filter(t => t.kind === binding.kind).length === 1 && options[0];
+      const current = binding.library ? saved : !binding.is4k && options.length === 1 && targets.every(t => t.kind !== binding.kind || t.library === options[0].library) && options[0];
       const problem = binding.library ? 'Check saved library' : binding.is4k ? '4K is off' : options.length ? 'Choose a library' : 'No ready library';
       return html`<div class="ra-destination"><div><strong>${scope}</strong>
         <small>${current ? current.name + ' · ' + current.library + (current.profile ? ' · ' + current.profile : '') : problem}</small></div>
@@ -168,7 +168,7 @@
         <button class="mq-btn" type="button" data-bind="${i}" disabled>Save</button></div>`;
     };
     put(root, html`${routes.map(render)}
-      ${targets.filter(t => !t.ready).map(t => html`<p>${t.name} · ${t.problems.map(problem => problem.next).join(' · ')}</p>`)}
+      ${targets.filter((t, i) => !t.ready && targets.findIndex(o => o.library === t.library) === i).map(t => html`<p>${t.name} · ${t.problems.map(problem => problem.next).join(' · ')}</p>`)}
       <a class="mq-link" href="${MQ.to('settings', null, { tab:'libraries' })}">Check libraries and paths ${icon('right')}</a>`);
     for (const select of $$('[data-route]', root)) {
       const index = Number(select.dataset.route), saved = routes[index], original = select.value;

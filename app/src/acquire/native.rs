@@ -27,6 +27,10 @@ use tokio::time::{Instant, timeout_at};
 use utoipa::ToSchema;
 
 const PER_SOURCE: usize = 50;
+/// The offers asked of one of a manager's indexers: for a movie or an episode, and for a season,
+/// whose answer also lists the releases of its single episodes.
+const OF_ONE: usize = 15;
+const OF_SEASON: usize = 100;
 const OVERALL: usize = 60;
 pub(crate) const SOURCE_LIMIT: usize = 24;
 /// Why the automatic search does not ask an indexer, and why its choice holds when every offer
@@ -138,6 +142,8 @@ pub struct Offer {
     pub episodes: Vec<i32>,
     /// The name is a season pack.
     pub full_season: bool,
+    /// The episodes a grab of it brings into the library; empty for a movie.
+    pub takes: Vec<i32>,
     /// The score in the library's quality profile; `None` for another title, episode or cut.
     pub score: Option<i32>,
     /// Taken by the profile, from a matched identity, over the current file.
@@ -218,10 +224,14 @@ fn asked_title(title: &str) -> String {
     }
 }
 
-fn query(w: &Wanted) -> String {
+fn query(w: &Wanted, season: bool) -> String {
     let title = asked_title(&w.title);
     if let Some((s, e)) = w.episode {
-        format!("{title} S{s:02}E{e:02}")
+        if season {
+            format!("{title} S{s:02}")
+        } else {
+            format!("{title} S{s:02}E{e:02}")
+        }
     } else if let Some(y) = w.year {
         format!("{title} {y}")
     } else {
@@ -284,6 +294,7 @@ pub(super) fn offer_view(f: &Found) -> Offer {
         season: c.identity.season,
         episodes: c.identity.episodes.clone(),
         full_season: c.identity.pack,
+        takes: c.episodes.clone(),
         score: c.score,
         accepted: c.accepted,
         reasons: c.reasons.iter().map(reason_view).collect(),
@@ -447,11 +458,13 @@ pub fn decide(
 }
 
 /// Every offer the sources' indexers give for what is searched, judged: the indexers `asked`
-/// as Prowlarr sets them, a direct feed's as the list asks them.
+/// as Prowlarr sets them, a direct feed's as the list asks them. `season`: they are asked for the
+/// episode's whole season.
 pub async fn lookup(
     sources: &[Arc<dyn IndexerSource>],
     judge: &Judge<'_>,
     asked: Asked,
+    season: bool,
 ) -> Results {
     let target = judge.wanted;
     let deadline = Instant::now() + Duration::from_secs(45);
@@ -536,18 +549,19 @@ pub async fn lookup(
             reads.push(async move {
                 let q = IndexerQuery {
                     indexer: *indexer,
-                    text: query(target),
+                    text: query(target, season),
                     title: asked_title(&target.title),
                     year: target.year,
                     episode: target.episode,
+                    season,
                     tmdb: target.tmdb.unwrap_or_default(),
                     tvdb: target.tvdb,
                     imdb: target.imdb,
                     movie: target.episode.is_none(),
-                    limit: if source.manager().is_some() {
-                        15
-                    } else {
-                        PER_SOURCE
+                    limit: match (source.manager(), season) {
+                        (Some(_), true) => OF_SEASON,
+                        (Some(_), false) => OF_ONE,
+                        (None, _) => PER_SOURCE,
                     },
                 };
                 let answer = timeout_at(
@@ -827,7 +841,13 @@ mod tests {
             holding: &Holding::Nothing,
         };
         let feed: Arc<dyn IndexerSource> = Arc::new(Feed("feed-a", 90));
-        let mut one = lookup(std::slice::from_ref(&feed), &judge, Asked::Interactive).await;
+        let mut one = lookup(
+            std::slice::from_ref(&feed),
+            &judge,
+            Asked::Interactive,
+            false,
+        )
+        .await;
         limit_live(&mut one);
         assert_eq!(one.offers.len(), 50);
         assert_eq!(one.sources[0].returned, 92);
@@ -840,10 +860,16 @@ mod tests {
         ];
         // A second manager of a type is asked by its settings as the first one is.
         let second: Arc<dyn IndexerSource> = Arc::new(Feed(SECOND, 0));
-        let one = lookup(std::slice::from_ref(&second), &judge, Asked::Automatic).await;
+        let one = lookup(
+            std::slice::from_ref(&second),
+            &judge,
+            Asked::Automatic,
+            false,
+        )
+        .await;
         assert_eq!(one.sources[3].status, NOT_AUTOMATIC);
         for asked in [Asked::Interactive, Asked::Automatic] {
-            let mut both = lookup(&sources, &judge, asked).await;
+            let mut both = lookup(&sources, &judge, asked, false).await;
             limit_live(&mut both);
             assert_eq!(both.sources[0].status, "Unverified");
             assert_eq!(both.sources[1].status, "Unsupported");

@@ -1371,3 +1371,103 @@ fn a_release_is_preferred_by_what_it_may_be_worth() {
         Some((1, "no_file"))
     );
 }
+
+/// Episodes 1 to 4 of the show's season, all aired, wanted and missing.
+fn season() -> Season {
+    let slot = Slot {
+        aired: true,
+        wanted: true,
+        held: Holding::Nothing,
+    };
+    Season {
+        episodes: (1..=4).map(|n| (n, slot.clone())).collect(),
+        better: false,
+    }
+}
+
+/// Judge one release for episode 2 of a season, nothing of that episode held.
+fn of_season(name: &str, season: Season) -> Candidate {
+    let wanted = Wanted {
+        season: Some(season),
+        ..show()
+    };
+    judge("shows", &wanted, &Holding::Nothing, &[episode(name)]).remove(0)
+}
+
+const PACK: &str = "Quiet.Coast.S01.1080p.BluRay.x265-GRP";
+
+#[test]
+fn a_season_release_is_taken_for_every_episode_it_fills() {
+    let c = of_season(PACK, season());
+    assert!(c.accepted, "{:?}", c.reasons);
+    assert_eq!(c.episodes, [1, 2, 3, 4]);
+    // Judged by the size of one episode, not of the whole.
+    assert_eq!(c.ctx.size_bytes, Some(10 * GB / 4));
+    let c = of_season("Quiet.Coast.S01E02E03.1080p.BluRay.x265-GRP", season());
+    assert!(c.accepted);
+    assert_eq!(c.episodes, [2, 3]);
+    // One that names an episode the season does not list, or several seasons, is not it.
+    let c = of_season("Quiet.Coast.S01E02-E05.1080p.BluRay.x265-GRP", season());
+    assert_eq!(codes(&c), ["unlisted_episode"]);
+    let c = of_season("Quiet Coast S01-S03 1080p BluRay x265-GRP", season());
+    assert_eq!(codes(&c), ["several_seasons"]);
+    // Before a single episode of the same quality and score.
+    let wanted = Wanted {
+        season: Some(season()),
+        ..show()
+    };
+    let mut both = judge(
+        "shows",
+        &wanted,
+        &Holding::Nothing,
+        &[
+            episode("Quiet.Coast.S01E02.1080p.BluRay.x265-GRP"),
+            episode(PACK),
+        ],
+    );
+    both.sort_by(prefer);
+    assert_eq!(both[0].episodes, [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_season_release_is_not_taken_for_a_few_episodes_nor_before_all_aired() {
+    let mut few = season();
+    for n in [1, 3, 4] {
+        few.episodes.get_mut(&n).unwrap().wanted = false;
+    }
+    let c = of_season(PACK, few.clone());
+    assert_eq!(codes(&c), ["few_episodes"]);
+    assert_eq!(c.reasons[0].detail.as_deref(), Some("1 of 4"));
+    assert_eq!((c.outcome, c.accepted), (None, false));
+    // A person who takes it anyway takes what it brings.
+    assert_eq!(c.episodes, [1, 2, 3, 4]);
+    // Half of them is enough, and only those are taken.
+    few.episodes.get_mut(&4).unwrap().wanted = true;
+    let c = of_season(PACK, few);
+    assert!(c.accepted);
+    assert_eq!(c.episodes, [2, 4]);
+    let mut airing = season();
+    airing.episodes.get_mut(&4).unwrap().aired = false;
+    let c = of_season(PACK, airing.clone());
+    assert_eq!(codes(&c), ["not_all_aired"]);
+    assert!(of_season("Quiet.Coast.S01E01-E03.1080p.BluRay.x265-GRP", airing).accepted);
+}
+
+#[test]
+fn a_season_release_betters_held_episodes_only_where_it_may() {
+    let web = Holding::Files(vec![held("Quiet.Coast.S01E01.1080p.WEB-DL.x265-GRP")]);
+    let disc = Holding::Files(vec![held("Quiet.Coast.S01E03.1080p.BluRay.x265-GRP")]);
+    let mut s = season();
+    s.episodes.get_mut(&1).unwrap().held = web.clone();
+    s.episodes.get_mut(&3).unwrap().held = disc;
+    assert_eq!(of_season(PACK, s.clone()).episodes, [2, 4]);
+    let before = s.fingerprint();
+    s.better = true;
+    assert_eq!(of_season(PACK, s.clone()).episodes, [1, 2, 4]);
+    // An episode not read, one of two files, or one whose file holds another too stays.
+    let two = held("Quiet.Coast.S01E03E04.1080p.WEB-DL.x265-GRP");
+    s.episodes.get_mut(&1).unwrap().held = Holding::Unread;
+    s.episodes.get_mut(&3).unwrap().held = Holding::Files(vec![two]);
+    assert_eq!(of_season(PACK, s.clone()).episodes, [2, 4]);
+    assert_ne!(before, s.fingerprint());
+}

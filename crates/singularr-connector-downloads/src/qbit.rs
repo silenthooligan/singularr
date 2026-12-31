@@ -16,7 +16,6 @@ use singularr_sdk::kinds::{
     AddRelease, Added, AddedDownload, AddedLookup, ClientDownload, DownloadClient, DownloadStatus,
     EngineError, Protocol,
 };
-use singularr_sdk::manifest::Action;
 use singularr_sdk::read::{count, null_as_default, tracker_host, unix};
 
 /// The type of the download client integration, and the id of the environment form's.
@@ -42,28 +41,8 @@ pub const MAIN_DATA: &str = "/api/v2/sync/maindata";
 /// client's layout: qBittorrent 4.3.2 and later read `contentLayout` alone, earlier versions
 /// `root_folder` alone.
 pub const ADD_PARTS: [&str; 5] = ["urls", "category", "tags", "contentLayout", "root_folder"];
-/// What every mark of a grab begins with.
-pub const MARK_PREFIX: &str = "singularr-";
 
-/// What Singularr can do to qBittorrent beyond reading it: add a release, and take out one it
-/// added.
-pub const ACTIONS: &[Action] = &[
-    Action {
-        id: "grab",
-        label: "Add a release",
-    },
-    Action {
-        id: REMOVE,
-        label: "Remove a finished or failed download with its files",
-    },
-];
-/// The action that takes a download out of its client.
-pub const REMOVE: &str = "remove-download";
-
-/// A torrent's whole hash, version 1 or 2. `all`, a list or anything else names no one torrent.
-pub fn is_hash(text: &str) -> bool {
-    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
+pub use crate::{MARK_PREFIX, REMOVE, TORRENT_ACTIONS as ACTIONS, is_hash, is_mark};
 
 /// The calls qBittorrent is sent beyond GET: the sign-in, and the `grab` act in its two forms,
 /// the add and the deletion of its mark.
@@ -78,17 +57,6 @@ pub fn calls() -> Calls {
         .act_parts("grab", Method::Post, ADD_PATH, &ADD_PARTS)
         .act_parts("grab", Method::Post, DELETE_TAGS_PATH, &["tags"])
         .act_parts(REMOVE, Method::Post, DELETE_PATH, &DELETE_PARTS)
-}
-
-/// A grab's mark: `singularr-` and 16 hexadecimal digits in lower case. Only such a tag names a
-/// torrent, and only such a tag is ever deleted.
-pub fn is_mark(tag: &str) -> bool {
-    tag.strip_prefix(MARK_PREFIX).is_some_and(|rest| {
-        rest.len() == 16
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
 }
 
 /// A field of a multipart body: no file name, no content type.

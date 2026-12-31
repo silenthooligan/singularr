@@ -1,7 +1,10 @@
 //! What one title has of its own in a Native library (0144): a quality profile in place of the
 //! library's, and the folder its new title folder is made in. Everything else is the library's.
 use super::defined::{DefinedLibrary, LibraryDestination};
+use crate::core::journal::{NewEvent, event};
+use crate::import::destination_path;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::PgConnection;
 
 /// One title's own profile and folder, by its TMDB id.
@@ -30,6 +33,118 @@ impl Own {
         destinations
             .iter()
             .find(|d| d.root == root && d.relative == relative)
+    }
+}
+
+/// Whether the library keeps a folder for the titles of a quality profile.
+pub fn by_profile(destinations: &[LibraryDestination]) -> bool {
+    destinations.iter().any(|d| d.profile.is_some())
+}
+
+/// The folders for the titles of a quality profile: those kept for it, or else those that take
+/// any title.
+fn fitting<'a>(
+    destinations: &'a [LibraryDestination],
+    profile: Option<&str>,
+) -> Vec<&'a LibraryDestination> {
+    let of = |wanted: Option<&str>| -> Vec<_> {
+        destinations
+            .iter()
+            .filter(|d| d.profile.as_deref() == wanted)
+            .collect()
+    };
+    match profile.map(|p| of(Some(p))) {
+        Some(kept) if !kept.is_empty() => kept,
+        _ => of(None),
+    }
+}
+
+/// The folders a new title's folder can be made in, in the order they are tried: those kept for
+/// its quality profile, then those that take any title. The folders kept for other profiles take
+/// it only when the library has no other.
+pub fn folders_for(
+    destinations: &[LibraryDestination],
+    profile: Option<&str>,
+) -> Vec<LibraryDestination> {
+    let mut out: Vec<LibraryDestination> = fitting(destinations, profile)
+        .into_iter()
+        .cloned()
+        .collect();
+    out.extend(destinations.iter().filter(|d| d.profile.is_none()).cloned());
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|d| seen.insert(destination_path(d)));
+    if out.is_empty() {
+        return destinations.to_vec();
+    }
+    out
+}
+
+/// Where the title a file belongs to should live by its quality profile. `None`: it is in such a
+/// folder, or no folder of the library is kept for a profile.
+pub fn belongs<'a>(
+    destinations: &'a [LibraryDestination],
+    profile: Option<&str>,
+    file: &str,
+) -> Option<&'a LibraryDestination> {
+    if !by_profile(destinations) {
+        return None;
+    }
+    let here = destinations
+        .iter()
+        .filter(|d| file.starts_with(&format!("{}/", destination_path(d))))
+        .max_by_key(|d| destination_path(d).len())?;
+    let fits = fitting(destinations, profile);
+    if fits.contains(&here) {
+        return None;
+    }
+    fits.first().copied()
+}
+
+/// A title's change of profile or folder, as the history tells it.
+pub struct Told<'a> {
+    pub kind: &'a str,
+    pub title_id: Option<i64>,
+    pub title: &'a str,
+    pub library: &'a DefinedLibrary,
+    pub before: &'a Own,
+    pub after: &'a Own,
+    pub actor: &'a str,
+    /// Why it changed, when no person chose it.
+    pub reason: Option<&'a str>,
+}
+
+impl Told<'_> {
+    /// The entry, with each profile by the name `label` finds for its id.
+    pub fn event(&self, label: impl Fn(&str) -> String) -> NewEvent {
+        let side = |o: &Own| {
+            json!({
+                "profile": o.profile,
+                "label": o.profile.as_deref().map(&label),
+                "folder": o.folder(&self.library.definition.destinations).map(destination_path),
+            })
+        };
+        let tmdb = self.after.tmdb;
+        let mut body = json!({
+            "title_id": self.title_id,
+            "kind": self.kind,
+            "tmdb_id": tmdb,
+            "title": self.title,
+            "library": self.library.id,
+            "library_name": self.library.name(),
+            "before": side(self.before),
+            "after": side(self.after),
+        });
+        if let Some(reason) = self.reason {
+            body["reason"] = json!(reason);
+        }
+        event(
+            "title_profile_changed",
+            "title",
+            self.title_id
+                .map_or_else(|| format!("{}-{tmdb}", self.kind), |id| id.to_string()),
+            self.actor,
+            body,
+        )
     }
 }
 
@@ -148,6 +263,7 @@ mod tests {
             root: root.into(),
             relative: relative.into(),
             plex_folder: None,
+            profile: None,
         };
         let all = [
             destination("/library/movies", ""),
@@ -165,5 +281,43 @@ mod tests {
         assert!(Own::default().folder(&all).is_none());
         assert!(Own::default().is_empty());
         assert!(!own("/library/movies", "").is_empty());
+    }
+
+    #[test]
+    fn a_folder_kept_for_a_profile_takes_its_titles() {
+        let kept = |relative: &str, profile: Option<&str>| LibraryDestination {
+            root: "/media".into(),
+            relative: relative.into(),
+            plex_folder: None,
+            profile: profile.map(Into::into),
+        };
+        let names = |found: Vec<LibraryDestination>| -> Vec<String> {
+            found.into_iter().map(|d| d.relative).collect()
+        };
+        let all = [kept("movies", None), kept("4k", Some("uhd"))];
+        assert_eq!(names(folders_for(&all, Some("uhd"))), ["4k", "movies"]);
+        assert_eq!(names(folders_for(&all, Some("hd"))), ["movies"]);
+        assert_eq!(names(folders_for(&all, None)), ["movies"]);
+        let film = |folder: &str| format!("/media/{folder}/Film (1999)/Film.mkv");
+        let goes = |profile, folder| {
+            belongs(&all, Some(profile), &film(folder)).map(|d| d.relative.as_str())
+        };
+        assert_eq!(goes("uhd", "movies"), Some("4k"));
+        assert_eq!(goes("uhd", "4k"), None);
+        assert_eq!(goes("hd", "4k"), Some("movies"));
+        assert_eq!(goes("hd", "movies"), None);
+        // A file outside the library's folders belongs to none of them.
+        assert_eq!(goes("uhd", "4kids"), None);
+
+        // Every folder kept for a profile: a title of another one takes them in order, and stays.
+        let both = [kept("movies", Some("hd")), kept("4k", Some("uhd"))];
+        assert_eq!(names(folders_for(&both, Some("sd"))), ["movies", "4k"]);
+        assert_eq!(names(folders_for(&both, Some("uhd"))), ["4k"]);
+        assert!(belongs(&both, Some("sd"), &film("4k")).is_none());
+
+        // None kept for a profile: the library as it was.
+        let plain = [kept("movies", None), kept("4k", None)];
+        assert_eq!(names(folders_for(&plain, Some("uhd"))), ["movies", "4k"]);
+        assert!(belongs(&plain, Some("uhd"), &film("movies")).is_none());
     }
 }

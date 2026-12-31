@@ -243,14 +243,24 @@ pub async fn title_due(
     Ok(())
 }
 
+/// A title due to be read, as it stood when its turn came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct Due {
+    pub tmdb: i64,
+    /// When it was due. None: never read.
+    pub next_at: Option<DateTime<Utc>>,
+    pub asked_at: DateTime<Utc>,
+}
+
 /// The monitored titles due to be read: never read, past their time, or with a choice changed
-/// since. Titles without any choice left are forgotten with their results.
+/// since. Titles without any choice left are forgotten with their results. The first reading of a
+/// large library takes many passes: the titles it has no file of come first.
 pub async fn titles_due(
     pool: &PgPool,
     library: &str,
     kind: &str,
     limit: i64,
-) -> Result<Vec<i64>, sqlx::Error> {
+) -> Result<Vec<Due>, sqlx::Error> {
     for table in ["native_search_titles", "native_search_checks"] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} t WHERE library_id=$1 AND NOT EXISTS (
@@ -262,13 +272,17 @@ pub async fn titles_due(
         .execute(pool)
         .await?;
     }
-    sqlx::query_scalar(
-        "SELECT m.tmdb_id FROM native_monitoring m
+    sqlx::query_as(
+        "SELECT m.tmdb_id AS tmdb,t.next_at,now() AS asked_at FROM native_monitoring m
          LEFT JOIN native_search_titles t ON t.library_id=m.library_id AND t.tmdb_id=m.tmdb_id
          WHERE m.library_id=$1 AND m.kind=$2
          GROUP BY m.tmdb_id,t.read_at,t.next_at
          HAVING t.read_at IS NULL OR t.next_at<=now() OR max(m.set_at)>t.read_at
-         ORDER BY t.read_at NULLS FIRST,m.tmdb_id LIMIT $3",
+         ORDER BY t.read_at NULLS FIRST,m.tmdb_id IN (
+             SELECT n.tmdb_id FROM defined_plex_sections p
+             JOIN copies c ON c.library_id=p.library AND c.engine=p.source
+             JOIN titles n ON n.id=c.title_id AND n.kind=p.kind
+             WHERE p.id=$1 AND n.tmdb_id IS NOT NULL),m.tmdb_id LIMIT $3",
     )
     .bind(library)
     .bind(kind)
@@ -314,14 +328,20 @@ pub struct Missing {
 
 /// A title as just read: what of it is missing, in one transaction with when to read it again. A
 /// scope found again keeps when it was last asked for; one no longer missing keeps its result.
+///
+/// The library or the title may change while it is read. Read with or without upgrades and the
+/// schedule now says otherwise: nothing is kept, and it stays due (`false`). Made due once more
+/// ([`title_due`]): it is read again at once.
 pub async fn read_title(
     pool: &PgPool,
     library: &str,
-    tmdb: i64,
+    due: &Due,
+    with_upgrades: bool,
     names: &Names,
     missing: &[Missing],
     next_at: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
+    let tmdb = due.tmdb;
     let (seasons, episodes): (Vec<Option<i32>>, Vec<Option<i32>>) =
         missing.iter().map(|m| m.scope.unzip()).unzip();
     let dates: Vec<Option<NaiveDate>> = missing.iter().map(|m| m.out_on).collect();
@@ -340,13 +360,26 @@ pub async fn read_title(
         })
         .unzip();
     let mut tx = pool.begin().await?;
+    // Held until the title is kept: a change of the schedule then finds the title and has it read
+    // again.
+    let set: Option<bool> = sqlx::query_scalar(
+        "SELECT upgrades FROM native_search_schedules WHERE library_id=$1 FOR SHARE",
+    )
+    .bind(library)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if set != Some(with_upgrades) {
+        return Ok(false);
+    }
     sqlx::query(
         "INSERT INTO native_search_titles(library_id,tmdb_id,title_key,tvdb_id,imdb_id,next_at,
-            other_keys)
-         VALUES($1,$2,$3[1],$4,$5,$6,$3[2:])
+            other_keys,read_at)
+         VALUES($1,$2,$3[1],$4,$5,$6,$3[2:],$7)
          ON CONFLICT(library_id,tmdb_id) DO UPDATE SET title_key=excluded.title_key,
-            other_keys=excluded.other_keys,tvdb_id=excluded.tvdb_id,imdb_id=excluded.imdb_id,read_at=now(),
-            next_at=excluded.next_at,problem=NULL",
+            other_keys=excluded.other_keys,tvdb_id=excluded.tvdb_id,imdb_id=excluded.imdb_id,
+            read_at=excluded.read_at,problem=NULL,
+            next_at=CASE WHEN native_search_titles.next_at IS DISTINCT FROM $8 THEN now()
+                         ELSE excluded.next_at END",
     )
     .bind(library)
     .bind(tmdb)
@@ -354,6 +387,8 @@ pub async fn read_title(
     .bind(names.tvdb)
     .bind(names.imdb)
     .bind(next_at)
+    .bind(due.asked_at)
+    .bind(due.next_at)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -402,7 +437,8 @@ pub async fn read_title(
     .bind(&editions)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// A title that could not be read: what was found missing stays, and it is read again later.
@@ -848,6 +884,55 @@ pub async fn resting(
     })
 }
 
+/// The episodes of a season that a grab of the last day or an open import is bringing.
+pub async fn coming(
+    pool: &PgPool,
+    library: &str,
+    tmdb: i64,
+    season: i32,
+) -> Result<BTreeSet<i32>, sqlx::Error> {
+    let numbers: Vec<i32> = sqlx::query_scalar(
+        "SELECT unnest(i.episodes) FROM native_imports i
+         WHERE i.library_id=$1 AND i.kind='show' AND i.tmdb_id=$2 AND i.season=$3
+           AND i.state NOT IN ('imported','not_needed','refused','failed','cancelled')
+         UNION SELECT unnest(g.episodes) FROM native_grabs g JOIN acts a ON a.id=g.act_id
+         WHERE g.library_id=$1 AND g.kind='show' AND g.tmdb_id=$2 AND g.season=$3
+           AND a.created_at>now()-interval '24 hours' AND a.state<>ALL($4)
+           AND NOT EXISTS (SELECT FROM failed_releases f WHERE f.act_id=g.act_id)
+           AND NOT EXISTS (SELECT FROM native_imports i
+                           WHERE i.grab_act_id=g.act_id AND i.closed_at IS NOT NULL)",
+    )
+    .bind(library)
+    .bind(tmdb)
+    .bind(season)
+    .bind([outbox::FAILED, outbox::CANCELLED])
+    .fetch_all(pool)
+    .await?;
+    Ok(numbers.into_iter().collect())
+}
+
+/// Take the turn of an episode's whole season at the live source: others of it are wanted there
+/// too, and the season itself was not asked for within the time between two searches. False: the
+/// source is asked for the episode alone. When the others were asked for says nothing here, as
+/// their turns come minutes apart.
+pub async fn ask_season(pool: &PgPool, check: i64, repeat_hours: i32) -> Result<bool, sqlx::Error> {
+    let same = "c.library_id=m.library_id AND c.tmdb_id=m.tmdb_id AND c.season=m.season";
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE native_search_checks m SET season_at=now() WHERE m.id=$1
+           AND EXISTS (SELECT FROM native_search_checks c WHERE {same} AND c.id<>m.id
+                          AND c.wanted AND {ASKED_FOR} AND {})
+           AND NOT EXISTS (SELECT FROM native_search_checks c WHERE {same}
+                              AND c.season_at>=now()-make_interval(hours=>$2))",
+        is_out()
+    )))
+    .bind(check)
+    .bind(repeat_hours)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 pub const BROUGHT_BACK: &str = "Original brought back";
 
 /// Whether the last replacement of a scope was taken back: the owner prefers the file it had, and
@@ -911,8 +996,9 @@ pub const TAKEN_BEFORE: &str = "taken_before";
 pub const ANOTHER_EDITION: &str = "another_edition";
 
 /// What a schedule passes over, though the search accepts it: a release already taken for the
-/// scope whose import was refused, failed, not needed or canceled, or whose file was taken back
-/// (nobody is at the page to see it come round again); and for an upgrade, any release taken
+/// scope whose import was refused, failed, not needed or canceled, whose file was taken back
+/// (nobody is at the page to see it come round again), or that did not bring the episode; and for
+/// an upgrade, any release taken
 /// before, the held file's own included (its name can promise more than the file has), and one of
 /// another cut, which would be added beside the file and not replace it.
 pub async fn pass_over(
@@ -936,6 +1022,9 @@ pub async fn pass_over(
            AND ($4::integer IS NULL OR (g.season=$4 AND $5=ANY(g.episodes)))
            AND a.state<>ALL($6)
            AND ($7 OR i.id IS NULL OR i.state IN ('not_needed','refused','failed','cancelled')
+                OR (i.state='imported' AND $5 IS NOT NULL AND NOT EXISTS (
+                        SELECT FROM native_import_files f WHERE f.import_id=i.id
+                          AND f.state IN ('placed','in_server') AND $5=ANY(f.episodes)))
                 OR EXISTS (SELECT FROM native_replacements r
                            WHERE r.import_id=i.id AND r.undone_at IS NOT NULL))",
     )

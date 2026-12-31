@@ -857,10 +857,14 @@
       : html`<${raw(it.href ? 'a' : 'button')} class="mq-menu-item" ${raw(it.href ? `href="${esc(it.href)}"` : 'type="button"')} data-i="${i}"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}${raw(it.disabled ? ' aria-disabled="true"' : '')}${raw(it.tip ? ` data-tip="${esc(it.tip)}"` : '')}>${it.icon ? icon(it.icon) : ''}<span>${it.label}</span>${it.hint != null ? html`<small>${it.hint}</small>` : ''}${it.checked ? icon('check') : ''}</${raw(it.href ? 'a' : 'button')}>`) : items;
     const el = MQ.el(html`<div class="mq-menu${opts.wide ? ' mq-menu--wide' : ''}" role="menu">${body}</div>`);
     doc.body.append(el);
-    const r = anchor.getBoundingClientRect(); const w = el.offsetWidth; const h = el.offsetHeight;
+    const r = anchor.getBoundingClientRect(); const w = el.offsetWidth; const whole = el.offsetHeight;
     el.style.left = Math.max(8, Math.min(opts.align === 'end' ? r.right - w : r.left, innerWidth - w - 8)) + 'px';
     /* A menu drops from its button; one with no room below rises from it (the stylesheet's motion reads data-above). */
-    const above = r.bottom + 6 + h > innerHeight - 8 && r.top - h - 6 > 8;
+    const below = innerHeight - r.bottom - 14; const over = r.top - 14;
+    const above = whole > below && over > below;
+    /* One too long for either side takes the larger and scrolls: its last item stays in the window. */
+    if (whole > Math.max(below, over)) el.style.maxBlockSize = Math.max(160, below, over) + 'px';
+    const h = el.offsetHeight;
     el.style.top = (above ? r.top - h - 6 : r.bottom + 6) + 'px';
     if (above) el.dataset.above = '';
     menuOpeners.set(el, anchor);
@@ -1170,7 +1174,8 @@
   MQ.roleLabels = {
     server: 'Media server', downloads: 'Download clients', indexers: 'Indexers', catalog: 'Catalog',
     search: 'Search', import: 'Import', requests: 'Request sources', playback: 'Playback history',
-    ratings: 'Ratings', processing: 'Processing', metadata: 'Metadata providers',
+    ratings: 'Ratings', processing: 'Processing',
+    subtitles: 'Subtitles', speech: 'Speech recognition', ai: 'AI', metadata: 'Metadata providers',
   };
   const libPage = l => ({ movie: ['movies'], show: ['shows'], music: ['music'] }[l.kind] || ['library', { id: l.id }]);
   const libKey = l => ({ movie: 'movies', show: 'shows', music: 'music' }[l.kind] || 'library:' + l.id);
@@ -1220,6 +1225,7 @@
       return [sub('Timeline'), sub('Table', { tab: 'table' })];
     };
     const activity = [sub('Queue', { tab: 'queue' }), sub(desktop ? 'Download history' : 'History', { tab: 'history' }), sub('Wanted', { tab: 'wanted' })];
+    if (MQ.workspace?.counts?.moved) activity.push(sub('Compare', { tab: 'compared' }));
     if (desktop && MQ.permits('library')) activity.push(sub('Storage', { tab: 'storage' }));
     const watching = [
       { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
@@ -1260,6 +1266,7 @@
       ] : []),
       { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
       ...(desktop ? [{ group: 'Automate' }] : []),
+      ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'automations', label:'Automations', icon:'bolt', page:'library', query:{workspace:'automations'} }] : []),
       ...((desktop && (!MQ.live || MQ.permits('processing'))) || (ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
         children: desktop ? [sub('Setup and guide', {tab:'setup'}), sub('Queue'), sub('Nodes', {tab:'worker'}),
           sub('Libraries', {tab:'libraries'}), sub('Flows', {tab:'flows'}), sub('Rules', {tab:'rules'}), sub('History', {tab:'history'})]

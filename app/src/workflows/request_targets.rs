@@ -223,29 +223,29 @@ async fn storage(s: &impl Runtime) -> Option<std::sync::Arc<crate::engines::stor
     engines.request_preflight.snapshot()
 }
 
-pub(crate) async fn inspect(
+/// What a library offers requests: a row for each quality it takes, or a single one that says why
+/// it takes none.
+async fn inspect(
     s: &impl Runtime,
     caller: &Caller,
     library: &DefinedLibrary,
     bound: bool,
-) -> AppResult<RequestTarget> {
+) -> AppResult<Vec<RequestTarget>> {
+    use crate::requests::targets;
     let policy = s.policy().current();
     let definition = &library.definition;
     let choices = &definition.choices;
     let mut blocks = Vec::new();
-    let quality = match choices
-        .profile
-        .as_deref()
-        .and_then(|id| policy.policy.lane(id))
-        .ok_or(TargetBlock::ProfileMissing)
-        .and_then(|lane| resolution(&lane.ladder))
-    {
-        Ok(quality) => Some(quality),
-        Err(reason) => {
-            blocks.push(reason);
-            None
-        }
-    };
+    let offered = targets::offered(library, &policy);
+    if offered.is_empty() {
+        let own = choices
+            .profile
+            .as_deref()
+            .and_then(|id| policy.policy.lane(id))
+            .ok_or(TargetBlock::ProfileMissing)
+            .and_then(|lane| resolution(&lane.ladder));
+        blocks.push(own.err().unwrap_or(TargetBlock::ProfileMissing));
+    }
     if library.archived
         || choices.mode != Mode::Native
         || !matches!(definition.kind.as_str(), "movie" | "show")
@@ -267,7 +267,7 @@ pub(crate) async fn inspect(
             _ => blocks.push(TargetBlock::LibraryChanged),
         }
     }
-    Ok(RequestTarget {
+    let row = |profile: Option<String>, quality: Option<RequestQuality>| RequestTarget {
         library: library.id.clone(),
         revision: library.revision,
         name: choices
@@ -275,18 +275,46 @@ pub(crate) async fn inspect(
             .clone()
             .unwrap_or_else(|| library.id.clone()),
         kind: definition.kind.clone(),
-        profile: choices.profile.clone(),
+        profile,
         profile_hash: policy.hash.clone(),
         quality,
         ready: blocks.is_empty(),
         problems: blocks
-            .into_iter()
+            .iter()
             .map(|code| TargetProblem {
-                code,
+                code: *code,
                 next: code.help(),
             })
             .collect(),
-    })
+    };
+    if offered.is_empty() {
+        return Ok(vec![row(choices.profile.clone(), None)]);
+    }
+    Ok(offered
+        .iter()
+        .map(|(quality, lane)| row(Some(lane.id.clone()), Some(*quality)))
+        .collect())
+}
+
+/// Whether a library still takes requests of a quality.
+pub(crate) async fn ready(
+    s: &impl Runtime,
+    caller: &Caller,
+    library: &DefinedLibrary,
+    four_k: bool,
+) -> AppResult<bool> {
+    let rows = inspect(s, caller, library, true).await?;
+    Ok(rows
+        .iter()
+        .any(|t| t.ready && t.quality == Some(quality_of(four_k))))
+}
+
+fn quality_of(four_k: bool) -> RequestQuality {
+    if four_k {
+        RequestQuality::FourK
+    } else {
+        RequestQuality::Hd
+    }
 }
 
 pub(crate) async fn list(s: &impl Runtime, caller: &Caller) -> AppResult<Vec<RequestTarget>> {
@@ -297,7 +325,7 @@ pub(crate) async fn list(s: &impl Runtime, caller: &Caller) -> AppResult<Vec<Req
             && matches!(d.definition.kind.as_str(), "movie" | "show")
             && d.definition.choices.mode == Mode::Native
     }) {
-        rows.push(inspect(s, caller, library, false).await?);
+        rows.extend(inspect(s, caller, library, false).await?);
     }
     rows.sort_by(|a, b| (&a.kind, &a.name, &a.library).cmp(&(&b.kind, &b.name, &b.library)));
     Ok(rows)
@@ -349,14 +377,7 @@ pub(crate) async fn approval(
             return Ok(Err("Select one checked library for this request."));
         }
         let policy = s.policy().current();
-        let quality = single
-            .definition
-            .choices
-            .profile
-            .as_deref()
-            .and_then(|id| policy.policy.lane(id))
-            .and_then(|lane| resolution(&lane.ladder).ok());
-        if quality != Some(RequestQuality::Hd) {
+        if !targets::legacy_hd(single, &policy) {
             return Ok(Err("Select a library with an HD quality profile."));
         }
         if !household {
@@ -365,15 +386,12 @@ pub(crate) async fn approval(
                 revision: single.revision,
                 hash: policy.hash.clone(),
                 checked: false,
+                profiles: profiles(single, &policy, RequestQuality::Hd),
             })));
         }
         (single.id.clone(), single.revision)
     };
-    let quality = if intent.is_4k {
-        RequestQuality::FourK
-    } else {
-        RequestQuality::Hd
-    };
+    let quality = quality_of(intent.is_4k);
     let data = defined::inventory(s.pool()).await?;
     let Some(library) = data
         .definitions
@@ -382,8 +400,16 @@ pub(crate) async fn approval(
     else {
         return Ok(Err(refresh));
     };
-    let target = inspect(s, caller, library, bound).await?;
-    if target.quality != Some(quality) {
+    let Some(target) = inspect(s, caller, library, bound)
+        .await?
+        .into_iter()
+        .find(|t| t.quality == Some(quality))
+    else {
+        return Ok(Err(refresh));
+    };
+    // The caller compares the hash once more before it commits.
+    let policy = s.policy().current();
+    if policy.hash != target.profile_hash {
         return Ok(Err(refresh));
     }
     if let Some(problem) = target.problems.first() {
@@ -394,7 +420,30 @@ pub(crate) async fn approval(
         revision,
         hash: target.profile_hash,
         checked: true,
+        profiles: profiles(library, &policy, quality),
     })))
+}
+
+/// The profile a library serves a quality with, then the others of the same quality that a title
+/// may have chosen for itself, each with its label.
+fn profiles(
+    library: &DefinedLibrary,
+    policy: &crate::policy::ActivePolicy,
+    quality: RequestQuality,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = crate::requests::targets::offered(library, policy)
+        .iter()
+        .filter(|(q, _)| *q == quality)
+        .map(|(_, lane)| (lane.id.clone(), lane.label.clone()))
+        .collect();
+    for lane in &policy.policy.lanes {
+        if resolution(&lane.ladder).ok() == Some(quality)
+            && !out.iter().any(|(id, _)| id == &lane.id)
+        {
+            out.push((lane.id.clone(), lane.label.clone()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

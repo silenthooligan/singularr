@@ -271,7 +271,7 @@ async fn due(
              FROM listing d
              JOIN native_grabs g ON g.client = $1 AND g.download_id = d.id
               AND g.download_added_at IS NOT DISTINCT FROM d.added_at
-              AND g.category IS NOT DISTINCT FROM d.category
+              AND lower(g.category) IS NOT DISTINCT FROM lower(d.category)
              JOIN acts a ON a.id = g.act_id AND a.state = 'confirmed'
              LEFT JOIN failed_releases f ON f.act_id = g.act_id
              WHERE g.protocol = 'torrent' AND g.removed_at IS NULL

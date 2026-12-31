@@ -35,6 +35,7 @@
 use crate::{Endpoint, Status};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use singularr_core::flow::compile::STEP_PLUGIN;
 use singularr_core::flow::native;
 use singularr_core::units;
 use singularr_sdk::async_trait;
@@ -98,6 +99,8 @@ pub const CANCEL_PATH: &str = "/api/v2/cancel-worker-item";
 pub const REQUEUE_PATH: &str = "/api/v2/bulk-update-files";
 pub const SCAN_PATH: &str = "/api/v2/scan-files";
 pub const WATCH_PATH: &str = "/api/v2/toggle-folder-watch";
+/// Its nodes copy the plugins the server holds.
+pub const SYNC_PATH: &str = "/api/v2/sync-plugins";
 /// Tdarr's words for its four kinds of worker.
 const WORKER_TYPES: [&str; 4] = [
     "transcodegpu",
@@ -301,6 +304,12 @@ fn controller_acts(calls: Calls) -> Calls {
     calls
         .act_with("flow-write", Method::Post, RECORDS_PATH, write(FLOWS))
         .act_with(
+            "flow-write",
+            Method::Post,
+            SYNC_PATH,
+            BodyRule::new().only("", &["data"]).only("/data", &[]),
+        )
+        .act_with(
             "library-write",
             Method::Post,
             RECORDS_PATH,
@@ -401,6 +410,7 @@ fn act_body(act: &WorkerAct) -> (&'static str, Value) {
             RECORDS_PATH,
             json!({"data": {"collection": FILES, "mode": REMOVE_MODE, "docID": path}}),
         ),
+        WorkerAct::PluginSync => (SYNC_PATH, json!({"data": {}})),
     }
 }
 
@@ -470,6 +480,14 @@ pub fn calls() -> Calls {
                 .only("/data", &["pluginType", "string"])
                 .one_of("/data/pluginType", &["Community"])
                 .one_of("/data/string", &native::PLUGINS),
+        )
+        .read_with(
+            Method::Post,
+            FLOW_PLUGINS_PATH,
+            BodyRule::new()
+                .only("/data", &["pluginType", "string"])
+                .one_of("/data/pluginType", &["Local"])
+                .one_of("/data/string", &[STEP_PLUGIN]),
         )
         .read_with(Method::Post, SAVED_PATH, whole())
         .read_with(Method::Post, VERDICTS_PATH, whole())
@@ -1052,17 +1070,17 @@ fn release(s: &str) -> Option<[u32; 3]> {
     w.next().is_none().then_some(value)
 }
 
-/// The newest version of a Community plugin in a catalog answer (`[[plugin, ...], "Community"]`)
-/// that a worker at `server` runs, with the inputs it declares at that version. `None`: the
-/// worker does not offer it.
-fn newest_plugin(answer: &Value, name: &str, server: &str) -> Option<(String, Value)> {
+/// The newest version of a plugin in a catalog answer (`[[plugin, ...], "Community"]`, or `Local`
+/// for the plugins a person installed) that a worker at `server` runs, with the inputs it declares
+/// at that version. `None`: the worker does not offer it.
+fn newest_plugin(answer: &Value, repo: &str, name: &str, server: &str) -> Option<(String, Value)> {
     let server = release(server)?;
     answer
         .get(0)
         .and_then(Value::as_array)
-        .filter(|_| answer.get(1).and_then(Value::as_str) == Some("Community"))?
+        .filter(|_| answer.get(1).and_then(Value::as_str) == Some(repo))?
         .iter()
-        .filter(|p| p["pluginName"] == name && p["sourceRepo"] == "Community")
+        .filter(|p| p["pluginName"] == name && p["sourceRepo"] == repo)
         .filter(|p| {
             p["requiresVersion"]
                 .as_str()
@@ -1160,17 +1178,19 @@ impl Processor for Tdarr {
         let mut versions = std::collections::BTreeMap::new();
         let mut inputs = std::collections::BTreeMap::new();
         for name in names {
-            if !native::PLUGINS.contains(name) {
-                continue;
-            }
+            let repo = match *name {
+                STEP_PLUGIN => "Local",
+                n if native::PLUGINS.contains(&n) => "Community",
+                _ => continue,
+            };
             let answer = self
                 .ask_json(
                     "flow plugins",
                     FLOW_PLUGINS_PATH,
-                    json!({"data":{"string":name,"pluginType":"Community"}}),
+                    json!({"data":{"string":name,"pluginType":repo}}),
                 )
                 .await?;
-            if let Some((v, declared)) = newest_plugin(&answer, name, &server) {
+            if let Some((v, declared)) = newest_plugin(&answer, repo, name, &server) {
                 versions.insert((*name).to_string(), v);
                 inputs.insert((*name).to_string(), declared);
             }
@@ -1228,6 +1248,11 @@ impl Processor for Tdarr {
         if !libraries.is_array() || !flows.is_array() {
             return Err(self.unreadable("libraries", "the answer is not a list"));
         }
+        // A catalog that does not read says nothing of the step runner: what was seen last stays.
+        let step_runner = match self.flow_plugins(&[STEP_PLUGIN]).await {
+            Ok(read) => read.versions.get(STEP_PLUGIN).cloned(),
+            Err(_) => self.setup().and_then(|s| s.step_runner.clone()),
+        };
         let setup = WorkerSetup {
             libraries: self::libraries(&libraries),
             flows: self::flows(&flows),
@@ -1235,6 +1260,7 @@ impl Processor for Tdarr {
                 libraries: documents(&libraries).into_iter().cloned().collect(),
                 flows: documents(&flows).into_iter().cloned().collect(),
             },
+            step_runner,
         };
         *self.setup.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(setup));
         Ok(())
@@ -1443,17 +1469,32 @@ mod tests {
             {"pluginName": "ffmpegCommandSetVideoEncoderX", "sourceRepo": "Community", "version": "4.0.0"}
         ], "Community"]);
         let name = "ffmpegCommandSetVideoEncoder";
-        let version = |server: &str| newest_plugin(&answer, name, server).map(|(v, _)| v);
+        let version =
+            |server: &str| newest_plugin(&answer, "Community", name, server).map(|(v, _)| v);
         assert_eq!(version("3.10.00").as_deref(), Some("2.0.0"));
         assert_eq!(version("2.20.01").as_deref(), Some("1.0.0"));
-        assert_eq!(newest_plugin(&answer, name, "2.0.0"), None);
-        assert_eq!(newest_plugin(&answer, name, "unknown"), None);
+        assert_eq!(newest_plugin(&answer, "Community", name, "2.0.0"), None);
+        assert_eq!(newest_plugin(&answer, "Community", name, "unknown"), None);
         assert_eq!(
-            newest_plugin(&json!([[], "Community"]), name, "3.10.00"),
+            newest_plugin(&json!([[], "Community"]), "Community", name, "3.10.00"),
             None
         );
         assert_eq!(
-            newest_plugin(&json!([answer[0], "Local"]), name, "3.10.00"),
+            newest_plugin(&json!([answer[0], "Local"]), "Community", name, "3.10.00"),
+            None
+        );
+        // A plugin a person installed is found in the local catalog alone, never in the other.
+        let local = json!([[
+            {"pluginName": STEP_PLUGIN, "sourceRepo": "Local", "version": "1.0.0", "requiresVersion": "2.11.01"},
+            {"pluginName": STEP_PLUGIN, "sourceRepo": "Local", "version": "1.10.0", "requiresVersion": "2.11.01"},
+            {"pluginName": STEP_PLUGIN, "sourceRepo": "Local", "version": "1.9.0", "requiresVersion": "2.11.01"}
+        ], "Local"]);
+        assert_eq!(
+            newest_plugin(&local, "Local", STEP_PLUGIN, "3.10.00").map(|(v, _)| v),
+            Some("1.10.0".to_string())
+        );
+        assert_eq!(
+            newest_plugin(&local, "Community", STEP_PLUGIN, "3.10.00"),
             None
         );
     }

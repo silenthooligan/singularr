@@ -103,4 +103,24 @@
   .il-table.rt-table :is(th, td):nth-child(3) { inline-size: auto; }
   .il-table.rt-table :is(th, td):last-child { inline-size: 9rem; }
   .il-table table { max-inline-size: 72rem; }
+
+  /* Automations: one table per part. */
+  .au-work { display: grid; gap: var(--s4); }
+  [data-au-body] { display: grid; gap: var(--s4); }
+  .au-show { display: flex; flex-wrap: wrap; gap: var(--s2); }
+  .au-part { padding: var(--s4); }
+  .au-part h2 { margin-block-end: var(--s2); font-size: var(--fs-md); }
+  .ss-table.au-table table { max-inline-size: none; }
+  .ss-table.au-table :is(th, td):nth-child(1) { inline-size: 21%; }
+  .ss-table.au-table :is(th, td):nth-child(2) { inline-size: 8%; }
+  .ss-table.au-table :is(th, td):nth-child(3) { inline-size: 24%; }
+  .ss-table.au-table :is(th, td):nth-child(4) { inline-size: 29%; }
+  .ss-table.au-table :is(th, td):nth-child(5) { inline-size: 18%; text-align: end; }
+  .au-table tr[data-state="off"] td:not(:first-child) { color: var(--text-2); }
+  .au-problem { display: block; color: var(--warn); }
+  .au-do { white-space: nowrap; }
+  .au-do .mq-btn { margin-inline-start: var(--s1); }
+  .au-start { display: grid; gap: var(--s3); }
+  .au-start ol { list-style: decimal; padding-inline-start: 20px; }
+  .au-start pre { padding: var(--s3); overflow-x: auto; background: var(--raised); border-radius: var(--r); white-space: pre-wrap; overflow-wrap: anywhere; }
 }

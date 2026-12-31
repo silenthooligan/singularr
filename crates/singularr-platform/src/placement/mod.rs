@@ -9,6 +9,8 @@ use uuid::Uuid;
 #[cfg(target_os = "linux")]
 mod filesystem;
 #[cfg(target_os = "linux")]
+mod folders;
+#[cfg(target_os = "linux")]
 mod moves;
 #[cfg(target_os = "linux")]
 mod subtitles;
@@ -21,6 +23,11 @@ pub mod socket;
 /// Owner action for an import whose slot and recovery journal cannot share a link.
 pub const MOUNT_MISMATCH: &str =
     "Library folder is on another mount. Add that mount as a separate library root.";
+/// A hard link needs the download and the library on one file system, under one mount.
+pub const LINK_MOUNT: &str = "Hard link not possible. Mount downloads and library as one folder, or set the library to Copy.";
+/// Linux lets nobody link a file they neither own nor may write.
+pub const LINK_OWNER: &str =
+    "Hard link not allowed. Give the worker the download's owner, or set the library to Copy.";
 /// The library was reopened on a different mount while a journal was still held.
 pub const JOURNAL_MISMATCH: &str = "Placement mount changed. Check the library and recovery folder mounts, then restart the worker.";
 
@@ -147,6 +154,11 @@ pub struct Placement {
     /// before imports keeps its bytes.
     #[serde(default, skip_serializing_if = "no_folders")]
     pub folders: u8,
+    /// The library's file is one more name of the staged one, whose owner and mode it keeps,
+    /// and takes no space of its own. Refused where that is not possible: never a copy instead.
+    /// Left out when false, as `folders` at 0.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link: bool,
 }
 
 /// The most folders a placement makes: the title's and a season folder.
@@ -169,12 +181,23 @@ pub struct Moved {
     pub print: String,
 }
 
+/// A title's folder on its way to another folder, under its own name and with all it holds.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FolderMove {
+    pub from: PathBuf,
+    pub to: PathBuf,
+}
+
 /// Files of one library that move together: all of them, or none.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FileChange {
     pub id: Uuid,
     pub files: Vec<Moved>,
+    /// A title's folder that moves instead, and then no single file. Left out without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderMove>,
     /// How many folders above a file set aside are removed once nothing is in them: the season's
     /// and the title's. [`FOLDERS`] at most.
     #[serde(default, skip_serializing_if = "no_folders")]

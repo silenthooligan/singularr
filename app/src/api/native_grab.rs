@@ -13,6 +13,7 @@ use crate::core::http::Problem;
 use crate::core::outbox::{self, Act};
 use crate::core::schema::ProblemDoc;
 use crate::workflows::grab::{Offered, Reason, Rejection, Taken, not_taken, take};
+use crate::workflows::search::Whole;
 use axum::{
     Extension, Json,
     extract::State,
@@ -208,8 +209,11 @@ pub(super) async fn native_grab(
         Ok(lane) => lane,
         Err(block) => return ineligible(block),
     };
+    // Only an offer a season's list judged is checked against the season again.
+    let whole = Whole::listed();
     let offered = Offered {
         monitoring: None,
+        whole: episode.map(|_| &whole),
         kind,
         k,
         tmdb,
