@@ -14,6 +14,7 @@ use sqlx::types::Json;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 
 pub mod approvals;
+pub mod devices;
 mod passes;
 mod portal;
 pub mod targets;
@@ -1165,7 +1166,15 @@ pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
 /// Every view the portal reads: the one list its statements below, its readiness
 /// ([`face_ready`]), the role script's grants and the doctor's reading of the role
 /// ([`role_state`]) are made from or checked against.
-pub const FACE_READS: [FaceGrant; 17] = [
+pub const FACE_READS: [FaceGrant; 19] = [
+    FaceGrant {
+        relation: "face_request_devices",
+        columns: "id, name, mark, created_at, last_at, last_ok",
+    },
+    FaceGrant {
+        relation: "face_push_key",
+        columns: "public_key",
+    },
     FaceGrant {
         relation: "face_watchlist",
         columns: "revision, movies, shows, follow_movies, follow_shows, baseline, seen, scan_offset, checked_at, last_result",
@@ -1210,7 +1219,11 @@ pub const FACE_READS: [FaceGrant; 17] = [
 ];
 
 /// Every table the portal inserts into, each from a sequence `<table>_id_seq`.
-pub const FACE_INSERTS: [FaceGrant; 6] = [
+pub const FACE_INSERTS: [FaceGrant; 7] = [
+    FaceGrant {
+        relation: "request_device_choices",
+        columns: "action, device, name, endpoint, p256dh, auth, origin",
+    },
     FaceGrant {
         relation: "request_watchlist_choices",
         columns: "revision, command, items",

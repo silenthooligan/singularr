@@ -13,6 +13,10 @@ Turn on each device by itself. It appears under **Channels** with the name of it
 
 A new device hears of what waits for you or broke: new and failed requests, downloads that need attention, processing that failed or is stuck, integrations that are offline, and actions that failed.
 
+## The people who request
+
+On Singularr Requests each person turns on their own devices under **My requests → Updates and notifications**, and hears of their own requests alone. The steps are in [the guide to household requests](https://github.com/silenthooligan/singularr/blob/main/docs/household-requests.md#get-notices-on-a-phone-or-computer).
+
 ## Turn a device off
 
 Choose **Turn off** on the device, or open it under **Channels** and choose **Delete channel**. When notifications are turned off in the browser instead, Singularr removes the device after its next message. The journal says so.
@@ -21,7 +25,7 @@ Choose **Turn off** on the device, or open it under **Channels** and choose **De
 
 A notification travels through the push service of the browser's maker: Google, Mozilla, Apple or Microsoft. It is encrypted for the one device, so the service cannot read it. The service sees the address of your installation, the time and the size. Singularr sends to these services only.
 
-The installation signs its messages with a key of its own. The key is made when the first device is turned on, stored sealed, and part of the backup. After a restore the devices work as before.
+The installation signs its messages with a key of its own. The key is made once, stored sealed, and part of the backup. After a restore your own devices work as before. Those of the people who request are turned off, and each person turns them on again.
 
 ## When nothing arrives
 

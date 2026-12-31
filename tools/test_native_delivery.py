@@ -591,6 +591,8 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
         assert docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", worker) == "none"
         assert sql("SELECT has_table_privilege('singularr_requests','request_viewer_grants','UPDATE')") == "f"
         phase("login")
+        if browser:
+            desktop("viewer")
         assert sql("SELECT count(*) FROM seerr_users") == "0"
         if UHD:
             phase("rules")

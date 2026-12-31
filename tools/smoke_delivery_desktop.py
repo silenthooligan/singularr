@@ -79,8 +79,25 @@ def delivered(page, kind, act):
     print("Verified", kind, "and its separate subtitle with no listing by the media server", flush=True)
 
 
+def viewer(pw):
+    """A form of the request site sent by a real browser, with the headers a browser gives it."""
+    site = "https://requests.example.org"
+    browser = pw.chromium.launch(args=["--host-resolver-rules=MAP requests.example.org:443 127.0.0.1:8443"])
+    page = browser.new_context(ignore_https_errors=True).new_page()
+    page.set_default_timeout(10000)
+    page.goto(site + "/signin")
+    with page.expect_response(lambda r: r.request.method == "POST") as answer:
+        page.locator('form[action="/signin"] button').click()
+    status, where = answer.value.status, answer.value.headers.get("location", "")
+    assert (status, where.split("#")[0]) == (303, "https://app.plex.tv/auth"), (status, where.split("#")[0])
+    browser.close()
+    print("Verified that a real browser can start its sign-in on the request site", flush=True)
+
+
 def run(action, *args):
     with sync_playwright() as pw:
+        if action == "viewer":
+            return viewer(pw)
         browser = pw.chromium.launch()
         page = browser.new_page(viewport=dict(width=1440, height=900), reduced_motion="reduce", service_workers="block")
         page.set_default_timeout(10000)

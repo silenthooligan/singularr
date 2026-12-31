@@ -530,6 +530,13 @@ fn every_kind() -> Vec<Event> {
             json!({"issue":5,"stage":"issueResolved"}),
         ),
         ev(
+            "request_device_on",
+            "request_device",
+            "3",
+            "requests:viewer",
+            json!({"name":"Chrome on Android"}),
+        ),
+        ev(
             "request_watchlist_permission",
             "request_viewer",
             "7",

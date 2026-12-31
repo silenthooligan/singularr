@@ -231,13 +231,25 @@ p { margin: 0 0 var(--mq-3); }
 }
 
 .rq-mail fieldset {
-  display: grid; gap: 12px; justify-items: start; padding: 16px 20px;
+  display: grid; gap: 12px; justify-items: start; margin: 0; padding: 16px 20px;
   border: 1px solid var(--mq-line); border-radius: 10px; background: var(--mq-raised);
 }
-.rq-mail legend { font-weight: 650; }
+/* A floated legend is laid out inside the box, not on its border. */
+.rq-mail legend { float: inline-start; padding: 0; font-weight: 650; }
+.rq-mail { margin-block-end: 16px; }
 .rq-mail input[name="code"] { font: inherit; min-width: 34ch; padding: 8px; }
+.rq-mail :is(p, form) { margin: 0; }
+.rq-button--plain { background: none; color: var(--mq-text); border: 1px solid var(--mq-line-strong); }
+.rq-button--plain:hover { background: var(--mq-raised); }
+.rq-devices { width: 100%; border-block-start: 1px solid var(--mq-line); }
+.rq-devices li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 24px; }
+.rq-devices li:last-child { border-block-end: 0; padding-block-end: 0; }
+.rq-devices li > span { min-inline-size: 0; overflow-wrap: anywhere; }
+.rq-devices form { display: flex; gap: 8px; }
+.rq-here { margin-inline-start: 6px; color: var(--mq-ok); font-size: var(--mq-fs-sm); }
 .rq-updates li { display: grid; grid-template-columns: 16rem 1fr; gap: 24px; }
 .rq-updates .rq-facts { margin-block-start: 5px; }
+@media (max-width: 600px) { .rq-updates li { grid-template-columns: 1fr; gap: 6px; } }
 
 @media (min-width: 901px) {
   .rq-withdraw { margin-block-start: 12px; }

@@ -162,6 +162,10 @@ pub(super) async fn process_with(
     let mut handled = Handled::default();
     super::native::settle_withdrawals(pool, journal).await?;
     store::updates::publish_issues(pool, journal).await?;
+    if store::devices::publish(pool, journal).await? {
+        // A person waits for the word on the device in their hand, not for the next commit.
+        runtime::run_now(pool, crate::notify::service::JOB).await?;
+    }
     let mut held_viewers: HashSet<i64> = HashSet::new();
     let mut after = None;
     loop {

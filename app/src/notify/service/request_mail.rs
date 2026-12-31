@@ -25,7 +25,10 @@ async fn lock_channel(
     )
 }
 
-async fn lock_access(conn: &mut sqlx::PgConnection, account: i64) -> Result<bool, sqlx::Error> {
+pub(super) async fn lock_access(
+    conn: &mut sqlx::PgConnection,
+    account: i64,
+) -> Result<bool, sqlx::Error> {
     if crate::core::hold::held_locked(&mut *conn).await?.is_some() {
         return Ok(false);
     }

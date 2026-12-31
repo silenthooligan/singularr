@@ -41,6 +41,7 @@ change settings or behavior.
 - **History** has its own place in the sidebar. One list shows what came into your libraries, what changed and what left: downloads, imports by hand, processing, cleanup, Radarr and Sonarr, and files somebody added, renamed or removed in the folders. Each row says how it came about. Filter by event, way and library, and load as far back as it goes.
 - **Wanted** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
 - **Notifications on this device** sends Singularr's notifications straight to a phone, tablet or computer, without Slack or another service. Turn each one on under **Settings → Notifications**. An iPhone or iPad needs Singularr on its Home Screen first. Messages are encrypted for the device.
+- People who request can turn on their own devices too, under **My requests** on Singularr Requests. They hear when a request is answered and when it is ready to watch.
 - Notifications tell what Singularr itself imported, upgraded or deleted, once per download, and which download needs a hand. **Download failed** is new in a channel's events.
 - The automatic search uses its daily searches for missing titles and files below the cutoff quality. A better score alone comes from new releases.
 - What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit
@@ -86,6 +87,7 @@ change settings or behavior.
 
 ### Fixed
 
+- Singularr Requests takes its own forms again in Chrome and Edge. Signing in, requesting and every other form ended on an empty page (error 403).
 - A menu near the edge of the window opens inside it
 - A show's monitoring can be moved from Sonarr. Every show was refused before.
 - One show that Sonarr gives no complete answer for no longer stops the review of the others. It is listed with the reason.

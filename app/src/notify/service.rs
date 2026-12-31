@@ -38,6 +38,7 @@
 //!   installation's push key. Once its push service says that the device is gone (404, 410), its
 //!   channel is removed with a journal event.
 
+mod request_devices;
 mod request_mail;
 pub(crate) use request_mail::dedicated;
 
@@ -1859,12 +1860,21 @@ impl Notifier {
         if let Err(e) = self.send_request_updates().await {
             tracing::warn!(error=%e,"private request mail could not be processed");
         }
+        if let Err(e) = self.send_device_notices().await {
+            tracing::warn!(error = %e, "the notices for viewers' devices could not be processed");
+        }
         if let Err(e) = &sent {
             tracing::warn!(error = %e, "notifications could not be sent");
         }
         // Held, the deliveries that are due wait for the resume, whose commit asks for a round.
         let held = matches!(crate::core::hold::held(&self.pool).await, Ok(Some(_)));
-        let wait = match store::next_due(&self.pool).await {
+        let next = match store::next_due(&self.pool).await {
+            Ok(channels) => crate::requests::store::devices::next_due(&self.pool)
+                .await
+                .map(|devices| channels.into_iter().chain(devices).min()),
+            Err(e) => Err(e),
+        };
+        let wait = match next {
             Ok(Some(at)) if !held => (at - Utc::now()).to_std().unwrap_or(Duration::ZERO),
             _ => IDLE,
         }
