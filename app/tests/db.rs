@@ -152,6 +152,9 @@ mod native_catalog;
 #[path = "db_cases/native_decision.rs"]
 mod native_decision;
 #[cfg(target_os = "linux")]
+#[path = "db_cases/native_editions.rs"]
+mod native_editions;
+#[cfg(target_os = "linux")]
 #[path = "db_cases/native_files.rs"]
 mod native_files;
 #[path = "db_cases/native_flows_down.rs"]
@@ -261,6 +264,8 @@ mod title_facts;
 mod title_history;
 #[path = "db_cases/title_lists.rs"]
 mod title_lists;
+#[path = "db_cases/title_numbers.rs"]
+mod title_numbers;
 #[path = "db_cases/viewer_access.rs"]
 mod viewer_access;
 

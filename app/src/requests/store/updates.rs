@@ -162,9 +162,10 @@ pub async fn feed_for(
     let rows: Vec<FeedRow> =
         sqlx::query_as("SELECT d.*,CASE WHEN $2 THEN d.mail_state='refused'
              AND NOT EXISTS (SELECT FROM request_updates n WHERE n.intent_id=d.intent_id AND n.id>d.id AND n.stage NOT IN ('issueOpened','issueResolved'))
-             AND EXISTS (SELECT FROM request_current_recipients r WHERE r.id=u.recipient_id AND r.verified_at IS NOT NULL
+             AND (EXISTS (SELECT FROM request_current_recipients r WHERE r.id=u.recipient_id AND r.verified_at IS NOT NULL
              AND CASE WHEN u.stage IN ('available','unavailable','failed') THEN r.availability AND r.availability_revision=u.consent_revision
-             ELSE r.decisions AND r.decision_revision=u.consent_revision END) END AS can_replay
+             ELSE r.decisions AND r.decision_revision=u.consent_revision END)
+             OR EXISTS (SELECT FROM request_letters l JOIN request_current_addresses a USING (plex_account_id) WHERE l.update_id=u.id)) END AS can_replay
              FROM request_update_details d JOIN request_updates u ON u.id=d.id WHERE d.id>$1 ORDER BY d.id LIMIT 100")
             .bind(after).bind(owner)
             .fetch_all(pool)
@@ -279,7 +280,7 @@ pub async fn replay(
           AND CASE WHEN u.stage IN ('available','unavailable','failed') THEN r.availability AND r.availability_revision=u.consent_revision
               ELSE r.decisions AND r.decision_revision=u.consent_revision END)")
         .bind(id).bind(attempts).execute(tx.conn()).await?;
-    if result.rows_affected() != 1 {
+    if result.rows_affected() != 1 && !super::letters::retry(tx.conn(), id, attempts).await? {
         return Ok(false);
     }
     tx.append_one(event(

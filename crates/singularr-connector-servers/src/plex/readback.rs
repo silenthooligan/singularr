@@ -228,7 +228,7 @@ impl Plex {
         }
         let mut other = false;
         for row in self.all("read-back", section, TYPE_MOVIE).await? {
-            if guids(&row).1 != Some(tmdb) {
+            if !is(&row, tmdb) {
                 other |= !parts_of(&row, file).is_empty();
                 continue;
             }
@@ -256,7 +256,7 @@ impl Plex {
             .all("read-back", section, TYPE_SHOW)
             .await?
             .iter()
-            .filter(|row| guids(row).1 == Some(tmdb))
+            .filter(|row| is(row, tmdb))
             .filter_map(|row| text(row, "ratingKey"))
             .collect();
         let mut rows = Vec::new();

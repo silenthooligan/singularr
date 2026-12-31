@@ -19,7 +19,7 @@ use std::time::Duration;
 pub const KEPT: &str = "history.kept";
 
 /// The first read: this many pages of this many records at most.
-const FIRST_PAGES: u32 = 20;
+const FIRST_PAGES: u32 = 200;
 const FIRST_PAGE: u32 = 500;
 /// A later read asks for pages of this many records.
 const NEWEST_PAGE: u32 = 100;

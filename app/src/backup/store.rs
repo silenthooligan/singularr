@@ -223,6 +223,18 @@ pub async fn end_sessions(conn: &mut PgConnection) -> Result<(u64, u64), sqlx::E
             .execute(&mut *conn)
             .await?;
     }
+    // Who may have email is what each person's next sign-in says. A letter that waited at the
+    // backup may have gone since, so none goes again.
+    if has_table(conn, "request_letters").await? {
+        sqlx::query(
+            "UPDATE request_letters SET state='cancelled' WHERE state IN ('pending','refused')",
+        )
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("DELETE FROM request_addresses")
+            .execute(&mut *conn)
+            .await?;
+    }
     // A device may have moved to another person since. Its owner turns it on again.
     if has_table(conn, "request_devices").await? {
         sqlx::query("DELETE FROM request_devices")
@@ -508,6 +520,21 @@ pub async fn release_links(conn: &mut PgConnection) -> Result<Vec<ReleaseLink>, 
 // the roles an earlier role script gave it: after a load with no grant there is none to take.
 const PRIVILEGES: &[(i64, &[&str])] = &[
     (
+        168,
+        &[
+            r#"REVOKE ALL ON TABLE request_letter_settings FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_letter_server FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_addresses FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_current_addresses FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.request_update_kind(text,text) FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.request_kind_is_ready(text) FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE face_request_letters FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_letters FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_letter_choices FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.choose_request_letters() FROM PUBLIC;"#,
+        ],
+    ),
+    (
         165,
         &[
             r#"REVOKE ALL ON TABLE request_devices FROM PUBLIC;"#,
@@ -716,6 +743,13 @@ pub async fn set_privileges(conn: &mut PgConnection, versions: &[i64]) -> Result
 
 /// The relations the migrations take every privilege of from PUBLIC.
 const CLOSED_RELATIONS: &[&str] = &[
+    "request_letter_settings",
+    "request_letter_server",
+    "request_addresses",
+    "request_current_addresses",
+    "face_request_letters",
+    "request_letters",
+    "request_letter_choices",
     "request_devices",
     "request_current_devices",
     "face_request_devices",
@@ -768,6 +802,9 @@ const CLOSED_RELATIONS: &[&str] = &[
 
 /// The functions the migrations take EXECUTE of from PUBLIC.
 const CLOSED_FUNCTIONS: &[&str] = &[
+    "request_update_kind",
+    "request_kind_is_ready",
+    "choose_request_letters",
     "request_update_told",
     "queue_request_notices",
     "choose_request_device",

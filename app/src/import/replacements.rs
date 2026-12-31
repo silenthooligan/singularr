@@ -233,7 +233,7 @@ async fn replace(deps: &ImportDeps) -> Result<usize, sqlx::Error> {
             continue;
         }
         let cut = w.cut.clone().zip(w.cut_label.clone());
-        let cut = cut.map(|(key, label)| Cut { key, label });
+        let cut = cut.map(|(key, label)| Cut::of(key, label));
         if schedule::brought_back(
             &deps.pool,
             &w.library_id,
@@ -299,7 +299,7 @@ async fn one(deps: &ImportDeps, id: i64, ordinal: i32) -> AppResult<()> {
 pub(super) async fn decide_again(deps: &ImportDeps, id: i64) -> Result<(), sqlx::Error> {
     let Some(row) = store::one(&deps.pool, id)
         .await?
-        .filter(|r| r.state == "decided" && r.wait_class.as_deref() == Some("upgrade_held"))
+        .filter(|r| r.state == "decided" && super::replaces(r.wait_class.as_deref()))
     else {
         return Ok(());
     };

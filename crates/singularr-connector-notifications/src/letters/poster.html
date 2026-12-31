@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
+<title>{{subject}}</title>
+<style>
+  a { color: #5b4a99; }
+  @media (max-width: 480px) {
+    .side { display: block !important; width: auto !important; padding: 0 0 20px !important; }
+    .words { display: block !important; }
+    .pad { padding: 24px 20px !important; }
+  }
+  @media (prefers-color-scheme: dark) {
+    .page { background: #161311 !important; }
+    .card { background: #1f1b18 !important; border-color: #463e36 !important; }
+    .ink { color: #f3ede5 !important; }
+    .soft { color: #c8bdb0 !important; }
+    .kind { color: #cdbcfe !important; }
+    .go { background: #bba4fd !important; color: #161311 !important; }
+    .soft a { color: #cdbcfe !important; }
+  }
+</style>
+</head>
+<body class="page" style="margin:0;padding:0;background:#f3eee7">
+<table class="page" role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f3eee7"><tr><td align="center" style="padding:32px 12px">
+<table class="card" role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background:#fdfbf8;border:1px solid #ddd2c4;border-radius:6px;font-family:'DM Sans','Segoe UI',-apple-system,BlinkMacSystemFont,Roboto,Helvetica,Arial,sans-serif">
+<tr><td class="pad" style="padding:32px">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+    {{#poster}}<td class="side" valign="top" width="164" style="width:164px;padding:0 24px 0 0"><img src="{{poster}}" width="140" alt="Poster of {{title}}" style="display:block;width:140px;height:auto;border:0;border-radius:4px"></td>{{/poster}}
+    <td class="words" valign="top">
+      <p class="kind" style="margin:0 0 8px;font-size:14px;line-height:20px;font-weight:600;color:#5b4a99">{{heading}}</p>
+      <h1 class="ink" style="margin:0 0 4px;font-size:24px;line-height:30px;font-weight:700;color:#221c17">{{title}}</h1>
+      {{#details}}<p class="soft" style="margin:0 0 16px;font-size:14px;line-height:20px;color:#6a5d50">{{details}}</p>{{/details}}
+      <p class="ink" style="margin:0 0 24px;font-size:16px;line-height:24px;color:#221c17">{{message}}</p>
+      {{#link}}<a class="go" href="{{link}}" style="display:inline-block;padding:12px 20px;border-radius:5px;background:#5b4a99;color:#ffffff;font-size:15px;line-height:20px;font-weight:600;text-decoration:none">{{button}}</a>{{/link}}
+    </td>
+  </tr></table>
+</td></tr></table>
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px"><tr><td class="soft" style="padding:16px 8px 0;font-family:'DM Sans','Segoe UI',-apple-system,BlinkMacSystemFont,Roboto,Helvetica,Arial,sans-serif;font-size:13px;line-height:19px;color:#6a5d50">
+  {{site}} sent this to {{person}} about a request. <a href="{{stop}}">Choose which emails you get</a>
+</td></tr></table>
+</td></tr></table>
+</body>
+</html>

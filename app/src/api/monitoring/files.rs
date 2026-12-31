@@ -15,6 +15,10 @@ pub(super) struct FilesQuery {
     tmdb: i64,
     /// A show's season. Left out: the first one with a file.
     season: Option<i32>,
+    /// One of a movie's files, by its `path`, and the edition it is to be, by key or name: the
+    /// review shows the file as that edition. Both, or neither.
+    file: Option<String>,
+    edition: Option<String>,
 }
 
 /// A title's files in a Native library as they are on disk now, each with the name the naming
@@ -30,7 +34,13 @@ pub(super) async fn read(
     ApiQuery(q): ApiQuery<FilesQuery>,
 ) -> AppResult<impl IntoResponse> {
     let deps = crate::api::imports::deps(&s)?;
-    let files = changes::read(&deps, &id, q.kind, q.tmdb, q.season).await?;
+    let named = match (&q.file, &q.edition) {
+        (Some(file), Some(edition)) => vec![(file.as_str(), edition.as_str())],
+        (None, None) => Vec::new(),
+        _ => return Err(AppError::bad_request("Name a file and its edition.")),
+    };
+    let given = changes::given(&deps, q.kind, &named)?;
+    let files = changes::read(&deps, &id, q.kind, q.tmdb, q.season, &given).await?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(files)))
 }
 
@@ -38,6 +48,7 @@ pub(super) async fn read(
 #[serde(rename_all = "camelCase")]
 pub(super) struct FileChangesQueued {
     /// How many sets of files went to the placement worker: each moves together or not at all.
+    /// None when only the edition kept of a file changed.
     queued: usize,
 }
 

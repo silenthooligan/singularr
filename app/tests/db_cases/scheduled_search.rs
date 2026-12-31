@@ -1319,14 +1319,8 @@ async fn an_edition_never_takes_the_place_of_another() {
     .execute(pool)
     .await
     .unwrap();
-    let theatrical_cut = Cut {
-        key: "theatrical".into(),
-        label: "Theatrical".into(),
-    };
-    let other = Cut {
-        key: "directors-cut".into(),
-        label: "Director's Cut".into(),
-    };
+    let theatrical_cut = Cut::of("theatrical", "Theatrical");
+    let other = Cut::of("directors-cut", "Director's Cut");
     for (cut, back) in [(&theatrical_cut, true), (&other, false)] {
         let rests = schedule::resting(pool, "linked", "movie", 4444, None, Some(cut), true).await;
         let why = back.then_some(schedule::BROUGHT_BACK);

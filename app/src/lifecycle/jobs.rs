@@ -853,6 +853,7 @@ pub async fn start_with(
                 crate::catalog::facts::KIND,
                 Arc::new(crate::catalog::facts::FactsJob {
                     pool: deps.pool.clone(),
+                    journal: deps.journal.clone(),
                     metadata: deps.metadata.clone(),
                 }),
             )

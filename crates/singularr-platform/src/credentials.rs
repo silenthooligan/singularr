@@ -1,5 +1,6 @@
 //! Authenticated encryption for credentials owned by this installation, and the seal of a
 //! backup's manifest under a key derived from the same connection key.
+use crate::sealed_box;
 use ring::{
     aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey},
     hkdf, hmac,
@@ -34,6 +35,10 @@ pub struct CredentialKey {
     /// HKDF-SHA256 from the connection key's bytes ([`REQUESTS_SESSION_INFO`]). A secret for
     /// that one purpose: it opens no credential and seals no manifest.
     requests_session: [u8; 32],
+    /// The private half of the box the request site seals people's addresses in
+    /// ([`crate::sealed_box`]): 32 bytes derived with HKDF-SHA256 from the connection key's bytes
+    /// ([`REQUEST_ADDRESS_INFO`]). The site is given the public half alone.
+    request_address: [u8; 32],
 }
 
 /// HKDF's salt and info for the manifest's key. A new purpose takes a new info.
@@ -42,6 +47,8 @@ const MANIFEST_KEY_INFO: &[u8] = b"singularr/backup-manifest/v1";
 
 /// HKDF's info for the request site's session secret, under the same salt.
 const REQUESTS_SESSION_INFO: &[u8] = b"singularr/requests-session/v1";
+/// HKDF's info for the box of the people's addresses, under the same salt.
+const REQUEST_ADDRESS_INFO: &[u8] = b"singularr/request-address/v1";
 
 /// 32 bytes of HKDF output.
 struct Bytes32;
@@ -52,10 +59,10 @@ impl hkdf::KeyType for Bytes32 {
     }
 }
 
-fn requests_session(bytes: &[u8; 32]) -> [u8; 32] {
+fn derived(bytes: &[u8; 32], info: &[u8]) -> [u8; 32] {
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, MANIFEST_KEY_SALT).extract(bytes);
     let mut out = [0u8; 32];
-    prk.expand(&[REQUESTS_SESSION_INFO], Bytes32)
+    prk.expand(&[info], Bytes32)
         .and_then(|okm| okm.fill(&mut out))
         .expect("HKDF-SHA256 gives 32 bytes");
     out
@@ -98,7 +105,8 @@ impl CredentialKey {
         Ok(Self {
             aead: LessSafeKey::new(key),
             manifest: manifest_key(&bytes),
-            requests_session: requests_session(&bytes),
+            requests_session: derived(&bytes, REQUESTS_SESSION_INFO),
+            request_address: derived(&bytes, REQUEST_ADDRESS_INFO),
         })
     }
 
@@ -107,6 +115,22 @@ impl CredentialKey {
     /// key, so a sign-in a person started outlasts a restart.
     pub fn requests_session_secret(&self) -> String {
         hex::encode(self.requests_session)
+    }
+
+    /// The public half of the box people's addresses are sealed in: all the request site needs to
+    /// write one, and nothing it could read one with.
+    pub fn request_address_public(&self) -> Result<[u8; 32], CredentialError> {
+        sealed_box::public_of(&self.request_address).map_err(|_| CredentialError::Key)
+    }
+
+    /// A person's address out of its box. `context` names whose it is.
+    pub fn open_request_address(
+        &self,
+        context: &[u8],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, CredentialError> {
+        sealed_box::open(&self.request_address, context, sealed)
+            .map_err(|_| CredentialError::Authentication)
     }
 
     /// A backup's manifest sealed: HMAC-SHA256 of its bytes under the manifest's key.
@@ -348,6 +372,16 @@ mod tests {
         );
         assert_eq!(secret, again.requests_session_secret());
         assert_ne!(secret, other.requests_session_secret());
+        // The site's half of the address box: a change would leave every saved address closed.
+        let public = one.request_address_public().unwrap();
+        assert_eq!(public, again.request_address_public().unwrap());
+        let sealed = sealed_box::seal(&public, b"7001", b"sam@example.org").unwrap();
+        assert_eq!(
+            again.open_request_address(b"7001", &sealed).unwrap(),
+            b"sam@example.org"
+        );
+        assert!(one.open_request_address(b"7002", &sealed).is_err());
+        assert!(other.open_request_address(b"7001", &sealed).is_err());
         assert_ne!(secret, "11".repeat(32));
         assert_ne!(secret, hex::encode(one.seal_manifest(b"")));
     }

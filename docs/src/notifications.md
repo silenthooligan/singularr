@@ -1,6 +1,6 @@
-# Get notifications on your devices
+# Notifications
 
-Singularr sends its notifications to a phone, a tablet or a computer itself. No other service is needed. The other channels (Slack, Discord, email, a webhook, ntfy, Telegram, Pushover and Gotify) work beside it.
+Singularr sends its notifications to a phone, a tablet or a computer itself. No other service is needed. [Other channels](#other-channels) work beside it, and each one has [its own rules](#what-a-channel-is-told-and-when).
 
 ## Turn a device on
 
@@ -13,7 +13,38 @@ Turn on each device by itself. It appears under **Channels** with the name of it
 
 A new device hears of what waits for you or broke: new and failed requests, downloads that need attention, processing that failed or is stuck, integrations that are offline, and actions that failed.
 
+## Other channels
+
+Open **Settings → Notifications** and choose **Add channel**. **Test** sends one message before you save.
+
+| Channel | What it needs |
+| --- | --- |
+| Slack, Discord | The address of an incoming webhook |
+| Microsoft Teams | The address of a workflow that starts when a webhook request arrives and posts the card it gets |
+| Matrix | The homeserver, the room's ID and the access token of an account in the room. Encrypted rooms show the message unencrypted. |
+| Email | A mail server |
+| ntfy, Gotify | The server, and a topic or an application token |
+| Telegram | A bot's token and the chat |
+| Pushover, Pushbullet | A token. Pushbullet sends to every device of the account, or to one channel by its tag. |
+| Apprise | The address of an Apprise server of your own, for any other service it knows, such as Signal or Home Assistant |
+| Webhook | Any address that takes JSON |
+
+## What a channel is told, and when
+
+Open a channel, or a device, under **Channels**.
+
+- **Events**: the ones it is told about, for movies, shows or both.
+- **Libraries**: untick those it should not hear of. An event about no library, such as a request, still arrives.
+- **Requests from**: the people whose requests it hears of. Everything else still arrives.
+- **At once**: each event is a message of its own.
+- **Quiet hours**: what happens between the two times arrives as one message at the end.
+- **Once a day**: everything since the last message arrives as one.
+
+**Send problems at once** lets what broke through at any time, such as a failed download or an integration that is offline. The times are those of the time zone under **Settings → General**. When you change the rules, what is waiting follows the new ones.
+
 ## The people who request
+
+Under **People who request** you decide what the people who use Singularr Requests are told, by email and on their devices, and how the email looks. The steps are in [the guide to household requests](https://github.com/silenthooligan/singularr/blob/main/docs/household-requests.md#get-email).
 
 On Singularr Requests each person turns on their own devices under **My requests → Updates and notifications**, and hears of their own requests alone. The steps are in [the guide to household requests](https://github.com/silenthooligan/singularr/blob/main/docs/household-requests.md#get-notices-on-a-phone-or-computer).
 

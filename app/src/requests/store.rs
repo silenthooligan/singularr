@@ -15,6 +15,7 @@ use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 
 pub mod approvals;
 pub mod devices;
+pub mod letters;
 mod passes;
 mod portal;
 pub mod targets;
@@ -173,6 +174,18 @@ pub async fn people(
     qb.build_query_as::<(String, i64, Vec<String>)>()
         .fetch_all(pool)
         .await
+}
+
+/// Every name a request carries, of any site and of Singularr's own requests, in order.
+pub async fn requester_names(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT name FROM (
+             SELECT requested_by AS name FROM requests
+             UNION SELECT display_name FROM request_intents) people
+         WHERE btrim(name) <> '' ORDER BY lower(name), name",
+    )
+    .fetch_all(pool)
+    .await
 }
 
 pub async fn get(pool: &PgPool, id: i64) -> Result<Option<RequestRow>, sqlx::Error> {
@@ -1166,7 +1179,11 @@ pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
 /// Every view the portal reads: the one list its statements below, its readiness
 /// ([`face_ready`]), the role script's grants and the doctor's reading of the role
 /// ([`role_state`]) are made from or checked against.
-pub const FACE_READS: [FaceGrant; 19] = [
+pub const FACE_READS: [FaceGrant; 20] = [
+    FaceGrant {
+        relation: "face_request_letters",
+        columns: "public_key, shown, decisions, ready, tells_decisions, tells_ready",
+    },
     FaceGrant {
         relation: "face_request_devices",
         columns: "id, name, mark, created_at, last_at, last_ok",
@@ -1219,7 +1236,11 @@ pub const FACE_READS: [FaceGrant; 19] = [
 ];
 
 /// Every table the portal inserts into, each from a sequence `<table>_id_seq`.
-pub const FACE_INSERTS: [FaceGrant; 7] = [
+pub const FACE_INSERTS: [FaceGrant; 8] = [
+    FaceGrant {
+        relation: "request_letter_choices",
+        columns: "action, sealed, shown, origin, decisions, ready",
+    },
     FaceGrant {
         relation: "request_device_choices",
         columns: "action, device, name, endpoint, p256dh, auth, origin",

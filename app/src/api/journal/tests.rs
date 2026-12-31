@@ -85,6 +85,14 @@ fn every_kind() -> Vec<Event> {
             json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "year": 2008, "tmdb_id": 1396, "library": "sonarr", "engine": "sonarr", "lane": "shows-hd", "new_to_catalog": true}),
         ),
         ev(
+            "title_number_changed",
+            "title",
+            "7",
+            "metadata",
+            json!({"title_id": 7, "kind": "show", "tmdb_id": 1_000_000_081_189_i64, "title": "Breaking Bad",
+                   "before": 1396, "after": 1_000_000_081_189_i64, "found_by": "tvdb", "source": "TVDB"}),
+        ),
+        ev(
             "title_removed",
             "title",
             "7",
@@ -537,6 +545,13 @@ fn every_kind() -> Vec<Event> {
             json!({"name":"Chrome on Android"}),
         ),
         ev(
+            "request_letters_changed",
+            "request_letters",
+            "rules",
+            "user:owner@example.org",
+            json!({"server":2,"letters":["available"],"notices":["available"],"look":"poster","own_words":["available"]}),
+        ),
+        ev(
             "request_watchlist_permission",
             "request_viewer",
             "7",
@@ -977,6 +992,14 @@ fn every_kind() -> Vec<Event> {
             "7",
             "user:owner@example.com",
             json!({"change": "6f1c", "action": "rename", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": "Movies", "bytes": 4200, "files": [{"name": "matrix.mkv", "to": "The Matrix (1999).mkv"}]}),
+        ),
+        ev(
+            "file_edition_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "file": "The Matrix (1999) {edition-Extended}.mkv",
+                   "from": {"key": "theatrical", "label": "Theatrical"}, "to": {"key": "extended", "label": "Extended"}, "wanted_before": null, "wanted_after": null}),
         ),
         ev(
             "library_files_deleted",

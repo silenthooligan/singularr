@@ -5,7 +5,10 @@ use super::native_search::ineligible;
 use super::processing::SEND_WAIT;
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
-use crate::acquire::{eligibility, grabs::Grab};
+use crate::acquire::{
+    eligibility,
+    grabs::{Grab, cut_of},
+};
 use crate::catalog::{model::TitleKind, own};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
@@ -199,11 +202,21 @@ pub(super) async fn native_grab(
     if !named(&body.source) || !named(&body.release) || body.indexer < 0 {
         return Err(AppError::bad_request("Choose a release from a search."));
     }
+    let cut = match edition.as_deref() {
+        Some(edition) => {
+            let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
+                .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+            cut_of(&editions.list, Some(edition))
+        }
+        None => None,
+    };
     let library = {
         let mut conn = s.pool.acquire().await?;
-        own::library(&mut conn, &body.library, k, tmdb).await?
-    }
-    .ok_or_else(|| AppError::not_found("This library does not exist."))?;
+        let library = own::library(&mut conn, &body.library, k, tmdb)
+            .await?
+            .ok_or_else(|| AppError::not_found("This library does not exist."))?;
+        own::of_edition(&mut conn, library, tmdb, cut.as_deref()).await?
+    };
     let policy = s.policy.current();
     let lane = match eligibility::profile(&library, Some(body.revision), kind, &policy.policy) {
         Ok(lane) => lane,

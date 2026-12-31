@@ -196,7 +196,7 @@
     function draw(list) {
       const box = $('[data-running]', panel);
       const now = String(list.length ? html`<h2>Under way</h2><ul class="fi-running">${list.map(i => {
-        const held = i.wait === 'upgrade_held' ? i.files.find(f => f.reason === 'Upgrade held' && f.decision?.replaced) : null;
+        const held = i.files.find(f => MQ.heldUpgrade(f, i) && f.decision?.replaced);
         return html`<li data-import="${i.id}" data-revision="${i.revision}"><div class="fi-title"><b>${i.title}${i.year ? ` (${i.year})` : ''}</b><small>${[i.season == null ? '' : season(i.season), i.library.name].filter(Boolean).join(' · ')}</small></div>
           <span class="mq-state" data-tone="${i.expected ? 'mute' : TONE[i.status] || 'mute'}"><span class="mq-dot"></span>${i.reason || i.status}</span>
           <span class="mq-row">${i.actions.includes('match') ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--primary" data-do="match">Match files</button>` : ''}

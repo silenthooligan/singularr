@@ -65,6 +65,7 @@ pub struct CopyRow {
     pub title_id: i64,
     pub title: String,
     pub kind: String,
+    pub tmdb_id: Option<i64>,
     pub year: Option<i32>,
     pub library_id: String,
     pub engine: String,
@@ -117,6 +118,11 @@ pub struct CopyRow {
 }
 
 impl CopyRow {
+    /// The movie the copy is of, by its TMDB id.
+    pub fn movie(&self) -> Option<i64> {
+        self.tmdb_id.filter(|_| self.kind == "movie")
+    }
+
     /// The stored parse. A row written by an older build whose JSON no longer reads is
     /// parsed again from its name, which always works.
     pub fn parsed(&self) -> ParsedRelease {
@@ -229,7 +235,7 @@ impl CopyRow {
 }
 
 pub(super) const COPY_SELECT: &str =
-    "SELECT c.id, c.title_id, t.title, t.kind, t.year, c.library_id, c.engine,
+    "SELECT c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id, c.engine,
         c.engine_title_id, c.engine_file_id, c.lane, c.season_number, c.episode_numbers,
         c.relative_path, c.scene_name, c.original_path, c.release_name, c.name_source,
         c.size_bytes, c.date_added, c.arr_quality, c.arr_group, c.arr_edition,

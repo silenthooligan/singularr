@@ -52,7 +52,7 @@ fn signing_credentials_are_optional_distinct_and_write_only() {
 
 #[test]
 fn every_type_describes_its_fields_and_its_secrets_are_write_only() {
-    assert_eq!(ChannelType::ALL.len(), 9);
+    assert_eq!(ChannelType::ALL.len(), 13);
     for kind in ChannelType::ALL {
         assert_eq!(ChannelType::parse(kind.as_str()), Some(kind));
         assert_eq!(
@@ -74,15 +74,22 @@ fn every_type_describes_its_fields_and_its_secrets_are_write_only() {
             }
         }
     }
-    assert_eq!(ChannelType::parse("teams"), None);
-    // The addresses of Slack, Discord and a webhook are secrets: the path is the key.
+    assert_eq!(ChannelType::parse("pager"), None);
+    // These addresses are secrets: the path is the key.
     for kind in [
         ChannelType::Slack,
         ChannelType::Discord,
         ChannelType::Webhook,
+        ChannelType::Teams,
+        ChannelType::Apprise,
     ] {
         let url = kind.fields().iter().find(|f| f.key == "url").unwrap();
-        assert!(url.is_secret() && url.required && url.shape == Shape::Url);
+        let shape = if kind == ChannelType::Apprise {
+            Shape::Notify
+        } else {
+            Shape::Url
+        };
+        assert!(url.is_secret() && url.required && url.shape == shape);
     }
     let email: Vec<&str> = ChannelType::Email.fields().iter().map(|f| f.key).collect();
     assert_eq!(
@@ -511,6 +518,10 @@ fn a_stored_secret_stays_with_the_destination_it_was_saved_for() {
             ("telegram", vec![]),
             ("pushover", vec![]),
             ("gotify", vec!["server"]),
+            ("teams", vec!["url"]),
+            ("matrix", vec!["server"]),
+            ("pushbullet", vec![]),
+            ("apprise", vec!["url"]),
             ("push", vec!["endpoint"]),
         ]
     );

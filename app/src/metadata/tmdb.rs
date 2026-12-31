@@ -1,16 +1,21 @@
 //! Compose provider records with viewer details and locally served artwork.
 
 use super::model::ProviderInfo;
+use super::standin::Standins;
 use super::{Found, MetadataError, MetadataProvider, TitleIds};
 use crate::catalog::model::TitleKind;
 use crate::core::outbound::Outbound;
 use async_trait::async_trait;
 pub use provider::{TmdbResult, TmdbSeason};
-use singularr_connector_metadata::tmdb as provider;
+use singularr_connector_metadata::{standin::Show, tmdb as provider, tvdb::Tvdb, tvmaze::Tvmaze};
+use singularr_sdk::numbers::{Source, at_tmdb};
+use std::sync::Arc;
 
 pub struct Tmdb {
     out: Outbound,
     provider: provider::Tmdb,
+    /// Where the shows are read that TMDB has no record of.
+    others: Option<Standins>,
 }
 
 /// What a title page shows of a title.
@@ -137,7 +142,40 @@ impl Tmdb {
 
     pub fn new(token: Option<String>, out: Outbound) -> Self {
         let provider = super::endpoints::tmdb(token, out.clone());
-        Tmdb { provider, out }
+        Tmdb {
+            provider,
+            out,
+            others: None,
+        }
+    }
+
+    /// The same, with TVDB and TVmaze for the shows TMDB has no record of.
+    pub fn beside(mut self, tvdb: Arc<Tvdb>, tvmaze: Arc<Tvmaze>) -> Self {
+        self.others = Some(Standins::new(tvdb, tvmaze));
+        self
+    }
+
+    /// A show as another source has it.
+    pub(super) async fn elsewhere(
+        &self,
+        source: Source,
+    ) -> Result<Option<Arc<Show>>, MetadataError> {
+        match &self.others {
+            Some(others) => others.show(source).await,
+            None => Ok(None),
+        }
+    }
+
+    /// TVmaze's number of a show.
+    pub(super) async fn at_tvmaze(
+        &self,
+        tvdb: Option<i64>,
+        imdb: Option<&str>,
+    ) -> Result<Option<i64>, MetadataError> {
+        match &self.others {
+            Some(others) => others.at_tvmaze(tvdb, imdb).await,
+            None => Ok(None),
+        }
     }
 
     pub async fn search(&self, query: &str, page: u32) -> Result<Vec<TmdbResult>, MetadataError> {
@@ -176,6 +214,10 @@ impl Tmdb {
         kind: TitleKind,
         tmdb_id: i64,
     ) -> Result<Option<TmdbTitle>, MetadataError> {
+        if at_tmdb(tmdb_id).is_none() {
+            let raw = self.get_json(&format!("/tv/{tmdb_id}")).await?;
+            return Ok(raw.and_then(|raw| viewer_record(kind, tmdb_id, &raw, "US")));
+        }
         Ok(self
             .provider
             .details(kind, tmdb_id)
@@ -197,7 +239,13 @@ impl Tmdb {
             }))
     }
 
+    /// The answer to a path of TMDB's. One of a show that is not there comes from its own source.
     pub async fn get_json(&self, path: &str) -> Result<Option<serde_json::Value>, MetadataError> {
+        if let Some(others) = &self.others
+            && let Some(answer) = others.answer(path).await
+        {
+            return answer;
+        }
         self.provider.get_json(path).await
     }
 }

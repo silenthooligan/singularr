@@ -289,6 +289,64 @@ async fn a_movie_library_is_read_from_its_folders_alone() {
     fx.db.drop_db().await;
 }
 
+/// TVDB has one show with two seasons, TMDB two shows of one: the folder's files are of TVDB's.
+#[tokio::test]
+async fn a_folder_of_a_show_tmdb_splits_is_read_as_one() {
+    let Some(fx) = fixture_with("read_split", &[("SINGULARR_TVDB_KEY", "fixture")]).await else {
+        return;
+    };
+    let folder = fx.shows.join("Series/Marsh Lights (2018) {tvdb-700}");
+    for season in [1, 2] {
+        let name = format!("Season 0{season}/Marsh Lights (2018) - S0{season}E01.mkv");
+        held(&folder.join(name), 48);
+    }
+    let tmdb = "https://api.themoviedb.org/3";
+    let tvdb = "https://api4.thetvdb.com/v4";
+    let answer = |method: Method, url: String, body: Value| {
+        fx.recorded.answer(method, &url, 200, &body.to_string());
+    };
+    answer(
+        Method::Get,
+        format!("{tmdb}/find/700?"),
+        json!({"tv_results": [{"id": 8001}]}),
+    );
+    answer(
+        Method::Get,
+        format!("{tmdb}/tv/8001?"),
+        json!({"id": 8001, "name": "The House", "first_air_date": "2018-10-12",
+            "external_ids": {"tvdb_id": 700},
+            "seasons": [{"season_number": 1, "episode_count": 1}]}),
+    );
+    answer(
+        Method::Post,
+        format!("{tvdb}/login"),
+        json!({"data": {"token": "session"}}),
+    );
+    answer(
+        Method::Get,
+        format!("{tvdb}/series/700/extended"),
+        json!({"data": {"id": 700, "name": "Marsh Lights", "firstAired": "2018-10-12",
+            "seasons": [{"number": 1, "type": {"type": "official"}},
+                        {"number": 2, "type": {"type": "official"}}]}}),
+    );
+    let episode = |season: i64| {
+        json!({"id": 7000 + season, "seasonNumber": season, "number": 1, "isMovie": 0,
+            "name": "One", "aired": "2018-10-12"})
+    };
+    answer(
+        Method::Get,
+        format!("{tvdb}/series/700/episodes/default/eng?page=0"),
+        json!({"data": {"episodes": [episode(1), episode(2)]}}),
+    );
+    library(&fx, "series", "show", "Series", false).await;
+    let report = read(&fx).await;
+    assert_eq!((report.files, report.unnamed), (2, 0), "{report:?}");
+    let number = singularr_sdk::numbers::Source::Tvdb(700).number();
+    let of: Vec<Option<i64>> = copies(&fx, "series").await.iter().map(|c| c.1).collect();
+    assert_eq!(of, [Some(number), Some(number)]);
+    fx.db.drop_db().await;
+}
+
 #[tokio::test]
 async fn the_title_inside_a_movie_names_the_edition_its_name_leaves_out() {
     let Some(fx) = fixture_with("read_editions", &[]).await else {

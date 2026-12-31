@@ -7,13 +7,16 @@
 
 use super::examine::{self, version};
 use super::matching::Title;
-use super::model::{Decided, FileRow, ImportRow, Probed, ReasonWords, Replaced, ScorePart};
+use super::model::{
+    Decided, FileRow, ImportRow, Lengths, Probed, ReasonWords, Replaced, ScorePart,
+};
 use crate::catalog::defined::LibraryDestination;
+use crate::catalog::{file_releases, store as catalog};
 use regex::Regex;
 use singularr_core::decision::{
     self, HeldFile, Holding, Judge, Kind, Offer, cuts_named, title_words,
 };
-use singularr_core::edition::EditionList;
+use singularr_core::edition::{EditionList, EditionRead, lengths};
 use singularr_core::naming::parse_library_name;
 use singularr_core::policy::{EvalContext, Lane, Policy};
 use singularr_core::release::{self, MediaKind, ParsedRelease, Source};
@@ -27,6 +30,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 pub const UNKNOWN: &str = crate::acquire::wanted::UNKNOWN;
 pub const SEVERAL: &str = "Several folders for this title";
 pub const UPGRADE_HELD: &str = "Upgrade held";
+/// A better file of the same edition by name that runs longer or shorter: most likely another cut.
+pub const OTHER_LENGTH: &str = "Different running time";
 pub const PROTECTED: &str = "Protected";
 
 /// Folders a destination may hold that are read at most.
@@ -222,6 +227,116 @@ pub struct Held {
     pub probed: Option<Probed>,
     pub season: Option<i32>,
     pub episodes: Vec<i32>,
+    /// The edition the catalog keeps of it, for a name that says none ([`recorded`]).
+    pub recorded: Option<String>,
+}
+
+/// The edition of a held file: the one its name gives, else the one kept of it.
+pub(super) fn edition_of(
+    name: &str,
+    recorded: Option<&str>,
+    editions: &EditionList,
+) -> EditionRead {
+    let named = editions.read_file(name);
+    if named.marked {
+        return named;
+    }
+    recorded
+        .and_then(|text| editions.read_text(text))
+        .unwrap_or(named)
+}
+
+impl Held {
+    /// Its edition: the one its name gives, else the one the catalog keeps of it.
+    pub fn edition(&self, editions: &EditionList) -> EditionRead {
+        edition_of(&self.name, self.recorded.as_deref(), editions)
+    }
+
+    fn seconds(&self) -> Option<f64> {
+        self.probed.as_ref().and_then(|p| p.seconds)
+    }
+}
+
+/// The editions the catalog keeps of a movie's files in a library: as its last reading has a file,
+/// else as the owner gave it or the manager that imported it recorded it. Without them a file whose
+/// name says nothing would pass for the default edition, and a plain release could take its place.
+pub(super) struct Editions {
+    read: Vec<(String, i64, Option<String>)>,
+    known: HashMap<i64, HashMap<String, file_releases::Released>>,
+}
+
+impl Editions {
+    /// The release a file was made from, where only that release says its edition.
+    pub fn made_from(&self, name: &str) -> Option<&str> {
+        let kept = self.known.values().find_map(|files| files.get(name))?;
+        kept.made_from
+            .as_deref()
+            .filter(|_| kept.edition_set.is_none())
+    }
+
+    /// Of a file, by its name and size.
+    pub fn of(&self, name: &str, size: i64) -> Option<String> {
+        if let Some((_, _, edition)) = self.read.iter().find(|r| r.0 == name && r.1 == size) {
+            return edition.clone();
+        }
+        let kept = self.known.values().find_map(|files| files.get(name))?;
+        kept.edition_set.clone().or_else(|| kept.edition.clone())
+    }
+}
+
+pub(super) async fn kept_editions(
+    pool: &sqlx::PgPool,
+    library: &str,
+    tmdb: i64,
+) -> Result<Editions, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let ids = catalog::titles_by_tmdb(&mut conn, "movie", tmdb).await?;
+    let read = sqlx::query_as(
+        "SELECT regexp_replace(c.relative_path,'^.*[/\\\\]',''),c.size_bytes,
+                CASE WHEN c.edition_marked THEN c.edition_label END
+         FROM copies c WHERE c.title_id=ANY($1) AND c.size_bytes IS NOT NULL
+           AND c.library_id IN (SELECT library FROM defined_plex_sections WHERE id=$2)",
+    )
+    .bind(&ids)
+    .bind(library)
+    .fetch_all(&mut *conn)
+    .await?;
+    let known = file_releases::of_titles(&mut conn, &ids).await?;
+    Ok(Editions { read, known })
+}
+
+/// Give a movie's held files the editions the catalog keeps of them.
+pub async fn recorded(
+    pool: &sqlx::PgPool,
+    library: &str,
+    tmdb: i64,
+    held: &mut [Held],
+    editions: &EditionList,
+) -> Result<(), sqlx::Error> {
+    if held.is_empty() {
+        return Ok(());
+    }
+    let kept = kept_editions(pool, library, tmdb).await?;
+    for h in held {
+        // One not read since: its length may say it, where the movie's editions are listed.
+        h.recorded = kept.of(&h.name, h.size).or_else(|| {
+            let read = lengths::read(editions, Some(tmdb), h.seconds().map(|s| s as i64))?;
+            Some(read.label)
+        });
+    }
+    Ok(())
+}
+
+/// Whether two running times are of different cuts. Credits and logos take a little; a source at 25
+/// frames a second (PAL) runs about 4 % faster and is the same cut.
+pub fn other_length(a: f64, b: f64) -> bool {
+    let (short, long) = if a < b { (a, b) } else { (b, a) };
+    if short < 60.0 || long - short < 60.0 {
+        return false;
+    }
+    let apart = long / short;
+    let pal = 25.0 / 24.0 - 0.006..=25.0 / 23.976 + 0.006;
+    apart > 1.015 && !pal.contains(&apart)
 }
 
 /// A season's folder in a show's folder: `Season 01`, `Season 1`, `S01`, `Specials` for 0.
@@ -320,6 +435,7 @@ pub async fn held_files(folder: &Folder, show: bool, probes: &Probes) -> Option<
                 probed: Some(probed),
                 season: named.or(season),
                 episodes,
+                recorded: None,
             });
         }
     }
@@ -338,7 +454,7 @@ fn held_file(h: &Held, title: &Title, editions: &EditionList) -> HeldFile {
             media: h.probed.as_ref().map(Probed::media),
             ..EvalContext::default()
         },
-        edition: editions.read_file(&h.name),
+        edition: h.edition(editions),
     }
 }
 
@@ -593,11 +709,11 @@ fn replacement<'a>(
             return None;
         }
         let mut same = mine.iter().copied().filter(|h| {
-            let read = editions.read_file(&h.name);
+            let read = h.edition(editions);
             read.key == cut || read.also.iter().any(|key| key == cut)
         });
         let one = same.next()?;
-        if same.next().is_some() || !editions.read_file(&one.name).also.is_empty() {
+        if same.next().is_some() || !one.edition(editions).also.is_empty() {
             return None;
         }
         one
@@ -641,6 +757,8 @@ pub(super) fn consistent_ids(name: &str, title: &Title) -> bool {
             return false;
         };
         let ours = match c[1].to_ascii_lowercase().as_str() {
+            // The show goes by another source's record: no number of TMDB's says anything of it.
+            "tmdb" if title.wanted.tmdb.is_none() => continue,
             "tmdb" => title.wanted.tmdb,
             "tvdb" => title.wanted.tvdb,
             _ => title.wanted.imdb,
@@ -692,7 +810,7 @@ pub async fn decide_file(
         mine.is_empty()
     } else {
         !mine.iter().any(|h| {
-            let read = editions.read_file(&h.name);
+            let read = h.edition(editions);
             file.cut
                 .as_ref()
                 .is_none_or(|cut| read.key == *cut || read.also.contains(cut))
@@ -726,7 +844,7 @@ pub async fn decide_file(
     let media = file.probed().map(|p| p.media());
     let c = decision::assess_file(&judge, &offer, parsed, media);
     let first = c.reasons.first();
-    let (verdict, reason) = match (&c.outcome, first) {
+    let (mut verdict, reason) = match (&c.outcome, first) {
         (Some(o), _) if c.accepted => (
             match o.code.as_str() {
                 "no_file" | "edition_not_held" => Verdict::Place,
@@ -754,6 +872,7 @@ pub async fn decide_file(
         ),
     };
     // The current file a replacement names: of the same cut, or holding the episode.
+    let mut lengths = None;
     let replaced = if matches!(verdict, Verdict::Wait(UPGRADE_HELD)) {
         // A pass may suggest an upgrade with incomplete evidence. Only expose a
         // replacement target when exactly one unambiguous file is eligible.
@@ -761,6 +880,15 @@ pub async fn decide_file(
         match same {
             Some(h) => {
                 let (root, below) = (h.root.clone(), h.below.clone());
+                let times = file.probed().and_then(|p| p.seconds).zip(h.seconds());
+                if let Some((new, old)) = times.filter(|(a, b)| !row.show() && other_length(*a, *b))
+                {
+                    verdict = Verdict::Wait(OTHER_LENGTH);
+                    lengths = Some(Lengths {
+                        file: new.round() as i64,
+                        held: old.round() as i64,
+                    });
+                }
                 let print = blocking(move || {
                     tree::held::open(Path::new(&root), &below).and_then(|f| sampled_print(&f))
                 })
@@ -809,6 +937,7 @@ pub async fn decide_file(
             policy: c.basis.policy.clone(),
             held: c.basis.held.clone(),
             replaced,
+            lengths,
             vacant,
         },
     ))
@@ -830,6 +959,42 @@ mod tests {
             },
             ..Title::default()
         }
+    }
+
+    /// A Director's Cut without its label runs longer than the theatrical; a PAL source is only
+    /// faster, and credits or logos make a minute.
+    #[test]
+    fn another_running_time_is_another_cut() {
+        let minutes = |a: f64, b: f64| other_length(a * 60.0, b * 60.0);
+        assert!(minutes(117.0, 134.0) && minutes(134.0, 117.0));
+        assert!(minutes(117.0, 119.5), "an unrated cut of two minutes more");
+        assert!(minutes(100.0, 107.0));
+        assert!(!minutes(112.2, 117.0), "PAL from 23.976 frames");
+        assert!(!minutes(112.3, 117.0), "PAL from 24 frames");
+        assert!(!minutes(117.0, 118.0) && !minutes(117.0, 117.0));
+        assert!(!minutes(0.5, 117.0), "no length was read");
+    }
+
+    #[test]
+    fn a_held_file_s_edition_is_its_name_s_else_the_recorded_one() {
+        let list = EditionList::shipped();
+        let held = |name: &str, recorded: Option<&str>| Held {
+            root: String::new(),
+            below: name.into(),
+            name: name.into(),
+            size: 1,
+            version: String::new(),
+            probed: None,
+            season: None,
+            episodes: Vec::new(),
+            recorded: recorded.map(Into::into),
+        };
+        let plain = "Fixture Film (1999) [Bluray-1080p].mkv";
+        let named = "Fixture Film (1999) {edition-Extended} [Bluray-1080p].mkv";
+        let key = |h: Held| h.edition(list).key;
+        assert_eq!(key(held(plain, None)), "theatrical");
+        assert_eq!(key(held(plain, Some("Director's Cut"))), "directors-cut");
+        assert_eq!(key(held(named, Some("Director's Cut"))), "extended");
     }
 
     #[test]

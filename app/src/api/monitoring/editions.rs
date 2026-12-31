@@ -2,11 +2,8 @@
 //! is missing, searched and upgraded by itself, and none replaces another. Nothing is searched or
 //! removed by the choice: the library's schedule reads the movie again.
 use super::*;
+use crate::api::library_configuration::native_lanes;
 use crate::catalog::cuts::{self, Cut};
-use singularr_core::edition::OTHER;
-
-/// The longest name of an edition the list does not know.
-const LONGEST: usize = 60;
 
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -16,6 +13,10 @@ pub(super) struct TitleEditions {
     /// The editions wanted, by key or name, in place of those wanted before. A name the edition
     /// list does not know is an edition of its own. None: any edition.
     editions: Vec<String>,
+    /// Quality profiles of single editions, each by the edition as `editions` names it. Null follows
+    /// the title. An edition left out keeps the profile it has.
+    #[serde(default)]
+    profiles: BTreeMap<String, Option<String>>,
 }
 
 /// An edition of the edition list.
@@ -30,11 +31,16 @@ pub(super) struct EditionOption {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct EditionMonitoring {
-    key: String,
+    pub(super) key: String,
     label: String,
     /// Chosen. An edition held but not chosen stays, and nothing better is looked for.
     wanted: bool,
     held: bool,
+    /// Minutes its file runs longer (below zero: shorter) than the movie is listed with, when
+    /// nothing says the file's edition and it is likely another one.
+    pub(super) off_by: Option<i32>,
+    /// The quality profile it has of its own. Null: the title's.
+    profile: Option<String>,
     /// Null for one that is held and not wanted.
     state: Option<Wanted>,
     state_reason: Option<String>,
@@ -58,18 +64,20 @@ pub(super) fn listed(
     wanted: &[Cut],
     held: &Holding,
     editions: &EditionList,
-    state: impl Fn(&Holding) -> Reading,
+    state: impl Fn(&Holding, Option<&Cut>) -> Reading,
 ) -> Vec<EditionMonitoring> {
     let mut out: Vec<EditionMonitoring> = wanted
         .iter()
         .map(|cut| {
             let mine = wanted::of_cut(held, &cut.key);
-            let read = state(&mine);
+            let read = state(&mine, Some(cut));
             EditionMonitoring {
                 key: cut.key.clone(),
                 label: cut.label.clone(),
                 wanted: true,
                 held: matches!(mine, Holding::Files(_)),
+                off_by: None,
+                profile: cut.profile.clone(),
                 state: Some(read.state),
                 state_reason: read.reason.map(str::to_string),
             }
@@ -82,12 +90,14 @@ pub(super) fn listed(
             }
             let read = wanted
                 .is_empty()
-                .then(|| state(&wanted::of_cut(held, &f.edition.key)));
+                .then(|| state(&wanted::of_cut(held, &f.edition.key), None));
             out.push(EditionMonitoring {
                 key: f.edition.key.clone(),
                 label: f.edition.label.clone(),
                 wanted: false,
                 held: true,
+                off_by: None,
+                profile: None,
                 state: read.map(|r| r.state),
                 state_reason: read.and_then(|r| r.reason).map(str::to_string),
             });
@@ -124,6 +134,21 @@ pub(super) async fn title_editions_put(
     if body.editions.len() > cuts::MOST {
         return Err(AppError::bad_request("Choose at most 12 editions."));
     }
+    if body.profiles.keys().any(|k| !body.editions.contains(k)) {
+        return Err(AppError::bad_request(
+            "Give a quality profile only to an edition you choose.",
+        ));
+    }
+    let lanes = native_lanes(&s, kind);
+    if let Some(unknown) = body.profiles.values().flatten().next().filter(|_| {
+        let known = |p: &String| lanes.iter().any(|(id, _)| id == p);
+        !body.profiles.values().flatten().all(known)
+    }) {
+        tracing::debug!(profile = %unknown, "no such quality profile for an edition");
+        return Err(AppError::bad_request(
+            "Choose an available quality profile.",
+        ));
+    }
     let editions = edition_list(&s)?;
     // Read before the journal is held, as a change reads it. Nothing is written from it.
     let record = match s.metadata.records(&s.pool).title(kind, tmdb).await {
@@ -154,12 +179,13 @@ pub(super) async fn title_editions_put(
         // An edition of its own is known by its key only where the movie has it.
         let cut = match known.iter().find(|c| c.key == text.trim()) {
             Some(cut) => Some(cut.clone()),
-            None if text.trim().starts_with(OTHER) || text.chars().count() > LONGEST => None,
-            None => Cut::read(&editions, text),
+            None => Cut::named(&editions, text),
         };
-        wanted.push(cut.ok_or_else(|| {
-            AppError::bad_request("Name each edition in up to 60 letters and digits.")
-        })?);
+        let mut cut = cut.ok_or_else(|| AppError::bad_request(cuts::UNNAMED))?;
+        if let Some(profile) = body.profiles.get(text) {
+            cut.profile.clone_from(profile);
+        }
+        wanted.push(cut);
     }
     if let Some(before) = cuts::set(tx.conn(), &library.id, tmdb, &wanted, &actor).await? {
         let ids = store::titles_by_tmdb(tx.conn(), kind.as_str(), tmdb).await?;

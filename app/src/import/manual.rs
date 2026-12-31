@@ -186,10 +186,12 @@ pub(super) fn owner(actor: &str) -> AppResult<()> {
     ))
 }
 
-/// Whether the owner can say what an import's files are: it needs a match, or it closed refused,
-/// and a video of it was read.
+/// Whether the owner can say what an import's files are: it needs a match, it closed refused, or
+/// its running time says that it is another edition, and a video of it was read.
 pub fn matchable(row: &ImportRow, files: &[FileRow]) -> bool {
-    matches!(row.state.as_str(), "unmatched" | "refused") && files.iter().any(FileRow::readable)
+    (matches!(row.state.as_str(), "unmatched" | "refused")
+        || (row.state == "decided" && row.wait_class.as_deref() == Some("other_length")))
+        && files.iter().any(FileRow::readable)
 }
 
 #[derive(sqlx::FromRow)]
@@ -574,7 +576,11 @@ fn shown(f: &FileRow) -> AppResult<MatchedFile> {
     let reason = || f.reason.clone();
     let (outcome, reason) = match f.state.as_str() {
         "named" => ("place", None),
-        "decided" if f.reason.as_deref() == Some(decide::UPGRADE_HELD) => {
+        "decided"
+            if f.reason
+                .as_deref()
+                .is_some_and(|r| super::replaces(Some(super::class_of(r)))) =>
+        {
             if decision.as_ref().is_some_and(|d| d.replaced.is_some()) {
                 ("replace", None)
             } else {

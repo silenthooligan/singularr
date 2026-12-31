@@ -197,13 +197,34 @@ The device then hears when a request is approved or declined, when only part of 
 
 The owner sets nothing up: the portal needs an `https` address, and Singularr sends the notices itself. While Seerr manages the requests, the devices are not offered. A person whose access ends gets no more notices. After a restore from a backup, each person turns their devices on again.
 
-### Verify an email recipient
+### Get email
 
-Email is optional. The owner needs a working SMTP server. Try this with a disposable mailbox first.
+A person who requests gets an email when a request is answered and when it is ready to watch. The owner turns it on once, for everyone:
+
+1. Under **Settings → Notifications**, add an email channel with your mail server. Give it your own address as the recipient. Tests go there.
+2. Under **People who request**, choose that channel at **Send email with** and save.
+
+Each person's address comes with their Plex sign-in. Plex has to have confirmed it, and nobody has to enter it. Somebody who was signed in before email was on gets it from their next sign-in. A signed-in person sees where their email goes under **My requests → Updates and notifications**, and can turn off the answers, the ready notices or both.
+
+The owner decides what is told and how it looks:
+
+- **Tell them when** has a box for email and one for devices beside each kind of update. Received, approved by a rule, could not be delivered and no longer in the library are off at first.
+- **Email** offers three looks: **Poster**, **Compact** and **Plain**. The preview beside them shows the letter for a computer and a phone, in light and dark.
+- **Words** changes the subject, the heading and the message of each kind. An empty field keeps the text shown in it.
+- **Your own** takes a template in HTML, typed or loaded from a file of up to 64 KB. Start it from one of the looks. **Fields** lists what it can hold, such as `{{title}}` and `{{poster}}`. Scripts, forms and frames are refused. If a template leaves out the link to a person's email choices, Singularr adds it at the end.
+- **Send a test** sends the shown letter to the channel's recipients.
+
+A letter goes once. If the mail server refuses it, it is tried again after 5 minutes, an hour and 6 hours. If it may have arrived, it is not sent again. A later update of the same request replaces one that still waits.
+
+Singularr stores an address sealed with a key of the installation. The request site can write it and cannot read it back. The site shows its first letter and its domain to that person alone. No log, journal entry or API answer holds it. A person whose access ends gets no more email, and after a restore from a backup the addresses come again with the next sign-ins. While Seerr manages a person's requests, Seerr sends their email.
+
+### Send a person's email to another address
+
+This is for a person who wants email at another address than that of their Plex account. Try it with a disposable mailbox first.
 
 1. Create a dedicated email channel under Notifications with one recipient and **no event subscriptions**. Enable it. Keep the household's normal notification channels separate. Use a separate channel for each viewer.
 2. In the owner API, find the viewer's Plex account number in `GET /api/v1/requests/viewers` and the channel's `id` and `updatedAt` in `GET /api/v1/notifications`. The owner must have configured the destination.
-3. Send `POST /api/v1/requests/recipients/{account}/invite` with `channelId`, `revision` set to that exact timestamp, and `confirm` set to true. This sends a code immediately. It expires after 15 minutes. The address is never taken from a Plex profile.
+3. Send `POST /api/v1/requests/recipients/{account}/invite` with `channelId`, `revision` set to that exact timestamp, and `confirm` set to true. This sends a code immediately. It expires after 15 minutes. Once verified, this address is used and the one of the Plex account is not.
 4. The recipient signs in with the matching Plex account, opens **My requests → Updates and notifications**, pastes the code and chooses **Approvals** or **Ready to watch**, or both. Clearing both stops email. This applies to future updates only.
 5. Check `GET /api/v1/requests/recipients` as the owner. A changed channel or stale Plex access invalidates delivery. To replace an invitation, remove the old recipient with `DELETE /api/v1/requests/recipients/{id}` and verify again. Use the recipient number from the list for deletion.
 
@@ -238,10 +259,10 @@ The owner can preview the subject and body with `GET /api/v1/requests/updates/{i
 
 | Mail state | Next step |
 | --- | --- |
-| `off` | No verified subscription covered this event. |
+| `off` | The rules, the person or a missing address left this event out. |
 | `pending` | Wait for the notification worker. |
 | `sent` | The SMTP server accepted the message. Delivery to an inbox can take longer. |
-| `refused` | Check the server. The owner can retry the latest refused update with `POST /api/v1/requests/updates/{id}/replay`, the current `attempts` count and `confirm` set to true. |
+| `refused` | The mail server refused it several times. Check the server. The owner can retry the latest refused update with `POST /api/v1/requests/updates/{id}/replay`, the current `attempts` count and `confirm` set to true. |
 | `uncertain` | A send started and its final answer has not been recorded. Check the mail server. Singularr will not resend this message. |
 | `cancelled` | The recipient, channel, permission or preference changed, or a backup was restored. |
 

@@ -266,24 +266,32 @@
   function monitorCuts(l) {
     if (show || !l.inLibrary || !l.editions) return '';
     const why = monitorTip(), off = tip => raw(tip ? ` aria-disabled="true" data-tip="${MQ.esc(tip)}"` : '');
-    const any = !l.editions.some(e => e.wanted);
+    const any = !l.editions.some(e => e.wanted), files = monitorLibraries().some(x => x.id === l.id);
+    const unlike = any && l.editions.find(e => e.offBy);
     const one = e => {
       const stop = MQ.releases.autoUnavailable();
       const find = e.wanted && !e.held && l.monitored && MQ.releases.nativeLibraries({ kind: 'movie' }).some(x => x.id === l.id);
+      const profiles = mon.view.profiles || [], standard = profiles.find(p => p.id === l.profile)?.label || l.profile || 'None';
+      const own = e.wanted && (e.profile || profiles.length > 1);
       return html`<li class="mq-cut"><b>${e.label}</b>${e.state ? monitorState(e, true) : html`<small data-tip="The file stays. No better one is searched for.">Not chosen</small>`}
+        ${e.offBy && files ? html`<button type="button" class="mq-cut-off" data-cut-fix="${l.id}"${off(why)}>${MQ.offBy(e.offBy)}</button>` : ''}
+        ${own ? html`<select class="mq-input" data-cut-profile="${e.key}" data-library="${l.id}" aria-label="Profile for ${e.label} in ${l.name}"${raw(why ? ` disabled data-tip="${MQ.esc(why)}"` : ' data-tip="Quality profile of this edition"')}>
+          <option value="">${standard} · Movie</option>${profiles.map(p => html`<option value="${p.id}"${raw(p.id === e.profile ? ' selected' : '')}>${p.label}</option>`)}${e.profile && !profiles.some(p => p.id === e.profile) ? html`<option value="${e.profile}" selected>${e.profile} · Unavailable</option>` : ''}</select>` : ''}
         ${find ? html`<button type="button" class="mq-cut-btn" data-native-auto data-library="${l.id}" data-edition="${e.label}" aria-label="${AUTO} for ${e.label}"${raw(stop ? '' : ` data-tip="${AUTO}"`)}${off(stop)}>${icon('search', 'mq-icon--sm')}</button>` : ''}
         ${e.wanted ? html`<button type="button" class="mq-cut-btn" data-cut-drop="${e.key}" data-library="${l.id}" aria-label="Stop looking for ${e.label} in ${l.name}"${raw(why ? '' : ' data-tip="Stop looking for this edition"')}${off(why)}>${icon('x', 'mq-icon--sm')}</button>` : ''}</li>`;
     };
     return html`<div class="mq-monitor-cuts"><span class="mq-monitor-cuts-name" id="mq-cuts-${l.id}">Editions</span>
       ${any ? html`<span>Any edition</span>` : ''}
+      ${unlike && l.editions.length < 2 && files ? html`<button type="button" class="mq-cut-off" data-cut-fix="${l.id}"${off(why)}>${MQ.offBy(unlike.offBy)}</button>` : ''}
       ${any && l.editions.length < 2 ? '' : html`<ul aria-labelledby="mq-cuts-${l.id}">${l.editions.map(one)}</ul>`}
-      <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-cut-add="${l.id}" aria-label="Add edition in ${l.name}"${raw(why ? '' : ' data-tip="Each edition is searched for and kept separately"')}${off(why)}>${icon('plus', 'mq-icon--sm')}Add edition</button></div>`;
+      <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-cut-add="${l.id}" aria-label="Add edition in ${l.name}"${raw(why ? '' : ' data-tip="Each edition is searched for and kept separately"')}${off(why)}>${icon('plus', 'mq-icon--sm')}Add edition</button>
+      ${files && l.editions.some(e => e.held) ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-cut-fix="${l.id}" aria-label="Correct edition in ${l.name}"${raw(why ? '' : ' data-tip="Say which edition a file is"')}${off(why)}>${icon('edit', 'mq-icon--sm')}Correct edition</button>` : ''}</div>`;
   }
   /** The editions a library wants of the movie sent, and the row drawn from the answer. */
-  async function cutsSend(l, editions) {
+  async function cutsSend(l, editions, profiles) {
     if (mon.busy) return false;
     mon.busy = true;
-    const r = await MQ.send('PUT', `/titles/${encodeURIComponent(id)}/monitoring/editions`, { library: l.id, editions });
+    const r = await MQ.send('PUT', `/titles/${encodeURIComponent(id)}/monitoring/editions`, { library: l.id, editions, ...(profiles ? { profiles } : {}) });
     mon.busy = false;
     if (r.ok && Array.isArray(r.data?.libraries)) {
       monitorTake(r.data, {});
@@ -326,6 +334,14 @@
     if (button.getAttribute('aria-disabled') === 'true') return;
     const l = cutLibrary(button.dataset.library); if (!l) return;
     cutsSend(l, l.editions.filter(e => e.wanted && e.key !== button.dataset.cutDrop).map(e => e.key));
+  }
+  /** An edition's own quality profile, or the movie's again. */
+  async function cutProfile(select) {
+    const l = cutLibrary(select.dataset.library); if (!l) return;
+    const key = select.dataset.cutProfile;
+    const ok = await cutsSend(l, l.editions.filter(e => e.wanted).map(e => e.key), { [key]: select.value || null });
+    if (!ok) { select.value = l.editions.find(e => e.key === key)?.profile || ''; return; }
+    mon.root?.querySelector(`[data-cut-profile="${CSS.escape(key)}"][data-library="${CSS.escape(l.id)}"]`)?.focus({ preventScroll: true });
   }
   /** The movie's or the whole show's choice in each Native library, and its state there. */
   function monitorBlock() {
@@ -748,6 +764,7 @@
         ['Network', names(t.networks)], ['Episodes', episodes ? `${fmt.num(episodes)} in ${MQ.plural(t.seasons.length, 'season')}` : '']]
         : [[releases.length > 1 ? 'Release dates' : 'Release date', releases.length ? stack(releases) : dateLabel(dates.release)], ['Revenue', money(t.revenue)], ['Budget', money(t.budget)]]),
       ['Original language', fmt.lang(t.language)], ['Production countries', countries], ['Studios', studioList(t.studios)],
+      ['Details from', t.detailsFrom], ['No longer on TMDB', t.goneSince ? `Since ${dateLabel(t.goneSince)}` : ''],
     ];
     const scores = MQ.ratings(t);
     const readings = MQ.ratingDetails(t);
@@ -758,7 +775,7 @@
       ? t.library.servers.map(s => [s.name, s.kind === 'plex' ? 'plex' : null, s.url])
       : [['Plex', 'plex', t.library?.plex?.url]];
     const destinations = [
-      ...onServers, ['TMDB', 'tmdb', links.tmdb], ['TVDB', 'tvdb', show && links.tvdb],
+      ...onServers, ['TMDB', 'tmdb', links.tmdb], ['TVDB', 'tvdb', show && links.tvdb], ['TVmaze', null, show && links.tvmaze],
       ['IMDb', 'imdb', links.imdb], ['Rotten Tomatoes', 'rt', rt?.url], ['Trakt', 'trakt', links.trakt],
       ['Simkl', 'simkl', imdb && `https://api.simkl.com/redirect?to=Simkl&imdb=${encodeURIComponent(imdb)}`],
       ['Letterboxd', 'letterboxd', !show && links.letterboxd],
@@ -1790,8 +1807,9 @@
         if (manager && manager.id === e.currentTarget.dataset.radarrFolder) MQ.managerFolders(manager.id,'movie',Number(id.slice(6)));
       });
       $('[data-rename-preview]', root)?.addEventListener('click', () => previewNames(t));
-      $('[data-title-files]', root)?.addEventListener('click', () => MQ.titleFiles({ kind, tmdb: Number(t.id.replace(/^\D+/, '')), title: t.title,
-        libraries: monitorLibraries(), library: chosen || mon.library, season: show && MQ.hash.get('season') ? Number(MQ.hash.get('season')) : null }));
+      const openFiles = library => MQ.titleFiles({ kind, tmdb: Number(t.id.replace(/^\D+/, '')), title: t.title, editions: mon.view?.editions,
+        libraries: monitorLibraries(), library: library || chosen || mon.library, season: show && MQ.hash.get('season') ? Number(MQ.hash.get('season')) : null });
+      $('[data-title-files]', root)?.addEventListener('click', () => openFiles());
       wireMonitoring(t, root);
       wireFailed(t, root);
       wireHistory(t, root);
@@ -1800,7 +1818,8 @@
       const go = sectionBar(root);
       const m = /^(movie|show)-(\d+)$/.exec(id);
       root.addEventListener('change', e => { const input = e.target.closest('[data-mon]'); if (input) monitorFlip(input);
-        const own = e.target.closest('[data-mon-profile],[data-mon-folder]'); if (own) ownChange(own); });
+        const own = e.target.closest('[data-mon-profile],[data-mon-folder]'); if (own) ownChange(own);
+        const cut = e.target.closest('[data-cut-profile]'); if (cut) cutProfile(cut); });
       root.addEventListener('click', e => {
         const monitor = e.target.closest('[data-monitor]');
         if (monitor) { monitorTitle(monitor); return; }
@@ -1822,6 +1841,8 @@
         if (adds) { cutAdd(adds); return; }
         const drops = e.target.closest('[data-cut-drop]');
         if (drops) { cutDrop(drops); return; }
+        const fix = e.target.closest('[data-cut-fix]');
+        if (fix) { if (fix.getAttribute('aria-disabled') !== 'true') openFiles(fix.dataset.cutFix); return; }
         const search = e.target.closest('[data-title-search="title"]');
         if (search) { runSearch(search, t, titleScope(t)); return; }
         const all = e.target.closest('[data-castall]');

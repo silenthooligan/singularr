@@ -21,6 +21,7 @@ use crate::policy::{
     ActiveEditions, ActivePolicy, EditionsHandle, PolicyCell, PolicyHandle, held_context, lane_for,
     protections_on,
 };
+use singularr_core::edition::lengths;
 use singularr_core::naming::parse_library_name;
 use singularr_core::policy::evaluate;
 use singularr_core::release::{self, Quality, editions_from_text};
@@ -318,6 +319,10 @@ impl Assess for Assessor {
         )
     }
 
+    fn editions(&self) -> &singularr_core::EditionList {
+        &self.editions.list
+    }
+
     fn lane_for(&self, engine: &str, profile: Option<&str>) -> Option<String> {
         lane_for(&self.policy.current().policy, engine, profile)
     }
@@ -341,8 +346,18 @@ impl Assess for Assessor {
         let (release_name, name_source) = pick_name(file);
         let parsed = parse_named(&release_name, name_source);
         let mut held = as_recorded(&parsed, file);
-        if let Some(tag) = tag {
-            apply_container_editions(&mut held, tag);
+        let list = &self.editions.list;
+        // Given by hand, it outranks the record and the title inside the file. A name changed since
+        // that names another edition outranks it.
+        let given = tag.and_then(|t| list.read_by_hand(t)).filter(|given| {
+            let named = list.read_file(file_name(&file.relative_path));
+            !named.marked || named.key == given.key
+        });
+        match (&given, tag) {
+            (Some(given), _) if given.key == list.default_edition().key => held.editions.clear(),
+            (Some(given), _) => held.editions = editions_from_text(&given.label),
+            (None, Some(tag)) => apply_container_editions(&mut held, tag),
+            (None, None) => {}
         }
         let ctx = held_context(
             file.size_bytes,
@@ -380,8 +395,17 @@ impl Assess for Assessor {
             }
             _ => (Vec::new(), Vec::new()),
         };
-        let list = &self.editions.list;
-        let edition = list.read_copy(&held, file.arr_edition.as_deref());
+        let given_by_hand = given.is_some();
+        let edition = given.unwrap_or_else(|| list.read_copy(&held, file.arr_edition.as_deref()));
+        // Nothing names it: the edition that runs as long, where the movie's are listed.
+        let runs = || {
+            let info = file.media_info.as_ref()?;
+            lengths::seconds(info.get("runTime")?.as_str()?)
+        };
+        let edition = match edition.marked || given_by_hand {
+            true => edition,
+            false => lengths::read(list, title.movie, runs()).unwrap_or(edition),
+        };
         let edition_rank = i32::try_from(list.rank(&edition.key)).unwrap_or(i32::MAX);
         Assessment {
             edition,
@@ -444,10 +468,44 @@ mod tests {
             lane,
             tags,
             original_language: Some("English"),
+            movie: None,
         }
     }
 
     const LIBRARY: &str = "10 Cloverfield Lane (2016) {imdb-tt1179933} [Bluray-1080p Proper][DV HDR10][EAC3 Atmos 5.1][x265]-SM737.mkv";
+
+    /// Kingdom of Heaven, 3:13:55 long: the length says which cut it is, where neither the name nor
+    /// the record nor the owner does.
+    #[test]
+    fn a_length_names_the_edition_nothing_else_names() {
+        let assessor = Assessor::new(std::sync::Arc::new(ActivePolicy::builtin()), "test");
+        let lasting = |name: &str, time: &str| FileFacts {
+            media_info: Some(serde_json::json!({"runTime": time})),
+            ..file(None, None, name)
+        };
+        let kingdom = TitleContext {
+            movie: Some(1495),
+            ..title(None, &[])
+        };
+        let plain = "Kingdom of Heaven (2005) {tmdb-1495} [WEBDL-2160p][HEVC]-GRP.mkv";
+        let of = |f: &FileFacts, t: &TitleContext<'_>, tag: Option<&str>| {
+            let read = assessor.assess_with_tag(f, t, tag).edition;
+            (read.key, read.marked)
+        };
+        let long = lasting(plain, "3:13:55");
+        let none = ("theatrical".to_string(), false);
+        let roadshow = ("directors-cut-roadshow".to_string(), true);
+        assert_eq!(of(&long, &kingdom, None), roadshow);
+        assert_eq!(of(&lasting(plain, "2:24:37"), &kingdom, None), none);
+        assert_eq!(of(&long, &title(None, &[]), None), none, "another movie");
+        let named = plain.replace("[WEBDL", "{edition-Director's Cut} [WEBDL");
+        assert_eq!(
+            of(&lasting(&named, "3:13:55"), &kingdom, None).0,
+            "directors-cut"
+        );
+        let given = singularr_core::edition::by_hand("Theatrical");
+        assert_eq!(of(&long, &kingdom, Some(&given)).0, "theatrical");
+    }
 
     #[test]
     fn a_container_title_can_complete_the_same_movies_edition() {

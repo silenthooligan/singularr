@@ -1,6 +1,7 @@
 //! Owner-initiated monitoring transfer. Read external evidence before taking
 //! local locks. The browser never supplies the values written to monitoring.
 use super::*;
+use crate::catalog::numbers;
 use crate::core::hold;
 use crate::policy::conventions::{self, Side, Unsettled};
 use crate::policy::saved::{self, SaveError};
@@ -40,6 +41,10 @@ struct Remark {
     reason: String,
 }
 
+/// No source's record proves to be the show's.
+const UNKNOWN_SHOW: &str = "Not found on TMDB, TVDB or TVmaze";
+/// One of them gave no answer, so nothing can be said of its number.
+const UNHEARD_SHOW: &str = "TMDB, TVDB or TVmaze did not answer. Review it again.";
 const SONARR: &str = "Sonarr";
 const TMDB: &str = "TMDB";
 /// The wait before a series is read once more after a service did not answer.
@@ -146,6 +151,35 @@ async fn items(
     .bind(ids)
     .fetch_all(conn)
     .await?)
+}
+
+/// See to the numbers of these shows before they are read: Sonarr has none of some, and of a few
+/// the wrong one ([`numbers`]). The shows a service did not answer for, by Sonarr's id: they keep
+/// what they have, and stay.
+async fn settled(s: &AppState, manager: &str, sources: &[i64]) -> AppResult<BTreeSet<i64>> {
+    let ids: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT title_id,engine_title_id FROM title_engines
+         WHERE engine=$1 AND engine_title_id=ANY($2) ORDER BY 1",
+    )
+    .bind(manager)
+    .bind(sources)
+    .fetch_all(&s.pool)
+    .await?;
+    let seen = ids
+        .iter()
+        .map(|(id, _)| numbers::verify(&s.pool, &s.journal, &s.metadata, *id));
+    let mut unheard = BTreeSet::new();
+    for ((id, source), done) in ids.iter().zip(futures::future::join_all(seen).await) {
+        match done {
+            Err(e @ (AppError::Db(_) | AppError::Internal(_))) => return Err(e),
+            Err(e) => {
+                tracing::warn!(title = id, error = %e, "a show's number could not be read");
+                unheard.insert(*source);
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(unheard)
 }
 
 /// A title as the page may show it.
@@ -297,20 +331,19 @@ type SeriesPlan = (Vec<Watch>, Option<String>);
 /// by TMDB: the two have to agree only where a number decides something, a season switched unlike
 /// the show or episodes switched one by one. What follows the show needs no proof.
 async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result<SeriesPlan, Stop> {
-    let tmdb = item
-        .tmdb
-        .ok_or_else(|| stays("No TMDB ID in the catalog"))?;
+    let tmdb = item.tmdb.ok_or_else(|| stays(UNKNOWN_SHOW))?;
     let show = engine
         .title_record(item.source)
         .await
         .map_err(|e| silent(SONARR, e))?
         .ok_or_else(|| stays("No longer in Sonarr"))?;
     if show["id"].as_i64() != Some(item.source)
-        || show["tmdbId"].as_i64() != Some(tmdb)
         || item.tvdb.is_none_or(|v| v <= 0)
         || show["tvdbId"].as_i64() != item.tvdb
     {
-        return Err(stays("Sonarr has other IDs for this show than the catalog"));
+        return Err(stays(
+            "Sonarr has another TVDB ID for this show than the catalog",
+        ));
     }
     let incomplete = || stays("Sonarr did not list its seasons and episodes in full");
     let on = show["monitored"].as_bool().ok_or_else(incomplete)?;
@@ -367,10 +400,14 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
     if details["id"].as_i64() != Some(tmdb) {
         return Err(unread());
     }
-    // TMDB need not name a TVDB series; Sonarr named this one itself. Another one is a conflict.
+    // TMDB need not name a TVDB series; Sonarr named this one itself. Another one is a conflict,
+    // unless both name the same show at IMDb: TMDB's links to TVDB are the ones that go wrong.
+    let imdb = |v: &Value| v.as_str().filter(|id| !id.is_empty()).map(str::to_string);
+    let ours = imdb(&show["imdbId"]);
     if details["external_ids"]["tvdb_id"]
         .as_i64()
         .is_some_and(|id| Some(id) != item.tvdb)
+        && (ours.is_none() || ours != imdb(&details["external_ids"]["imdb_id"]))
     {
         return Err(stays("TMDB links another TVDB series"));
     }
@@ -702,6 +739,11 @@ pub(super) async fn run(
             .find(|e| e.engine().id == manager && e.engine().kind.as_str() == kind)
             .ok_or_else(unknown)?;
         source_library.clone_from(&engine.engine().library);
+        let unheard = if kind == "show" && body.confirm.is_none() {
+            settled(&s, manager, &body.titles).await?
+        } else {
+            BTreeSet::new()
+        };
         let mut conn = s.pool.acquire().await?;
         selected = items(
             &mut conn,
@@ -728,8 +770,14 @@ pub(super) async fn run(
             selected.retain(|t| {
                 let reason = if t.transferred {
                     "Already moved"
+                } else if unheard.contains(&t.source) {
+                    UNHEARD_SHOW
                 } else if t.tmdb.is_none_or(|id| id <= 0) {
-                    "No TMDB ID in the catalog"
+                    if kind == "show" {
+                        UNKNOWN_SHOW
+                    } else {
+                        "No TMDB ID in the catalog"
+                    }
                 } else if !t.unique_match {
                     "Another title has the same TMDB ID"
                 } else if t.tmdb.is_some_and(|id| busy.contains(&id)) {
@@ -833,6 +881,7 @@ pub(super) async fn run(
                 .map_err(|e| unnamed(&s, e))?;
         }
     }
+    let standard = edition_list(&s)?.default_edition().key.clone();
     let mut tx = s.journal.begin(&s.pool).await?;
     if let Some(h) = hold::held_locked(tx.conn()).await? {
         return Err(AppError::Held(h.refusal()));
@@ -995,6 +1044,10 @@ pub(super) async fn run(
         .bind(&ids)
         .execute(tx.conn())
         .await?;
+        if body.restore.is_none() {
+            // A movie held in a named edition stays wanted in it, should its file be lost.
+            cuts::brought(tx.conn(), &target.id, &manager, &ids, &standard, &actor).await?;
+        }
     }
     if let Some(wanted) = &own_after {
         own::set(tx.conn(), &target.id, kind, wanted, &actor).await?;

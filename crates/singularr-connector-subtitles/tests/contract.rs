@@ -61,6 +61,7 @@ fn movie() -> SubtitleQuery {
     SubtitleQuery {
         kind: TitleKind::Movie,
         tmdb: 603,
+        imdb: None,
         episode: None,
         languages: vec!["pt".into(), "en".into()],
         forced: false,
@@ -93,6 +94,7 @@ fn a_search_is_written_as_the_provider_wants_it() {
     let episode = SubtitleQuery {
         kind: TitleKind::Show,
         tmdb: 1396,
+        imdb: None,
         episode: Some((0, 3)),
         languages: vec!["pt-BR".into()],
         forced: true,
@@ -103,6 +105,35 @@ fn a_search_is_written_as_the_provider_wants_it() {
         search_path(&episode, 2),
         "/api/v1/subtitles?episode_number=3&foreign_parts_only=only&languages=pt-br&machine_translated=include&page=2&parent_tmdb_id=1396&season_number=0&type=episode"
     );
+}
+
+/// A show TMDB has no record of is asked for by its IMDb id; without one it is not asked for.
+#[tokio::test]
+async fn a_show_tmdb_lacks_goes_by_its_imdb_id() {
+    let q = SubtitleQuery {
+        kind: TitleKind::Show,
+        tmdb: singularr_sdk::numbers::Source::Tvdb(345246).number(),
+        imdb: Some(6763664),
+        episode: Some((2, 1)),
+        hash: None,
+        ..movie()
+    };
+    let path = search_path(&q, 1);
+    assert!(path.contains("parent_imdb_id=6763664"), "{path}");
+    assert!(!path.contains("tmdb_id"), "{path}");
+    for (imdb, title) in [(6763664, OfferTitle::Same), (9, OfferTitle::Other)] {
+        let about = json!({"feature_details":
+            {"parent_tmdb_id": 72844, "parent_imdb_id": imdb, "season_number": 2, "episode_number": 1}});
+        let answers = Answers::of(vec![(
+            200,
+            json!({"total_pages": 1, "data": [entry(1, about)]}),
+        )]);
+        let found = OpenSubtitles(answers).search(&q).await.unwrap();
+        assert_eq!(found[0].title, title, "{imdb}");
+    }
+    let unknown = SubtitleQuery { imdb: None, ..q };
+    let none = OpenSubtitles(Answers::of(vec![])).search(&unknown).await;
+    assert_eq!(none, Ok(vec![]));
 }
 
 #[test]
@@ -177,6 +208,7 @@ async fn an_episode_is_the_same_only_with_its_show_season_and_number() {
     let q = SubtitleQuery {
         kind: TitleKind::Show,
         tmdb: 1396,
+        imdb: None,
         episode: Some((1, 2)),
         hash: None,
         ..movie()

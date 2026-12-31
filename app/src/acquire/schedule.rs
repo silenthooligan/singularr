@@ -568,7 +568,7 @@ impl Check {
     /// The movie's edition it is for. None: any.
     pub fn cut(&self) -> Option<Cut> {
         let (key, label) = self.edition.clone().zip(self.edition_label.clone())?;
-        Some(Cut { key, label })
+        Some(Cut::of(key, label))
     }
 
     pub fn last(&self) -> Option<Came> {

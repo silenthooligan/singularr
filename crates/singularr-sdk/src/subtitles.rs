@@ -46,6 +46,8 @@ pub fn calls() -> Calls {
 pub struct SubtitleQuery {
     pub kind: TitleKind,
     pub tmdb: i64,
+    /// IMDb's number, for a show TMDB has no record of.
+    pub imdb: Option<i64>,
     /// The season and the episode of a show.
     pub episode: Option<(i32, i32)>,
     /// The languages, as this program writes them: `en`, `pt-BR`.

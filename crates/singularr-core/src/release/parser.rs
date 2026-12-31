@@ -543,6 +543,11 @@ fn read_edition(c: &Ctx, o: &mut Out, i: usize) -> usize {
             o.edition(c, i, k, "Director's Cut");
             k
         }
+        "roadshow" => {
+            let k = with_close(n1);
+            o.edition(c, i, k, "Roadshow");
+            k
+        }
         "dc" if c.text(i) == "DC" => {
             o.edition(c, i, 1, "Director's Cut");
             1
@@ -673,6 +678,49 @@ fn read_named_editions(c: &Ctx, o: &mut Out, from: usize, to: usize) {
             .join(" ");
         o.edition(c, j, i - j + 1, &name);
     }
+}
+
+/// Where the edition starts in "Title Extended Cut 2005", the year at `y`. Only words that end no
+/// title are taken: "Bigger, Longer & Uncut" and "The Final Cut" are titles, and so is a name that
+/// is nothing else ("Director's Cut", 2016).
+fn edition_before_year(c: &Ctx, first: usize, y: usize) -> Option<usize> {
+    // How many tokens the edition that ends before `end` takes.
+    let ends = |end: usize| -> usize {
+        let back = |n: usize| {
+            if end >= first + n {
+                c.lower(end - n)
+            } else {
+                ""
+            }
+        };
+        let closed = matches!(back(1), "cut" | "edition" | "version");
+        let (word, before, k) = if closed {
+            (back(2), back(3), 2)
+        } else {
+            (back(1), back(2), 1)
+        };
+        match word {
+            "directors" | "director's" => k,
+            "s" if before == "director" => k + 1,
+            "extended" | "unrated" => k,
+            "dc" if c.text(end - k) == "DC" && before != "washington" => k,
+            "uncut" | "theatrical" | "special" | "roadshow" if closed => k,
+            "rogue" if back(1) == "cut" => k,
+            _ => 0,
+        }
+    };
+    let mut at = y;
+    while at > first {
+        match ends(at) {
+            0 => break,
+            k => at -= k,
+        }
+    }
+    if at < y && at > first && c.lower(at - 1) == "the" {
+        at -= 1;
+    }
+    let title = at > first && !(at == first + 1 && matches!(c.lower(first), "the" | "a" | "an"));
+    (at < y && title).then_some(at)
 }
 
 /// The audio channel layout that follows a codec token ending in a digit: `DDP5.1`, `AAC2 0`.
@@ -1386,7 +1434,11 @@ pub(super) fn parse(name: &str) -> ParsedRelease {
         o.p.year = c.lower(y).parse().ok();
         o.note(&c, "year", y, 1, c.lower(y));
     }
-    let title_end = year_at.unwrap_or(boundary);
+    // "Walk.the.Line.Extended.Cut.2005": the edition stands between the title and the year.
+    let cut_at = year_at
+        .filter(|_| marker.is_none())
+        .and_then(|y| edition_before_year(&c, first, y));
+    let title_end = cut_at.or(year_at).unwrap_or(boundary);
     if title_end > first {
         let (a, b) = (toks[first].at, toks[title_end - 1].end);
         let title = title_text(&raw[a..b]);
@@ -1488,6 +1540,16 @@ pub(super) fn parse(name: &str) -> ParsedRelease {
         }
     }
     let in_group = |t: &Tok| group.is_some_and(|(a, b)| t.at >= a && t.end <= b);
+
+    if let (Some(from), Some(y)) = (cut_at, year_at) {
+        let mut i = from;
+        while i < y {
+            i += read_edition(&c, &mut o, i).max(1);
+        }
+        if c.lower(y - 1) == "cut" && c.lower(y - 2) == "rogue" {
+            o.edition(&c, y - 2, 2, "Rogue Cut");
+        }
+    }
 
     // Technical tokens, left to right.
     let mut i = read_from;

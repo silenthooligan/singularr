@@ -24,13 +24,33 @@ pub async fn put(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO metadata_cache (key, fetched_at, body) VALUES ($1, now(), $2)
-         ON CONFLICT (key) DO UPDATE SET fetched_at = now(), body = EXCLUDED.body",
+         ON CONFLICT (key) DO UPDATE SET fetched_at = now(), body = EXCLUDED.body, gone_at = NULL",
     )
     .bind(key)
     .bind(body)
     .execute(pool)
     .await
     .map(|_| ())
+}
+
+/// The source has this record no more: the stored one stays, and is asked for again in its time.
+pub async fn gone(pool: &PgPool, key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE metadata_cache SET fetched_at = now(), gone_at = coalesce(gone_at, now())
+         WHERE key = $1",
+    )
+    .bind(key)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+pub async fn gone_at(pool: &PgPool, key: &str) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT gone_at FROM metadata_cache WHERE key = $1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
 }
 
 /// Stored answers for these paths, fresh or not.

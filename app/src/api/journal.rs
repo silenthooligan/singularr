@@ -280,6 +280,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("monitoring_changed", "monitoring.changed"),
     ("title_profile_changed", "title.profile"),
     ("title_editions_changed", "title.editions"),
+    ("title_number_changed", "title.record"),
     ("title_tags_changed", "title.tags"),
     ("search_schedule_changed", "search.scheduled"),
     ("subtitle_schedule_changed", "subtitles.scheduled"),
@@ -294,6 +295,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("original_returned", "file.returned"),
     ("original_removed", "file.released"),
     ("library_files_renamed", "file.renamed"),
+    ("file_edition_changed", "file.edition"),
     ("library_files_deleted", "file.deleted"),
     ("library_files_restored", "file.restored"),
     ("library_files_removed", "file.purged"),
@@ -403,6 +405,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("request_recipient_removed", "request.recipient_removed"),
     ("request_issue_changed", "request.issue_changed"),
     ("request_device_on", "request.device_on"),
+    ("request_letters_changed", "request.letters_changed"),
     (
         "request_watchlist_permission",
         "request.watchlist_permission",
@@ -810,6 +813,23 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 format!("Any edition in {}", library())
             } else {
                 format!("Editions {} in {}", wanted.join(", "), library())
+            }
+        }
+        "title_number_changed" => match text(b, "source") {
+            Some("TMDB") | None => "Another TMDB record".to_string(),
+            Some(source) => format!("Details from {source}: TMDB has no record that fits"),
+        },
+        "file_edition_changed" => {
+            let label = |key: &str| {
+                b.get(key)
+                    .and_then(|e| text(e, "label"))
+                    .unwrap_or("Unknown")
+            };
+            let file = text(b, "file").unwrap_or_default();
+            if label("to") == label("from") {
+                format!("{} confirmed: {file}", label("to"))
+            } else {
+                format!("{} instead of {}: {file}", label("to"), label("from"))
             }
         }
         "title_tags_changed" => {
@@ -1608,6 +1628,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
             Some(name) => format!("A viewer turned on notifications on {name}"),
             None => "A viewer turned on notifications on a device".into(),
         },
+        "request_letters_changed" => "Changed what people are told about their requests".into(),
         "request_watchlist_permission" => "Changed a viewer's Plex Watchlist permission".into(),
         "request_mail_retried" => "Queued a refused request email for another attempt".into(),
         "seerr_transfer_applied" => "Imported request settings and history".into(),

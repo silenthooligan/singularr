@@ -23,8 +23,9 @@ use crate::engines::jellyfin::item_number;
 use crate::releases::assess::file_name;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use singularr_core::edition::by_hand;
 use sqlx::{PgConnection, PgPool};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// A section of the server that a Native library stands for, as a pass read it.
@@ -275,7 +276,7 @@ pub fn media_info(f: &ServerFile) -> Option<Value> {
 
 /// The titles a pass matched in a section, by the server's key: the title and its original
 /// language.
-type Titles = HashMap<String, (i64, Option<String>)>;
+type Titles = HashMap<String, (i64, Option<String>, Option<i64>)>;
 
 /// The files a section holds, by the server's part id: the title and the facts' hash.
 type Held = HashMap<i64, (i64, i64, String)>;
@@ -402,8 +403,9 @@ pub async fn write_server_files(
         let named = files.len();
         report.read += named;
         // The titles the pass matched in this section, by the server's key.
-        let titles: Titles = sqlx::query_as::<_, (String, i64, Option<String>)>(
-            "SELECT ts.rating_key, ts.title_id, t.original_language
+        let titles: Titles = sqlx::query_as::<_, (String, i64, Option<String>, Option<i64>)>(
+            "SELECT ts.rating_key, ts.title_id, t.original_language,
+                    CASE WHEN t.kind = 'movie' THEN t.tmdb_id END
              FROM title_server ts JOIN titles t ON t.id = ts.title_id AND t.kind = $3
              WHERE ts.server = $1 AND ts.library_id = $2",
         )
@@ -413,7 +415,7 @@ pub async fn write_server_files(
         .fetch_all(&mut *conn)
         .await?
         .into_iter()
-        .map(|(key, id, language)| (key, (id, language)))
+        .map(|(key, id, language, movie)| (key, (id, language, movie)))
         .collect();
         // A file of a title the pass did not match is not kept.
         let mut files = section.files.take().unwrap_or_default();
@@ -516,14 +518,38 @@ pub async fn write_server_files(
         .await?
         .into_iter()
         .collect();
-        let tagged: Vec<i64> = titles.values().map(|(id, _)| *id).collect();
+        // A movie's editions with a quality profile of their own.
+        let mut own_cuts: HashMap<i64, BTreeMap<String, String>> = HashMap::new();
+        for (title, key, profile) in sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT t.id,e.key,e.profile FROM native_title_editions e
+             JOIN defined_plex_sections s ON s.id=e.library_id
+             JOIN defined_libraries d ON d.id=e.library_id
+              AND d.definition->'choices'->>'mode'='native'
+             JOIN titles t ON t.kind='movie' AND t.tmdb_id=e.tmdb_id
+             WHERE s.library=$1 AND e.profile IS NOT NULL",
+        )
+        .bind(&section.library)
+        .fetch_all(&mut *conn)
+        .await?
+        {
+            own_cuts.entry(title).or_default().insert(key, profile);
+        }
+        let tagged: Vec<i64> = titles.values().map(|(id, ..)| *id).collect();
         let tags = super::tags::many(&mut *conn, &tagged).await?;
         let released = file_releases::of_titles(&mut *conn, &tagged).await?;
         for f in section.files.iter().flatten() {
-            let Some((title_id, language)) = titles.get(&f.item_key) else {
+            let Some((title_id, language, movie)) = titles.get(&f.item_key) else {
                 continue;
             };
             let title_id = *title_id;
+            let kept = released
+                .get(&title_id)
+                .and_then(|files| files.get(file_name(&f.path)));
+            // The edition the owner gave the file stands in for what the file says of itself.
+            let given = kept
+                .and_then(|r| r.edition_set.as_deref())
+                .filter(|_| section.kind == TitleKind::Movie)
+                .map(by_hand);
             let released =
                 match imported.get(&(section.library.clone(), title_id, f.id.to_string())) {
                     Some(i) if i.kind == "movie" => Released {
@@ -534,31 +560,32 @@ pub async fn write_server_files(
                         original_path: Some(i.relative.clone()),
                         ..Released::default()
                     },
-                    None => released
-                        .get(&title_id)
-                        .and_then(|files| files.get(file_name(&f.path)))
-                        .cloned()
-                        .unwrap_or_default(),
+                    None => kept.cloned().unwrap_or_default(),
                 };
             let facts = file_facts(f, released);
-            let lane = own
+            let mut lane = own
                 .get(&title_id)
                 .map(String::as_str)
                 .or(section.lane.as_deref());
-            let ctx = TitleContext {
+            let mut ctx = TitleContext {
                 engine: server,
                 lane,
                 tags: tags.get(&title_id).map_or(&[], Vec::as_slice),
                 original_language: language.as_deref(),
+                movie: *movie,
             };
             // A movie's own title inside the file may name the edition.
-            let tag = f
+            let tag = given.as_deref().or(f
                 .title_tag
                 .as_deref()
-                .filter(|_| section.kind == TitleKind::Movie);
+                .filter(|_| section.kind == TitleKind::Movie));
             let mut hash = ingest::file_facts_hash(&facts, &ctx);
             if let Some(tag) = tag {
                 hash = ingest::hash_json(&(hash, tag));
+            }
+            let cuts = own_cuts.get(&title_id);
+            if let Some(cuts) = cuts {
+                hash = ingest::hash_json(&(hash, cuts));
             }
             let before = held.get(&f.id);
             let item = item_number(&f.item_key).unwrap_or(0);
@@ -566,6 +593,11 @@ pub async fn write_server_files(
                 continue;
             }
             let mut assessment = assess.assess_with_tag(&facts, &ctx, tag);
+            if let Some(profile) = cuts.and_then(|c| c.get(&assessment.edition.key)) {
+                lane = Some(profile);
+                ctx.lane = lane;
+                assessment = assess.assess_with_tag(&facts, &ctx, tag);
+            }
             assessment.compared_with_nothing();
             assessed += 1;
             if assessed.is_multiple_of(64) {

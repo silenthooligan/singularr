@@ -1648,6 +1648,77 @@ async fn request_targets_manual_hd_choice_is_bound_and_cannot_reopen_after_libra
     portal.close(fx.t).await;
 }
 
+/// A movie held in one edition is asked for in 4K in another. That edition alone takes the 4K
+/// profile: the one the library has stays in its quality and in its folder.
+#[tokio::test]
+async fn request_targets_an_edition_asked_in_4k_leaves_the_others_in_their_quality() {
+    let Some((dir, fx, portal, [first, _])) = household(
+        "target_one_edition",
+        "movies-hd",
+        &[("Films", None), ("Films 4K", Some("movies-uhd"))],
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let _ = get_ok(&fx.app, "/api/v1/storage/preflight").await;
+    let list = get_ok(&fx.app, "/api/v1/requests/targets").await;
+    let select = json!({"kind":"movie","quality":"4k","confirm":true,"revision":1,
+        "selection":{"library":"films","revision":2,"profileHash":list[0]["profileHash"]}});
+    let path = "/api/v1/requests/targets/bindings";
+    let (status, _, body) = call(&fx.app, "PUT", path, &OWNER, Some(&select.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let wanted = json!({"library": "films", "changes": [{"monitored": true}]});
+    let (status, answer) = monitoring::put_as(&fx.app, &OWNER, "movie-603", &wanted).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    file(pool, 603, "s1", 9603, None, WEB_DL).await;
+    readable(pool, 603, &[9603]).await;
+
+    let movie = asked("movie", 603, &[], None);
+    let sent = rs::submit_for_quality(&portal.face, &first, &movie, 30, Some(2))
+        .await
+        .unwrap();
+    assert_eq!(sent, rs::Submitted::Recorded);
+    intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap();
+    let id = rs::face_my_requests(&portal.face, &first).await.unwrap()[0].id;
+    let approve = "approve?edition=extended&editionLabel=Extended";
+    let (status, answer) = act(&fx.app, id, approve, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    let editions: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT key, profile FROM native_title_editions
+         WHERE library_id='films' AND tmdb_id=603 ORDER BY key",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        editions,
+        [
+            ("extended".to_owned(), Some("movies-uhd".to_owned())),
+            ("theatrical".to_owned(), None)
+        ]
+    );
+    for (what, count) in [
+        (
+            "the movie's profile",
+            "SELECT count(*) FROM native_title_profiles WHERE tmdb_id=603",
+        ),
+        (
+            "a move",
+            "SELECT count(*) FROM native_file_changes WHERE tmdb_id=603",
+        ),
+    ] {
+        let n: i64 = sqlx::query_scalar(count).fetch_one(pool).await.unwrap();
+        assert_eq!(n, 0, "{what}");
+    }
+    drop(dir);
+    portal.close(fx.t).await;
+}
+
 #[tokio::test]
 async fn request_targets_a_historical_hd_request_cannot_follow_a_changed_4k_profile() {
     let Some((fx, _dir)) = ready("request_legacy_hd").await else {

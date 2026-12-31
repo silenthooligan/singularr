@@ -228,7 +228,9 @@
     const name = id => users.find(u => u.plexAccountId === id)?.displayName || 'Plex ' + id;
     const person = u => u.displayName + ' · ' + u.plexAccountId;
     put(root, html`<section class="ra-section"><h2>Requester email</h2>
-      <p>Viewers always see updates in My requests. Email is optional. Send a code to one verified destination, then the viewer enters it and chooses which updates to receive.</p>
+      <p>People get email at the address of their Plex account, by the rules under Notifications. <a class="mq-link" href="${MQ.to('settings', null, { tab:'notifications' })}">What people are told ${icon('right')}</a></p>
+      <h3>Another address</h3>
+      <p>For a person who wants email elsewhere, send a code to that address. The person enters it and chooses which updates to receive.</p>
       <form class="ra-inline">
         <label>Viewer<select class="mq-input" required name="account">${option('', 'Select a viewer', true)}
           ${eligible.map(u => option(u.plexAccountId, person(u)))}</select></label>

@@ -491,6 +491,37 @@ fn read(field: &Field, value: &Value, given: bool) -> Result<Value, String> {
             }
             Ok(json!(items))
         }
+        Shape::Room => {
+            let text = as_text().unwrap_or_default();
+            if text.starts_with('#') {
+                return Err("The room ID, not its address: it starts with !".to_string());
+            }
+            let ok = text.len() > 1
+                && text.len() <= 255
+                && text.starts_with('!')
+                && plain(&text)
+                && !text.contains(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'));
+            if ok {
+                Ok(json!(text))
+            } else {
+                Err("A room ID starts with !".to_string())
+            }
+        }
+        Shape::Notify => {
+            let text = as_text().unwrap_or_default();
+            let url = Url::parse(&text).map_err(|_| "Not an http or https address")?;
+            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                return Err("Not an http or https address".to_string());
+            }
+            let parts: Vec<&str> = url
+                .path_segments()
+                .map(|p| p.filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default();
+            match parts.as_slice() {
+                [.., "notify", _] => Ok(json!(text)),
+                _ => Err("Ends in /notify/ and the key of a configuration".to_string()),
+            }
+        }
         Shape::Topic => {
             let text = as_text().unwrap_or_default();
             let ok = !text.is_empty()
@@ -646,7 +677,7 @@ fn destination_value(field: &Field, value: Option<&Value>) -> Option<String> {
         other => other.to_string(),
     };
     Some(match field.shape {
-        Shape::Url => match Url::parse(&text) {
+        Shape::Url | Shape::Notify => match Url::parse(&text) {
             Ok(url) => format!(
                 "{}://{}:{}{}?{}",
                 url.scheme(),
@@ -790,9 +821,9 @@ pub fn check_kinds(kinds: &[String]) -> Result<Vec<String>, String> {
 }
 
 /// Whether a channel that subscribes to `events` and narrows to `kinds` is told about a
-/// notice.
+/// notice. A summary holds only what the channel is told about.
 pub fn wants(events: &[String], kinds: &[String], notice: &Notice) -> bool {
-    events.contains(&notice.event)
+    (notice.event == SUMMARY || events.contains(&notice.event))
         && (kinds.is_empty() || notice.kind.as_ref().is_none_or(|kind| kinds.contains(kind)))
 }
 
@@ -804,9 +835,28 @@ pub fn target(kind: ChannelType, checked: &Checked) -> Option<String> {
             .map(|s| s.trim_end_matches('/').to_string())
     };
     match kind {
-        ChannelType::Slack | ChannelType::Discord | ChannelType::Webhook => {
-            checked.text("url").map(str::to_string)
+        ChannelType::Slack
+        | ChannelType::Discord
+        | ChannelType::Webhook
+        | ChannelType::Teams
+        | ChannelType::Apprise => checked.text("url").map(str::to_string),
+        // Each message is a name of its own below this address.
+        ChannelType::Matrix => {
+            let mut url = Url::parse(checked.text("server")?).ok()?;
+            url.set_query(None);
+            url.set_fragment(None);
+            url.path_segments_mut().ok()?.pop_if_empty().extend([
+                "_matrix",
+                "client",
+                "v3",
+                "rooms",
+                checked.text("room")?,
+                "send",
+                "m.room.message",
+            ]);
+            Some(url.to_string())
         }
+        ChannelType::Pushbullet => Some(PUSHBULLET_PUSHES.to_string()),
         ChannelType::Ntfy => checked.text("server").map(str::to_string),
         ChannelType::Telegram => checked
             .text("token")
@@ -828,7 +878,22 @@ pub fn destination(kind: ChannelType, checked: &Checked) -> String {
             .unwrap_or_default()
     };
     match kind {
-        ChannelType::Slack | ChannelType::Discord | ChannelType::Webhook => host("url"),
+        ChannelType::Slack | ChannelType::Discord | ChannelType::Webhook | ChannelType::Teams => {
+            host("url")
+        }
+        ChannelType::Matrix => format!(
+            "{} on {}",
+            checked.text("room").unwrap_or_default(),
+            host("server")
+        ),
+        ChannelType::Pushbullet => match checked.text("tag") {
+            Some(tag) => format!("Pushbullet, {tag}"),
+            None => "Pushbullet".to_string(),
+        },
+        ChannelType::Apprise => match checked.text("tag") {
+            Some(tag) => format!("{}, {tag}", host("url")),
+            None => host("url"),
+        },
         ChannelType::Ntfy => format!(
             "{}/{}",
             host("server"),

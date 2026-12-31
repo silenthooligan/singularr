@@ -517,7 +517,15 @@ async fn numbers_have_to_match_only_where_they_decide_something() {
     );
     assert_eq!(plan["notes"][0]["source"], 50);
     assert_eq!(left(&plan).len(), 0);
-    // Another series altogether.
+    // Another series altogether, and no other record is found for it.
+    answer(&format!("{TMDB}/find/"), json!({"tv_results":[]}));
+    answer(&format!("{TMDB}/search/"), json!({"results":[]}));
+    transport.answer(
+        Method::Get,
+        "https://api.tvmaze.com/lookup/shows?",
+        404,
+        "{}",
+    );
     tmdb(json!(999), &[(0, 2), (1, 1)]);
     assert_eq!(
         left(&review().await),
@@ -556,6 +564,11 @@ async fn numbers_have_to_match_only_where_they_decide_something() {
     .execute(&db.pool)
     .await
     .unwrap();
+    answer(
+        &format!("{TMDB}/tv/514?"),
+        json!({"id":514,"external_ids":{"tvdb_id":701},
+            "seasons":[{"season_number":1,"episode_count":1}]}),
+    );
     transport.answer(
         Method::Get,
         &format!("{SONARR}/api/v3/series/60"),
@@ -575,6 +588,106 @@ async fn numbers_have_to_match_only_where_they_decide_something() {
         said["detail"].as_str().unwrap().starts_with("Sonarr gave"),
         "{said}"
     );
+}
+
+/// Sonarr has no number of some shows and of a few another show's. The review sees to them first,
+/// and names a show only when no source has it.
+#[tokio::test]
+async fn a_show_with_no_number_or_a_wrong_one_moves_by_its_own() {
+    let Some(db) = TestDb::new("watch_found").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    let answer = |url: &str, v: Value| transport.answer(Method::Get, url, 200, &v.to_string());
+    let found = |id: Option<i64>| {
+        let rows: Vec<Value> = id.iter().map(|id| json!({"id":id})).collect();
+        json!({"tv_results":rows})
+    };
+    answer(&format!("{TMDB}/find/"), found(None));
+    answer(&format!("{TMDB}/search/"), json!({"results":[]}));
+    transport.answer(
+        Method::Get,
+        "https://api.tvmaze.com/lookup/shows?",
+        404,
+        "{}",
+    );
+    let show = |id: i64, imdb: &str, tvdb: i64| {
+        answer(
+            &format!("{TMDB}/tv/{id}?"),
+            json!({"id":id,"name":"x","external_ids":{"imdb_id":imdb,"tvdb_id":tvdb},
+                "seasons":[{"season_number":1,"episode_count":1}]}),
+        );
+    };
+    // None at Sonarr, and TMDB names another TVDB series beside the same IMDb id.
+    answer(&format!("{TMDB}/find/tt701?"), found(Some(521)));
+    show(521, "tt701", 999);
+    // Another show's.
+    show(115, "tt5", 5);
+    answer(&format!("{TMDB}/find/tt702?"), found(Some(522)));
+    show(522, "tt702", 702);
+    sqlx::raw_sql(
+        "INSERT INTO titles(id,ext_key,kind,title,sort_title,tmdb_id,tvdb_id,imdb_id) VALUES
+           (6,'show:tvdb:701','show','Numberless','n',NULL,701,'tt701'),
+           (7,'show:tvdb:702','show','Mistaken','m',115,702,'tt702'),
+           (8,'show:tvdb:703','show','Unheard','u',NULL,703,NULL);
+         INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,monitored) VALUES
+           ('sonarr',60,6,'sonarr',true),('sonarr',70,7,'sonarr',true),
+           ('sonarr',80,8,'sonarr',true);",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (id, tmdb, tvdb, imdb) in [
+        (60, 0, 701, "tt701"),
+        (70, 115, 702, "tt702"),
+        (80, 0, 703, ""),
+    ] {
+        answer(
+            &format!("{SONARR}/api/v3/series/{id}"),
+            json!({"id":id,"tmdbId":tmdb,"tvdbId":tvdb,"imdbId":imdb,"monitored":true,"monitorNewItems":"all",
+                "seasons":[{"seasonNumber":1,"monitored":true}]}),
+        );
+        answer(
+            &format!("{SONARR}/api/v3/episode?seriesId={id}"),
+            json!([{"id":id * 10,"seriesId":id,"seasonNumber":1,"episodeNumber":1,
+                "tvdbId":id * 100,"monitored":true}]),
+        );
+    }
+    let body = json!({"target":"tv","manager":"sonarr","titles":[60,70,80],"partial":true});
+    let plan = submit(&app, &body, StatusCode::OK).await;
+    assert_eq!(plan["sources"], json!([60, 70]), "{plan}");
+    assert_eq!(
+        left(&plan),
+        [(80, "Not found on TMDB, TVDB or TVmaze".to_string())]
+    );
+    // A service that does not answer is not a show that nobody lists.
+    transport.answer(
+        Method::Get,
+        "https://api.tvmaze.com/lookup/shows?thetvdb=703",
+        503,
+        "{}",
+    );
+    let plan = submit(&app, &body, StatusCode::OK).await;
+    assert_eq!(plan["sources"], json!([60, 70]), "{plan}");
+    assert_eq!(
+        left(&plan),
+        [(
+            80,
+            "TMDB, TVDB or TVmaze did not answer. Review it again.".to_string()
+        )]
+    );
+    let mut body = json!({"target":"tv","manager":"sonarr","titles":[60,70]});
+    let plan = submit(&app, &body, StatusCode::OK).await;
+    body["confirm"] = plan["revision"].clone();
+    body["importerPaused"] = json!(true);
+    submit(&app, &body, StatusCode::OK).await;
+    let moved: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT tmdb_id FROM native_monitoring WHERE library_id = 'tv' ORDER BY 1",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(moved, [521, 522]);
 }
 
 /// Titles of another quality profile or library folder of their manager keep both here, and
@@ -655,6 +768,53 @@ async fn a_move_carries_the_profile_and_the_folder_and_restore_returns_them() {
     undo["importerPaused"] = json!(true);
     submit(&app, &undo, StatusCode::OK).await;
     assert_eq!(own().await, [(510, uhd(), None)]);
+}
+
+/// A movie held in a named edition is wanted in it after the move. Radarr calls a file whose name
+/// lost its edition theatrical; the library read which one it is, and nothing is missing.
+#[tokio::test]
+async fn a_moved_movie_is_wanted_in_the_edition_its_file_is_read_as() {
+    let Some(db) = TestDb::new("watch_editions").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    sqlx::raw_sql(
+        "INSERT INTO libraries(id,name,kind,integration) VALUES ('films','Films','movie','singularr');
+         INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,relative_path,
+             release_name,name_source,size_bytes,parsed,held,edition_key,edition_label,edition_marked)
+         VALUES
+           (1,'radarr','radarr',10,101,'First.mkv','x','scene',1,'{}','{}','theatrical','Theatrical',false),
+           (1,'films','singularr',1,102,'/media/First/First.mkv','x','scene',1,'{}','{}',
+            'other:rogue-cut','The Rogue Cut',true),
+           (2,'radarr','radarr',20,201,'Second.mkv','x','scene',1,'{}','{}','extended','Extended',true);",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    transport.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/movie"),
+        200,
+        &json!([{"id":10,"tmdbId":510,"monitored":true},{"id":20,"tmdbId":511,"monitored":true}])
+            .to_string(),
+    );
+    let mut body = json!({"target":"films","manager":"radarr","titles":[10,20]});
+    let plan = submit(&app, &body, StatusCode::OK).await;
+    body["confirm"] = plan["revision"].clone();
+    body["importerPaused"] = json!(true);
+    submit(&app, &body, StatusCode::OK).await;
+    let wanted: Vec<(i64, String)> =
+        sqlx::query_as("SELECT tmdb_id,key FROM native_title_editions ORDER BY 1,2")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        wanted,
+        [
+            (510, "other:rogue-cut".to_string()),
+            (511, "extended".to_string())
+        ]
+    );
 }
 
 /// How the saved model names files, by kind's key.

@@ -2163,7 +2163,7 @@
             ['Running since', d.started ? html`${fmt.datetime(d.started)}<span class="muted st-gap">${fmt.rel(d.started)}</span>` : ''],
             ['Mode', d.mode === 'observe' ? html`${icon('eye', 'mq-icon--sm st-inline-icon')}Read-only` : d.mode === 'act' ? 'Write access' : humanize(d.mode || '')],
             ...Object.entries(paths).map(([k, v]) => [PATH[k] || humanize(k), html`<code>${v}</code>`]),
-            ['Metadata credits', html`This product uses the TMDB API but is not endorsed or certified by TMDB. <a class="mq-link" href="brand/publisher-credits.txt">Publisher artwork credits</a>`],
+            ['Metadata credits', html`This product uses the TMDB API but is not endorsed or certified by TMDB. Shows TMDB lacks from <a class="mq-link" href="https://thetvdb.com" target="_blank" rel="noreferrer">TheTVDB</a> and <a class="mq-link" href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a>. Edition lengths from <a class="mq-link" href="https://thediscdb.com" target="_blank" rel="noreferrer">TheDiscDB</a>. <a class="mq-link" href="brand/publisher-credits.txt">Publisher artwork credits</a>`],
             ['Reference', d.links?.reference ? html`<a class="mq-link" href="${d.links.reference}"${MQ.live ? '' : MQ.off()}>${d.links.reference}</a>` : ''],
           ], 'mq-facts--wide')}</section>`);
       };

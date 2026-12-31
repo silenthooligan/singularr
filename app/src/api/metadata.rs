@@ -107,9 +107,11 @@ async fn card_states(pool: &sqlx::PgPool, keys: &[(String, i64)]) -> AppResult<C
             .filter_map(|l| Some((TitleKind::parse(&l.kind)?, l.tmdb_id?, &mut l.poster_url))),
     )
     .await?;
+    // A title TMDB lacks has no other poster than the catalog's, whoever holds it.
+    let lacks = |id: Option<i64>| id.is_some_and(|n| singularr_sdk::numbers::at_tmdb(n).is_none());
     out.posters = links
         .iter()
-        .filter(|l| l.native_holding)
+        .filter(|l| l.native_holding || lacks(l.tmdb_id))
         .filter_map(|l| {
             Some((
                 (l.kind.clone(), l.tmdb_id?),
@@ -1272,6 +1274,7 @@ async fn title_record(
     if r.poster.is_none() {
         r.poster = states.posters.get(&key).cloned();
     }
+    r.gone_since = records.gone(kind, tmdb).await?;
     // Title artwork depends on the caller just as the image read does.
     Ok((
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],

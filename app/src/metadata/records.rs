@@ -34,6 +34,7 @@ use crate::engines::model::DiscoverList;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use singularr_core::airing::aired;
+use singularr_sdk::numbers::{Source, at_tmdb};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 
@@ -269,6 +270,12 @@ impl Records<'_> {
             return Ok(h.body.clone());
         }
         match self.tmdb.get_json(path).await {
+            // What TMDB removed keeps the record it had: the title is still in the library.
+            Ok(None) if hit.as_ref().is_some_and(|h| h.body.is_some()) && self.left(path).await => {
+                tracing::info!(path, "TMDB has this record no more; the stored one stays");
+                store::gone(self.pool, path).await?;
+                Ok(hit.and_then(|h| h.body))
+            }
             Ok(body) => {
                 store::put(self.pool, path, body.as_ref()).await?;
                 Ok(body)
@@ -281,6 +288,26 @@ impl Records<'_> {
                 None => Err(upstream(e)),
             },
         }
+    }
+
+    /// Whether a path without an answer is one of a title that is gone: the title's own, or a season
+    /// of a show that has no record any more. A season taken out of a show that is there is none.
+    async fn left(&self, path: &str) -> bool {
+        let bare = path.split('?').next().unwrap_or(path);
+        let parts: Vec<&str> = bare.trim_start_matches('/').split('/').collect();
+        match parts.as_slice() {
+            ["movie" | "tv", id] => id.parse::<i64>().is_ok(),
+            ["tv", id, "season", _] if id.parse::<i64>().is_ok() => {
+                matches!(self.tmdb.get_json(&format!("/tv/{id}")).await, Ok(None))
+            }
+            _ => false,
+        }
+    }
+
+    /// Since when the title's source has no record of it, where the last one is kept.
+    pub async fn gone(&self, kind: TitleKind, tmdb: i64) -> AppResult<Option<DateTime<Utc>>> {
+        let key = localized(&title_path(kind, tmdb), &self.language);
+        Ok(store::gone_at(self.pool, &key).await?)
     }
 
     async fn need(&self, path: &str, ttl: i64, what: &str) -> AppResult<Value> {
@@ -1104,6 +1131,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
     let crew_total = crew_list.len();
     crew_list.truncate(CREW_MAX);
     let (watch, watch_services, watch_link) = streaming::availability(raw, region);
+    let there = at_tmdb(tmdb);
     TitleRecord {
         placed_files: Vec::new(),
         id: title_id(kind, tmdb),
@@ -1119,8 +1147,15 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
             .iter()
             .filter_map(|g| text(g, "name"))
             .collect(),
-        poster: image(raw, "poster_path"),
+        poster: image(raw, "poster_path").or_else(|| {
+            text(raw, "poster_url").filter(|u| u.starts_with("https://artworks.thetvdb.com/"))
+        }),
         backdrop: image(raw, "backdrop_path"),
+        details_from: match Source::of(tmdb) {
+            Source::Tmdb(_) => None,
+            other => Some(other.name().to_string()),
+        },
+        gone_since: None,
         poster_hash: None,
         backdrop_hash: None,
         ratings: Ratings {
@@ -1132,16 +1167,22 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
         },
         rating_sources: rating.into_iter().collect(),
         links: Links {
-            tmdb: format!("https://www.themoviedb.org/{kind_word}/{tmdb}"),
+            tmdb: there
+                .map(|id| format!("https://www.themoviedb.org/{kind_word}/{id}"))
+                .unwrap_or_default(),
             imdb: imdb
                 .as_deref()
                 .map(|id| format!("https://www.imdb.com/title/{id}/")),
             tvdb: tvdb.map(|id| format!("https://thetvdb.com/dereferrer/series/{id}")),
-            trakt: Some(format!(
-                "https://trakt.tv/search/tmdb/{tmdb}?id_type={trakt_kind}"
-            )),
-            letterboxd: (kind == TitleKind::Movie)
-                .then(|| format!("https://letterboxd.com/tmdb/{tmdb}/")),
+            trakt: there
+                .map(|id| format!("https://trakt.tv/search/tmdb/{id}?id_type={trakt_kind}")),
+            tvmaze: match Source::of(tmdb) {
+                Source::Tvmaze(id) => Some(format!("https://www.tvmaze.com/shows/{id}")),
+                _ => None,
+            },
+            letterboxd: there
+                .filter(|_| kind == TitleKind::Movie)
+                .map(|id| format!("https://letterboxd.com/tmdb/{id}/")),
             homepage: text(raw, "homepage"),
             watch: watch_link,
         },

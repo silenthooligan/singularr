@@ -53,7 +53,9 @@ fn post(
     delivery: Option<i64>,
 ) -> (String, Vec<(String, String)>, Value) {
     match compose(kind, &settings(kind, value), &notice(), delivery).unwrap() {
-        Message::Post { url, headers, body } => (url, headers, body),
+        Message::Post { url, headers, body } | Message::Put { url, headers, body } => {
+            (url, headers, body)
+        }
         Message::Mail(_) | Message::Push(_) => panic!("{} is no JSON post", kind.as_str()),
     }
 }
@@ -288,6 +290,76 @@ fn ntfy_telegram_pushover_and_gotify_get_their_own_forms() {
                 "client::notification": {"click": {"url": LINK}, "bigImageUrl": POSTER}
             }
         })
+    );
+}
+
+#[test]
+fn teams_matrix_pushbullet_and_apprise_get_their_own_shapes() {
+    let headline = "File upgraded: Breaking Bad (2008)";
+    let plain = format!("{SUMMARY}\nEpisode: S01E03\nQuality: WEBDL-1080p\nSize: 3.00 GB");
+
+    let flow = "https://example.webhook.office.com/workflows/abc?sig=secret";
+    let (to, headers, body) = post(ChannelType::Teams, json!({"url": flow}), Some(7));
+    assert_eq!((to.as_str(), headers.len()), (flow, 0));
+    assert_eq!(body["type"], "message");
+    let card = &body["attachments"][0];
+    assert_eq!(
+        card["contentType"],
+        "application/vnd.microsoft.card.adaptive"
+    );
+    assert_eq!(card["content"]["type"], "AdaptiveCard");
+    assert!(card.to_string().contains("Breaking Bad (2008)"));
+
+    let room = json!({"server": "https://matrix.example.org/", "room": "!abc:example.org",
+                      "token": "syt_token"});
+    let checked = settings(ChannelType::Matrix, room.clone());
+    let base = target(ChannelType::Matrix, &checked).unwrap();
+    let name = |delivery| match compose(ChannelType::Matrix, &checked, &notice(), delivery) {
+        Ok(Message::Put { url, .. }) => url,
+        _ => panic!("a room takes a PUT"),
+    };
+    // One name per delivery, so a retry is the same message. A test is a new one each time.
+    assert_eq!(name(Some(7)), format!("{base}/singularr-7-1795456800000"));
+    assert_eq!(name(Some(7)), name(Some(7)));
+    assert_ne!(name(None), name(None));
+    let (_, headers, body) = post(ChannelType::Matrix, room, Some(7));
+    assert_eq!(headers, [header("Authorization", "Bearer syt_token")]);
+    assert_eq!(
+        body["body"],
+        format!("{headline}\n{plain}\nOpen title: {LINK}")
+    );
+    assert_eq!(body["m.mentions"], json!({}));
+
+    let (to, headers, body) = post(
+        ChannelType::Pushbullet,
+        json!({"token": "o.abc", "tag": "media"}),
+        None,
+    );
+    assert_eq!(to, "https://api.pushbullet.com/v2/pushes");
+    assert_eq!(headers, [header("Access-Token", "o.abc")]);
+    assert_eq!(
+        body,
+        json!({"type": "link", "title": headline, "body": plain, "url": LINK, "channel_tag": "media"})
+    );
+
+    let own = "https://apprise.example.org/notify/media";
+    let (to, headers, body) = post(
+        ChannelType::Apprise,
+        json!({"url": own, "tag": "family", "user": "singularr", "password": "pass:word"}),
+        None,
+    );
+    assert_eq!(to, own);
+    assert_eq!(
+        headers,
+        [header(
+            "Authorization",
+            "Basic c2luZ3VsYXJyOnBhc3M6d29yZA=="
+        )]
+    );
+    assert_eq!(
+        body,
+        json!({"title": headline, "body": format!("{plain}\nOpen title: {LINK}"), "type": "success",
+               "format": "text", "tag": "family"})
     );
 }
 

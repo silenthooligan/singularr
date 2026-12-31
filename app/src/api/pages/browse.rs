@@ -17,11 +17,12 @@ use utoipa::{IntoParams, ToSchema};
 
 const PAGE_SIZE: i64 = 24;
 const SELECTION_ID: &str = "'local-movie-' || b.title_id::text";
-const VIEWS: [&str; 9] = [
+const VIEWS: [&str; 10] = [
     "all",
     "missing",
     "below",
     "editions",
+    "check",
     "recent",
     "unreleased",
     "monitored",
@@ -600,6 +601,10 @@ fn view_predicate(
         "missing" => b.push("(b.item->>'files')::bigint=0 AND b.item->>'state'<>'unreleased' AND COALESCE(jsonb_array_length(b.item->'nativeLibraries'),0)=0"),
         "below" => b.push("b.item->>'cutoffMet'='false'"),
         "editions" => b.push("(jsonb_array_length(b.item->'editions')>1 OR (b.item->>'files')::bigint>1)"),
+        "check" => b
+            .push("EXISTS(SELECT FROM copies c JOIN titles t ON t.id=c.title_id WHERE c.title_id=b.title_id AND ")
+            .push(crate::catalog::cuts::UNLIKE_LISTED)
+            .push(")"),
         "recent" => b.push("(b.item->>'added')::timestamptz >= ").push_bind(since),
         "unreleased" => b.push("b.item->>'state'='unreleased'"),
         "monitored" => b.push("b.item->>'monitored'='true'"),

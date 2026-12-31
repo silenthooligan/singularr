@@ -87,6 +87,17 @@ fn title_retry_preserves_the_exact_episode() {
     assert!(!retry.iter().any(|(k, _)| *k == "tmdbid"));
 }
 
+/// A show TMDB has no record of is asked for by its other ids, and never by a number of ours.
+#[test]
+fn a_number_of_another_source_is_not_sent_as_tmdb_s() {
+    let c=capabilities(br#"<caps><searching><tv-search available="yes" supportedParams="tmdbid,tvdbid,q,season,ep"/></searching></caps>"#).unwrap();
+    let mut q = query(false);
+    q.tmdb = singularr_sdk::numbers::Source::Tvdb(35).number();
+    let params = c.params(&q, true).unwrap();
+    assert!(params.contains(&("tvdbid", "35".into())), "{params:?}");
+    assert!(!params.iter().any(|(k, _)| *k == "tmdbid"), "{params:?}");
+}
+
 /// Each offer keeps the link a download client fetches beside it, out of its evidence: a
 /// torrent's magnet first, else its enclosure. A usenet offer takes no magnet. An address that is
 /// no `http`, `https` or `magnet` one is no link.

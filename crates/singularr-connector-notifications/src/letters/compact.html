@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
+<title>{{subject}}</title>
+<style>
+  a { color: #5b4a99; }
+  @media (prefers-color-scheme: dark) {
+    .page { background: #161311 !important; }
+    .ink { color: #f3ede5 !important; }
+    .soft { color: #c8bdb0 !important; }
+    .line { border-color: #463e36 !important; }
+    a { color: #cdbcfe !important; }
+  }
+</style>
+</head>
+<body class="page" style="margin:0;padding:0;background:#fdfbf8">
+<table class="page" role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#fdfbf8"><tr><td align="center" style="padding:24px 16px">
+<table role="presentation" width="560" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:560px;font-family:'DM Sans','Segoe UI',-apple-system,BlinkMacSystemFont,Roboto,Helvetica,Arial,sans-serif">
+<tr>
+  {{#poster}}<td valign="top" width="72" style="width:72px;padding:0 16px 20px 0"><img src="{{poster}}" width="56" alt="Poster of {{title}}" style="display:block;width:56px;height:auto;border:0;border-radius:3px"></td>{{/poster}}
+  <td valign="top" style="padding:0 0 20px">
+    <p class="ink" style="margin:0 0 4px;font-size:17px;line-height:24px;font-weight:700;color:#221c17">{{heading}}: {{title}}</p>
+    {{#details}}<p class="soft" style="margin:0 0 8px;font-size:14px;line-height:20px;color:#6a5d50">{{details}}</p>{{/details}}
+    <p class="ink" style="margin:0;font-size:15px;line-height:22px;color:#221c17">{{message}}{{#link}} <a href="{{link}}">{{button}}</a>{{/link}}</p>
+  </td>
+</tr>
+<tr><td class="line soft" colspan="2" style="border-top:1px solid #ddd2c4;padding:12px 0 0;font-size:13px;line-height:19px;color:#6a5d50">{{site}} sent this to {{person}}. <a href="{{stop}}">Choose which emails you get</a></td></tr>
+</table>
+</td></tr></table>
+</body>
+</html>

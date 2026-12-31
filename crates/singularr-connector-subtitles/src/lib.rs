@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use singularr_sdk::http::OutResponse;
 use singularr_sdk::model::TitleKind;
+use singularr_sdk::numbers::at_tmdb;
 use singularr_sdk::subtitles::{
     ACCOUNT_PATH, Allowance, Downloaded, FORMATS_PATH, OPENSUBTITLES_FILES_HOST, OfferTitle,
     SEARCH_PATH, SubtitleError, SubtitleFile, SubtitleOffer, SubtitleProvider, SubtitleQuery,
@@ -67,6 +68,7 @@ struct Attributes {
 struct Feature {
     tmdb_id: Option<i64>,
     parent_tmdb_id: Option<i64>,
+    parent_imdb_id: Option<i64>,
     season_number: Option<i32>,
     episode_number: Option<i32>,
 }
@@ -156,7 +158,10 @@ pub fn search_path(q: &SubtitleQuery, page: u32) -> String {
     }
     match (q.kind, q.episode) {
         (TitleKind::Show, Some((season, episode))) => args.extend([
-            ("parent_tmdb_id", q.tmdb.to_string()),
+            match (at_tmdb(q.tmdb), q.imdb) {
+                (None, Some(imdb)) => ("parent_imdb_id", imdb.to_string()),
+                _ => ("parent_tmdb_id", q.tmdb.to_string()),
+            },
             ("season_number", season.to_string()),
             ("episode_number", episode.to_string()),
         ]),
@@ -185,7 +190,10 @@ fn title_of(q: &SubtitleQuery, f: Option<&Feature>) -> OfferTitle {
     };
     let said = match q.episode {
         Some((season, episode)) => vec![
-            f.parent_tmdb_id.map(|id| id == q.tmdb),
+            match at_tmdb(q.tmdb) {
+                Some(ours) => f.parent_tmdb_id.map(|id| id == ours),
+                None => f.parent_imdb_id.zip(q.imdb).map(|(id, ours)| id == ours),
+            },
             f.season_number.map(|n| n == season),
             f.episode_number.map(|n| n == episode),
         ],
@@ -238,7 +246,9 @@ fn own(address: &str) -> bool {
 #[async_trait]
 impl SubtitleProvider for OpenSubtitles {
     async fn search(&self, wanted: &SubtitleQuery) -> Result<Vec<SubtitleOffer>, SubtitleError> {
-        if wanted.languages.is_empty() {
+        // A title no id here names cannot be asked for.
+        if wanted.languages.is_empty() || (at_tmdb(wanted.tmdb).is_none() && wanted.imdb.is_none())
+        {
             return Ok(Vec::new());
         }
         let mut out: Vec<SubtitleOffer> = Vec::new();

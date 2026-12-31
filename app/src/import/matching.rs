@@ -7,7 +7,7 @@
 use super::model::{FileRow, HAND, ImportRow};
 use crate::catalog::reading::names;
 use singularr_core::decision::{self, MatchedBy, Offer, Status, Wanted};
-use singularr_core::edition::{EditionList, EditionRead};
+use singularr_core::edition::{EditionList, EditionRead, lengths};
 use singularr_core::naming::parse_library_name;
 use singularr_core::release::{self, MediaKind, ParsedRelease};
 
@@ -291,6 +291,10 @@ fn movie(
                 } else {
                     editions.read_file(files[*i].name())
                 };
+                // Neither name says it: the edition that runs as long, where they are listed.
+                let runs = files[*i].probed().and_then(|p| p.seconds);
+                let runs = runs.filter(|_| !cut.marked).map(|s| s as i64);
+                let cut = lengths::read(editions, title.wanted.tmdb, runs).unwrap_or(cut);
                 found.push((*i, t.by, cut));
             }
             Err(why) => unmatch(&mut files[*i], &why),

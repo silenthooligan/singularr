@@ -80,8 +80,9 @@ episodes and their availability. Your request history shows the exact episode yo
   version; History compares the versions and restores one.
 - **Playback** shows who is watching, the title, the player and how the stream is delivered. Inspect the session for transcoding details when the server supplies them. Use **Watch history** to review past sessions. The owner can see client addresses and estimated locations. Singularr updates the DB-IP IP to City Lite database monthly unless disabled. IP geolocation by [DB-IP](https://db-ip.com).
 - **Calendar:** episodes and movies by air and release date.
-- **Notifications:** a choice of channels per event: Slack, Discord, email, webhooks, ntfy, Telegram,
-  Pushover and Gotify. Webhooks use at-least-once delivery. If a receiver acts but its reply
+- **Notifications:** a choice of channels per event: your own devices, Slack, Discord, Microsoft
+  Teams, Matrix, email, webhooks, ntfy, Telegram, Pushover, Pushbullet, Gotify and Apprise. Each can
+  keep to some libraries or people, stay quiet at night, or send one message a day. Webhooks use at-least-once delivery. If a receiver acts but its reply
   arrives after the two-minute attempt expires, Singularr can send the same event again.
   All three attempts use the same `Singularr-Delivery` header. Commit that identifier with
   local changes in one transaction, or pass it as an idempotency key to the service you call.

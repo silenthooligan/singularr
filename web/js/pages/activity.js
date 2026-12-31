@@ -183,6 +183,10 @@
     if (f.state === 'named' && f.destination) return path('Planned destination', f.destination);
     return f.target ? path('Target name', f.target) : '';
   };
+  /* A better file held for the owner: as asked for, or since its running time is another cut's. */
+  const heldUpgrade = (f, imp) => (imp.wait === 'upgrade_held' && f.reason === 'Upgrade held') || (imp.wait === 'other_length' && f.reason === 'Different running time');
+  MQ.heldUpgrade = heldUpgrade;
+  const runs = x => html`This file runs <b>${fmt.dur(Math.round(x.file / 60))}</b>, the current one <b>${fmt.dur(Math.round(x.held / 60))}</b>. It may be another edition.`;
   const importFile = (f, imp, history) => {
     const [word, tone, why] = fileState(f, imp);
     const d = f.decision;
@@ -195,11 +199,12 @@
       ${importLocation(f)}
       ${f.mode === 'Replace' && MQ.caller?.kind === 'owner' ? html`${path('Previous path', d?.replaced?.path)}
         <div data-recovery="${f.ordinal}" role="status">Checking recovery details…</div>` : ''}
-      ${!history && MQ.caller?.kind === 'owner' && imp.wait === 'upgrade_held' && f.reason === 'Upgrade held' && matchMedia('(min-width: 901px)').matches
+      ${!history && MQ.caller?.kind === 'owner' && heldUpgrade(f, imp) && matchMedia('(min-width: 901px)').matches
         ? d?.replaced ? html`${path('Current file', d.replaced.path)}
           <button type="button" class="mq-btn mq-btn--sm" data-review-upgrade="${f.ordinal}">Review replacement</button>`
           : html`<p>Keep the current file. Singularr needs one matching movie cut or exact episode to offer replacement.</p>` : ''}
       ${why ? html`<p class="ac-import-why" data-tone="${tone}">${why}</p>` : ''}
+      ${!history && d?.lengths ? html`<p class="ac-import-lengths">${runs(d.lengths)} <b>Match files</b> keeps both.</p>` : ''}
       ${!history && imp.notReplaced && f.reason === 'Upgrade held' ? html`<p class="ac-import-why" data-tone="warn">Not replaced automatically: ${imp.notReplaced}</p>` : ''}
     </article>`;
   };
@@ -252,6 +257,7 @@
         ${path(`Current · ${fmt.size(review.original.size)}`, review.original.path)}
         ${path(`Incoming · ${fmt.size(review.bytes)}`, review.source)}
         ${path('After replacement', review.destination)}
+        ${review.lengths ? html`<p role="status">${runs(review.lengths)} To keep both, cancel and use <b>Match files</b>.</p>` : ''}
         <p>Singularr verifies the new file and keeps the original. <b>Replaced files</b> on Wanted can bring it back.</p>
         <p role="alert"></p></div>`,
       foot:html`<button class="mq-btn" type="button" data-close>Cancel</button><button class="mq-btn mq-btn--primary" type="button" data-replace>Replace and keep original</button>`});

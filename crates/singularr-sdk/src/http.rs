@@ -1938,7 +1938,8 @@ fn posts(paths: &[&str]) -> Calls {
 pub const TARGET_ADDRESS: &str = "(channel address)";
 
 /// One address a notification channel posts to: the exact URL, with its scheme, host, port,
-/// path and query. POST to it passes; nothing else passes because of it.
+/// path and query. POST to it passes; nothing else passes because of it. A target of
+/// [`Target::numbered`] takes a PUT of one name below its address instead, and no POST.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Target {
     /// Who posts there, for logs and metrics: `notify:slack`.
@@ -1947,6 +1948,8 @@ pub struct Target {
     /// The name its waits are kept under (a `Retry-After`, the rate's spacing), when it is not
     /// its label: a target made for one call waits alone and is counted with its kind.
     waits: Option<String>,
+    /// Each message is a PUT of its own name below the address (Matrix).
+    numbered: bool,
 }
 
 impl Target {
@@ -1962,7 +1965,15 @@ impl Target {
             label: label.to_string(),
             url: parsed,
             waits: None,
+            numbered: false,
         })
+    }
+
+    /// The same address, for a service that takes each message under a name of its own: a PUT of
+    /// one path segment below it, so the same message sent again stays one message.
+    pub fn numbered(mut self) -> Target {
+        self.numbered = true;
+        self
     }
 
     /// The same target, its waits kept under `name` while logs and metrics count it under its
@@ -1983,7 +1994,20 @@ impl Target {
     }
 
     fn takes(&self, method: Method, url: &Url) -> bool {
-        method == Method::Post && self.url == *url
+        if !self.numbered {
+            return method == Method::Post && self.url == *url;
+        }
+        let name = url
+            .path()
+            .strip_prefix(self.url.path())
+            .and_then(|rest| rest.strip_prefix('/'));
+        method == Method::Put
+            && self.url.origin() == url.origin()
+            && self.url.username() == url.username()
+            && self.url.password() == url.password()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && name.is_some_and(|name| !name.is_empty() && !name.contains('/'))
     }
 }
 

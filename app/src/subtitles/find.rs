@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use singularr_core::flow::languages::{LANGUAGES, terminology};
 use singularr_core::release::parse;
 use singularr_core::subtitle::{Offered, Points, Score, Video, score};
+use singularr_sdk::numbers::at_tmdb;
 use singularr_sdk::subtitles::{
     OfferTitle, SubtitleError, SubtitleOffer, SubtitleProvider, SubtitleQuery,
 };
@@ -132,11 +133,31 @@ pub fn scored(release: &str, edition: Option<&str>, known: &Known) -> Video {
     }
 }
 
+/// IMDb's number of a video's show that TMDB has no record of: what a provider knows it by.
+pub async fn imdb_of(
+    conn: &mut PgConnection,
+    video: &VideoRow,
+) -> Result<Option<i64>, sqlx::Error> {
+    if at_tmdb(video.tmdb_id).is_some() {
+        return Ok(None);
+    }
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT imdb_id FROM titles WHERE kind=$1 AND tmdb_id=$2 AND imdb_id IS NOT NULL
+         ORDER BY id LIMIT 1",
+    )
+    .bind(&video.kind)
+    .bind(video.tmdb_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(id.and_then(|id| id.trim_start_matches("tt").parse().ok()))
+}
+
 /// Everything the provider has for these wants of one video. One question for the dialogue in every
 /// language, one more for the foreign parts.
 pub async fn offers(
     provider: &dyn SubtitleProvider,
     video: &VideoRow,
+    imdb: Option<i64>,
     known: &Known,
     wants: &[&Want],
     machine: bool,
@@ -159,6 +180,7 @@ pub async fn offers(
         let query = SubtitleQuery {
             kind,
             tmdb: video.tmdb_id,
+            imdb,
             episode: video.episode(),
             languages,
             forced,

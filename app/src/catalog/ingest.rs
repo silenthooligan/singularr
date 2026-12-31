@@ -71,6 +71,8 @@ pub struct TitleContext<'a> {
     pub tags: &'a [String],
     /// The title's original language, as an English name.
     pub original_language: Option<&'a str>,
+    /// A movie's TMDB id: how long its editions run is listed by it.
+    pub movie: Option<i64>,
 }
 
 /// What Singularr makes of one file.
@@ -136,6 +138,11 @@ pub trait Assess: Send + Sync {
 
     /// The key of the default edition, the one a copy with no marker belongs to.
     fn default_edition(&self) -> String;
+
+    /// The editions names are read by.
+    fn editions(&self) -> &singularr_core::EditionList {
+        singularr_core::EditionList::shipped()
+    }
 
     fn assess(&self, file: &FileFacts, title: &TitleContext<'_>) -> Assessment;
     fn assess_with_tag(

@@ -25,13 +25,12 @@ pub struct ProviderSet {
 
 impl ProviderSet {
     pub fn from_config(config: &Config, out: &Outbound) -> Self {
-        let tmdb = Arc::new(Tmdb::new(config.tmdb_token.clone(), out.clone()));
+        let tvdb = Arc::new(tvdb::connect(config.tvdb_key.clone(), out.clone()));
+        let tvmaze = Arc::new(tvmaze::connect(out.clone()));
+        let tmdb = Tmdb::new(config.tmdb_token.clone(), out.clone());
+        let tmdb = Arc::new(tmdb.beside(tvdb.clone(), tvmaze.clone()));
         ProviderSet {
-            providers: vec![
-                tmdb.clone(),
-                Arc::new(tvdb::connect(config.tvdb_key.clone(), out.clone())),
-                Arc::new(tvmaze::connect(out.clone())),
-            ],
+            providers: vec![tmdb.clone(), tvdb, tvmaze],
             tmdb,
             lists: out.clone(),
             locale: Locale::new("en-US", &config.watch_region),

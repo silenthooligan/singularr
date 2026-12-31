@@ -18,6 +18,9 @@ from test_plex_runtime import PYTHON, eventually
 TITLES = {"movie": 603, "show": 42}
 SERVICE = "/test_native_delivery.py"
 SOCKET = "/run/singularr-placement"
+# A real mail server that keeps what it takes: STARTTLS and a sign-in are required.
+MAILPIT = "axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721"
+MAIL_API = "http://mail:8025/api/v1"
 
 
 def ready(host):
@@ -58,6 +61,57 @@ def collect(kind, retry):
     assert decision["action"] == "take", (kind, decision["action"], decision.get("reason"),
                                           list(decision.keys()), len(collected["results"]["offers"]))
     assert collected["results"]["offers"][decision["offer"]]["name"] == expected, "Wrong collected winner"
+
+
+def configure_mail():
+    """The owner's email channel, and mail to the people who request by the same server."""
+    settings = {"host": "mail", "port": 1025, "security": "starttls", "user": "singularr",
+                "password": os.environ["MAIL_FIXTURE"], "from": "Singularr <singularr@example.org>",
+                "to": "owner@example.org"}
+    channel = owner("/notifications/channels", "POST", {
+        "type": "email", "name": "Household mail", "settings": settings, "events": ["request.created"]}, 201)
+    rules = owner("/requests/letters")["rules"]
+    assert rules["server"] is None and "approved" in rules["letters"] and "available" in rules["letters"]
+    change = dict(rules, server=channel["id"], words={"available": {"message": "Enjoy {{title}} tonight."}})
+    assert owner("/requests/letters", "PUT", change) is True
+    owner("/requests/letters", "PUT", change, expected=409)
+
+
+def inbox(address):
+    with urlopen(MAIL_API + "/messages?limit=200", timeout=10) as response:
+        listed = json.load(response)["messages"]
+    mails = []
+    for row in listed:
+        if [to["Address"] for to in row["To"]] == [address]:
+            with urlopen(MAIL_API + "/message/" + row["ID"], timeout=10) as response:
+                mails.append(json.load(response))
+    return mails
+
+
+def verify_mail():
+    """What arrived at the mail server: each person's own updates, once, at their Plex address."""
+    names = ("Fixture Film (1999)", "Fixture series (2021)")
+    due = sorted(f"{what}: {name}" for what in ("Request approved", "Ready to watch") for name in names)
+    mine = eventually("the viewer's mails", lambda: (lambda got: got if len(got) >= len(due) else None)(
+        inbox("viewer55001@example.net")), seconds=90)
+    assert sorted(m["Subject"] for m in mine) == due, sorted(m["Subject"] for m in mine)
+    for mail in mine:
+        name = mail["Subject"].split(": ")[1]
+        path = "/movie/603" if name == names[0] else "/show/42"
+        ready = mail["Subject"].startswith("Ready")
+        assert mail["From"]["Address"] == "singularr@example.org" and not mail["Cc"] and not mail["Bcc"]
+        for body in (mail["Text"], mail["HTML"]):
+            assert name in body and PORTAL_ORIGIN + "/requests/updates#email" in body
+            assert (f"Enjoy {name} tonight." in body) == ready
+            assert PORTAL_ORIGIN + (path if ready else "/requests") in body
+        assert mail["HTML"].lstrip().lower().startswith("<!doctype html")
+        assert "<script" not in mail["HTML"].lower() and "{{" not in mail["HTML"] + mail["Text"]
+    told = [m["Subject"] for m in inbox("owner@example.org")]
+    assert any("Fixture" in subject for subject in told), told
+    # The address is shown to its person as its first letter and its domain, and to no one else.
+    assert "v\u2026@example.net" in page("/requests/updates")[1]
+    people = owner("/requests/letters")["people"]
+    assert people["reached"] >= 1 and "55001" not in json.dumps(people)
 
 
 def switch(local):
@@ -165,7 +219,7 @@ def sidecars(node):
 
 
 def exercise(action, kind=None, identity=None, state=None):
-    if action in ("submit", "read", "notices", "recovery", "exercise-rules", "report"):
+    if action in ("submit", "read", "notices", "recovery", "exercise-rules", "report", "mailed"):
         os.environ["VIEWER"] = (STATE / "viewer-session").read_text()
     if action == "configure":
         eventually("workspace readiness", lambda: ready("workspace"))
@@ -174,6 +228,9 @@ def exercise(action, kind=None, identity=None, state=None):
         answer = owner("/requests/viewers/55001", "PUT", {"allowed": True, "displayName": "Fixture viewer"})
         assert answer["allowed"] and answer["plexAccountId"] == "55001"
         switch(True)
+        configure_mail()
+    elif action == "mailed":
+        verify_mail()
     elif action == "login":
         eventually("portal readiness", lambda: ready("portal"))
         session = signin(55001, True)
@@ -399,11 +456,12 @@ def identity_check(sql, kind, identity, library):
 def run(image, folder):
     # The job cleanup can still identify our resources if cancellation skips finally.
     label = "singularr-delivery-" + os.environ.get("SINGULARR_CHECK_PREFIX", "") + secrets.token_hex(7)
-    pg, app, portal, services, worker = (label + s for s in ("-db", "-app", "-portal", "-services", "-worker"))
+    pg, app, portal, services, worker, mail = (
+        label + s for s in ("-db", "-app", "-portal", "-services", "-worker", "-mail"))
     storage, ipc, config, data, staging, setup = (label + s for s in (
         "-storage", "-ipc", "-config", "-data", "-staging", "-setup"))
     credentials = {k: secrets.token_hex(32) for k in (
-        "DATABASE", "PORTAL", "OWNER_EDGE", "SESSION", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE")}
+        "DATABASE", "PORTAL", "OWNER_EDGE", "SESSION", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE", "MAIL_FIXTURE")}
 
     def docker(*args, check=True, source=None):
         result = subprocess.run(["docker", *map(str, args)], input=source, capture_output=True, text=True)
@@ -451,7 +509,7 @@ def run(image, folder):
         phase("read", kind, identity, status)
         print(f"Owner and viewer both read {kind} {identity} as {status}", flush=True)
 
-    ca, leaf, key = certificates(folder, ("api.themoviedb.org", "plex.tv"))
+    ca, leaf, key = certificates(folder, ("api.themoviedb.org", "plex.tv", "mail"))
     # Finish each Matroska file on seekable storage so the importer sees
     # its duration. Distinct inputs detect swapped or overwritten files.
     clips = [folder / (name + ".mkv") for name in ("neighbor", "movie", "show")]
@@ -481,13 +539,21 @@ def run(image, folder):
         docker("create", "--network", label, "--network-alias", "plex", "--network-alias", "feed",
                "--network-alias", "downloads", "--network-alias", "api.themoviedb.org", "--network-alias", "plex.tv", "--name", services,
                "-v", storage + ":/library:ro", "-v", staging + f":{ROOT}:ro",
-               *env({k: credentials[k] for k in ("OWNER_EDGE", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE")}),
+               *env({k: credentials[k] for k in (
+                   "OWNER_EDGE", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE", "MAIL_FIXTURE")}),
                "-e", "SINGULARR_TEST_MOVIE_4K=" + str(int(UHD)), PYTHON, "python", "/native_delivery_services.py")
         for script in ("native_delivery_services.py", "test_native_delivery.py", "test_episode_delivery.py", "test_plex_runtime.py", "test_native_viewers.py", "episode_services.py"):
             docker("cp", Path(__file__).with_name(script), services + ":/" + script)
         for file, name in ((leaf, "service.crt"), (key, "service.key")):
             docker("cp", file, services + ":/tmp/" + name)
         docker("start", services)
+        docker("create", "--network", label, "--network-alias", "mail", "--name", mail, *env({
+            "MP_SMTP_AUTH": "singularr:" + credentials["MAIL_FIXTURE"], "MP_SMTP_REQUIRE_STARTTLS": "true",
+            "MP_SMTP_TLS_CERT": "/service.crt", "MP_SMTP_TLS_KEY": "/service.key",
+            "MP_DISABLE_VERSION_CHECK": "true"}), os.environ.get("SINGULARR_TEST_MAIL_IMAGE", MAILPIT))
+        for file, name in ((leaf, "service.crt"), (key, "service.key")):
+            docker("cp", file, mail + ":/" + name)
+        docker("start", mail)
         peer = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", services)
 
         # Set up the two media mounts without giving the running fixture,
@@ -591,6 +657,8 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
         assert docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", worker) == "none"
         assert sql("SELECT has_table_privilege('singularr_requests','request_viewer_grants','UPDATE')") == "f"
         phase("login")
+        kept = sql("SELECT count(*) FROM request_current_addresses WHERE plex_account_id=55001")
+        assert kept == "1", "The sign-in kept no address: " + docker("logs", portal)[-900:]
         if browser:
             desktop("viewer")
         assert sql("SELECT count(*) FROM seerr_users") == "0"
@@ -722,6 +790,16 @@ video.with_name("Another cut.en.srt").write_text("other")
                   AND e.body->>'act'=i.grab_act_id::text WHERE i.intent_id={identity}""")
             phase("history", kind, identity, keys)
             phase("notices", kind, identity)
+        letters = """SELECT string_agg(concat_ws(' ', u.stage, coalesce(l.state, 'no letter'), l.attempts), ', ' ORDER BY u.id)
+            FROM request_updates u LEFT JOIN request_letters l ON l.update_id=u.id"""
+        try:
+            phase("mailed")
+        except RuntimeError:
+            print("Letters: " + sql(letters), flush=True)
+            raise
+        with_address = "SELECT count(*) FROM request_addresses WHERE request_addresses::text LIKE '%viewer55001@%'"
+        assert sql(with_address) == "0", "An address is readable in the database"
+        print("A real mail server took each update once, over STARTTLS, for the address Plex confirmed.", flush=True)
         assert docker("exec", services, "cat", ADDS).splitlines() == ["1", "2", "3"]
         if UHD:
             phase("report", "movie", seen["movie"])
@@ -780,7 +858,7 @@ print(json.dumps(paths))
         print("Native delivery passed Extended retry, wrong edition hold, episode isolation, placement, both receipts and Plex availability.")
         print("Reboots preserved both placement receipts, delivery histories, decisions and original file hashes.")
     finally:
-        docker("rm", "-fv", label + "-desktop", portal, app, worker, services, setup, pg, check=False)
+        docker("rm", "-fv", label + "-desktop", portal, app, worker, services, mail, setup, pg, check=False)
         docker("volume", "rm", storage, ipc, config, data, staging, check=False)
         docker("network", "rm", label, check=False)
 

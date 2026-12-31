@@ -14,7 +14,9 @@
 //! one sign-in carries it, and no other sign-in's call does. plex.tv answers a PIN to whoever
 //! has its number and its client identifier, so the identifier is known to the browser of that
 //! sign-in and to this server alone. The token is used for the account and the sign-out and
-//! dropped: it is never stored or logged. The email address plex.tv sends is not read.
+//! dropped: it is never stored or logged. The email address plex.tv sends is read only when
+//! Plex has confirmed it. It is sealed for the full process at once (`requests::store::letters`)
+//! and never logged; where this installation sends no email it is dropped.
 
 use crate::core::outbound::{
     Body, OutRequest, Outbound, OutboundError, PLEX_PIN_PATH, PLEX_SIGN_OUT_PATH, PLEX_TV_HOST,
@@ -41,10 +43,23 @@ pub struct Pin {
 }
 
 /// The Plex account a sign-in named.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlexAccount {
     pub id: i64,
     pub username: Option<String>,
+    /// Its address, when Plex has confirmed that it is the person's.
+    pub email: Option<String>,
+}
+
+/// The address is never in a log line.
+impl std::fmt::Debug for PlexAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlexAccount")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("email", &self.email.as_ref().map(|_| "given"))
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -55,12 +70,27 @@ struct RawPin {
     auth_token: Option<String>,
 }
 
-/// The account as plex.tv sends it. `email` is not read.
+/// The account as plex.tv sends it. Its address and whether that is confirmed can have any form:
+/// a sign-in never fails for them.
 #[derive(Deserialize)]
 struct RawUser {
     id: Option<i64>,
     username: Option<String>,
     title: Option<String>,
+    #[serde(default)]
+    email: serde_json::Value,
+    #[serde(default)]
+    confirmed: serde_json::Value,
+}
+
+impl RawUser {
+    fn confirmed_email(&self) -> Option<String> {
+        let confirmed = self.confirmed == true || self.confirmed == 1;
+        let address = self.email.as_str().filter(|_| confirmed)?;
+        crate::core::smtp::Mailbox::parse(address)
+            .ok()
+            .map(|_| address.trim().to_string())
+    }
 }
 
 pub struct PlexSignIn {
@@ -133,12 +163,17 @@ impl PlexSignIn {
             .id
             .filter(|n| *n > 0)
             .ok_or_else(|| PlexError::Decode("the account has no id".to_string()))?;
+        let email = raw.confirmed_email();
         let username = raw
             .username
             .or(raw.title)
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty() && !n.contains('@'));
-        Ok(PlexAccount { id, username })
+        Ok(PlexAccount {
+            id,
+            username,
+            email,
+        })
     }
 
     /// Only the viewer's current shared media servers. Ignore addresses, friends,
@@ -270,7 +305,7 @@ mod tests {
             200,
             r#"{"id": 4242, "code": "abcd1234", "authToken": "plex-token"}"#,
         );
-        recorded.answer(Method::Get, "https://plex.tv/api/v2/user", 200, r#"{"id": 1000007, "uuid": "u", "username": "brightfriend", "email": "friend@example.org"}"#);
+        recorded.answer(Method::Get, "https://plex.tv/api/v2/user", 200, r#"{"id": 1000007, "uuid": "u", "username": "brightfriend", "email": "friend@example.org", "confirmed": true}"#);
         recorded.answer(
             Method::Delete,
             "https://plex.tv/api/v2/users/signout",
@@ -292,9 +327,11 @@ mod tests {
             account,
             PlexAccount {
                 id: 1_000_007,
-                username: Some("brightfriend".to_string())
+                username: Some("brightfriend".to_string()),
+                email: Some("friend@example.org".to_string())
             }
         );
+        assert!(!format!("{account:?}").contains("friend@"));
         p.sign_out("client-1", token).await.unwrap();
         assert_eq!(
             recorded.methods_seen(),
@@ -311,6 +348,35 @@ mod tests {
             "https://requests.example.org/signin/plex",
         );
         assert!(url.starts_with("https://app.plex.tv/auth#?clientID=client-1&code=abcd1234&forwardUrl=https%3A%2F%2Frequests.example.org%2Fsignin%2Fplex"));
+    }
+
+    /// Only an address that Plex confirmed is the person's own.
+    #[test]
+    fn an_address_counts_only_when_plex_confirmed_it() {
+        let read = |body: &str| {
+            serde_json::from_str::<RawUser>(body)
+                .unwrap()
+                .confirmed_email()
+        };
+        let given = Some("friend@example.org".to_string());
+        assert_eq!(
+            read(r#"{"id":7,"email":"friend@example.org","confirmed":true}"#),
+            given
+        );
+        assert_eq!(
+            read(r#"{"id":7,"email":"friend@example.org","confirmed":1}"#),
+            given
+        );
+        for none in [
+            r#"{"id":7,"email":"friend@example.org","confirmed":false}"#,
+            r#"{"id":7,"email":"friend@example.org"}"#,
+            r#"{"id":7,"email":"","confirmed":true}"#,
+            r#"{"id":7,"email":null,"confirmed":true}"#,
+            r#"{"id":7,"email":{"a":1},"confirmed":"yes"}"#,
+            r#"{"id":7,"email":"a@example.org, b@example.org","confirmed":true}"#,
+        ] {
+            assert_eq!(read(none), None, "{none}");
+        }
     }
 
     #[tokio::test]

@@ -223,6 +223,34 @@ async fn a_held_notification_waits_and_is_delivered_after_the_resume() {
             .await
             .unwrap();
     assert_eq!(waiting, ["pending"]);
+    // What waited for a channel's own time stays as well, however long ago its time was.
+    let evening = n
+        .create(
+            &ChannelInput {
+                rules: serde_json::from_value(json!({"daily": "08:00", "problemsNow": false}))
+                    .unwrap(),
+                ..mail_channel()
+            },
+            "user:owner@example.com",
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO notification_held (channel_id, event_id, event, notice, due_at)
+         SELECT $1, event_id, event, notice, now() - interval '3 days'
+         FROM notification_deliveries WHERE channel_id = $2",
+    )
+    .bind(evening.id)
+    .bind(channel.id)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let release = async || {
+        n.release(&Plain.workspace(), chrono::Utc::now())
+            .await
+            .unwrap()
+    };
+    assert_eq!(release().await, 0);
 
     let resumed = hold::resume(
         &t.pool,
@@ -235,6 +263,7 @@ async fn a_held_notification_waits_and_is_delivered_after_the_resume() {
     assert!(matches!(resumed, hold::Resumed::Ended(_)), "{resumed:?}");
     assert_eq!(n.send_due(chrono::Utc::now()).await.unwrap(), 1);
     assert_eq!(mails.sent().len(), 1);
+    assert_eq!(release().await, 1);
     t.drop_db().await;
 }
 

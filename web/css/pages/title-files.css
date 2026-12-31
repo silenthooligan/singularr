@@ -20,6 +20,10 @@
   .tf tr:last-child td { border-block-end: 0; }
   .tf small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
   .tf [data-held] td:nth-child(2) { color: var(--text-2); }
+  .tf-edition { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-start: 8px; min-inline-size: 0; color: var(--text-2); font-size: var(--fs-sm); }
+  .tf-edition select { min-inline-size: 0; max-inline-size: 100%; }
+  .tf-edition .mq-input { inline-size: 200px; }
+  .tf .tf-off { margin-block-start: 6px; color: var(--warn); }
   .tf-access { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
   .tf-stop { display: flex; align-items: flex-start; gap: 10px; inline-size: fit-content; }
   .tf-stop[hidden], .tf-changes:empty { display: none; }
@@ -29,7 +33,7 @@
   .tf .tf-problem { color: var(--bad); }
   @media (max-width: 900px) {
     .mq-dialog:has(.tf) { inline-size: 100%; }
-    .tf-bar :is(select, .mq-btn), .tf-bar .mq-seg button, .tf-move select, .tf-changes .mq-btn { block-size: 44px; }
+    .tf-bar :is(select, .mq-btn), .tf-bar .mq-seg button, .tf-move select, .tf-edition :is(select, .mq-input, .mq-btn), .tf-changes .mq-btn { block-size: 44px; }
     .tf-list { max-block-size: none; overflow: visible; }
     /* A row becomes a block beside its box: the file, its new name, its status. */
     .tf thead th:not(:first-child) { display: none; }

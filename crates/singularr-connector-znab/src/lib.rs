@@ -9,6 +9,7 @@ use singularr_sdk::{
         IndexerSource, ReleaseLink,
     },
     kinds::EngineError,
+    numbers::at_tmdb,
 };
 use std::{
     collections::HashSet,
@@ -52,8 +53,10 @@ impl Mode {
         self.available == Some(true) && self.params.iter().any(|a| a == p)
     }
     fn identifier(&self, q: &IndexerQuery) -> Option<(&'static str, String)> {
-        if self.has("tmdbid") {
-            return Some(("tmdbid", q.tmdb.to_string()));
+        if self.has("tmdbid")
+            && let Some(id) = at_tmdb(q.tmdb)
+        {
+            return Some(("tmdbid", id.to_string()));
         }
         if self.has("tvdbid")
             && let Some(id) = q.tvdb

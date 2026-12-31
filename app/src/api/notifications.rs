@@ -27,9 +27,10 @@ use crate::notify::message;
 use crate::notify::model::{
     self, Card, ChannelType, EVENTS, Fact, GROUPS, KINDS, Notice, label_of,
 };
+use crate::notify::rules::Rules;
 use crate::notify::service::{
     ChangeError, ChannelInput, ChannelPatch, Describe, ReplayDelivery, TestInput, TestOutcome,
-    checked_of,
+    Workspace, checked_of,
 };
 use crate::notify::store::{ChannelRow, DeliveryRow};
 use crate::settings::Settings;
@@ -88,7 +89,8 @@ pub struct OptionView {
 /// A type of channel with the fields its form is drawn from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TypeView {
-    /// `slack`, `discord`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`, `gotify`, `push`.
+    /// `slack`, `discord`, `teams`, `matrix`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`,
+    /// `pushbullet`, `gotify`, `apprise`, `push`.
     #[serde(rename = "type")]
     pub kind: String,
     pub label: String,
@@ -130,7 +132,7 @@ pub struct DeliveryView {
     pub id: i64,
     pub channel: i64,
     pub channel_name: Option<String>,
-    /// The event (`file.upgraded`), or `test`.
+    /// The event (`file.upgraded`), `summary` (several events in one message), or `test`.
     pub event: String,
     pub label: String,
     /// The first line of the message.
@@ -152,6 +154,14 @@ pub struct DeliveryView {
     /// Owner confirmation for one replay of this signed delivery. Absent when unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayDelivery>,
+}
+
+/// The messages that wait for a channel's own time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct HeldView {
+    pub count: i64,
+    /// When they go, as one message. None while it is reckoned again.
+    pub until: Option<DateTime<Utc>>,
 }
 
 /// A channel as an answer shows it: its settings without its secrets, and which secrets are
@@ -176,6 +186,11 @@ pub struct ChannelView {
     pub events: Vec<String>,
     /// `movie`, `show`; none: both.
     pub kinds: Vec<String>,
+    /// What else narrows it, and when it is told. Without the people when a key asks.
+    pub rules: Rules,
+    /// What waits for the end of its quiet hours or for its daily message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldView>,
     /// Where it sends, in words that hold no secret.
     pub destination: String,
     /// `ok` (its last delivery was sent), `failing` (its last delivery failed), `off`
@@ -203,6 +218,12 @@ pub struct NotificationsView {
     pub events: Vec<EventView>,
     /// The kinds a channel may narrow to.
     pub kinds: Vec<Named>,
+    /// The libraries a channel may narrow to.
+    pub libraries: Vec<Named>,
+    /// The people a channel may narrow the requests to, by the name on their requests. Only
+    /// returned to the owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<String>,
     pub channels: Vec<ChannelView>,
     /// The newest deliveries, newest first.
     pub deliveries: Vec<DeliveryView>,
@@ -239,10 +260,10 @@ pub struct WebhookDocument {
     /// Null for a test or a stored notice with no event sequence.
     #[schema(rename = "eventId")]
     pub event_id: Option<String>,
-    /// The event: `file.upgraded`, or `test`.
+    /// The event: `file.upgraded`, `summary` for several events in one message, or `test`.
     pub event: String,
     pub label: String,
-    /// The group's id, or `test`.
+    /// The group's id, `summary` or `test`.
     pub group: String,
     pub test: bool,
     pub at: DateTime<Utc>,
@@ -256,7 +277,7 @@ pub struct WebhookDocument {
     pub facts: Vec<Fact>,
     /// The title's page, when the workspace address is set.
     pub link: Option<String>,
-    /// The journal event, or null for a test. Demand reports use a system actor to keep the reporter private.
+    /// The journal event, or null for a test and for a summary. Demand reports use a system actor to keep the reporter private.
     pub journal: Option<JournalEvent>,
 }
 
@@ -344,7 +365,8 @@ fn reads_words(caller: &Caller) -> bool {
 /// A delivery as an answer shows it. `words`: its status and the destination's words are shown.
 fn delivery_view(d: &DeliveryRow, channel: Option<&ChannelRow>, words: bool) -> DeliveryView {
     let shown = words;
-    let private = !words && d.event == "request.updates";
+    // A summary may name what a private event is about.
+    let private = !words && matches!(d.event.as_str(), "request.updates" | model::SUMMARY);
     let notice: Option<Notice> = if private {
         None
     } else {
@@ -377,7 +399,15 @@ fn delivery_view(d: &DeliveryRow, channel: Option<&ChannelRow>, words: bool) -> 
     }
 }
 
-fn channel_view(row: &ChannelRow, last: Option<&DeliveryRow>, words: bool) -> ChannelView {
+/// A channel's messages that wait, as the store counts them.
+type Waiting = (i64, Option<DateTime<Utc>>);
+
+fn channel_view(
+    row: &ChannelRow,
+    last: Option<&DeliveryRow>,
+    held: Option<&Waiting>,
+    words: bool,
+) -> ChannelView {
     let kind = ChannelType::parse(&row.kind);
     let checked = checked_of(row);
     let state = match last {
@@ -402,6 +432,15 @@ fn channel_view(row: &ChannelRow, last: Option<&DeliveryRow>, words: bool) -> Ch
         secrets: kind.map(|k| checked.set(k)).unwrap_or_default(),
         events: row.events.clone(),
         kinds: row.kinds.clone(),
+        rules: Rules {
+            people: if words {
+                row.rules.people.clone()
+            } else {
+                Vec::new()
+            },
+            ..row.rules.clone()
+        },
+        held: held.map(|&(count, until)| HeldView { count, until }),
         destination: kind
             .filter(|_| !hide_mail)
             .map(|k| model::destination(k, &checked))
@@ -429,13 +468,19 @@ async fn channels_by_id(state: &AppState) -> AppResult<HashMap<i64, ChannelRow>>
 /// One channel's record, with its last delivery.
 async fn one(state: &AppState, row: &ChannelRow, caller: &Caller) -> AppResult<ChannelView> {
     let last = state.notify.last_ended().await?;
-    Ok(channel_view(row, last.get(&row.id), reads_words(caller)))
+    let held = state.notify.held().await?;
+    Ok(channel_view(
+        row,
+        last.get(&row.id),
+        held.get(&row.id),
+        reads_words(caller),
+    ))
 }
 
 // Routes -----------------------------------------------------------------------------------------
 
 /// A change that was not made, as its answer.
-fn refused(e: ChangeError) -> Result<Response, AppError> {
+pub(super) fn refused(e: ChangeError) -> Result<Response, AppError> {
     match e {
         ChangeError::Invalid(errors) => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -473,15 +518,31 @@ async fn overview(
     let last = state.notify.last_ended().await?;
     let channels: HashMap<_, _> = rows.iter().map(|c| (c.id, c)).collect();
     let newest = state.notify.deliveries(None, None, NEWEST).await?;
+    let held = state.notify.held().await?;
+    let libraries = catalog_store::library_names(&state.pool)
+        .await?
+        .into_iter()
+        .map(|l| Named {
+            id: l.id,
+            label: l.name,
+        })
+        .collect();
+    let people = if words {
+        crate::requests::store::requester_names(&state.pool).await?
+    } else {
+        Vec::new()
+    };
     let (types, groups, events, kinds) = catalog();
     Ok(Json(NotificationsView {
         types,
         groups,
         events,
         kinds,
+        libraries,
+        people,
         channels: rows
             .iter()
-            .map(|r| channel_view(r, last.get(&r.id), words))
+            .map(|r| channel_view(r, last.get(&r.id), held.get(&r.id), words))
             .collect(),
         deliveries: newest
             .iter()
@@ -578,7 +639,7 @@ async fn remove(
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Response, AppError> {
     match state.notify.remove(id, &caller.actor()).await {
-        Ok(row) => Ok(Json(channel_view(&row, None, reads_words(&caller))).into_response()),
+        Ok(row) => Ok(Json(channel_view(&row, None, None, reads_words(&caller))).into_response()),
         Err(e) => refused(e),
     }
 }
@@ -700,7 +761,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(overview, create, device_key, add_device, change, remove, test_saved, test_unsaved, deliveries, replay),
     components(schemas(WebhookDocument)),
-    tags((name = "notifications", description = "Channels (Slack, Discord, email, webhooks, ntfy, Telegram, Pushover, Gotify, devices), the events they subscribe to, and what was sent to them"))
+    tags((name = "notifications", description = "Channels (Slack, Discord, Microsoft Teams, Matrix, email, webhooks, ntfy, Telegram, Pushover, Pushbullet, Gotify, Apprise, devices), the events they subscribe to, the rules they follow, and what was sent to them"))
 )]
 struct NotificationsDoc;
 
@@ -749,8 +810,30 @@ impl Describer {
     }
 }
 
+impl Describer {
+    /// The workspace's address, when it is set, without its last slash.
+    fn base(&self) -> Option<String> {
+        self.settings
+            .text("general.url")
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+    }
+}
+
 #[async_trait]
 impl Describe for Describer {
+    fn workspace(&self) -> Workspace {
+        Workspace {
+            zone: self
+                .settings
+                .text("general.timeZone")
+                .map(|zone| zone.trim().to_string())
+                .filter(|zone| !zone.is_empty())
+                .unwrap_or_else(|| Workspace::default().zone),
+            page: self.base().map(|base| format!("{base}/journal")),
+        }
+    }
+
     async fn describe(&self, events: &[(Event, &'static str)]) -> Result<Vec<Notice>, String> {
         let mut ids: Vec<i64> = events.iter().filter_map(|(e, _)| title_of(e)).collect();
         ids.sort_unstable();
@@ -781,11 +864,7 @@ impl Describe for Describer {
                 .text("portal.name")
                 .unwrap_or_else(|| "the portal".to_string()),
         };
-        let base = self
-            .settings
-            .text("general.url")
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| !u.is_empty());
+        let base = self.base();
         Ok(events
             .iter()
             .map(|(e, id)| {
@@ -865,7 +944,7 @@ mod tests {
     #[test]
     fn every_type_s_form_and_every_event_are_described() {
         let (types, groups, events, kinds) = catalog();
-        assert_eq!(types.len(), 9);
+        assert_eq!(types.len(), 13);
         let email = types.iter().find(|t| t.kind == "email").unwrap();
         let port = email.fields.iter().find(|f| f.key == "port").unwrap();
         assert_eq!(
@@ -891,6 +970,7 @@ mod tests {
         assert_eq!(sample["groups"], serde_json::to_value(&groups).unwrap());
         assert_eq!(sample["events"], serde_json::to_value(&events).unwrap());
         assert_eq!(sample["kinds"], serde_json::to_value(&kinds).unwrap());
+        assert_eq!(sample["libraries"], Value::Array(Vec::new()));
         assert_eq!(sample["channels"], Value::Array(Vec::new()));
     }
 }

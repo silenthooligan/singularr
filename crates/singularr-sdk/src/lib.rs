@@ -27,6 +27,7 @@ pub mod kinds;
 pub mod manifest;
 pub mod metadata;
 pub mod model;
+pub mod numbers;
 pub mod read;
 pub mod subtitles;
 #[cfg(feature = "testkit")]

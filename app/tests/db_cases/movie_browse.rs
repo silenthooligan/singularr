@@ -72,7 +72,7 @@ async fn movie_browse_pages_filters_counts_and_selection() {
     assert_eq!(first["libraryBytes"], 52);
     assert_eq!(
         first["views"],
-        json!({"all":4,"missing":1,"below":1,"recent":1,"unreleased":0,"monitored":1,"wanted":1,"unmonitored":1,"editions":1})
+        json!({"all":4,"missing":1,"below":1,"recent":1,"unreleased":0,"monitored":1,"wanted":1,"unmonitored":1,"editions":1,"check":0})
     );
     assert_eq!(rows(&first), ["local-movie-2"]);
     let watching = get_ok(&app, &query("view=monitored")).await;

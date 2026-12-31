@@ -32,8 +32,10 @@ SELECT
  (SELECT id FROM seerr_transfers WHERE reverted_revision IS NULL) AS transfer,
  EXISTS(SELECT FROM seerr_transfers WHERE reverted_revision IS NULL AND last_revision=$2) AS can_restore_rules,
  (SELECT count(*) FROM seerr_transfer_reservations WHERE reverted_revision IS NULL AND released_revision IS NULL) AS reservations,
- (SELECT count(*) FROM request_current_recipients WHERE verified_at IS NOT NULL) AS verified_mail,
- (SELECT count(*) FROM request_updates WHERE mail_state IN ('pending','uncertain','refused')) AS mail_attention,
+ ((SELECT count(*) FROM request_current_recipients WHERE verified_at IS NOT NULL)
+     + (SELECT count(*) FROM request_current_addresses WHERE decisions OR ready)) AS verified_mail,
+ ((SELECT count(*) FROM request_updates WHERE mail_state IN ('pending','uncertain','refused'))
+     + (SELECT count(*) FROM request_letters WHERE state IN ('pending','uncertain','refused'))) AS mail_attention,
  (SELECT count(*) FROM request_issues WHERE resolved_at IS NULL) AS open_issues,
  (SELECT count(*) FROM request_watchlists w JOIN request_viewer_access a USING(plex_account_id)
      WHERE w.portal_revision=$3 AND a.generation=w.generation AND a.allowed AND a.seerr_user_id IS NULL

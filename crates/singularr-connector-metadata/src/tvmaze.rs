@@ -1,4 +1,5 @@
 use super::Connection;
+use super::standin::Show;
 use serde::Deserialize;
 use singularr_sdk::async_trait;
 use singularr_sdk::metadata::seasons_from_episodes;
@@ -31,6 +32,35 @@ struct RawShow {
 }
 
 impl Tvmaze {
+    /// TVmaze's number of the show with this TVDB number, else with this IMDb one.
+    pub async fn number(
+        &self,
+        tvdb: Option<i64>,
+        imdb: Option<&str>,
+    ) -> Result<Option<i64>, MetadataError> {
+        let mut asks = Vec::new();
+        asks.extend(tvdb.map(|id| format!("thetvdb={id}")));
+        asks.extend(imdb.map(|id| format!("imdb={id}")));
+        for query in asks {
+            if let Some(id) = self.resolve(&query).await? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A show with its seasons and episodes. `None`: TVmaze has no such show.
+    pub async fn show(&self, id: i64) -> Result<Option<Show>, MetadataError> {
+        let path = format!("/shows/{id}?embed[]=episodes&embed[]=seasons");
+        let res = self.0.endpoint.get(&path).await?;
+        if res.status == 404 {
+            return Ok(None);
+        }
+        let show: serde_json::Value =
+            serde_json::from_slice(&res.body).map_err(|e| MetadataError::Decode(e.to_string()))?;
+        Ok(Show::tvmaze(&show))
+    }
+
     /// The show id behind a lookup. TVmaze answers a lookup with a redirect to the show;
     /// redirects are not followed blindly, so the id is read from the `Location` header.
     async fn resolve(&self, query: &str) -> Result<Option<i64>, MetadataError> {

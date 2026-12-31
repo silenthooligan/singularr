@@ -115,7 +115,7 @@ async fn a_plex_sign_in_starts_one_session_and_gives_its_token_back() {
         Method::Get,
         "https://plex.tv/api/v2/user",
         200,
-        r#"{"id": 1000007, "username": "brightfriend"}"#,
+        r#"{"id": 1000007, "username": "brightfriend", "email": "bright.friend@example.org", "confirmed": true}"#,
     );
     recorded.answer(
         Method::Delete,

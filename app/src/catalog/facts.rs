@@ -4,8 +4,10 @@
 //! them: once its monitoring moved here, the manager lists it no more.
 
 use super::model::TitleKind;
+use super::numbers;
 use crate::acquire::wanted;
 use crate::core::error::{AppError, AppResult};
+use crate::core::journal::Journal;
 use crate::core::runtime::{Cx, Done, Failed, Handler};
 use crate::core::units;
 use crate::metadata::record::{Dates, SeasonSummary, TitleRecord};
@@ -115,6 +117,7 @@ pub async fn pass(pool: &PgPool, metadata: &ProviderSet) -> AppResult<Read> {
                     &t,
                     now,
                     now + Duration::hours(1),
+                    None,
                 )
                 .await?;
                 out.refused += 1;
@@ -137,6 +140,7 @@ async fn read(records: &Records<'_>, t: &Due, now: DateTime<Utc>) -> AppResult<(
     let kind = TitleKind::parse(&t.kind)
         .ok_or_else(|| AppError::Internal(format!("a title of the kind {}", t.kind)))?;
     let record = records.for_catalog(kind, t.tmdb_id, t.watched).await?;
+    let lost = record.is_none() || (t.watched && records.gone(kind, t.tmdb_id).await?.is_some());
     let mut days = Vec::new();
     if let Some(r) = record.as_ref().filter(|_| t.watched) {
         days = match kind {
@@ -150,7 +154,13 @@ async fn read(records: &Records<'_>, t: &Due, now: DateTime<Utc>) -> AppResult<(
             .map_or(Duration::days(30), |r| wait(kind, r, now));
     // Titles read together are not all read again in the same hour.
     let again = again + Duration::minutes(t.id % 720);
-    keep(records.pool, t, kind, record.as_ref(), &days, again, now).await?;
+    let keeping = Keeping {
+        record: record.as_ref(),
+        days: &days,
+        lost,
+        again,
+    };
+    keep(records.pool, t, kind, keeping, now).await?;
     Ok(())
 }
 
@@ -305,9 +315,16 @@ async fn episodes(
     Ok(out)
 }
 
-/// A TMDB image as the managers write its address (`api::pages::labels::poster` reads it back).
+/// An image as the managers write its address (`api::pages::labels::poster` reads it back): a path
+/// is TMDB's.
 fn image(path: Option<&String>) -> Option<String> {
-    path.map(|p| format!("https://image.tmdb.org/t/p/original{p}"))
+    path.map(|p| {
+        if p.starts_with('/') {
+            format!("https://image.tmdb.org/t/p/original{p}")
+        } else {
+            p.clone()
+        }
+    })
 }
 
 /// The TMDB id of a title's collection.
@@ -320,17 +337,30 @@ fn midnight(date: Option<&String>) -> Option<DateTime<Utc>> {
     Some(day(date?)?.and_time(NaiveTime::MIN).and_utc())
 }
 
+/// What a title was read for, and when it is read again.
+struct Keeping<'a> {
+    record: Option<&'a TitleRecord>,
+    days: &'a [Day],
+    /// Its source has no such record, or none any more.
+    lost: bool,
+    again: DateTime<Utc>,
+}
+
 /// Keep what a title was read for. Its own facts only while no manager holds it: a manager that
 /// listed it meanwhile has the word.
 async fn keep(
     pool: &PgPool,
     t: &Due,
     kind: TitleKind,
-    record: Option<&TitleRecord>,
-    days: &[Day],
-    again: DateTime<Utc>,
+    what: Keeping<'_>,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
+    let Keeping {
+        record,
+        days,
+        lost,
+        again,
+    } = what;
     let mut tx = pool.begin().await?;
     if let Some(r) = record.filter(|_| t.own) {
         let written = sqlx::query(OWN_FACTS)
@@ -399,23 +429,28 @@ async fn keep(
         .execute(&mut *tx)
         .await?;
     }
-    came(&mut tx, t, now, again).await?;
+    came(&mut tx, t, now, again, Some(lost)).await?;
     tx.commit().await
 }
 
 /// Remember what a title was read for, and when it is read again. One TMDB does not know counts as
-/// read: asking again tomorrow gives the same.
+/// read: asking again tomorrow gives the same. `lost` is `None` when nothing answered.
 async fn came(
     conn: &mut sqlx::PgConnection,
     t: &Due,
     now: DateTime<Utc>,
     again: DateTime<Utc>,
+    lost: Option<bool>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO title_reads (title_id, tmdb_id, facts, days, read_at, due_at)
-         SELECT id, $2, $3, $4, $5, $6 FROM titles WHERE id = $1
+        "INSERT INTO title_reads (title_id, tmdb_id, facts, days, read_at, due_at, lost_at)
+         SELECT id, $2, $3, $4, $5, $6, CASE WHEN $7 THEN $5 END FROM titles WHERE id = $1
          ON CONFLICT (title_id) DO UPDATE SET tmdb_id = EXCLUDED.tmdb_id, facts = EXCLUDED.facts,
-             days = EXCLUDED.days, read_at = EXCLUDED.read_at, due_at = EXCLUDED.due_at",
+             days = EXCLUDED.days, read_at = EXCLUDED.read_at, due_at = EXCLUDED.due_at,
+             lost_at = CASE WHEN $7::boolean IS NULL AND title_reads.tmdb_id = EXCLUDED.tmdb_id
+                            THEN title_reads.lost_at
+                            WHEN $7 THEN coalesce(CASE WHEN title_reads.tmdb_id = EXCLUDED.tmdb_id
+                                THEN title_reads.lost_at END, EXCLUDED.lost_at) END",
     )
     .bind(t.id)
     .bind(t.tmdb_id)
@@ -423,6 +458,7 @@ async fn came(
     .bind(t.watched)
     .bind(now)
     .bind(again)
+    .bind(lost)
     .execute(conn)
     .await
     .map(|_| ())
@@ -545,16 +581,24 @@ pub async fn calendar(
 
 pub struct FactsJob {
     pub pool: PgPool,
+    pub journal: Journal,
     pub metadata: Arc<ProviderSet>,
 }
 
 #[async_trait]
 impl Handler for FactsJob {
     async fn run(&self, _: Cx) -> Result<Done, Failed> {
-        let read = pass(&self.pool, &self.metadata)
+        let failed = |e: AppError| Failed::from(e.to_string());
+        // First the number: what a title is read by.
+        let given = numbers::pass(&self.pool, &self.journal, &self.metadata)
             .await
-            .map_err(|e| Failed::from(e.to_string()))?;
-        let note = units::counted(read.titles as i64, "title", "titles");
+            .map_err(failed)?;
+        let read = pass(&self.pool, &self.metadata).await.map_err(failed)?;
+        let mut note = units::counted(read.titles as i64, "title", "titles");
+        if given > 0 {
+            let given = units::counted(given as i64, "number", "numbers");
+            note = format!("{note}, {given} found");
+        }
         Ok(Done {
             again: read.more.then_some(SOON),
             ..Done::from(note)

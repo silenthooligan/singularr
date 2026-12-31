@@ -77,7 +77,8 @@ class IdentityProvider(Services):
                 viewer = self.approved_tokens.get(self.headers.get("X-Plex-Token"))
             if viewer is None:
                 return self.reply(401, {})
-            return self.reply(200, {"id": viewer, "username": f"viewer{viewer}"})
+            return self.reply(200, {"id": viewer, "username": f"viewer{viewer}",
+                                    "email": f"viewer{viewer}@example.net", "confirmed": True})
         pin = re.fullmatch(r"/api/v2/pins/([0-9]+)", self.path)
         with self.lock:
             issued = self.pins.get(int(pin[1])) if pin else None

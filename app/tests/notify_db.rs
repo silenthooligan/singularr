@@ -38,6 +38,9 @@ const LATE: &str = "https://late.example.com/singularr/late-path-secret";
 const DISCORD: &str = "https://discord.com/api/webhooks/1/discord-secret-token";
 const DISCORD_NEW: &str = "https://discord.com/api/webhooks/2/discord-new-token";
 const OWNER: &str = "user:owner@example.com";
+/// The channel columns this version reads, for the tests that go on after they stepped the database
+/// back.
+const CHANNEL_RULES: &str = include_str!("../migrations/0169_notification_rules.sql");
 
 fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -215,7 +218,7 @@ async fn the_dispatcher_follows_the_journal_once_per_channel_and_event() {
     assert_eq!(errors["name"], "Required");
     assert_eq!(errors["events"], "Not an event: file.renamed");
     let errors = invalid(
-        n.create(&input(json!({"type": "teams", "name": "x"})), OWNER)
+        n.create(&input(json!({"type": "pager", "name": "x"})), OWNER)
             .await,
     );
     assert_eq!(errors["type"], "Not a type of channel");
@@ -1347,6 +1350,10 @@ async fn overlapping_demand_reports_make_one_signed_event_and_no_processing_work
         .execute(&mut *conn)
         .await
         .unwrap();
+    sqlx::raw_sql(CHANNEL_RULES)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     let err = sqlx::raw_sql(include_str!("../rollback/0112_demand_events.sql"))
         .execute(&mut *conn)
         .await
@@ -1610,6 +1617,10 @@ async fn replay_cannot_outlive_a_subscription_or_restart_a_retry_cycle() {
             .execute(&mut *conn)
             .await
             .unwrap();
+        sqlx::raw_sql(CHANNEL_RULES)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         let err = sqlx::raw_sql(include_str!("../rollback/0112_demand_events.sql"))
             .execute(&mut *conn)
             .await
@@ -1787,7 +1798,7 @@ async fn the_routes_are_the_owner_s_and_never_show_a_secret() {
     // A reader sees the types, the events and the channels.
     let (status, view) = call(&app, "GET", "/api/v1/notifications", &read, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(view["types"].as_array().unwrap().len(), 9);
+    assert_eq!(view["types"].as_array().unwrap().len(), 13);
     assert_eq!(view["events"].as_array().unwrap().len(), EVENTS.len());
     assert_eq!(view["groups"].as_array().unwrap().len(), 5);
     assert_eq!(view["channels"], json!([]));
@@ -2198,3 +2209,5 @@ mod destinations;
 mod devices;
 #[path = "db_cases/rollbacks.rs"]
 mod rollbacks;
+#[path = "notify_cases/rules.rs"]
+mod rules;

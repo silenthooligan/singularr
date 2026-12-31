@@ -37,6 +37,9 @@ tracing = "0.1"
 sha2 = "0.11"
 hex = "0.4"
 ring = "0.17"
+# Key agreement with a key that is kept (`sealed_box`): ring only agrees with one it throws away.
+# The HTTP client's TLS builds this library already.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 libc = "0.2"
 subtle = "2.6"
 # The owner's password (`signin::password`): Argon2id, the memory-hard hash OWASP names first.

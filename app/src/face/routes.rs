@@ -1379,13 +1379,21 @@ async fn request_updates(
         Ok(devices) => devices,
         Err(e) => return failed(e, "the person's devices could not be read"),
     };
+    let letters = match requests_store::letters::of_session(&state.pool, &token).await {
+        Ok(letters) => letters,
+        Err(e) => return failed(e, "the person's email choices could not be read"),
+    };
     let block = html::devices::block(&devices, q.get("device").map(String::as_str));
+    let email = mail.as_ref().map_or_else(
+        || html::letters::block(letters.as_ref()),
+        html::invited_address,
+    );
     let mut page = html_response(
         StatusCode::OK,
         html::updates_page(
             &shell(&me, rules.as_ref(), Here::MyRequests),
             &updates,
-            mail.as_ref(),
+            &email,
             q.contains_key("saved"),
             prefs.as_ref(),
             q.contains_key("watchlist"),
@@ -1481,18 +1489,30 @@ async fn save_request_mail(
     };
     let pairs = form_pairs(&String::from_utf8_lossy(&body));
     let field = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.trim());
-    let Some(id) = field("recipient").and_then(|v| v.parse::<i64>().ok()) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    match requests_store::updates::choose(
-        &state.pool,
-        &token,
-        id,
-        field("code"),
+    let (decisions, ready) = (
         field("decisions") == Some("yes"),
         field("availability") == Some("yes"),
-    )
-    .await
+    );
+    let Some(recipient) = field("recipient") else {
+        // The address of the person's own sign-in: no invitation and no code.
+        return match requests_store::letters::choose(&state.pool, &token, decisions, ready).await {
+            Ok(true) => see_other("/requests/updates?saved#email", &[]),
+            Ok(false) => html_response(
+                StatusCode::CONFLICT,
+                html::message(
+                    None,
+                    "Email choices unchanged",
+                    "Sign out and sign in again, then try once more.",
+                ),
+            ),
+            Err(e) => failed(e, "email choices could not be saved"),
+        };
+    };
+    let Ok(id) = recipient.parse::<i64>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match requests_store::updates::choose(&state.pool, &token, id, field("code"), decisions, ready)
+        .await
     {
         Ok(true) => see_other("/requests/updates?saved", &[]),
         Ok(false) => html_response(
@@ -1945,7 +1965,7 @@ async fn signin_back(
     let access = match state.plex.account(&pin.client_id, &token).await {
         Ok(account) => sign_in_access(&state, &pin.client_id, &token, &account)
             .await
-            .map(|shares| (account.id, shares)),
+            .map(|shares| (account.id, account.email, shares)),
         Err(_) => Err(html_response(
             StatusCode::BAD_GATEWAY,
             html::signin(Some("Plex returned no account. Start again.")),
@@ -1954,7 +1974,7 @@ async fn signin_back(
     // Bind the session before reading any optional watchlist. Always release
     // the Plex token, including on rejected or replayed admissions.
     let session = async {
-        let (account_id, shares) =
+        let (account_id, email, shares) =
             access.map_err(|r| with_cookies(r, std::slice::from_ref(&clear_pin)))?;
         let token = session::new_token();
         let lifetime = if shares.is_some() {
@@ -1992,6 +2012,19 @@ async fn signin_back(
                 Some("23505") => return Err(sign_in_expired()),
                 _ => return Err(failed(&e, "a session could not be started")),
             }
+        }
+        // Where this installation sends email, the person's address is sealed here and dropped.
+        if let Some(address) = email
+            && let Err(e) = requests_store::letters::keep_address(
+                &state.pool,
+                &token,
+                account_id,
+                &address,
+                &state.config.public_url,
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "the address for a person's email could not be kept");
         }
         Ok::<_, Response>((account_id, token, lifetime))
     }

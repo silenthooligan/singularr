@@ -1,12 +1,14 @@
 //! A better file for a Native library, approved by the owner, or by the library's own setting
 //! (`replacements::AUTOMATIC`). No retry enters this path. Preview, confirmation and delivery all
 //! repeat the same checks, whoever approves.
-use super::model::{Named, Replaced};
+use super::model::{Lengths, Named, Replaced};
 use super::replacements::AUTOMATIC;
 use super::{
-    FileRow, Found, ImportDeps, ImportRow, Matched, Naming, Next, Title, Verdict, Verified, commit,
-    conventions, decide, examine, hold, mapped, matching, name, store, title_of, verify,
+    FileRow, Found, ImportDeps, ImportRow, Matched, Naming, Next, Title, Verdict, Verified,
+    class_of, commit, conventions, decide, examine, hold, lane_for, mapped, matching, name, store,
+    title_of, verify,
 };
+use crate::catalog::cuts;
 use crate::core::error::{AppError, AppResult};
 use crate::core::outbox::{Act, NewAct};
 use crate::engines::access::{PLACE, PLACEMENT, REPLACE_IMPORT};
@@ -47,6 +49,9 @@ pub struct UpgradeReview {
     pub bytes: i64,
     pub destination: String,
     pub reason: String,
+    /// The two running times, where they say that this file is another cut than the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lengths: Option<Lengths>,
     pub queued: bool,
 }
 
@@ -231,11 +236,23 @@ async fn check(
     let Found::One(folder) = &found else {
         return Err(ambiguous());
     };
-    let held = decide::held_files(folder, row.show(), &deps.probes)
+    let mut held = decide::held_files(folder, row.show(), &deps.probes)
         .await
         .ok_or_else(changed)?;
     let policy = deps.policy.current();
-    let lane = policy.policy.lane(&row.profile).ok_or_else(changed)?;
+    let mut lane = policy.policy.lane(&row.profile).ok_or_else(changed)?;
+    if !row.show() {
+        decide::recorded(
+            &deps.pool,
+            &row.library_id,
+            row.tmdb_id,
+            &mut held,
+            &deps.editions,
+        )
+        .await?;
+        let cuts = cuts::of(&deps.pool, &row.library_id, row.tmdb_id).await?;
+        lane = lane_for(&cuts, file, &policy.policy, lane);
+    }
     let (verdict, fresh) = decide::decide_file(
         file,
         row,
@@ -247,7 +264,8 @@ async fn check(
     )
     .await
     .map_err(|_| changed())?;
-    if !matches!(verdict, Verdict::Wait(decide::UPGRADE_HELD))
+    let waits = [decide::UPGRADE_HELD, decide::OTHER_LENGTH];
+    if !matches!(verdict, Verdict::Wait(why) if waits.contains(&why))
         || fresh != decision
         || decision.policy != policy.hash
     {
@@ -289,7 +307,7 @@ async fn check(
             ordinal: file.ordinal,
             library: row.library_id.clone(),
             library_revision: row.library_revision,
-            profile: row.profile.clone(),
+            profile: lane.id.clone(),
             policy: decision.policy,
             title: row.title.clone(),
             tmdb_id: row.tmdb_id,
@@ -303,6 +321,7 @@ async fn check(
             bytes: file.size_bytes.ok_or_else(changed)?,
             destination,
             reason: decision.label,
+            lengths: decision.lengths,
             queued: false,
         },
         named,
@@ -356,13 +375,18 @@ pub async fn review(
         .iter()
         .find(|f| f.ordinal == ask.ordinal)
         .ok_or_else(changed)?;
+    let waits = file.reason.as_deref().map(class_of);
     if row.state != "decided"
-        || row.wait_class.as_deref() != Some("upgrade_held")
+        || !super::replaces(waits)
+        || row.wait_class.as_deref() != waits
         || file.state != "decided"
-        || file.reason.as_deref() != Some(decide::UPGRADE_HELD)
         || file.receipt.is_some()
     {
         return Err(changed());
+    }
+    // Another running time is most likely another cut: a person looks at it, never the setting.
+    if actor == AUTOMATIC && waits != Some("upgrade_held") {
+        return Err(AppError::bad_request(decide::OTHER_LENGTH));
     }
     let saves = ask.confirm.as_ref().map(|_| actor);
     let (mut preview, named, _) = check(deps, &row, &files, file, saves).await?;

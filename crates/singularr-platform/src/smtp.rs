@@ -17,6 +17,7 @@ use super::outbound::TIMED_OUT;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -166,6 +167,8 @@ pub struct Mail {
     pub subject: String,
     pub text: String,
     pub html: Option<String>,
+    /// The page where who gets it can stop such mails. A mail program offers it by its own button.
+    pub stop: Option<String>,
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -264,6 +267,13 @@ impl Mail {
         header("Subject", &header_text(&self.subject));
         header("Date", &at.to_rfc2822());
         header("Message-ID", &format!("<{token}@{}>", self.from.domain()));
+        if let Some(stop) = &self.stop
+            && stop
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"<>,".contains(&b))
+        {
+            header("List-Unsubscribe", &format!("<{stop}>"));
+        }
         header("MIME-Version", "1.0");
         let part = |kind: &str, text: &str| {
             format!(
@@ -294,8 +304,14 @@ pub enum MailError {
     /// The server said no, in its own words: `535 5.7.8 Authentication failed`.
     #[error("{0}")]
     Refused(String),
+    /// The server's name, what went wrong with the connection, and whether the message was
+    /// already on its way: the server may then have taken it.
     #[error("{host} did not answer: {message}")]
-    Transport { host: String, message: String },
+    Transport {
+        host: String,
+        message: String,
+        handed: bool,
+    },
 }
 
 /// What hands a message to a mail server. Production is [`Smtp`]; tests record.
@@ -484,6 +500,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         server: &Server,
         mail: &Mail,
         message: &str,
+        handed: &AtomicBool,
     ) -> Result<String, Failure> {
         if let Some(user) = server.user.as_deref() {
             let password = server.password.as_deref().unwrap_or_default();
@@ -496,6 +513,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 .await?;
         }
         self.expect("DATA", &[354]).await?;
+        handed.store(true, Ordering::Relaxed);
         self.write(stuffed(message).as_bytes()).await?;
         let taken = self.reply().await?;
         if taken.code != 250 {
@@ -534,11 +552,12 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
     server: &Server,
     mail: &Mail,
     message: &str,
+    handed: &AtomicBool,
 ) -> Result<String, Failure> {
     let mut session = Session::new(stream);
     session.greeting().await?;
     let offers = session.hello().await?;
-    session.submit(offers, server, mail, message).await
+    session.submit(offers, server, mail, message, handed).await
 }
 
 /// The roots a mail server's certificate is checked against: the ones the program ships,
@@ -578,8 +597,9 @@ async fn secure(
 }
 
 /// Connect to the channel's server at the addresses judged, protect the connection as the
-/// channel says (TLS checks the host name as written), and hand the message over.
-async fn deliver(server: &Server, mail: &Mail) -> Result<String, Failure> {
+/// channel says (TLS checks the host name as written), and hand the message over. `handed` is
+/// set once the message itself starts to go.
+async fn deliver(server: &Server, mail: &Mail, handed: &AtomicBool) -> Result<String, Failure> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let message = mail.render(Utc::now(), &token);
     if server.addrs.is_empty() {
@@ -587,10 +607,10 @@ async fn deliver(server: &Server, mail: &Mail) -> Result<String, Failure> {
     }
     let tcp = TcpStream::connect(&server.addrs[..]).await.map_err(io)?;
     match server.security {
-        Security::Plain => converse(tcp, server, mail, &message).await,
+        Security::Plain => converse(tcp, server, mail, &message, handed).await,
         Security::Tls => {
             let tls = secure(&server.host, tcp).await?;
-            converse(tls, server, mail, &message).await
+            converse(tls, server, mail, &message, handed).await
         }
         Security::StartTls => {
             let mut plain = Session::new(tcp);
@@ -604,7 +624,7 @@ async fn deliver(server: &Server, mail: &Mail) -> Result<String, Failure> {
             let tls = secure(&server.host, plain.into_inner()).await?;
             let mut session = Session::new(tls);
             let offers = session.hello().await?;
-            session.submit(offers, server, mail, &message).await
+            session.submit(offers, server, mail, &message, handed).await
         }
     }
 }
@@ -626,7 +646,9 @@ impl Smtp {
 impl Mailer for Smtp {
     async fn send(&self, server: &Server, mail: &Mail) -> Result<String, MailError> {
         let started = Instant::now();
-        let result = match tokio::time::timeout(self.timeout, deliver(server, mail)).await {
+        let handed = AtomicBool::new(false);
+        let sending = deliver(server, mail, &handed);
+        let result = match tokio::time::timeout(self.timeout, sending).await {
             Ok(result) => result,
             Err(_) => Err(Failure::Io(TIMED_OUT.to_string())),
         };
@@ -656,6 +678,7 @@ impl Mailer for Smtp {
             Failure::Io(message) => MailError::Transport {
                 host: server.host.clone(),
                 message,
+                handed: handed.load(Ordering::Relaxed),
             },
         })
     }
@@ -684,6 +707,18 @@ pub mod recorded {
                 .lock()
                 .unwrap()
                 .push_back(Err(MailError::Refused(words.to_string())));
+        }
+
+        /// The connection ends at the next message: before it went, or with it on its way.
+        pub fn lose(&self, handed: bool) {
+            self.answers
+                .lock()
+                .unwrap()
+                .push_back(Err(MailError::Transport {
+                    host: "mail.example.org".to_string(),
+                    message: "the connection closed".to_string(),
+                    handed,
+                }));
         }
 
         /// Every message it was handed, in order, with the server each was for.
@@ -751,6 +786,7 @@ mod tests {
             subject: "File upgraded: Amélie (2001)".to_string(),
             text: "File upgraded\nAmélie (2001)\n.A line that starts with a dot".to_string(),
             html: Some("<p>File upgraded</p><p>Amélie (2001)</p>".to_string()),
+            stop: None,
         }
     }
 
@@ -860,6 +896,23 @@ mod tests {
             message.contains("Subject: A subject  Bcc: someone@example.org\r\n"),
             "a line end in a subject ends no header"
         );
+        // The page that stops such mails is a header of its own, and only an address is one.
+        assert!(!message.contains("List-Unsubscribe"));
+        for (stop, named) in [
+            ("https://requests.example.org/a#email", true),
+            ("https://x>\r\nBcc: a", false),
+        ] {
+            let asked = Mail {
+                stop: Some(stop.to_string()),
+                ..mail()
+            }
+            .render(at, "abc123");
+            assert_eq!(
+                asked.contains(&format!("List-Unsubscribe: <{stop}>\r\n")),
+                named
+            );
+            assert!(!asked.contains("Bcc"));
+        }
         // A long subject that is no ASCII is cut into words that each fit a line.
         let long = Mail {
             subject: "é".repeat(120),
@@ -950,7 +1003,10 @@ mod tests {
         let serving = tokio::spawn(serve(theirs, offer, refuse));
         let at: DateTime<Utc> = "2026-11-23T18:00:00Z".parse().unwrap();
         let message = mail().render(at, "abc123");
-        let result = converse(ours, &server, &mail(), &message).await;
+        let handed = AtomicBool::new(false);
+        let result = converse(ours, &server, &mail(), &message, &handed).await;
+        // Only a message whose DATA was taken was on its way.
+        assert_eq!(handed.load(Ordering::Relaxed), result.is_ok());
         (result, serving.await.unwrap())
     }
 
@@ -1105,7 +1161,8 @@ mod tests {
         assert_eq!(
             MailError::Transport {
                 host: "mail.example.org".to_string(),
-                message: TIMED_OUT.to_string()
+                message: TIMED_OUT.to_string(),
+                handed: false,
             }
             .to_string(),
             "mail.example.org did not answer: timed out"

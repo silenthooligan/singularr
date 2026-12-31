@@ -61,7 +61,8 @@ async fn view_of(pool: &PgPool) -> AppResult<HoldView> {
     let (acts, notifications, runs, keys): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM acts WHERE state = 'pending'),
                 (SELECT count(*) FROM notification_deliveries
-                 WHERE state IN ('pending', 'replay_pending') AND NOT test),
+                 WHERE state IN ('pending', 'replay_pending') AND NOT test)
+                    + (SELECT count(*) FROM notification_held),
                 (SELECT count(*) FROM processing_runs WHERE controller AND state = 'queued'),
                 (SELECT count(*) FROM api_keys WHERE revoked_at IS NULL)",
     )

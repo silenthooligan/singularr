@@ -463,7 +463,7 @@ impl LibraryServer for Jellyfin {
             .all("read-back", section, "Movie", "ProviderIds,Path")
             .await?
         {
-            let ours = provider_ids(&row).1 == Some(tmdb);
+            let ours = is(&row, tmdb);
             if !ours && !named(&row, file) {
                 continue;
             }
@@ -490,7 +490,7 @@ impl LibraryServer for Jellyfin {
             .all("read-back", section, "Series", "ProviderIds")
             .await?
             .iter()
-            .filter(|row| provider_ids(row).1 == Some(tmdb))
+            .filter(|row| is(row, tmdb))
             .filter_map(|row| text(row, "Id"))
             .collect();
         let mut rows = Vec::new();

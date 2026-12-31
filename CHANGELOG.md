@@ -42,6 +42,8 @@ change settings or behavior.
 - **Wanted** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
 - **Notifications on this device** sends Singularr's notifications straight to a phone, tablet or computer, without Slack or another service. Turn each one on under **Settings → Notifications**. An iPhone or iPad needs Singularr on its Home Screen first. Messages are encrypted for the device.
 - People who request can turn on their own devices too, under **My requests** on Singularr Requests. They hear when a request is answered and when it is ready to watch.
+- People who request get an email when a request is answered and when it is ready to watch, at the address of their Plex account. Under **Settings → Notifications**, choose the mail server, which updates are told by email and on devices, one of three looks or a template of your own, and the words. Each person can turn it off.
+- **Notification rules**: a channel can keep to some libraries or to some people's requests, stay quiet at night, or send one message a day. Problems still arrive at once unless you say otherwise. Microsoft Teams, Matrix, Pushbullet and Apprise are new channels.
 - Notifications tell what Singularr itself imported, upgraded or deleted, once per download, and which download needs a hand. **Download failed** is new in a channel's events.
 - The automatic search uses its daily searches for missing titles and files below the cutoff quality. A better score alone comes from new releases.
 - What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit

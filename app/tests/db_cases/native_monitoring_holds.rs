@@ -680,7 +680,7 @@ async fn a_show_s_choice_does_not_hold_the_movie_of_its_number() {
 }
 
 /// One movie as Radarr lists it, without files.
-fn managed(tmdb: i64) -> TitleFacts {
+pub(super) fn managed(tmdb: i64) -> TitleFacts {
     TitleFacts {
         engine_title_id: tmdb,
         kind: TitleKind::Movie,
