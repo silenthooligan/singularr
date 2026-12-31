@@ -23,7 +23,7 @@ use crate::catalog::model::TitleKind;
 use crate::catalog::store::{self as catalog, Choice};
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::event;
-use crate::core::model::Area;
+use crate::core::model::{Area, Need, SINGULARR};
 use crate::core::outbox::{
     ACCESS, Act, Confirmation, Deliver, Delivered, EnqueueError, Enqueued, Held, NewAct, Outbox,
     Plan, REFUSED, UNAVAILABLE,
@@ -1656,6 +1656,10 @@ impl Deliver for Changing {
 
     fn area(&self, _act: &Act) -> Area {
         Area::Acquire
+    }
+
+    fn need<'a>(&self, _act: &'a Act) -> Need<'a> {
+        Need::act(Area::Files, SINGULARR, "files")
     }
 
     // Only the worker's word settles it: no person does.

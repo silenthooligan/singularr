@@ -72,6 +72,8 @@ const PROCESSING: &[Area] = &[Area::Processing];
 const LIBRARY: &[Area] = &[Area::Library];
 const SETTINGS: &[Area] = &[Area::Settings];
 const STATS: &[Area] = &[Area::Stats];
+const FILES: &[Area] = &[Area::Files];
+const REQUESTS: &[Area] = &[Area::Requests];
 /// An act's routes: the act is a manager's search, grab, import or removal (acquire), or any other
 /// act (processing).
 const ACTS: &[Area] = &[Area::Acquire, Area::Processing];
@@ -88,6 +90,13 @@ pub const GATES: &[Gate] = &[
         Does::Change("indexers"),
     ),
     gate_of("get", "/release-inbox/changes", ACQUIRE, Does::Read),
+    gate_of("get", "/integrations/{id}/collection", SETTINGS, Does::Read),
+    gate_of(
+        "put",
+        "/integrations/{id}/collection",
+        SETTINGS,
+        Does::Change("indexers"),
+    ),
     gate_of("get", "/indexers", SETTINGS, Does::Read),
     gate_of(
         "post",
@@ -536,6 +545,205 @@ pub const GATES: &[Gate] = &[
     // Who watches what now: a person, a player, a title, live.
     gate_of("get", "/server/sessions", STATS, Does::Read),
     gate_of("get", "/server/sessions/{id}/poster", STATS, Does::Read),
+    // Library files: automatic search, the files, subtitles and what leaves. What a change does to a file
+    // also needs the placement worker's own permission.
+    gate_of("get", "/acquire/backlog", FILES, Does::Read),
+    gate_of("get", "/acquire/series-backlog", FILES, Does::Read),
+    gate_of("get", "/acquire/schedules", FILES, Does::Read),
+    gate_of(
+        "put",
+        "/acquire/schedules/{library}",
+        FILES,
+        Does::Change("automation"),
+    ),
+    gate_of(
+        "get",
+        "/acquire/schedules/{library}/results",
+        FILES,
+        Does::Read,
+    ),
+    gate_of(
+        "get",
+        "/acquire/schedules/{library}/replacements",
+        FILES,
+        Does::Read,
+    ),
+    gate_of(
+        "post",
+        "/acquire/replacements/{act}/undo",
+        FILES,
+        Does::Change("files"),
+    ),
+    gate_of(
+        "get",
+        "/acquire/libraries/{library}/files",
+        FILES,
+        Does::Read,
+    ),
+    gate_of(
+        "get",
+        "/acquire/libraries/{library}/files/changes",
+        FILES,
+        Does::Read,
+    ),
+    gate_of(
+        "post",
+        "/acquire/libraries/{library}/files/changes",
+        FILES,
+        Does::Change("files"),
+    ),
+    gate_of(
+        "post",
+        "/acquire/file-changes/{id}/undo",
+        FILES,
+        Does::Change("files"),
+    ),
+    gate_of(
+        "post",
+        "/acquire/subtitles/{id}/remove",
+        FILES,
+        Does::Change("subtitles"),
+    ),
+    gate_of("get", "/acquire/subtitles/schedules", FILES, Does::Read),
+    gate_of(
+        "put",
+        "/acquire/subtitles/schedules/{library}",
+        FILES,
+        Does::Change("automation"),
+    ),
+    gate_of(
+        "get",
+        "/acquire/subtitles/schedules/{library}/results",
+        FILES,
+        Does::Read,
+    ),
+    gate_of(
+        "post",
+        "/acquire/subtitles/search",
+        FILES,
+        Does::Change("subtitles"),
+    ),
+    gate_of(
+        "post",
+        "/acquire/subtitles/take",
+        FILES,
+        Does::Change("subtitles"),
+    ),
+    gate_of(
+        "post",
+        "/acquire/subtitles/make",
+        FILES,
+        Does::Change("subtitles"),
+    ),
+    gate_of(
+        "post",
+        "/acquire/subtitles/translate",
+        FILES,
+        Does::Change("subtitles"),
+    ),
+    gate_of("get", "/acquire/retention", FILES, Does::Read),
+    gate_of(
+        "put",
+        "/acquire/retention/{library}",
+        FILES,
+        Does::Change("automation"),
+    ),
+    gate_of(
+        "get",
+        "/acquire/retention/{library}/titles",
+        FILES,
+        Does::Read,
+    ),
+    gate_of(
+        "post",
+        "/acquire/retention/{library}/keep",
+        FILES,
+        Does::Change("cleanup"),
+    ),
+    gate_of(
+        "post",
+        "/acquire/retention/{library}/release",
+        FILES,
+        Does::Change("cleanup"),
+    ),
+    // Requests: the owner's decisions, the viewers' reports and the policies.
+    gate_of("get", "/requests/issues", REQUESTS, Does::Read),
+    gate_of(
+        "post",
+        "/requests/issues/{id}/resolve",
+        REQUESTS,
+        Does::Change("reports"),
+    ),
+    gate_of("get", "/requests/targets", REQUESTS, Does::Read),
+    gate_of("get", "/requests/targets/bindings", REQUESTS, Does::Read),
+    gate_of(
+        "put",
+        "/requests/targets/bindings",
+        REQUESTS,
+        Does::Change("policies"),
+    ),
+    gate_of("get", "/requests/policies", REQUESTS, Does::Read),
+    gate_of(
+        "get",
+        "/requests/policies/decisions/{id}",
+        REQUESTS,
+        Does::Read,
+    ),
+    gate_of(
+        "put",
+        "/requests/policies",
+        REQUESTS,
+        Does::Change("policies"),
+    ),
+    gate_of("post", "/requests/policies/simulate", REQUESTS, Does::Read),
+    gate_of(
+        "get",
+        "/requests/intents/{id}/episode",
+        REQUESTS,
+        Does::Read,
+    ),
+    gate_of(
+        "post",
+        "/requests/intents/{id}/episode/approve",
+        REQUESTS,
+        Does::Change("decisions"),
+    ),
+    gate_of(
+        "post",
+        "/requests/intents/{id}/episode/import",
+        REQUESTS,
+        Does::Change("decisions"),
+    ),
+    gate_of(
+        "post",
+        "/requests/intents/{id}/episode/verify",
+        REQUESTS,
+        Does::Change("decisions"),
+    ),
+    gate_of(
+        "post",
+        "/requests/intents/{id}/approve",
+        REQUESTS,
+        Does::Change("decisions"),
+    ),
+    gate_of(
+        "post",
+        "/requests/intents/{id}/decline",
+        REQUESTS,
+        Does::Change("decisions"),
+    ),
+    gate_of(
+        "post",
+        "/requests/intents/{id}/search",
+        REQUESTS,
+        Does::Change("decisions"),
+    ),
+    gate_of(
+        "post",
+        "/requests/intents/{id}/retry",
+        REQUESTS,
+        Does::Change("decisions"),
+    ),
 ];
 
 /// The routes that read with a POST: every key may call them.
@@ -555,30 +763,6 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/acquire/decisions/{id}/replay"),
-    ("get", "/acquire/backlog"),
-    ("get", "/acquire/series-backlog"),
-    ("get", "/acquire/schedules"),
-    ("put", "/acquire/schedules/{library}"),
-    ("get", "/acquire/schedules/{library}/results"),
-    ("get", "/acquire/schedules/{library}/replacements"),
-    ("post", "/acquire/replacements/{act}/undo"),
-    ("get", "/acquire/libraries/{library}/files"),
-    ("get", "/acquire/libraries/{library}/files/changes"),
-    ("post", "/acquire/libraries/{library}/files/changes"),
-    ("post", "/acquire/file-changes/{id}/undo"),
-    ("post", "/acquire/subtitles/{id}/remove"),
-    ("get", "/acquire/subtitles/schedules"),
-    ("put", "/acquire/subtitles/schedules/{library}"),
-    ("get", "/acquire/subtitles/schedules/{library}/results"),
-    ("post", "/acquire/subtitles/search"),
-    ("post", "/acquire/subtitles/take"),
-    ("post", "/acquire/subtitles/make"),
-    ("post", "/acquire/subtitles/translate"),
-    ("get", "/acquire/retention"),
-    ("put", "/acquire/retention/{library}"),
-    ("get", "/acquire/retention/{library}/titles"),
-    ("post", "/acquire/retention/{library}/keep"),
-    ("post", "/acquire/retention/{library}/release"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -599,8 +783,6 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/requests/updates/{id}/replay"),
     ("get", "/requests/watchlists"),
     ("put", "/requests/watchlists/{account}"),
-    ("get", "/requests/issues"),
-    ("post", "/requests/issues/{id}/resolve"),
     ("get", "/requests/recipients"),
     ("post", "/requests/recipients/{account}/invite"),
     ("delete", "/requests/recipients/{id}"),
@@ -614,28 +796,13 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ),
     ("post", "/requests/migrations/seerr/{id}/rollback"),
     ("post", "/requests/migrations/seerr/{id}/retire"),
-    ("get", "/requests/targets"),
-    ("get", "/requests/targets/bindings"),
-    ("put", "/requests/targets/bindings"),
     ("get", "/requests/cutover"),
-    ("get", "/requests/policies"),
-    ("get", "/requests/policies/decisions/{id}"),
-    ("put", "/requests/policies"),
-    ("post", "/requests/policies/simulate"),
     ("get", "/requests/viewers"),
     ("get", "/requests/viewers/policy"),
     ("put", "/requests/viewers/policy"),
     ("put", "/requests/viewers/{plex_account_id}"),
     ("post", "/notifications/deliveries/{id}/replay"),
     ("post", "/requests/removals"),
-    ("get", "/requests/intents/{id}/episode"),
-    ("post", "/requests/intents/{id}/episode/approve"),
-    ("post", "/requests/intents/{id}/episode/import"),
-    ("post", "/requests/intents/{id}/episode/verify"),
-    ("post", "/requests/intents/{id}/approve"),
-    ("post", "/requests/intents/{id}/decline"),
-    ("post", "/requests/intents/{id}/search"),
-    ("post", "/requests/intents/{id}/retry"),
     ("post", "/manager-folders/{id}/browse"),
     ("post", "/manager-folders/{id}/save"),
     ("get", "/manager-connections/{id}"),
@@ -704,11 +871,46 @@ pub const CHANGES: &[(Area, &str, &str)] = &[
     (Area::Library, "home-movies", "Annotate home movies"),
     (Area::Library, "jobs", "Run jobs"),
     (Area::Settings, "settings", "Change settings"),
-    (Area::Settings, "indexers", "Manage direct indexers"),
+    (
+        Area::Settings,
+        "indexers",
+        "Manage indexers and what they collect",
+    ),
     (Area::Settings, "access", "Change integration access"),
     (Area::Settings, "profiles", "Change quality profiles"),
     (Area::Settings, "naming", "Change naming"),
     (Area::Settings, "notifications", "Change notifications"),
+    (
+        Area::Files,
+        "automation",
+        "Change when a library searches, upgrades, finds subtitles and removes titles",
+    ),
+    (
+        Area::Files,
+        "files",
+        "Rename, delete and restore library files, and bring back originals",
+    ),
+    (
+        Area::Files,
+        "subtitles",
+        "Find, download, make, translate and remove subtitles",
+    ),
+    (
+        Area::Files,
+        "cleanup",
+        "Keep titles that would leave, or stop keeping them",
+    ),
+    (
+        Area::Requests,
+        "decisions",
+        "Approve, decline, search and retry requests",
+    ),
+    (Area::Requests, "reports", "Resolve viewer reports"),
+    (
+        Area::Requests,
+        "policies",
+        "Change request policies and destinations",
+    ),
 ];
 
 /// The areas as the API page names them, with what each holds.
@@ -730,6 +932,16 @@ const AREAS: &[(Area, &str, &str)] = &[
         "Settings, integration access, profiles, naming and notifications",
     ),
     (Area::Stats, "Statistics", "Play statistics"),
+    (
+        Area::Files,
+        "Library files",
+        "Automatic search, library files, subtitles and cleanup",
+    ),
+    (
+        Area::Requests,
+        "Requests",
+        "Request decisions, viewer reports and policies",
+    ),
 ];
 
 pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
@@ -915,21 +1127,6 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if path == "/acquire/decisions/{id}/replay" {
             return caller.owner_only("Native decision history");
         }
-        if matches!(path, "/acquire/backlog" | "/acquire/series-backlog") {
-            return caller.owner_only("Native backlog");
-        }
-        if path.starts_with("/acquire/schedules") {
-            return caller.owner_only("Search schedules");
-        }
-        if path.starts_with("/acquire/replacements") {
-            return caller.owner_only("Native replacements");
-        }
-        if path.starts_with("/acquire/libraries") || path.starts_with("/acquire/file-changes") {
-            return caller.owner_only("Library files");
-        }
-        if path.starts_with("/acquire/subtitles") {
-            return caller.owner_only("Library subtitles");
-        }
         if path == "/activity/deliveries" {
             return caller.owner_only("Delivery history");
         }
@@ -941,37 +1138,14 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may read recording media details.".to_owned())
             });
         }
-        if matches!(
-            path,
-            "/requests/policies" | "/requests/policies/decisions/{id}"
-        ) {
-            return caller.owner_only("Request policies").map_err(|_| {
-                AppError::Forbidden(
-                    "Only the owner may read or change request policies.".to_owned(),
-                )
-            });
-        }
         if path == "/notifications/deliveries/{id}/replay" {
             return replay_owner(caller);
-        }
-        if matches!(path, "/requests/targets" | "/requests/targets/bindings") {
-            return caller.owner_only("Request targets").map_err(|_| {
-                AppError::Forbidden("Only the owner may check request destinations.".into())
-            });
         }
         if path == "/requests/cutover" {
             return caller.owner_only("Request cutover");
         }
-        if path == "/requests/policies/simulate" {
-            return caller.owner_only("Request policy preview").map_err(|_| {
-                AppError::Forbidden("Only the owner may simulate request policies.".to_owned())
-            });
-        }
         if path.starts_with("/requests/watchlists") {
             return caller.owner_only("Watchlist access");
-        }
-        if path.starts_with("/requests/issues") {
-            return caller.owner_only("Request issues");
         }
         if path.starts_with("/requests/recipients") || path.starts_with("/requests/updates/") {
             return caller.owner_only("Request mail");
@@ -979,11 +1153,7 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if path.starts_with("/requests/migrations/") {
             return caller.owner_only("Seerr transfer");
         }
-        return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
-            "Episode request fulfillment"
-        } else if path.starts_with("/requests/intents/{id}/") {
-            "Request fulfillment"
-        } else if path.starts_with("/requests/viewers") {
+        return caller.owner_only(if path.starts_with("/requests/viewers") {
             "Viewer portal access"
         } else if path == "/requests/removals" {
             "Request and account removals"
@@ -1058,9 +1228,6 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path.starts_with("/requests/watchlists") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner alone may manage Watchlist permissions.".into();
     }
-    if path.starts_with("/requests/issues") && OWNER_ONLY.contains(&(method, path)) {
-        return "**Grant:** the owner alone may review and resolve viewer reports.".into();
-    }
     if (path.starts_with("/requests/recipients") || path.starts_with("/requests/updates/"))
         && OWNER_ONLY.contains(&(method, path))
     {
@@ -1070,38 +1237,12 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner alone may preview, apply, retire or reverse the transfer."
             .into();
     }
-    if path.starts_with("/requests/intents/{id}/episode") && OWNER_ONLY.contains(&(method, path)) {
-        return "**Grant:** the owner's alone. Import also requires the manager's import access."
-            .into();
-    }
-    if path.starts_with("/requests/intents/{id}/") && OWNER_ONLY.contains(&(method, path)) {
-        return "**Grant:** the owner's alone. The owner decides each request and its recovery."
-            .into();
-    }
-    if matches!(path, "/requests/targets" | "/requests/targets/bindings")
-        && OWNER_ONLY.contains(&(method, path))
-    {
-        return "**Grant:** the owner's alone. Only the owner may check request destinations."
-            .to_owned();
-    }
     if path == "/requests/cutover" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner alone may review request cutover readiness.".into();
-    }
-    if path == "/requests/policies/simulate" && OWNER_ONLY.contains(&(method, path)) {
-        return "**Grant:** the owner's alone. Only the owner may simulate request policies."
-            .to_owned();
     }
     if path.starts_with("/requests/viewers") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages access to the viewer portal."
             .into();
-    }
-    if matches!(
-        path,
-        "/requests/policies" | "/requests/policies/decisions/{id}"
-    ) && OWNER_ONLY.contains(&(method, path))
-    {
-        return "**Grant:** the owner's alone. Only the owner may read or change request policies."
-            .to_owned();
     }
     if path == "/notifications/deliveries/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Replay preserves the signed delivery ID.".into();
@@ -1158,43 +1299,6 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if path == "/acquire/decisions/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may replay a Native decision.".to_owned();
-    }
-    if matches!(path, "/acquire/backlog" | "/acquire/series-backlog")
-        && OWNER_ONLY.contains(&(method, path))
-    {
-        return "**Grant:** only the owner may review the Native backlog.".into();
-    }
-    if path.starts_with("/acquire/schedules") && OWNER_ONLY.contains(&(method, path)) {
-        return "**Grant:** only the owner may read or change when a library searches by itself."
-            .into();
-    }
-    if path.starts_with("/acquire/replacements") && OWNER_ONLY.contains(&(method, path)) {
-        return "**Grant:** only the owner may bring a replaced original back. It needs both placement actions, place and replace-import."
-            .into();
-    }
-    if (path.starts_with("/acquire/libraries") || path.starts_with("/acquire/file-changes"))
-        && OWNER_ONLY.contains(&(method, path))
-    {
-        return "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files."
-            .into();
-    }
-    if path.starts_with("/acquire/subtitles") && OWNER_ONLY.contains(&(method, path)) {
-        return match path {
-            "/acquire/subtitles/{id}/remove" => {
-                "**Grant:** only the owner may remove a subtitle. It needs the placement action write-subtitles."
-            }
-            "/acquire/subtitles/take" => {
-                "**Grant:** only the owner may download a subtitle. It needs the action download-subtitles of OpenSubtitles.com and the placement action write-subtitles."
-            }
-            "/acquire/subtitles/translate" => {
-                "**Grant:** only the owner may have a subtitle translated. It needs the action translate-subtitles of the AI service and the placement action write-subtitles."
-            }
-            "/acquire/subtitles/make" => {
-                "**Grant:** only the owner may have a subtitle made. It needs the action make-subtitles of the Whisper service and the placement action write-subtitles."
-            }
-            _ => "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
-        }
-        .into();
     }
     if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may read delivery history.".to_string();
@@ -1257,7 +1361,12 @@ pub fn grant_line(method: &str, path: &str) -> String {
             )
         }
         Does::Change(change) => {
-            format!("**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: {change}`.")
+            let line =
+                format!("**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: {change}`.");
+            match also(path) {
+                Some(more) => format!("{line} {more}"),
+                None => line,
+            }
         }
         Does::Act([]) => "**Grant:** the act's area (`acquire` for a manager's search, grab, \
             import or removal, else `processing`), or that area narrowed to the act's own \
@@ -1282,6 +1391,30 @@ pub fn grant_line(method: &str, path: &str) -> String {
             line
         }
     }
+}
+
+/// What else has to allow a change of a library's files: the access of the service that makes it.
+fn also(path: &str) -> Option<&'static str> {
+    Some(match path {
+        "/acquire/libraries/{library}/files/changes" | "/acquire/file-changes/{id}/undo" => {
+            "The placement worker needs `rename-files` or `delete-files`."
+        }
+        "/acquire/replacements/{act}/undo" => {
+            "The placement worker needs `place` and `replace-import`."
+        }
+        "/acquire/subtitles/{id}/remove" => "The placement worker needs `write-subtitles`.",
+        "/acquire/subtitles/take" => {
+            "OpenSubtitles.com needs `download-subtitles`, and the placement worker `write-subtitles`."
+        }
+        "/acquire/subtitles/make" => {
+            "The Whisper service needs `make-subtitles`, and the placement worker `write-subtitles`."
+        }
+        "/acquire/subtitles/translate" => {
+            "The AI service needs `translate-subtitles`, and the placement worker `write-subtitles`."
+        }
+        "/requests/intents/{id}/episode/import" => "The manager needs its import access.",
+        _ => return None,
+    })
 }
 
 /// Every operation of the document gets the line of its grant at the end of its description.

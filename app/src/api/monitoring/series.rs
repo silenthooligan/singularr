@@ -85,10 +85,8 @@ fn fresh(entry: &cache::Cached, now: DateTime<Utc>) -> Option<&serde_json::Value
     (status=200,body=SeriesCalendar),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
 pub(super) async fn calendar(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<CalendarQuery>,
 ) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Native backlog")?;
     let kind = TitleKind::Show;
     let libs = native_libraries(&s.pool, kind).await?;
     let page = q.page.unwrap_or(1);

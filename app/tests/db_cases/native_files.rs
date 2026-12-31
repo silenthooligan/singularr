@@ -178,8 +178,13 @@ async fn a_reviewed_rename_takes_the_subtitles_along_and_can_be_taken_back() {
     assert!(to.starts_with("Fixture Film (1999)"), "{to}");
     assert_eq!(entries(&folder), before);
 
-    // Only the owner, whatever a key may do.
-    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::All)]).await;
+    // A key without the grant sees none of it.
+    let (token, _) = granted(
+        &fx.st,
+        "operator",
+        vec![Grant::whole(Area::Acquire), Grant::whole(Area::Library)],
+    )
+    .await;
     let key = [("authorization", token.as_str())];
     let app = routes::router(fx.st.clone());
     let (status, _, _) = call(&app, "GET", &film_files(), &key, None).await;
@@ -508,5 +513,121 @@ async fn a_file_with_a_better_one_waiting_can_be_renamed_not_deleted() {
     .await
     .unwrap();
     assert_eq!(held, "Upgrade held");
+    fx.db.drop_db().await;
+}
+
+/// A key that holds the grant deletes and restores as the owner does, under its own name. One narrowed
+/// to subtitles reads the files and changes none.
+#[tokio::test]
+async fn a_key_changes_files_only_with_the_grant_for_it() {
+    let Some((fx, _top, _worker)) = with_worker("files_key").await else {
+        return;
+    };
+    library(&fx, "films", "movie", "Films", true).await;
+    known(&fx).await;
+    let folder = film_folder(&fx);
+    let app = routes::router(fx.st.clone());
+    let singularr = singularr::core::model::SINGULARR;
+    let (none, _) = granted(
+        &fx.st,
+        "Before",
+        vec![Grant::whole(Area::Acquire), Grant::whole(Area::Library)],
+    )
+    .await;
+    let (reader, _) = granted(
+        &fx.st,
+        "Subtitles",
+        vec![Grant::only(Area::Files, &[(singularr, &["subtitles"])])],
+    )
+    .await;
+    let (files, _) = granted(
+        &fx.st,
+        "Phone",
+        vec![Grant::only(Area::Files, &[(singularr, &["files"])])],
+    )
+    .await;
+    let as_key = |token: &str| [("authorization", token.to_string())];
+    let send = async |token: &str, method: &str, path: &str, body: Option<&Value>| {
+        let [(name, value)] = as_key(token);
+        let body = body.map(Value::to_string);
+        let (status, _, answer) = call(
+            &app,
+            method,
+            path,
+            &[(name, value.as_str())],
+            body.as_deref(),
+        )
+        .await;
+        (status, answer)
+    };
+
+    let (status, answer) = send(&none, "GET", &film_files(), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        answer["detail"], "This key has no `files` grant.",
+        "{answer}"
+    );
+    let (status, review) = send(&reader, "GET", &film_files(), None).await;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    let body = confirmed(&review, "delete", |_| true);
+    let at = format!("{}/changes", path("films"));
+    let (status, answer) = send(&reader, "POST", &at, Some(&body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        answer["detail"], "This key's `files` grant does not cover `singularr: files`.",
+        "{answer}"
+    );
+    // The worker's own permission decides for a key as it does for the owner.
+    allow(&fx, false).await;
+    assert_eq!(
+        send(&files, "POST", &at, Some(&body)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    allow(&fx, true).await;
+    let (_, review) = send(&files, "GET", &film_files(), None).await;
+    let body = confirmed(&review, "delete", |_| true);
+    let (status, answer) = send(&files, "POST", &at, Some(&body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finish(&fx).await;
+    assert_eq!(names(&folder), ["poster.jpg"]);
+    let by: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT actor FROM acts WHERE integration='placement'")
+            .fetch_all(fx.pool())
+            .await
+            .unwrap();
+    assert_eq!(by.len(), 1, "{by:?}");
+    assert!(
+        by[0].starts_with("key:") && by[0].ends_with(":Phone"),
+        "{by:?}"
+    );
+    let id = changes(&fx, "films").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let undo = format!("/api/v1/acquire/file-changes/{id}/undo");
+    assert_eq!(
+        send(&reader, "POST", &undo, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&files, "POST", &undo, None).await.0,
+        StatusCode::ACCEPTED
+    );
+    finish(&fx).await;
+    assert_eq!(names(&folder).len(), 3);
+    // What stays the owner's is refused with every grant there is.
+    let (all, _) = granted(&fx.st, "All", vec![Grant::whole(Area::All)]).await;
+    for path in [
+        "/api/v1/keys",
+        "/api/v1/requests/viewers",
+        "/api/v1/account",
+        "/api/v1/setup",
+    ] {
+        assert_eq!(
+            send(&all, "GET", path, None).await.0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
     fx.db.drop_db().await;
 }

@@ -267,8 +267,8 @@ pub struct Names {
     pub imdb: Option<i64>,
 }
 
-/// A movie (no season and episode) or an episode that is out and not held, or held below its
-/// target, and its date.
+/// A movie (no season and episode) that is out or an episode whose air date has begun, not held
+/// or held below its target, and its date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Missing {
     pub scope: Option<(i32, i32)>,
@@ -525,17 +525,27 @@ pub async fn claim_collected(pool: &PgPool, check: i64) -> Result<bool, sqlx::Er
         == 1)
 }
 
-/// When the live source may be asked for a scope again, NULL when it never was: after `repeat`
+/// When a scope's date has ended everywhere (`singularr_core::airing`): the live source is not
+/// asked for it before.
+const OUT_AT: &str = "((out_on+1)+time '12:00') AT TIME ZONE 'UTC'";
+
+/// The scopes that count as missing: the others wait for the end of their air date.
+pub fn is_out() -> String {
+    format!("coalesce({OUT_AT}<=now(),true)")
+}
+
+/// When the live source may be asked for a scope, NULL when at once: after `repeat`
 /// hours (an SQL expression), sooner while it is new. A trial's pick rests as long, as the
 /// release sent would have ended the search: a trial asks the source no more than the schedule
-/// turned on.
+/// turned on. An episode whose air date has only begun waits for its end.
 pub fn live_again(repeat: &str) -> String {
     format!(
         "greatest(c.live_at+make_interval(hours=>CASE
             WHEN c.out_on>=current_date-{NEW_DAYS} THEN least({repeat},{NEW_HOURS})
             WHEN c.out_on>=current_date-{RECENT_DAYS} THEN least({repeat},{RECENT_HOURS})
             ELSE {repeat} END),
-          CASE WHEN c.outcome='trial' THEN c.checked_at+make_interval(hours=>{repeat}) END)"
+          CASE WHEN c.outcome='trial' THEN c.checked_at+make_interval(hours=>{repeat}) END,
+          CASE WHEN {OUT_AT}>now() THEN {OUT_AT} END)"
     )
 }
 

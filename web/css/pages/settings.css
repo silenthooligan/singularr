@@ -252,6 +252,10 @@
 .st-indexers { margin-block: 1rem; }
 .st-indexers header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .st-indexers .mq-table td { white-space: normal; overflow-wrap: anywhere; }
+.st-collect { margin-block: .5rem .75rem; }
+.st-collect .mq-row { align-items: end; }
+.st-collect small { display: block; margin-top: .35rem; color: var(--dim); }
+.st-collect-pick { display: flex; align-items: center; gap: .5rem; min-height: 1.5rem; }
 .st-indexers .mq-table small { display: block; color: var(--dim); font-size: .75rem; }
 
 /* Desktop service inventory and its persistent inspector. */

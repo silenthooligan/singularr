@@ -823,7 +823,14 @@ async fn check_episode(
         return Ok(Err(NOT_AIRED));
     };
     let id = episode.tmdb_episode_id;
-    if !aired(episode.air_date.as_deref(), Utc::now()) {
+    // A schedule takes what comes in from the start of the air date on. Asking an indexer waits
+    // for its end, as a press does.
+    let came_in = ask.planned.is_some() && ask.source == "collected";
+    let on = episode.air_date.as_deref();
+    let begun = |on| Utc::now() >= singularr_core::airing::begins(on);
+    if !aired(on, Utc::now())
+        && !(came_in && on.and_then(singularr_core::airing::day).is_some_and(begun))
+    {
         return Ok(Err(NOT_AIRED));
     }
     // Catalog-only presses may have no title record. Where present the

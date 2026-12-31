@@ -33,7 +33,6 @@ const fn secret(
     }
 }
 
-#[cfg(feature = "alternate-media-servers")]
 const API_KEY: SecretSpec = secret("apiKey", "API key", "API_KEY", false);
 const SERVER_READS_PLEX: &[&str] = &[
     "Libraries and folders",
@@ -42,7 +41,6 @@ const SERVER_READS_PLEX: &[&str] = &[
     "Now playing",
     "Artwork",
 ];
-#[cfg(feature = "alternate-media-servers")]
 const SERVER_READS: &[&str] = &[
     "Libraries and folders",
     "Movies and shows with ratings and plays",
@@ -80,7 +78,6 @@ pub const PLEX: Manifest = Manifest {
     http: SERVER_HTTP,
 };
 
-#[cfg(feature = "alternate-media-servers")]
 pub const JELLYFIN: Manifest = Manifest {
     type_id: "jellyfin",
     name: "Jellyfin",
@@ -103,7 +100,6 @@ pub const JELLYFIN: Manifest = Manifest {
     http: SERVER_HTTP,
 };
 
-#[cfg(feature = "alternate-media-servers")]
 pub const EMBY: Manifest = Manifest {
     type_id: "emby",
     name: "Emby",

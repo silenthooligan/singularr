@@ -1303,6 +1303,7 @@
   .mq-asset-links a { display: inline-flex; justify-content: center; align-items: center; min-block-size: 32px; opacity: .55; transition: opacity .2s ease; }
   .mq-asset-links a:hover, .mq-asset-links a:focus-visible { opacity: 1; }
   .mq-asset-links img { display: block; inline-size: 26px; max-block-size: 24px; object-fit: contain; }
+  .mq-asset-links span { font-size: var(--fs-sm); font-weight: 600; }
   .mq-asset-links .mq-service-plex { inline-size: 37px; }
   .mq-asset-links .mq-service-rt { inline-size: 43px; }
   .mq-asset-layout .mq-title-rating-details { border: 0; padding: 6px 2px; }

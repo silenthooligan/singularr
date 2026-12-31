@@ -244,6 +244,14 @@ pub trait IndexerSource: Send + Sync {
             message: "Recent feed unavailable".into(),
         })
     }
+    /// The newest movie and episode releases of one of its indexers.
+    async fn newest(&self, _indexer: i64, _limit: usize) -> Result<IndexerPage, EngineError> {
+        Err(EngineError::Decode {
+            engine: self.name().into(),
+            what: "newest releases",
+            message: "Not available through this connector".into(),
+        })
+    }
     async fn announcements(&self, _since: i64, _limit: usize) -> Result<IndexerPage, EngineError> {
         Err(EngineError::Decode {
             engine: self.name().into(),

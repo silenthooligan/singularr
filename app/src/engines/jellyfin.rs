@@ -68,7 +68,11 @@ impl Endpoint for Configured {
 }
 
 #[cfg(test)]
-fn connect(config: &MediaServerConfig, dialect: Dialect, out: Outbound) -> Option<Jellyfin> {
+pub(crate) fn connect(
+    config: &MediaServerConfig,
+    dialect: Dialect,
+    out: Outbound,
+) -> Option<Jellyfin> {
     Some(Jellyfin::new(
         config.id.clone(),
         config.web_url.as_deref().or(config.url.as_deref())?,

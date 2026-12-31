@@ -24,6 +24,8 @@ fn fixture() -> (Library, WriterRoots, Placement) {
     let library = root.join("movies");
     let staging = root.join("staging");
     fs::create_dir(&library).unwrap();
+    // For the worker and its group alone, whatever the umask: a new file and folder too.
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o750)).unwrap();
     fs::create_dir(&staging).unwrap();
     let original = library.join("Film.mkv");
     let staged = staging.join("processed.mkv");
@@ -1161,7 +1163,7 @@ impl Drop for Umask {
 }
 
 #[test]
-fn a_made_folder_has_mode_0750_and_the_worker_s_group_whatever_the_umask_and_its_parent() {
+fn a_made_folder_has_the_worker_s_group_and_its_parent_s_openness_whatever_the_umask() {
     use std::os::unix::fs::MetadataExt;
     let (_area, roots, _) = fixture();
     let library = &roots.libraries[0];
@@ -1199,6 +1201,34 @@ fn a_made_folder_has_mode_0750_and_the_worker_s_group_whatever_the_umask_and_its
         (0o2750, group),
         "parent of another group: {other}"
     );
+}
+
+/// New folders and files are as open as the folder they go into: a media server that is neither
+/// the worker nor of its group reads them where it reads the rest, and nowhere else.
+#[test]
+fn new_folders_and_files_are_as_open_as_the_library_they_go_into() {
+    use std::os::unix::fs::MetadataExt;
+    for (library, folder, file) in [
+        (0o700, 0o750, 0o640),
+        (0o750, 0o750, 0o640),
+        (0o755, 0o755, 0o644),
+        (0o2775, 0o2775, 0o664),
+        (0o2770, 0o2770, 0o660),
+        (0o751, 0o751, 0o640),
+        (0o777, 0o775, 0o664),
+    ] {
+        let (_area, roots, _) = fixture();
+        let root = &roots.libraries[0];
+        rustix::fs::chown(root.as_path(), None, Some(rustix::process::getegid())).unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(library)).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+        let job = import_job(&roots, "Show (2001)/Season 01/Show - S01E01.mkv", 2);
+        place(&roots, &job).unwrap();
+        for made in ["Show (2001)", "Show (2001)/Season 01"] {
+            assert_eq!(mode(&root.join(made)), folder, "{made} in {library:o}");
+        }
+        assert_eq!(mode(&job.destination), file, "a file in {library:o}");
+    }
 }
 
 #[test]

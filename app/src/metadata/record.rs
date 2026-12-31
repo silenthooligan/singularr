@@ -540,6 +540,18 @@ pub struct PlexLink {
     pub url: String,
 }
 
+/// A title on one media server: where it opens there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+pub struct ServerLink {
+    /// The integration id.
+    pub server: String,
+    /// `plex`, `jellyfin` or `emby`.
+    pub kind: String,
+    pub name: String,
+    pub url: String,
+}
+
 /// What the library has of a title. A movie carries its editions and their files; a show its
 /// counts (and the record its seasons).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -588,9 +600,12 @@ pub struct LibraryFacts {
     pub specials: Option<Specials>,
     /// Plays on the media servers; null when no server knows the title.
     pub plays: Option<Plays>,
-    /// The item on its media server, when a server pass has matched it.
+    /// The item on its media server, when a server pass has matched it: on Plex when Plex has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plex: Option<PlexLink>,
+    /// The title on every media server that has it, one link each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<ServerLink>,
 }
 
 /// One season of a show on its title record: counts and the episode numbers the library has.

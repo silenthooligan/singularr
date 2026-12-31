@@ -11,7 +11,7 @@ use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::AppError;
-use crate::core::model::{Page, ScanReport};
+use crate::core::model::{Area, Need, Page, ScanReport};
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::engines::service::statuses;
@@ -53,9 +53,9 @@ async fn request_intents(
         q.per_page,
     )
     .await?;
-    // The viewer reads their own reason in the portal. Only the owner
-    // needs those reasons on the workspace list.
-    if caller.owner_only("Reading request reasons").is_err() {
+    // The viewer reads their own reason in the portal. Only the owner, and a key that decides
+    // requests, needs those reasons on the workspace list.
+    if !caller.allows(Need::read(Area::Requests)) {
         for item in &mut page.items {
             item.preferred_edition = None;
             item.withdrawn = false;

@@ -18,7 +18,7 @@ use super::{ACTOR, ImportDeps, Next, commit, decide, store};
 use crate::acquire::schedule;
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::event;
-use crate::core::model::{Area, Need};
+use crate::core::model::{Area, Need, SINGULARR};
 use crate::core::outbox::{
     ACCESS, Act, Confirmation, Deliver, Delivered, EnqueueError, Enqueued, Held, NewAct, Outbox,
     Plan, REFUSED, UNAVAILABLE,
@@ -608,6 +608,10 @@ impl Deliver for Undoing {
 
     fn area(&self, _act: &Act) -> Area {
         Area::Acquire
+    }
+
+    fn need<'a>(&self, _act: &'a Act) -> Need<'a> {
+        Need::act(Area::Files, SINGULARR, "files")
     }
 
     // Only the worker's word settles it: no person does.

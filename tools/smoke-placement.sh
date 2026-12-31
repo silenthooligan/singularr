@@ -138,7 +138,9 @@ recovery = dict(intent, id="8b05e25f-20ff-43b2-b6a8-c68e7771fd9d",
 assert call("place" if phase == "initial" else "status", recovery) == call("status", recovery)
 assert missing.read_bytes() == b"verified"
 restored = missing.stat()
-assert (restored.st_uid, restored.st_gid, restored.st_mode & 0o777) == (12001, 12001, 0o640)
+# A new file is as open as its folder (0755 here): what reads the rest of the library reads it too.
+assert path.parent.stat().st_mode & 0o777 == 0o755, oct(path.parent.stat().st_mode)
+assert (restored.st_uid, restored.st_gid, restored.st_mode & 0o777) == (12001, 12001, 0o644), oct(restored.st_mode)
 # Independent cuts of a single movie keep distinct Plex filenames and receipts.
 for label, source, payload in [("Unrated", "unrated", b"unrated"), ("Extended", "extended", b"extended"),
                                ("Unrated Extended", "both", b"both"),

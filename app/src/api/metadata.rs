@@ -23,7 +23,7 @@ use crate::catalog::model::{CopyQuery, CopyView, TitleDetail, TitleKind};
 use crate::catalog::service as catalog;
 use crate::catalog::store::{self as catalog_store, LibraryName, TitleServerRow};
 use crate::core::auth::Caller;
-use crate::core::config::Config;
+use crate::core::config::{Config, IntegrationType};
 use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, Event, EventQuery, Need};
 use crate::core::schema::ProblemDoc;
@@ -35,7 +35,7 @@ use crate::metadata::record::{
     BrowseList, BrowseTile, Card, CollectionMap, CollectionRecord, DiscoverPage, DiscoverRow,
     EpisodeFile, EpisodeRef, FileMedia, HistoryItem, LibraryEdition, LibraryFacts, LibraryFile,
     PersonRecord, Plays, PlexLink, QueueItem, RatingSource, RequestWhat, Requester, RottenTomatoes,
-    Score, SeasonRecord, Specials, TitleCredits, TitleRecord, TitleRequest, TraceLine,
+    Score, SeasonRecord, ServerLink, Specials, TitleCredits, TitleRecord, TitleRequest, TraceLine,
 };
 use crate::metadata::records::{ListKey, RECORD_TTL, collection_path, collection_record, title_id};
 use crate::metadata::store as metadata_store;
@@ -404,6 +404,27 @@ impl Libraries {
             key: link.key,
         })
     }
+
+    /// One link per media server that has the title.
+    fn server_links(
+        &self,
+        rows: &[TitleServerRow],
+        servers: &[Arc<dyn MediaServer>],
+    ) -> Vec<ServerLink> {
+        servers
+            .iter()
+            .filter_map(|s| {
+                let row = rows.iter().find(|r| r.server == s.id())?;
+                let kind = IntegrationType::parse(s.kind())?;
+                Some(ServerLink {
+                    server: row.server.clone(),
+                    kind: kind.as_str().to_string(),
+                    name: kind.manifest().name.to_string(),
+                    url: self.server_link(row, servers)?.url,
+                })
+            })
+            .collect()
+    }
 }
 
 /// What the manager's probe of a file says under one key, as text.
@@ -750,6 +771,7 @@ fn library_facts(
             last: server.iter().filter_map(|s| s.last_played).max(),
         }),
         plex: first_server.and_then(|s| libs.server_link(s, &engines.media_servers)),
+        servers: libs.server_links(server, &engines.media_servers),
     }
 }
 
@@ -1965,6 +1987,52 @@ mod tests {
         let unknown = server_row("78", "radarr");
         assert!(libs.server_link(&unknown, &servers).is_none());
         assert!(libs.server_link(&row, &[]).is_none());
+
+        // One link per server that has the title, in the order the servers are configured.
+        let jellyfin = crate::engines::jellyfin::connect(
+            &crate::core::config::MediaServerConfig {
+                id: "jellyfin".into(),
+                kind: crate::core::config::MediaServerKind::Jellyfin,
+                url: Some("http://10.0.0.31:8096".into()),
+                secret: Some("key".into()),
+                web_url: Some("https://jellyfin.example.com".into()),
+            },
+            singularr_connector_servers::jellyfin::Dialect::Jellyfin,
+            crate::core::outbound::Outbound::with_transport(
+                crate::core::outbound::Allowlist::default(),
+                crate::core::outbound::recorded::Recorded::new(),
+            ),
+        )
+        .unwrap();
+        let both: Vec<Arc<dyn MediaServer>> = vec![servers[0].clone(), Arc::new(jellyfin)];
+        let id = "0123456789abcdef0123456789abcdef";
+        let mut other = server_row(id, "nowhere");
+        other.server = "jellyfin".into();
+        let rows = [other, row.clone()];
+        let links: Vec<(String, String, String)> = libs
+            .server_links(&rows, &both)
+            .into_iter()
+            .map(|l| (l.kind, l.name, l.url))
+            .collect();
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            (links[0].0.as_str(), links[0].2.as_str()),
+            ("plex", link.url.as_str())
+        );
+        assert_eq!(
+            (
+                links[1].0.as_str(),
+                links[1].1.as_str(),
+                links[1].2.as_str()
+            ),
+            (
+                "jellyfin",
+                "Jellyfin",
+                "https://jellyfin.example.com/web/#/details?id=0123456789abcdef0123456789abcdef"
+            )
+        );
+        // A server without the title gives no link.
+        assert_eq!(libs.server_links(&rows[1..], &both).len(), 1);
     }
 
     #[test]

@@ -1445,7 +1445,16 @@ async fn only_the_owner_can_inspect_or_settle_the_handoff() {
     let st = client(&t, &out);
     access(&t, &st).await;
     let (delivery, queue) = create(&st);
-    let (key, _) = granted(&st, "Request privacy", vec![Grant::whole(Area::All)]).await;
+    let (key, _) = granted(
+        &st,
+        "Request privacy",
+        vec![
+            Grant::whole(Area::Acquire),
+            Grant::whole(Area::Processing),
+            Grant::whole(Area::Library),
+        ],
+    )
+    .await;
     let app = routes::router(st.clone());
     out.answer(Method::Get, RECENT, 200, &page(&[]));
     let id = ask_show(&face, &cookie, &[1, 2], None).await;

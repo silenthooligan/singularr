@@ -496,7 +496,7 @@ async fn subtitles_go_with_their_video_and_are_removed_on_request() {
         .await
         .unwrap();
     let remove = |id: i64| format!("/api/v1/acquire/subtitles/{id}/remove");
-    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::All)]).await;
+    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::Library)]).await;
     let key = [("authorization", token.as_str())];
     let app = routes::router(fx.st.clone());
     let (status, _, _) = call(&app, "POST", &remove(ids[0]), &key, None).await;

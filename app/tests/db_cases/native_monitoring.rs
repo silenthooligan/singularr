@@ -1717,7 +1717,12 @@ async fn movie_backlog_keeps_libraries_separate_through_arrival_gaps_and_restart
         .execute(pool)
         .await
         .unwrap();
-    let (key, _) = granted(&fx.st, "Every grant", vec![Grant::whole(Area::All)]).await;
+    let (key, _) = granted(
+        &fx.st,
+        "Older grants",
+        vec![Grant::whole(Area::Acquire), Grant::whole(Area::Library)],
+    )
+    .await;
     assert_eq!(
         call(
             &fx.app,
@@ -1833,7 +1838,12 @@ async fn series_calendar_tracks_delays_specials_overrides_and_conflicting_orders
     };
     let pool = &fx.t.pool;
     let route = "/api/v1/acquire/series-backlog?library=series";
-    let (key, _) = granted(&fx.st, "Calendar key", vec![Grant::whole(Area::All)]).await;
+    let (key, _) = granted(
+        &fx.st,
+        "Calendar key",
+        vec![Grant::whole(Area::Acquire), Grant::whole(Area::Library)],
+    )
+    .await;
     assert_eq!(
         call(
             &fx.app,

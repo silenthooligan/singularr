@@ -78,52 +78,6 @@ fn env() -> BTreeMap<&'static str, &'static str> {
     ])
 }
 
-#[cfg(not(feature = "alternate-media-servers"))]
-#[test]
-fn plex_config_rejects_other_distributions_before_connecting() {
-    for name in [
-        "JELLYFIN_URL",
-        "EMBY_API_KEY",
-        "RADARRJELLY_URL",
-        "SONARRJELLY_API_KEY",
-        "JELLYSEERR_ACCESS",
-    ] {
-        let mut e = env();
-        e.insert(name, "private-test-value");
-        let error = Config::from(&e).err().unwrap().to_string();
-        assert!(
-            error.contains(name) && !error.contains("private-test-value"),
-            "{name}"
-        );
-        e.insert(name, PLACEHOLDER);
-        assert!(Config::from(&e).is_ok(), "{name}");
-    }
-    for (id, kind) in [
-        ("den", "jellyfin"),
-        ("den", "emby"),
-        ("radarrjelly", "radarr"),
-        ("sonarrjelly", "sonarr"),
-        ("jellyseerr", "seerr"),
-    ] {
-        let file = format!("[[integration]]\nid = '{id}'\ntype = '{kind}'");
-        let error = Config::with_instance(&env(), Some(("singularr.toml", &file)))
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(
-            error.contains(id)
-                && (error.contains("Plex configuration") || error.contains("the types are plex")),
-            "{error}"
-        );
-    }
-    let file = "[[integration]]\nid = 'radarr-4k'\ntype = 'radarr'\nurl = 'http://movies:7878'";
-    let parsed = Config::with_instance(&env(), Some(("singularr.toml", file))).unwrap();
-    assert_eq!(
-        parsed.integration("radarr-4k").unwrap().kind,
-        IntegrationType::Radarr
-    );
-}
-
 #[test]
 fn native_storage_assignments_are_explicit_container_paths() {
     let mut env = BTreeMap::from([("DATABASE_URL", "postgres://singularr@db/singularr")]);

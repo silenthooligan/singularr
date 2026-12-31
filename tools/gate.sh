@@ -253,9 +253,6 @@ done
 for connector in znab prowlarr tautulli processing requests metadata downloads servers managers notifications; do
   tests "singularr-connector-$connector alone" -p "singularr-connector-$connector"
 done
-# The default contract above rejects omitted adapters. Exercise the optional
-# registrations independently, without changing the installed feature set.
-tests "media servers with alternate adapters" -p singularr-connector-servers --features alternate-media-servers
 # The platform alone, against the same server: its database tests (keys, the journal, the
 # migration runner, the settings, the access book, the job runtime) build and pass without the
 # app. Its test kit (`testkit`) holds what only tests call.

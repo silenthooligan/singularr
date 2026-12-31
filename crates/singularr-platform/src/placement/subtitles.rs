@@ -8,12 +8,12 @@
 //! steps leaves the old file, the new one or none, and the next request or the worker's next start
 //! finishes it.
 use super::filesystem::{
-    OUTSIDE, RECOVERY, check_journal_mount, check_mount, child, lock_named, open_directory,
-    present, publish_record, refused, remove_partial,
+    OUTSIDE, RECOVERY, check_journal_mount, check_mount, child, lock_named, open_as,
+    open_directory, present, publish_record, refused, remove_partial,
 };
 use super::moves::NAME_TAKEN;
 use super::{Content, SUBTITLE_BYTES, SubtitleFile, WriterRoots, is_text_subtitle};
-use rustix::fs::{AtFlags, Mode, RenameFlags, fchmod, fchown, renameat_with, unlinkat};
+use rustix::fs::{AtFlags, RenameFlags, renameat_with, unlinkat};
 use rustix::io::Errno;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -196,7 +196,7 @@ fn finish(
             Held::None => {
                 let ready = present(job, READY.as_ref())?
                     .ok_or_else(|| Error::other("the subtitle's content is missing"))?;
-                access(&ready)?;
+                open_as(parent, &ready)?;
                 match step((job, READY.as_ref()), (parent, name)) {
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => return taken(job),
                     done => done?,
@@ -208,13 +208,6 @@ fn finish(
         }
     }
     forget_locked(root, job, request)
-}
-
-/// As a file placed into an empty slot: the worker's group reads it.
-fn access(file: &File) -> io::Result<()> {
-    fchown(file, None, Some(rustix::process::getegid()))?;
-    fchmod(file, Mode::from_raw_mode(0o640))?;
-    file.sync_all()
 }
 
 fn step(from: (&File, &OsStr), to: (&File, &OsStr)) -> io::Result<()> {

@@ -8,7 +8,7 @@ use crate::{
         error::{AppError, AppResult},
         schema::ProblemDoc,
     },
-    engines::feeds::{self, DirectIndexer, DirectIndexerWrite},
+    engines::feeds::{self, DirectIndexer, DirectIndexerWrite, ManagedChoice, ManagedCollection},
 };
 use axum::{
     Json,
@@ -111,6 +111,47 @@ async fn inventory(s: &AppState, r: &feeds::Saved) -> AppResult<Json<IndexerInve
         singularr_sdk::kinds::EngineError::RateLimited{..}=>"The indexer is rate limited. Try again later.",
         _=>"The endpoint did not return readable indexer capabilities. Check its address and protocol.",
     }.into()))
+}
+
+/// A connected indexer manager by its integration id, with its indexers as it lists them now.
+async fn manager(s: &AppState, id: &str) -> AppResult<IndexerInventory> {
+    let source = s.engines.indexers.iter().find(|m| m.id() == id);
+    source
+        .ok_or_else(|| AppError::not_found("There is no indexer manager with this ID."))?
+        .inventory()
+        .await
+        .map_err(|_| AppError::Upstream("Prowlarr did not list its indexers.".into()))
+}
+
+/// The indexers of a manager whose newest releases are collected. Asks nothing of the manager.
+#[utoipa::path(get,path="/api/v1/integrations/{id}/collection",tag="settings",params(("id"=String,Path)),responses((status=200,body=ManagedCollection),(status=404,body=ProblemDoc)))]
+pub(super) async fn integration_collection(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> AppResult<Json<ManagedCollection>> {
+    if !s.engines.indexers.iter().any(|m| m.id() == id) {
+        return Err(AppError::not_found(
+            "There is no indexer manager with this ID.",
+        ));
+    }
+    Ok(Json(feeds::managed(&s.pool, &id).await?))
+}
+
+/// Choose the indexers of a manager whose newest releases are collected.
+#[utoipa::path(put,path="/api/v1/integrations/{id}/collection",tag="settings",params(("id"=String,Path)),request_body=ManagedChoice,responses((status=200,body=ManagedCollection),(status=400,body=ProblemDoc),(status=404,body=ProblemDoc),(status=409,body=ProblemDoc),(status=502,body=ProblemDoc)))]
+pub(super) async fn choose_integration_collection(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(choice): ApiJson<ManagedChoice>,
+) -> AppResult<Response> {
+    let listed = manager(&s, &id).await?;
+    if !feeds::collect_through(&s.pool, &id, &listed, &choice).await? {
+        return Ok(conflict_of(
+            "Collection changed",
+            "Another change was saved first. Read the list again.",
+        ));
+    }
+    Ok(Json(feeds::managed(&s.pool, &id).await?).into_response())
 }
 
 #[utoipa::path(get,path="/api/v1/release-inbox/sources",tag="settings",responses((status=200,description="Collection health and locally counted allowances")))]

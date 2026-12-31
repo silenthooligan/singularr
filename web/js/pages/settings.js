@@ -17,7 +17,7 @@
   const KIND = { movie: 'Movies', show: 'Shows', music: 'Music', homevideo: 'Home videos', video: 'Other videos' };
   const SIGNIN = { plex: 'Plex account', proxy: 'Proxy header', key: 'API key', email: 'Email link' };
   /* The areas a key may be granted, as the API names them. */
-  const AREAS = { all: 'All', acquire: 'Acquire', processing: 'Processing', library: 'Library', settings: 'Settings', stats: 'Statistics' };
+  const AREAS = { all: 'All', acquire: 'Acquire', processing: 'Processing', library: 'Library', settings: 'Settings', stats: 'Statistics', files: 'Library files', requests: 'Requests' };
   const humanize = k => (k == null || k === '' ? '' : fmt.cap(String(k).replace(/[._-]+/g, ' ')));
   const plural = (n, word) => `${fmt.num(n)} ${word}`;
   const ago = v => (v ? html`<span data-tip="${fmt.datetime(v)}">${fmt.rel(v)}</span>` : html`<span class="faint">Never</span>`);
@@ -621,7 +621,8 @@
         refresh.disabled = true;
         list.setAttribute('aria-busy', 'true');
         list.textContent = 'Checking indexers…';
-        const result = await MQ.send('GET', '/integrations/' + encodeURIComponent(id) + '/indexers');
+        const base = '/integrations/' + encodeURIComponent(id);
+        const [result, collected] = await Promise.all([base + '/indexers', base + '/collection'].map(path => MQ.send('GET', path, undefined, undefined, { cache: 'no-store' })));
         if (!host.isConnected) return;
         refresh.disabled = false;
         list.removeAttribute('aria-busy');
@@ -640,15 +641,72 @@
           list.textContent = 'No indexers configured in Prowlarr.';
           return;
         }
-        const rows = inventory.indexers.map(row => ({
+        /* The indexers whose newest releases are collected: chosen here, saved together. One no longer in Prowlarr
+           stays listed until it is left out. */
+        const collection = collected.ok && Array.isArray(collected.data?.indexers) ? collected.data : null;
+        const reads = new Map((collection?.indexers || []).map(s => [s.indexer, s]));
+        const gone = [...reads.values()].filter(s => !inventory.indexers.some(row => row.id === s.indexer))
+          .map(s => ({ id: s.indexer, name: s.name, gone: true, enabled: false, profileKnown: true, movies: null, shows: null, interactive: null, automatic: null }));
+        const rows = [...inventory.indexers, ...gone].map(row => ({
           ...row,
           media: pair(row.movies, 'Movies', row.shows, 'TV'),
           episodeDetail: row.shows ? row.episodes === true ? 'Season and episode search' : row.episodes === false ? 'No episode parameters' : 'Episode parameters unknown' : '',
           modes: pair(row.interactive, 'Interactive', row.automatic, 'Automatic'),
-          availability: !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
+          availability: row.gone ? 'Not in Prowlarr' : !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
         }));
         list.replaceChildren();
-        MQ.table(list, {
+        const chosen = new Set(reads.keys());
+        const mayCollect = MQ.permits('settings', 'singularr', 'indexers');
+        const table = document.createElement('div');
+        if (collection) list.append(collectBar(chosen));
+        list.append(table);
+        function collectBar(chosen) {
+          const every = [...new Set([10, 15, 30, 60, 120, 360, collection.intervalMinutes])].sort((a, b) => a - b);
+          const bar = MQ.el(html`<div class="st-collect" data-collection><div class="mq-row">
+            <label class="mq-field"><span>Read new releases</span><select class="mq-select" data-every${raw(mayCollect ? '' : ' disabled')}>${every.map(n => html`<option value="${n}"${raw(n === collection.intervalMinutes ? ' selected' : '')}>${n < 60 ? `Every ${n} minutes` : n === 60 ? 'Every hour' : `Every ${n / 60} hours`}</option>`)}</select></label>
+            ${mayCollect ? html`<button type="button" class="mq-btn mq-btn--sm" data-all>Choose all</button><button type="button" class="mq-btn mq-btn--sm mq-btn--primary" data-save-collection disabled>Save</button>` : ''}</div>
+            <small data-collection-note role="status"></small></div>`);
+          const note = $('[data-collection-note]', bar), save = $('[data-save-collection]', bar), all = $('[data-all]', bar), select = $('[data-every]', bar);
+          const usable = rows.filter(row => row.enabled && !row.gone);
+          const say = () => {
+            const changed = chosen.size !== reads.size || [...chosen].some(n => !reads.has(n)) || (chosen.size && Number(select.value) !== collection.intervalMinutes);
+            if (save) save.disabled = !changed;
+            if (all) all.textContent = usable.every(row => chosen.has(row.id)) ? 'Choose none' : 'Choose all';
+            const day = Math.ceil(1440 / Number(select.value));
+            note.textContent = chosen.size ? `${MQ.plural(chosen.size, 'indexer')}, ${day} reads a day each` : 'New releases are found by searching only';
+          };
+          bar.say = say;
+          select.addEventListener('change', say);
+          all?.addEventListener('click', () => {
+            const none = usable.every(row => chosen.has(row.id));
+            for (const row of usable) none ? chosen.delete(row.id) : chosen.add(row.id);
+            for (const box of table.querySelectorAll('[data-collect]')) box.checked = chosen.has(Number(box.dataset.collect));
+            say();
+          });
+          save?.addEventListener('click', async () => {
+            save.disabled = true;
+            const body = { indexers: [...chosen], known: [...reads.keys()], intervalMinutes: Number(select.value) };
+            const reply = await MQ.send('PUT', base + '/collection', body);
+            if (!host.isConnected) return;
+            if (!reply.ok) { note.textContent = reply.data?.detail || 'Couldn’t save the choice.'; save.disabled = false; return; }
+            MQ.toast('New releases saved', 'ok');
+            showIndexers(host, id);
+          });
+          table.addEventListener('change', e => {
+            const box = e.target.closest('[data-collect]');
+            if (!box) return;
+            chosen[box.checked ? 'add' : 'delete'](Number(box.dataset.collect));
+            say();
+          });
+          say();
+          return bar;
+        }
+        const READ = { 'Awaiting first collection': 'Not read yet', 'Initial snapshot': 'Read', 'Overlap observed': 'Read', 'Coverage gap': 'Some releases missed' };
+        const readOf = row => {
+          const s = reads.get(row.id);
+          return s ? MQ.join([READ[s.coverage] || s.coverage, s.lastSuccess ? fmt.time(s.lastSuccess) : ''], ' · ') : '';
+        };
+        MQ.table(table, {
           id: 'indexers-' + id, rows, toolbar: rows.length > 5, sticky: false, pageSize: 0,
           sort: { key: 'name', dir: 'asc' }, searchPlaceholder: 'Filter indexers',
           search: row => [row.name, row.protocol, row.media, row.episodeDetail, row.modes, row.availability].join(' '),
@@ -657,6 +715,7 @@
             { key: 'name', label: 'Indexer', m: 'main', render: row => html`<strong>${row.name}</strong><small>${row.protocol || 'Protocol unknown'}</small>` },
             { key: 'media', label: 'Media', m: 'sub', render: row => html`<span>${row.media}</span>${row.episodeDetail ? html`<small>${row.episodeDetail}</small>` : ''}` },
             { key: 'modes', label: 'Search modes', m: 'side', render: row => html`<span>${row.modes}</span><small>${row.availability}</small>` },
+            ...(collection ? [{ key: 'collect', label: 'New releases', m: 'sub', sort: false, render: row => html`<label class="st-collect-pick"><input type="checkbox" data-collect="${row.id}" aria-label="New releases from ${row.name}"${raw(chosen.has(row.id) ? ' checked' : '')}${raw(mayCollect ? '' : ' disabled')}><small>${readOf(row)}</small></label>` }] : []),
           ],
         });
       }

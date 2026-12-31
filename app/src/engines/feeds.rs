@@ -4,13 +4,19 @@ use crate::core::{
     error::{AppError, AppResult},
     outbound::{Allowlist, Outbound},
 };
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use singularr_platform::credentials::CredentialKey;
-use singularr_sdk::indexers::{IndexerPreferences, IndexerSource};
+use singularr_sdk::error::OutboundError;
+use singularr_sdk::indexers::{
+    IndexerInventory, IndexerPage, IndexerPreferences, IndexerQuery, IndexerSource,
+};
+use singularr_sdk::kinds::EngineError;
 use sqlx::PgPool;
 use sqlx::types::Json;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -51,6 +57,10 @@ pub struct Saved {
     revision: i64,
     sealed_key: Option<Vec<u8>>,
     preferences: Json<IndexerPreferences>,
+    /// The indexer manager the source is read through, and its indexer there. None: the source
+    /// has an address of its own.
+    connector: Option<String>,
+    connector_indexer: Option<i64>,
 }
 
 fn key_error() -> AppError {
@@ -123,6 +133,10 @@ impl Saved {
             preferences: self.preferences.0.clone(),
         }
     }
+    /// Whether it is read through a connected indexer manager.
+    pub(crate) fn through(&self) -> bool {
+        self.connector.is_some()
+    }
     fn context(&self) -> String {
         key_context(&self.id, self.revision, &self.protocol, &self.endpoint)
     }
@@ -181,12 +195,12 @@ pub(crate) fn live_block(preferences: &IndexerPreferences, movie: bool) -> Optio
 }
 
 pub async fn list(pool: &PgPool) -> AppResult<Vec<Saved>> {
-    Ok(sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences FROM native_indexers ORDER BY lower(name),id")
+    Ok(sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences,connector,connector_indexer FROM native_indexers WHERE connector IS NULL ORDER BY lower(name),id")
         .fetch_all(pool)
         .await?)
 }
 pub async fn one(pool: &PgPool, id: &str) -> AppResult<Saved> {
-    sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences FROM native_indexers WHERE id::text=$1")
+    sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences,connector,connector_indexer FROM native_indexers WHERE id::text=$1")
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -240,7 +254,7 @@ async fn prepare<'p>(
     }
     let mut tx = pool.begin().await?;
     let old: Option<Saved> = if let Some(id) = id {
-        let saved = sqlx::query_as::<_, Saved>("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences FROM native_indexers WHERE id::text=$1 FOR UPDATE")
+        let saved = sqlx::query_as::<_, Saved>("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences,connector,connector_indexer FROM native_indexers WHERE id::text=$1 AND connector IS NULL FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?
@@ -324,6 +338,8 @@ async fn prepare<'p>(
         enabled: input.enabled,
         sealed_key: None,
         preferences: Json(prefs),
+        connector: None,
+        connector_indexer: None,
     };
     if let Some(k) = input.api_key.or(key).filter(|k| !k.is_empty()) {
         saved.sealed_key = Some(
@@ -373,24 +389,231 @@ pub async fn save(
     Ok(Some(saved.view()))
 }
 pub async fn remove(pool: &PgPool, id: &str, revision: i64) -> AppResult<bool> {
-    Ok(
-        sqlx::query("DELETE FROM native_indexers WHERE id::text=$1 AND revision=$2")
-            .bind(id)
-            .bind(revision)
-            .execute(pool)
-            .await?
-            .rows_affected()
-            == 1,
+    Ok(sqlx::query(
+        "DELETE FROM native_indexers WHERE id::text=$1 AND revision=$2 AND connector IS NULL",
     )
+    .bind(id)
+    .bind(revision)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
 }
+/// How many of an indexer's newest releases one read through its manager takes.
+const NEWEST: usize = 100;
+
+/// One indexer of a connected indexer manager (Prowlarr), read for its newest releases alone. A
+/// search goes through the manager itself, so no indexer is asked twice for one.
+struct Through {
+    pool: PgPool,
+    source: String,
+    id: String,
+    name: String,
+    indexer: i64,
+    manager: Arc<dyn IndexerSource>,
+}
+
+#[async_trait]
+impl IndexerSource for Through {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    async fn recent(&self, _offset: usize, _limit: usize) -> Result<IndexerPage, EngineError> {
+        let account = crate::acquire::inbox::reserve(&self.pool, &self.source, true, false)
+            .await
+            .map_err(EngineError::Outbound)?;
+        let page = self.manager.newest(self.indexer, NEWEST).await;
+        if let Err(EngineError::Outbound(OutboundError::Status { status: 429, .. })) = &page
+            && let Some(account) = account
+        {
+            crate::acquire::inbox::cooldown(&self.pool, &account, None)
+                .await
+                .map_err(EngineError::Outbound)?;
+        }
+        let mut page = page?;
+        // The newest page is all there is: older releases are found by a search.
+        page.has_more = Some(false);
+        Ok(page)
+    }
+    async fn inventory(&self) -> Result<IndexerInventory, EngineError> {
+        let mut all = self.manager.inventory().await?;
+        all.indexers.retain(|i| i.id == self.indexer);
+        Ok(all)
+    }
+    async fn search(&self, _query: &IndexerQuery) -> Result<IndexerPage, EngineError> {
+        Err(EngineError::Decode {
+            engine: self.name.clone(),
+            what: "release search",
+            message: "Searched through its indexer manager".into(),
+        })
+    }
+}
+
+/// The indexers of one manager whose newest releases are collected, and how often.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedCollection {
+    /// The least time between two reads of one indexer.
+    pub interval_minutes: i32,
+    pub indexers: Vec<ManagedSource>,
+}
+
+/// One indexer read through its manager, and how its last read went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedSource {
+    /// Its number in the manager.
+    pub indexer: i64,
+    pub name: String,
+    pub coverage: String,
+    pub last_success: Option<DateTime<Utc>>,
+    pub next_check: Option<DateTime<Utc>>,
+    /// Releases kept from it.
+    pub releases: i64,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedChoice {
+    /// The indexers to collect from, by their numbers in the manager.
+    pub indexers: Vec<i64>,
+    /// The ones the choice was made over: another change since is refused.
+    pub known: Vec<i64>,
+    /// 10 to 1440.
+    pub interval_minutes: i32,
+}
+
+/// Minutes between two reads when nothing was chosen, as the managers read their indexers.
+const EVERY: i32 = 15;
+
+pub async fn managed(pool: &PgPool, connector: &str) -> AppResult<ManagedCollection> {
+    let indexers: Vec<ManagedSource> = sqlx::query_as(
+        "SELECT n.connector_indexer AS indexer,n.name,
+                coalesce(c.coverage,'Collection off') AS coverage,c.last_ok AS last_success,
+                CASE WHEN c.mode<>'off' THEN greatest(c.next_at,d.until_at) END AS next_check,
+                (SELECT count(*) FROM release_observations o WHERE o.source_id=n.id) AS releases
+         FROM native_indexers n LEFT JOIN release_collectors c ON c.source_id=n.id
+         LEFT JOIN release_cooldowns d ON d.account_key=c.account_key AND d.until_at>now()
+         WHERE n.connector=$1 ORDER BY lower(n.name),n.connector_indexer",
+    )
+    .bind(connector)
+    .fetch_all(pool)
+    .await?;
+    let every: Option<i32> = sqlx::query_scalar(
+        "SELECT min(c.interval_minutes) FROM release_collectors c
+         JOIN native_indexers n ON n.id=c.source_id WHERE n.connector=$1",
+    )
+    .bind(connector)
+    .fetch_one(pool)
+    .await?;
+    Ok(ManagedCollection {
+        interval_minutes: every.unwrap_or(EVERY),
+        indexers,
+    })
+}
+
+/// Collect from these indexers of a manager and from no others of it. What was collected from one
+/// left out goes with it. False: the choice changed since it was read.
+pub async fn collect_through(
+    pool: &PgPool,
+    connector: &str,
+    inventory: &IndexerInventory,
+    choice: &ManagedChoice,
+) -> AppResult<bool> {
+    if !(10..=1440).contains(&choice.interval_minutes) {
+        return Err(AppError::bad_request(
+            "Choose from 10 to 1440 minutes between two reads.",
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,683))")
+        .bind(connector)
+        .execute(&mut *tx)
+        .await?;
+    let now: BTreeSet<i64> =
+        sqlx::query_scalar("SELECT connector_indexer FROM native_indexers WHERE connector=$1")
+            .bind(connector)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    if now != choice.known.iter().copied().collect() {
+        return Ok(false);
+    }
+    let to: BTreeSet<i64> = choice.indexers.iter().copied().collect();
+    let gone: Vec<i64> = now.difference(&to).copied().collect();
+    sqlx::query("DELETE FROM native_indexers WHERE connector=$1 AND connector_indexer=ANY($2)")
+        .bind(connector)
+        .bind(&gone)
+        .execute(&mut *tx)
+        .await?;
+    // Reads spread over the day, and a few to spare for a restart.
+    let daily = (1440 + choice.interval_minutes - 1) / choice.interval_minutes + 4;
+    for indexer in to {
+        let known = inventory.indexers.iter().find(|i| i.id == indexer);
+        if known.is_none() && !now.contains(&indexer) {
+            return Err(AppError::bad_request(
+                "An indexer in this choice is no longer in Prowlarr. Read the list again.",
+            ));
+        }
+        if let Some(i) = known {
+            let protocol = match i.protocol.as_deref() {
+                Some("usenet") => "newznab",
+                _ => "torznab",
+            };
+            sqlx::query(
+                "INSERT INTO native_indexers(name,protocol,endpoint,connector,connector_indexer)
+                 VALUES($1,$2,$3,$4,$5) ON CONFLICT(endpoint) DO UPDATE SET name=excluded.name",
+            )
+            .bind(i.name.trim())
+            .bind(protocol)
+            .bind(format!("{connector}#{indexer}"))
+            .bind(connector)
+            .bind(indexer)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO release_collectors(source_id,mode,account_key,daily_limit,manual_reserve,interval_minutes)
+             SELECT id,'recent',id::text,$3,0,$4 FROM native_indexers
+             WHERE connector=$1 AND connector_indexer=$2
+             ON CONFLICT(source_id) DO UPDATE SET daily_limit=excluded.daily_limit,
+                interval_minutes=excluded.interval_minutes,next_at=now(),
+                revision=release_collectors.revision+1
+             WHERE release_collectors.interval_minutes<>excluded.interval_minutes",
+        )
+        .bind(connector)
+        .bind(indexer)
+        .bind(daily)
+        .bind(choice.interval_minutes)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 type Cached = HashMap<String, (i64, Arc<dyn IndexerSource>)>;
 #[derive(Default)]
-pub struct Sources(Mutex<Cached>);
+pub struct Sources {
+    made: Mutex<Cached>,
+    /// The connected indexer managers, whose indexers can be read through them.
+    managers: Vec<Arc<dyn IndexerSource>>,
+}
 impl Sources {
+    pub fn beside(managers: Vec<Arc<dyn IndexerSource>>) -> Sources {
+        Sources {
+            made: Mutex::default(),
+            managers,
+        }
+    }
     /// A source made elsewhere for one revision of a saved feed, held as a source made here
     /// would be: the database tests' feeds, which call nothing.
     pub fn hold(&self, id: &str, revision: i64, source: Arc<dyn IndexerSource>) {
-        self.0
+        self.made
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id.to_string(), (revision, source));
@@ -410,13 +633,28 @@ impl Sources {
         standalone: bool,
     ) -> AppResult<Arc<dyn IndexerSource>> {
         let mut cache = self
-            .0
+            .made
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((revision, source)) = cache.get(&r.id)
             && *revision == r.revision
         {
             return Ok(source.clone());
+        }
+        if let Some((connector, indexer)) = r.connector.as_deref().zip(r.connector_indexer) {
+            let manager = self.managers.iter().find(|m| m.id() == connector);
+            let source: Arc<dyn IndexerSource> = Arc::new(Through {
+                pool: pool.clone(),
+                source: r.id.clone(),
+                id: format!("feed-{}", r.id),
+                name: r.name.clone(),
+                indexer,
+                manager: manager.cloned().ok_or_else(|| {
+                    AppError::bad_request("The indexer manager is not connected.")
+                })?,
+            });
+            cache.insert(r.id.clone(), (r.revision, source.clone()));
+            return Ok(source);
         }
         let url = address(c, &r.endpoint)?;
         let id = format!("feed-{}", r.id);
@@ -473,7 +711,7 @@ impl Sources {
     )> {
         let mut rows = list(pool).await?;
         rows.sort_by_key(|r| r.preferences.priority);
-        self.0
+        self.made
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|id, (rev, _)| {

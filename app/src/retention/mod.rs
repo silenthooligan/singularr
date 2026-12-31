@@ -6,8 +6,10 @@
 //! - **The list** ([`titles`]): what the rules match is listed with its day and why, for at least the
 //!   notice, before anything is removed. A play, a keep or a protection takes it off.
 //! - **What holds it.** A watched season waits while episodes are still to come or missing. Nothing is
-//!   judged when the media server's history was not read whole for two days, or when plays are kept for a
-//!   shorter time than the rules look back.
+//!   judged when the media server's history was not read whole for two days, when another media server was
+//!   not read for as long, or when plays are kept for a shorter time than the rules look back. A server
+//!   without a history of its own is known since it is followed: until that is as long as the days without
+//!   a play, no title counts as unplayed.
 //! - **The removal** ([`pass`]): the change the owner can make by hand ([`crate::import::changes`]), asked
 //!   for by [`ACTOR`]: the files go to the library's recovery folder, the title is no longer looked for,
 //!   and the owner can bring both back. What came back is kept from then on.
@@ -24,9 +26,11 @@ use crate::import::ImportDeps;
 use crate::import::changes::{self, DELETE, FileChangeAsk, ReviewedFile};
 use crate::lifecycle::claims;
 use crate::metadata::MetadataProvider;
-use crate::plays::service::WHOLE_AT;
+use crate::plays::service::{WHOLE_AT, followed};
 use crate::workflows::Runtime;
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use singularr_sdk::kinds::MediaServer;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
@@ -108,6 +112,15 @@ async fn blind(s: &impl Runtime, library: &Saved) -> AppResult<Option<String>> {
     if read.is_none_or(|at| (Utc::now() - at).num_days() >= HISTORY_AGE) {
         return Ok(Some(NO_HISTORY.into()));
     }
+    for server in others(s) {
+        let read = followed(s.pool(), server.id()).await?;
+        if read.is_none_or(|f| (Utc::now() - f.read).num_days() >= HISTORY_AGE) {
+            return Ok(Some(format!(
+                "{} was not read in the last two days",
+                name_of(s, server.id())
+            )));
+        }
+    }
     let back = library.unplayed_days.unwrap_or(0) + library.notice_days;
     if let Some(kept) = s.plays_kept().filter(|kept| *kept < i64::from(back)) {
         return Ok(Some(format!(
@@ -116,6 +129,44 @@ async fn blind(s: &impl Runtime, library: &Saved) -> AppResult<Option<String>> {
         )));
     }
     Ok(None)
+}
+
+/// The media servers that keep no history: their plays are known while their sessions are followed.
+fn others(s: &impl Runtime) -> impl Iterator<Item = &Arc<dyn MediaServer>> {
+    s.engines()
+        .media_servers
+        .iter()
+        .filter(|m| !m.keeps_history())
+}
+
+fn name_of(s: &impl Runtime, server: &str) -> String {
+    s.config()
+        .integration(server)
+        .map_or_else(|| server.to_string(), |i| i.name.clone())
+}
+
+/// Why no title counts as unplayed yet: a server is followed for fewer days than the rules ask for.
+async fn unknown_plays(s: &impl Runtime, library: &Saved) -> AppResult<Option<String>> {
+    let Some(days) = library.unplayed_days else {
+        return Ok(None);
+    };
+    let mut last: Option<(DateTime<Utc>, String)> = None;
+    for server in others(s) {
+        let since = followed(s.pool(), server.id())
+            .await?
+            .map_or_else(Utc::now, |f| f.since);
+        let from = since + chrono::Duration::days(i64::from(days));
+        if from > Utc::now() && last.as_ref().is_none_or(|(at, _)| *at < from) {
+            last = Some((from, name_of(s, server.id())));
+        }
+    }
+    Ok(last.map(|(from, name)| {
+        format!(
+            "Unplayed titles wait until {}: plays on {name} are known for fewer than {}",
+            from.format("%-d %B %Y"),
+            counted(i64::from(days), "day", "days")
+        )
+    }))
 }
 
 /// One library's part of a pass, or why it removes nothing.
@@ -128,6 +179,12 @@ async fn one_library(
     if let Some(why) = blind(s, library).await? {
         return Ok(Some(why));
     }
+    let waits = unknown_plays(s, library).await?;
+    let known = Saved {
+        unplayed_days: library.unplayed_days.filter(|_| waits.is_none()),
+        ..library.clone()
+    };
+    let library = &known;
     out.listed += titles::list(pool, s.journal(), library, owners, ACTOR).await?;
     let deps = s.files()?;
     for season in titles::unchecked(pool, &library.library_id, CHECKS).await? {
@@ -135,7 +192,7 @@ async fn one_library(
         titles::checked(pool, season.id, why).await?;
     }
     if library.mode != ON {
-        return Ok(None);
+        return Ok(waits);
     }
     deps.access.refresh_actions(pool, PLACEMENT).await?;
     if deps.socket.is_none() || !deps.access.allows(PLACEMENT, DELETE_FILES) {
@@ -157,7 +214,7 @@ async fn one_library(
             Err(why) => titles::stays(pool, title.id, &why).await?,
         }
     }
-    Ok(None)
+    Ok(waits)
 }
 
 /// Why a watched season waits: an episode is still to come, or one that aired is not there.

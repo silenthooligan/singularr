@@ -193,7 +193,6 @@ fn processing_integrations_come_from_their_addresses() {
 }
 
 #[test]
-#[cfg(feature = "alternate-media-servers")]
 fn media_servers_of_every_type_come_from_their_addresses_and_keys() {
     let mut e = env();
     e.insert("PLEX_URL", "http://10.0.0.30:32400");

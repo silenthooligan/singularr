@@ -947,6 +947,12 @@ impl Handler for DownloadsJob {
                 {
                     tracing::warn!(client = %id, error = %e, "the failed downloads of a client could not be read");
                 }
+                // One its import refused for what it holds is as good as failed.
+                if let Err(e) =
+                    crate::acquire::failed::refused(&sync.deps.pool, &journal, &id).await
+                {
+                    tracing::warn!(client = %id, error = %e, "the refused downloads of a client could not be read");
+                }
                 if let Err(e) = crate::acquire::cleanup::pass(
                     &sync.deps.pool,
                     &journal,

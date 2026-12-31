@@ -216,11 +216,7 @@ async fn may(s: &AppState) -> Result<May, sqlx::Error> {
 #[utoipa::path(get, path = "/api/v1/acquire/subtitles/schedules", tag = "acquire",
     responses((status = 200, body = SubtitleSchedules), (status = 401, body = ProblemDoc),
         (status = 403, body = ProblemDoc)))]
-pub(super) async fn schedules(
-    State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Library subtitles")?;
+pub(super) async fn schedules(State(s): State<AppState>) -> AppResult<impl IntoResponse> {
     let mut libraries = Vec::new();
     for kind in [TitleKind::Movie, TitleKind::Show] {
         for library in native_libraries(&s.pool, kind).await? {
@@ -302,7 +298,6 @@ pub(super) async fn schedule_put(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<SubtitleScheduleRequest>,
 ) -> AppResult<Response> {
-    caller.owner_only("Library subtitles")?;
     let actor = caller.actor();
     let to = Settings {
         mode: body.mode,
@@ -434,11 +429,9 @@ fn as_text<S: serde::Serializer>(id: &i64, s: S) -> Result<S::Ok, S::Error> {
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 pub(super) async fn results(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<SubtitleResultsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Library subtitles")?;
     let page = q.page.unwrap_or(1);
     let show = q.show.as_deref().unwrap_or("missing");
     let which = match show {
@@ -678,10 +671,8 @@ async fn look(s: &AppState, body: &SubtitleSearch) -> AppResult<Result<Asked, Re
         (status = 502, description = "The provider did not answer as expected", body = ProblemDoc)))]
 pub(super) async fn search(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<SubtitleSearch>,
 ) -> AppResult<Response> {
-    caller.owner_only("Library subtitles")?;
     let asked = match look(&s, &body).await? {
         Ok(asked) => asked,
         Err(problem) => return Ok(problem),
@@ -751,7 +742,6 @@ pub(super) async fn take(
     Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<SubtitleTake>,
 ) -> AppResult<Response> {
-    caller.owner_only("Library subtitles")?;
     may(&s).await?;
     if let Some(why) = acts::blocked(&s.engines) {
         return Ok(conflict_of(
@@ -821,7 +811,6 @@ pub(super) async fn make(
     Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<SubtitleSearch>,
 ) -> AppResult<Response> {
-    caller.owner_only("Library subtitles")?;
     may(&s).await?;
     if let Some(why) = making::blocked(&s.engines, Maker::Whisper) {
         return Ok(conflict_of(
@@ -867,7 +856,6 @@ pub(super) async fn translate(
     Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<SubtitleSearch>,
 ) -> AppResult<Response> {
-    caller.owner_only("Library subtitles")?;
     may(&s).await?;
     if let Some(why) = making::blocked(&s.engines, Maker::Ai) {
         return Ok(conflict_of(

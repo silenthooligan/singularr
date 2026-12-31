@@ -95,9 +95,9 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
         "SELECT (SELECT count(DISTINCT tmdb_id) FROM native_monitoring
                  WHERE library_id=$1 AND kind=$2) AS monitored,
             (SELECT count(*) FROM native_search_titles WHERE library_id=$1) AS read,
-            count(*) FILTER (WHERE wanted AND NOT upgrade) AS missing,
+            count(*) FILTER (WHERE wanted AND NOT upgrade AND {out}) AS missing,
             count(*) FILTER (WHERE wanted AND upgrade) AS upgrades,
-            count(*) FILTER (WHERE wanted AND live_at IS NULL) AS waiting,
+            count(*) FILTER (WHERE wanted AND live_at IS NULL AND {out}) AS waiting,
             count(*) FILTER (WHERE wanted AND outcome='trial') AS trial,
             count(*) FILTER (WHERE outcome='taken' AND checked_at>now()-interval '7 days') AS taken,
             (SELECT count(*) FROM native_live_searches
@@ -113,7 +113,8 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
              WHERE library_id=$1 AND {DELETED}) AS deleted,
             (SELECT coalesce(sum(bytes),0)::bigint FROM native_file_changes
              WHERE library_id=$1 AND {DELETED}) AS deleted_bytes
-         FROM native_search_checks WHERE library_id=$1"
+         FROM native_search_checks WHERE library_id=$1",
+        out = schedule::is_out()
     )))
     .bind(library)
     .bind(kind)
@@ -166,11 +167,7 @@ async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibrarySche
 #[utoipa::path(get, path = "/api/v1/acquire/schedules", tag = "acquire",
     responses((status = 200, body = SearchSchedules), (status = 401, body = ProblemDoc),
         (status = 403, body = ProblemDoc)))]
-pub(super) async fn schedules(
-    State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Search schedules")?;
+pub(super) async fn schedules(State(s): State<AppState>) -> AppResult<impl IntoResponse> {
     let mut libraries = Vec::new();
     for kind in [TitleKind::Movie, TitleKind::Show] {
         for library in native_libraries(&s.pool, kind).await? {
@@ -178,10 +175,11 @@ pub(super) async fn schedules(
         }
     }
     let mut sources = Vec::new();
-    let direct: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM native_indexers WHERE enabled)")
-            .fetch_one(&s.pool)
-            .await?;
+    let direct: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM native_indexers WHERE enabled AND connector IS NULL)",
+    )
+    .fetch_one(&s.pool)
+    .await?;
     if direct {
         sources.push("direct");
     }
@@ -244,7 +242,6 @@ pub(super) async fn schedule_put(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ScheduleRequest>,
 ) -> AppResult<Response> {
-    caller.owner_only("Search schedules")?;
     let actor = caller.actor();
     let mut tx = s.journal.begin(&s.pool).await?;
     let before = schedule::read(tx.conn(), &id).await?;
@@ -365,11 +362,9 @@ struct ScheduleResult {
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 pub(super) async fn results(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<ResultsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Search schedules")?;
     let page = q.page.unwrap_or(1);
     let known = ["taken", "trial", "nothing", "held", "notSent", "error"];
     if page == 0 || q.outcome.as_deref().is_some_and(|o| !known.contains(&o)) {
@@ -477,11 +472,9 @@ struct Replacement {
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 pub(super) async fn replacements(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<ReplacementsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Native replacements")?;
     let page = q.page.unwrap_or(1);
     if page == 0 {
         return Err(AppError::bad_request("Choose a page."));
@@ -553,7 +546,6 @@ pub(super) async fn replacement_undo(
     Extension(caller): Extension<Caller>,
     ApiPath(act): ApiPath<i64>,
 ) -> AppResult<StatusCode> {
-    caller.owner_only("Native replacements")?;
     let deps = crate::api::imports::deps(&s)?;
     replaced::bring_back(&deps, act, &caller.actor()).await?;
     Ok(StatusCode::ACCEPTED)

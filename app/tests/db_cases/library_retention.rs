@@ -3,7 +3,7 @@
 //! as its own process on the test's folders, and the episodes come from recorded answers.
 use super::native_files::{allow, finish, known, monitor, names};
 use super::native_import::{Fx, OWNER, kinds_after, library, video};
-use super::native_place::{grow, with_worker};
+use super::native_place::{grow, with_worker_and};
 use super::{Area, Folder, Grant, Method, StatusCode, call, granted, routes};
 use crate::native_place::Worker;
 use serde_json::{Value, json};
@@ -14,7 +14,12 @@ const SHOW: &str = "Series/Fixture Show (2001) {tvdb-74343}";
 const ACTOR: &str = "user:scheduled-retention";
 
 async fn setup(name: &str) -> Option<(Fx, Folder, Worker)> {
-    let (fx, top, worker) = with_worker(name).await?;
+    setup_with(name, &[]).await
+}
+
+/// The same, with more variables set.
+async fn setup_with(name: &str, extra: &[(&str, &str)]) -> Option<(Fx, Folder, Worker)> {
+    let (fx, top, worker) = with_worker_and(name, extra).await?;
     library(&fx, "films", "movie", "Films", true).await;
     library(&fx, "series", "show", "Series", true).await;
     known(&fx).await;
@@ -42,6 +47,19 @@ async fn history_read(fx: &Fx, hours: i32) {
          ON CONFLICT(scope,name) DO UPDATE SET value=excluded.value",
     )
     .bind(hours)
+    .execute(fx.pool())
+    .await
+    .unwrap();
+}
+
+/// Jellyfin's sessions, followed since and last read so many hours ago.
+async fn followed(fx: &Fx, since: i64, read: i64) {
+    let at = |hours: i64| chrono::Utc::now() - chrono::Duration::hours(hours);
+    sqlx::query(
+        "INSERT INTO markers(scope,name,value) VALUES('jellyfin','sessions.followed',$1)
+         ON CONFLICT(scope,name) DO UPDATE SET value=excluded.value",
+    )
+    .bind(json!({"since": at(since), "read": at(read)}))
     .execute(fx.pool())
     .await
     .unwrap();
@@ -564,14 +582,63 @@ async fn nothing_goes_while_something_is_not_known_or_not_allowed() {
     fx.db.drop_db().await;
 }
 
+/// Jellyfin keeps no history to read: what nobody played counts only once its plays are known for as
+/// long as the rule asks. Silent for two days, it holds everything.
+#[tokio::test]
+async fn unplayed_waits_until_every_server_s_plays_are_known() {
+    let more = [
+        ("JELLYFIN_URL", "http://10.0.0.40:8096"),
+        ("JELLYFIN_API_KEY", "0123456789abcdef0123456789abcdef"),
+    ];
+    let Some((fx, _top, _worker)) = setup_with("retention_servers", &more).await else {
+        return;
+    };
+    film(&fx, 400).await;
+    season(&fx, 10, 400).await;
+    watched_season(&fx, 10.0).await;
+    save(&fx, "films", json!({"scope": "everything"})).await;
+    save(&fx, "series", json!({"scope": "everything"})).await;
+    let silent = "Jellyfin was not read in the last two days";
+    assert_eq!(pass(&fx).await, count(0, 0));
+    assert_eq!(rules_of(&fx, "films").await["problem"], silent);
+
+    // Followed for ten days: the watched season is listed, the film nobody played is not.
+    followed(&fx, 10 * 24, 1).await;
+    assert_eq!(pass(&fx).await, count(1, 0));
+    let films = rules_of(&fx, "films").await;
+    let problem = films["problem"].as_str().unwrap();
+    assert!(
+        problem.starts_with("Unplayed titles wait until "),
+        "{films}"
+    );
+    assert!(
+        problem.ends_with("plays on Jellyfin are known for fewer than 120 days"),
+        "{films}"
+    );
+
+    followed(&fx, 121 * 24, 49).await;
+    notice_passes(&fx).await;
+    assert_eq!(pass(&fx).await, count(0, 0));
+    assert_eq!(rules_of(&fx, "series").await["problem"], silent);
+
+    followed(&fx, 121 * 24, 1).await;
+    assert_eq!(
+        pass(&fx).await,
+        count(1, 1),
+        "the film listed, the season gone"
+    );
+    assert!(rules_of(&fx, "films").await["problem"].is_null());
+    fx.db.drop_db().await;
+}
+
 /// The rules are the owner's alone, saved over the revision they were read at, and refused when they
 /// name no reason.
 #[tokio::test]
-async fn only_the_owner_sets_the_rules() {
+async fn a_key_needs_the_files_grant_for_the_rules() {
     let Some((fx, _top, _worker)) = setup("retention_owner").await else {
         return;
     };
-    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::All)]).await;
+    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::Acquire)]).await;
     let key = [("authorization", token.as_str())];
     let app = routes::router(fx.st.clone());
     let body = json!({"revision": 0, "mode": "on", "scope": "requested", "watchedDays": 3,

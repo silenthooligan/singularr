@@ -777,7 +777,9 @@ pub async fn start_with(
                 Arc::new(crate::acquire::inbox::Collector {
                     pool: deps.pool.clone(),
                     config: config.clone(),
-                    sources: Default::default(),
+                    sources: crate::engines::feeds::Sources::beside(
+                        jobs.deps.engines.indexers.clone(),
+                    ),
                 }),
             )
             .handle(sync::TITLES, Arc::new(sync::TitlesJob(jobs.clone())))

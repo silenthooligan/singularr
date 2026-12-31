@@ -733,6 +733,15 @@ fn every_kind() -> Vec<Event> {
             ),
         ),
         ev(
+            "download_failed",
+            "title",
+            "7",
+            "sync:qbittorrent",
+            with(
+                json!({"failure": 5, "act": 32, "kind": "show", "tmdb_id": 1396, "edition": null, "release": "Breaking.Bad.S01E04.1080p.WEB-DL-GRP", "indexer": "Indexer", "client": "qbittorrent", "client_name": "qBittorrent", "download_id": "AB13", "message": "Executable in download", "refused": true}),
+            ),
+        ),
+        ev(
             "failed_release_allowed",
             "title",
             "7",

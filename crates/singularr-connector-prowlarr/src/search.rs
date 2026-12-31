@@ -22,6 +22,8 @@ struct WireOffer {
     download_url: Option<String>,
     magnet_url: Option<String>,
     info_hash: Option<String>,
+    /// When the indexer published it, in UTC as Prowlarr writes it.
+    publish_date: Option<String>,
 }
 
 fn decode(body: &[u8], indexer: i64, limit: usize) -> Result<IndexerPage, EngineError> {
@@ -68,7 +70,9 @@ fn decode(body: &[u8], indexer: i64, limit: usize) -> Result<IndexerPage, Engine
         page.offers.push(IndexerOffer {
             link,
             item_key,
-            published: None,
+            published: row
+                .publish_date
+                .filter(|d| d.len() <= 40 && d.is_ascii() && d.contains('T')),
             attributes: Default::default(),
             name,
             size: row.size.filter(|n| *n > 0),
@@ -100,6 +104,33 @@ pub(super) async fn lookup(
     decode(&reply.body, query.indexer, query.limit)
 }
 
+/// The most releases one read of an indexer's newest keeps.
+const MOST: usize = 500;
+
+/// The newest movie and episode releases of one indexer: a search without words, which Prowlarr
+/// answers with the indexer's latest page, as it does for the managers it serves.
+pub(super) async fn newest(
+    endpoint: &dyn QueryEndpoint,
+    indexer: i64,
+    limit: usize,
+) -> Result<IndexerPage, EngineError> {
+    let reply = endpoint
+        .get(&[
+            ("type", "search".into()),
+            ("query", String::new()),
+            ("categories", "2000".into()),
+            ("categories", "5000".into()),
+            ("indexerIds", indexer.to_string()),
+            ("limit", limit.to_string()),
+        ])
+        .await?;
+    // An indexer can answer with more than it was asked for, in an order of its own.
+    let mut page = decode(&reply.body, indexer, usize::MAX)?;
+    page.offers.sort_by(|a, b| b.published.cmp(&a.published));
+    page.offers.truncate(MOST);
+    Ok(page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +150,59 @@ mod tests {
         assert!(page.offers[0].link.is_none());
         assert_eq!(page.offers[0].item_key.len(), 64);
         assert!(!page.offers[0].item_key.contains("private"));
+    }
+
+    /// The newest come first whatever order the indexer answered in, and none is left out for
+    /// being more than was asked for.
+    #[tokio::test]
+    async fn the_newest_releases_are_read_without_words_and_in_order() {
+        struct Answer(std::sync::Mutex<Vec<(String, String)>>);
+        #[singularr_sdk::async_trait]
+        impl QueryEndpoint for Answer {
+            async fn get(
+                &self,
+                query: &[(&str, String)],
+            ) -> Result<singularr_sdk::http::OutResponse, singularr_sdk::error::OutboundError>
+            {
+                *self.0.lock().unwrap() = query
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect();
+                let row = |id: i64, date: &str| {
+                    serde_json::json!({"indexerId":4,"guid":format!("g{id}"),
+                        "title":format!("Example {id}"),"publishDate":date})
+                };
+                let rows = serde_json::json!([
+                    row(1, "2026-12-28T10:00:00Z"),
+                    row(2, "2026-12-28T12:00:00Z"),
+                    row(3, "2026-12-28T11:00:00Z")
+                ]);
+                Ok(singularr_sdk::http::OutResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&rows).unwrap(),
+                    headers: Vec::new(),
+                })
+            }
+        }
+        let endpoint = Answer(std::sync::Mutex::default());
+        let page = newest(&endpoint, 4, 2).await.unwrap();
+        let names: Vec<&str> = page.offers.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Example 2", "Example 3", "Example 1"]);
+        assert_eq!(page.omitted, 0);
+        let asked = endpoint.0.lock().unwrap().clone();
+        let value = |key: &str| {
+            asked
+                .iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(value("query"), [""]);
+        assert_eq!(value("categories"), ["2000", "5000"]);
+        assert_eq!(
+            (value("indexerIds"), value("limit")),
+            (vec!["4"], vec!["2"])
+        );
     }
 
     /// A torrent offers its magnet, a usenet release its download address. Neither is evidence.

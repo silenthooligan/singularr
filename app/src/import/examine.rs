@@ -431,8 +431,14 @@ async fn read_video(root: &Path, relative: &str) -> io::Result<Read> {
     if version(&before) != version(&after) {
         return Ok(Read::Changed);
     }
-    if let Err(media::MediaError::Container(name)) = probed {
-        return Ok(Read::Container(name));
+    match &probed {
+        Err(media::MediaError::Container(name)) => return Ok(Read::Container(name.clone())),
+        // The tool did not run or ran out of time: that says nothing about the video, and it is
+        // read again later.
+        Err(e @ (media::MediaError::Start { .. } | media::MediaError::TimedOut { .. })) => {
+            return Err(io::Error::other(e.to_string()));
+        }
+        _ => {}
     }
     Ok(match probed.ok().as_ref().and_then(summarize) {
         Some(probed) => Read::Video {

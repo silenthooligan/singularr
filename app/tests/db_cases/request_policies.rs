@@ -1,12 +1,12 @@
 use super::*;
 
 #[tokio::test]
-async fn request_policy_preview_is_owner_only_and_leaves_no_receipt_or_grant() {
+async fn request_policy_preview_needs_the_requests_grant_and_leaves_no_receipt_or_grant() {
     let Some(t) = TestDb::new("request_policy_preview").await else {
         return;
     };
     let state = state(&t.pool, Journal::new());
-    let (token, _) = granted(&state, "All permissions", vec![Grant::whole(Area::All)]).await;
+    let (token, _) = granted(&state, "Settings", vec![Grant::whole(Area::Settings)]).await;
     let app = routes::router(state);
     let path = "/api/v1/requests/policies/simulate";
     let key = [("authorization", token.as_str())];
@@ -22,7 +22,7 @@ async fn request_policy_preview_is_owner_only_and_leaves_no_receipt_or_grant() {
         problem["detail"]
             .as_str()
             .unwrap()
-            .contains("Only the owner may simulate request policies."),
+            .contains("This key has no `requests` grant."),
         "{problem}"
     );
     let (status, _, d) = call(&app, "POST", path, &owner, Some(body)).await;

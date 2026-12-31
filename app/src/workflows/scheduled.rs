@@ -3,7 +3,8 @@
 //! A pass a minute, one library after another and one search at a time:
 //! 1. The titles due are read: each monitored movie that is out and each monitored episode that
 //!    has aired, with nothing of it held, is wanted. So is one held below its quality target,
-//!    when the owner turned upgrades on.
+//!    when the owner turned upgrades on. An episode counts from the start of its air date for
+//!    the collected releases, and once that day has ended everywhere for the live source.
 //! 2. The releases collected since the last pass are held against them. A scope one may fit is
 //!    searched among the collected releases: no indexer is asked.
 //! 3. The scope whose turn it is goes to the live source, within the day's limit.
@@ -24,7 +25,7 @@ use crate::catalog::store::show_choices;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use chrono::{DateTime, NaiveDate, Utc};
-use singularr_core::airing::{day, ended};
+use singularr_core::airing::{begins, day, ended};
 use singularr_core::decision::Holding;
 use singularr_core::edition::EditionList;
 use std::time::Duration;
@@ -301,8 +302,8 @@ async fn read_title(
             let Some(on) = e.air_date.as_deref().and_then(day) else {
                 continue;
             };
-            if !ended(on, now) {
-                next = next.min(out_at(on).unwrap_or(next));
+            if now < begins(on) {
+                next = next.min(begins(on));
                 continue;
             }
             let file = held.episode(season.number, e.number);

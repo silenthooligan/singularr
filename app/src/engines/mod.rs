@@ -38,7 +38,6 @@ pub(crate) mod provider_accounts;
 #[rustfmt::skip]
 pub mod hush_flows;
 #[cfg(feature = "ssr")]
-#[cfg(feature = "alternate-media-servers")]
 pub mod jellyfin;
 #[cfg(feature = "ssr")]
 pub mod manifests;

@@ -971,7 +971,15 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
         .collect();
     assert_eq!(
         areas,
-        ["acquire", "processing", "library", "settings", "stats"]
+        [
+            "acquire",
+            "processing",
+            "library",
+            "settings",
+            "stats",
+            "files",
+            "requests"
+        ]
     );
     let id = created["key"]["id"].as_i64().unwrap();
     let (status, _, _) = call(

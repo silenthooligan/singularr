@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Singularr API",
-    "description": "Singularr, a media manager for Plex. It reads the configured integrations (the media servers, Radarr, Sonarr, the download clients, Seerr, the processing services), builds one catalog, scores every file with the policy in force, and reports. It acts on an integration only where the owner allows it (`access`): an action at read is sent by nobody. A key reads; what more it may do is its grants, chosen when the owner makes it: areas (`acquire`, `processing`, `library`, `settings`, `stats`, or `all`), each whole or narrowed to listed actions. Each operation's description names its grant. Errors are RFC 9457 problem documents. Lists take `page` and `per_page` (at most 200).",
+    "description": "Singularr, a media manager for a media server (Plex, Jellyfin or Emby). It reads the configured integrations (the media servers, Radarr, Sonarr, the download clients, Seerr, the processing services), builds one catalog, scores every file with the policy in force, and reports. It acts on an integration only where the owner allows it (`access`): an action at read is sent by nobody. A key reads; what more it may do is its grants, chosen when the owner makes it: areas (`acquire`, `processing`, `library`, `settings`, `stats`, or `all`), each whole or narrowed to listed actions. Each operation's description names its grant. Errors are RFC 9457 problem documents. Lists take `page` and `per_page` (at most 200).",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -489,7 +489,7 @@
         "tags": [
           "acquire"
         ],
-        "description": "**Grant:** only the owner may review the Native backlog.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "backlog",
         "parameters": [
           {
@@ -652,7 +652,7 @@
           "acquire"
         ],
         "summary": "Take a rename or a deletion back: the files return to their names, and what the library stopped\nlooking for is looked for again. The placement worker checks every file first and moves all of\nthem or none. Asked again while it is on its way, it changes nothing.",
-        "description": "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: files`. The placement worker needs `rename-files` or `delete-files`.",
         "operationId": "undo",
         "parameters": [
           {
@@ -715,7 +715,7 @@
           "acquire"
         ],
         "summary": "A title's files in a Native library as they are on disk now, each with the name the naming\nconvention gives it and why it cannot be renamed or deleted. Reading it changes nothing.",
-        "description": "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "read",
         "parameters": [
           {
@@ -812,7 +812,7 @@
           "acquire"
         ],
         "summary": "The files renamed and deleted in a library, the newest first.",
-        "description": "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "list",
         "parameters": [
           {
@@ -906,7 +906,7 @@
           "acquire"
         ],
         "summary": "Rename or delete the reviewed files. Each is read again first: one that is not as reviewed\nstops all of them. A renamed file keeps its folder. A deleted one goes to the library's\nrecovery folder for the days the library keeps replaced files, and can be restored until then.\nSubtitles and other files that carry a video's name go with it.",
-        "description": "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: files`. The placement worker needs `rename-files` or `delete-files`.",
         "operationId": "change",
         "parameters": [
           {
@@ -986,7 +986,7 @@
           "acquire"
         ],
         "summary": "Bring a replaced original back. The placement worker checks both files, returns the original to\nits name and keeps the replacement in its place. Nothing replaces that title by itself again\nuntil the owner does. Asked again while it is on its way, it changes nothing.",
-        "description": "**Grant:** only the owner may bring a replaced original back. It needs both placement actions, place and replace-import.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: files`. The placement worker needs `place` and `replace-import`.",
         "operationId": "replacement_undo",
         "parameters": [
           {
@@ -1050,7 +1050,7 @@
           "acquire"
         ],
         "summary": "Each active Native library's removal rules, with what is on its list.",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "libraries",
         "responses": {
           "200": {
@@ -1089,7 +1089,7 @@
           "acquire"
         ],
         "summary": "Save a library's removal rules. The next pass, within a minute, lists what they match. Turned on,\nevery title on the list gets its whole notice again. Journaled as `retention_changed`.",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: automation`.",
         "operationId": "put",
         "parameters": [
           {
@@ -1178,7 +1178,7 @@
           "acquire"
         ],
         "summary": "Keep a title: it comes off the list, and the rules leave it alone from then on.",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: cleanup`.",
         "operationId": "keep",
         "parameters": [
           {
@@ -1251,7 +1251,7 @@
           "acquire"
         ],
         "summary": "Let the rules decide about a kept title again. Asked twice, it changes nothing.",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: cleanup`.",
         "operationId": "release",
         "parameters": [
           {
@@ -1314,7 +1314,7 @@
           "acquire"
         ],
         "summary": "What is on a library's list with the day it leaves, what was removed, or what is kept.",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "list",
         "parameters": [
           {
@@ -1401,7 +1401,7 @@
           "acquire"
         ],
         "summary": "Each active Native library's schedule with its counts. Reading it searches nothing.",
-        "description": "**Grant:** only the owner may read or change when a library searches by itself.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "schedules",
         "responses": {
           "200": {
@@ -1440,7 +1440,7 @@
           "acquire"
         ],
         "summary": "Save a library's schedule. The next pass, within a minute, goes by it. Turned off, a search\ngoing on sends nothing any more; back to `ask`, a replacement not yet with the placement worker\nwaits for the owner. A new `keepDays` counts from now for the originals kept already. Journaled\nas `search_schedule_changed`.",
-        "description": "**Grant:** only the owner may read or change when a library searches by itself.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: automation`.",
         "operationId": "schedule_put",
         "parameters": [
           {
@@ -1529,7 +1529,7 @@
           "acquire"
         ],
         "summary": "The files replaced in a library, the newest first, with their kept originals.",
-        "description": "**Grant:** only the owner may read or change when a library searches by itself.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "replacements",
         "parameters": [
           {
@@ -1607,7 +1607,7 @@
           "acquire"
         ],
         "summary": "The last result of each movie or episode a library's schedule searched, the newest first.",
-        "description": "**Grant:** only the owner may read or change when a library searches by itself.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "results",
         "parameters": [
           {
@@ -1684,7 +1684,7 @@
         "tags": [
           "acquire"
         ],
-        "description": "**Grant:** only the owner may review the Native backlog.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "calendar",
         "parameters": [
           {
@@ -1778,7 +1778,7 @@
           "acquire"
         ],
         "summary": "Have a subtitle of one video made from its sound by the Whisper service: in the language spoken,\nor in English. Not a part of the library's daily limit.",
-        "description": "**Grant:** only the owner may have a subtitle made. It needs the action make-subtitles of the Whisper service and the placement action write-subtitles.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: subtitles`. The Whisper service needs `make-subtitles`, and the placement worker `write-subtitles`.",
         "operationId": "make",
         "requestBody": {
           "content": {
@@ -1857,7 +1857,7 @@
           "acquire"
         ],
         "summary": "Each active Native library's subtitle settings with its counts, and the provider's allowance as\nlast read. Reading it asks the provider nothing.",
-        "description": "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "schedules",
         "responses": {
           "200": {
@@ -1896,7 +1896,7 @@
           "acquire"
         ],
         "summary": "Save which subtitles a library wants. The next pass, within a minute, goes by it. Turned off, a\ndownload not yet asked for is not made. Journaled as `subtitle_schedule_changed`.",
-        "description": "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: automation`.",
         "operationId": "schedule_put",
         "parameters": [
           {
@@ -1985,7 +1985,7 @@
           "acquire"
         ],
         "summary": "The wanted subtitles of a library's videos: those missing, or by what their last search came to.",
-        "description": "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "results",
         "parameters": [
           {
@@ -2072,7 +2072,7 @@
           "acquire"
         ],
         "summary": "Look for a subtitle of one video. It downloads nothing and spends nothing of the allowance.",
-        "description": "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: subtitles`.",
         "operationId": "search",
         "requestBody": {
           "content": {
@@ -2160,7 +2160,7 @@
           "acquire"
         ],
         "summary": "Download one offered subtitle and write it beside its video. The offer is looked up again first.\nIt spends one download of the provider's account. Not a part of the library's daily limit.",
-        "description": "**Grant:** only the owner may download a subtitle. It needs the action download-subtitles of OpenSubtitles.com and the placement action write-subtitles.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: subtitles`. OpenSubtitles.com needs `download-subtitles`, and the placement worker `write-subtitles`.",
         "operationId": "take",
         "requestBody": {
           "content": {
@@ -2249,7 +2249,7 @@
           "acquire"
         ],
         "summary": "Have a subtitle of one video translated by the AI service from another one the video has. Not a\npart of the library's daily limit.",
-        "description": "**Grant:** only the owner may have a subtitle translated. It needs the action translate-subtitles of the AI service and the placement action write-subtitles.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: subtitles`. The AI service needs `translate-subtitles`, and the placement worker `write-subtitles`.",
         "operationId": "translate",
         "requestBody": {
           "content": {
@@ -2328,7 +2328,7 @@
           "acquire"
         ],
         "summary": "Remove a subtitle Singularr wrote beside a video. The placement worker removes the file only\nwhile it is as Singularr wrote it. Asked again, it changes nothing.",
-        "description": "**Grant:** only the owner may remove a subtitle. It needs the placement action write-subtitles.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: subtitles`. The placement worker needs `write-subtitles`.",
         "operationId": "remove_subtitle",
         "parameters": [
           {
@@ -6721,6 +6721,121 @@
         }
       }
     },
+    "/api/v1/integrations/{id}/collection": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The indexers of a manager whose newest releases are collected. Asks nothing of the manager.",
+        "description": "**Grant:** `settings`, whole or narrowed.",
+        "operationId": "integration_collection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedCollection"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Choose the indexers of a manager whose newest releases are collected.",
+        "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: indexers`.",
+        "operationId": "choose_integration_collection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManagedChoice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedCollection"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/integrations/{id}/indexers": {
       "get": {
         "tags": [
@@ -7344,7 +7459,7 @@
         "tags": [
           "keys"
         ],
-        "summary": "Create an API key with its grants: areas (`acquire`, `processing`, `library`, `settings`,\n`stats`, or `all`), each whole or narrowed to listed actions of its integrations and of\nSingularr itself (`GET /api/v1/keys/grants`). The key reads whatever its grants. The secret\nis in this answer and nowhere else.",
+        "summary": "Create an API key with its grants: areas (`acquire`, `processing`, `library`, `files`, `requests`, `settings`,\n`stats`, or `all`), each whole or narrowed to listed actions of its integrations and of\nSingularr itself (`GET /api/v1/keys/grants`). The key reads whatever its grants. The secret\nis in this answer and nowhere else.",
         "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
         "operationId": "keys_create",
         "requestBody": {
@@ -16551,7 +16666,7 @@
           "requests"
         ],
         "summary": "Approve a Native request: its scope monitored in the Native library of its kind, the title\nbrought into the catalog with its metadata record's name, year and ids, and its search started\nat once. A request the request rules have not read yet is read first. A season or an episode\nthe title's record does not list is refused, as is a request naming more than 100 seasons.",
-        "description": "**Grant:** the owner's alone. The owner decides each request and its recovery.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: decisions`.",
         "operationId": "approve",
         "parameters": [
           {
@@ -16686,7 +16801,7 @@
           "requests"
         ],
         "summary": "Decline a request waiting for the owner, with its reason, which the viewer reads too.",
-        "description": "**Grant:** the owner's alone. The owner decides each request and its recovery.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: decisions`.",
         "operationId": "decline",
         "parameters": [
           {
@@ -16773,7 +16888,7 @@
         "tags": [
           "requests"
         ],
-        "description": "**Grant:** the owner's alone. Import also requires the manager's import access.",
+        "description": "**Grant:** `requests`, whole or narrowed.",
         "operationId": "detail",
         "parameters": [
           {
@@ -16840,7 +16955,7 @@
         "tags": [
           "requests"
         ],
-        "description": "**Grant:** the owner's alone. Import also requires the manager's import access.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: decisions`.",
         "operationId": "approve",
         "parameters": [
           {
@@ -16907,7 +17022,7 @@
         "tags": [
           "requests"
         ],
-        "description": "**Grant:** the owner's alone. Import also requires the manager's import access.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: decisions`. The manager needs its import access.",
         "operationId": "import",
         "parameters": [
           {
@@ -17002,7 +17117,7 @@
         "tags": [
           "requests"
         ],
-        "description": "**Grant:** the owner's alone. Import also requires the manager's import access.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: decisions`.",
         "operationId": "verify",
         "parameters": [
           {
@@ -17079,7 +17194,7 @@
           "requests"
         ],
         "summary": "Retry a failed request under the same request: its failed import examined again from the\nstart, else its search again.",
-        "description": "**Grant:** the owner's alone. The owner decides each request and its recovery.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: decisions`.",
         "operationId": "retry",
         "parameters": [
           {
@@ -17148,7 +17263,7 @@
           "requests"
         ],
         "summary": "Search again: an approved or failed request is searched again at once, under the same\nrequest.",
-        "description": "**Grant:** the owner's alone. The owner decides each request and its recovery.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: decisions`.",
         "operationId": "search_again",
         "parameters": [
           {
@@ -17217,7 +17332,7 @@
           "requests"
         ],
         "summary": "List up to 100 open reports. Viewer identities are visible to the owner only.",
-        "description": "**Grant:** the owner alone may review and resolve viewer reports.",
+        "description": "**Grant:** `requests`, whole or narrowed.",
         "operationId": "issues",
         "parameters": [
           {
@@ -17271,7 +17386,7 @@
           "requests"
         ],
         "summary": "Close one viewer report without changing a request, a file or an engine.",
-        "description": "**Grant:** the owner alone may review and resolve viewer reports.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: reports`.",
         "operationId": "resolve",
         "parameters": [
           {
@@ -17854,7 +17969,7 @@
           "requests"
         ],
         "summary": "Read the current household approval rules, groups and viewer overrides.",
-        "description": "**Grant:** the owner's alone. Only the owner may read or change request policies.",
+        "description": "**Grant:** `requests`, whole or narrowed.",
         "operationId": "approval_settings",
         "responses": {
           "200": {
@@ -17891,7 +18006,7 @@
           "requests"
         ],
         "summary": "Replace approval rules for future Singularr requests. Never grants access or switches manager.",
-        "description": "**Grant:** the owner's alone. Only the owner may read or change request policies.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: policies`.",
         "operationId": "save_approval_settings",
         "requestBody": {
           "content": {
@@ -17958,7 +18073,7 @@
           "requests"
         ],
         "summary": "Explain one saved policy decision with the original limits and current approval eligibility.",
-        "description": "**Grant:** the owner's alone. Only the owner may read or change request policies.",
+        "description": "**Grant:** `requests`, whole or narrowed.",
         "operationId": "approval_receipt",
         "parameters": [
           {
@@ -18017,7 +18132,7 @@
           "requests"
         ],
         "summary": "Test a draft against hypothetical viewer access, reservations and usage. Never applies a decision.",
-        "description": "**Grant:** the owner's alone. Only the owner may simulate request policies.",
+        "description": "**Grant:** `requests`, whole or narrowed.",
         "operationId": "simulate_policy",
         "requestBody": {
           "content": {
@@ -18314,7 +18429,7 @@
           "requests"
         ],
         "summary": "Check movie and series library destinations using recorded evidence. No remote calls or reservations.",
-        "description": "**Grant:** the owner's alone. Only the owner may check request destinations.",
+        "description": "**Grant:** `requests`, whole or narrowed.",
         "operationId": "request_targets",
         "responses": {
           "200": {
@@ -18365,7 +18480,7 @@
           "requests"
         ],
         "summary": "Read the owner's four destination settings. A missing library means no saved selection.",
-        "description": "**Grant:** the owner's alone. Only the owner may check request destinations.",
+        "description": "**Grant:** `requests`, whole or narrowed.",
         "operationId": "target_bindings",
         "responses": {
           "200": {
@@ -18405,7 +18520,7 @@
           "requests"
         ],
         "summary": "Confirm one destination after checking the library and profile. Clearing holds pending\nreceipts. Neither action grants access, approves requests or changes a library.",
-        "description": "**Grant:** the owner's alone. Only the owner may check request destinations.",
+        "description": "**Grant:** `requests`, or `requests` narrowed to `singularr: policies`.",
         "operationId": "bind_target",
         "requestBody": {
           "content": {
@@ -25172,7 +25287,9 @@
           "processing",
           "library",
           "settings",
-          "stats"
+          "stats",
+          "files",
+          "requests"
         ]
       },
       "ArrParse": {
@@ -31558,6 +31675,7 @@
           "clientName",
           "reason",
           "stuck",
+          "refused",
           "failedAt",
           "search"
         ],
@@ -31622,11 +31740,15 @@
               "string",
               "null"
             ],
-            "description": "The client's own word for the download's state, or how long it went without progress."
+            "description": "The client's own word for the download's state, how long it went without progress, or what\nits import found in it."
           },
           "reason": {
             "type": "string",
-            "description": "The client where the release failed. Display the time from `failedAt` using the workspace clock."
+            "description": "The client where the release failed, or what its import found in it. Display the time from `failedAt` using the workspace clock."
+          },
+          "refused": {
+            "type": "boolean",
+            "description": "Refused by its import for what it holds: no failure of its client."
           },
           "release": {
             "type": "string"
@@ -37711,7 +37833,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/PlexLink",
-                "description": "The item on its media server, when a server pass has matched it."
+                "description": "The item on its media server, when a server pass has matched it: on Plex when Plex has it."
               },
               {
                 "type": "null"
@@ -37733,6 +37855,13 @@
               "type": "string"
             },
             "description": "A movie: the protections that guard one of its files."
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerLink"
+            },
+            "description": "The title on every media server that has it, one link each."
           },
           "size": {
             "type": [
@@ -39753,6 +39882,101 @@
             "type": "integer",
             "format": "int32",
             "description": "The version of the rule that decided."
+          }
+        }
+      },
+      "ManagedChoice": {
+        "type": "object",
+        "required": [
+          "indexers",
+          "known",
+          "intervalMinutes"
+        ],
+        "properties": {
+          "indexers": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The indexers to collect from, by their numbers in the manager."
+          },
+          "intervalMinutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "10 to 1440."
+          },
+          "known": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The ones the choice was made over: another change since is refused."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ManagedCollection": {
+        "type": "object",
+        "description": "The indexers of one manager whose newest releases are collected, and how often.",
+        "required": [
+          "intervalMinutes",
+          "indexers"
+        ],
+        "properties": {
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManagedSource"
+            }
+          },
+          "intervalMinutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The least time between two reads of one indexer."
+          }
+        }
+      },
+      "ManagedSource": {
+        "type": "object",
+        "description": "One indexer read through its manager, and how its last read went.",
+        "required": [
+          "indexer",
+          "name",
+          "coverage",
+          "releases"
+        ],
+        "properties": {
+          "coverage": {
+            "type": "string"
+          },
+          "indexer": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its number in the manager."
+          },
+          "lastSuccess": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "nextCheck": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "releases": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Releases kept from it."
           }
         }
       },
@@ -45822,7 +46046,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Why the server transcoded, in its words, where it says."
+            "description": "Why the server transcoded, in its words, where it says (Jellyfin and Emby do)."
           },
           "source": {
             "oneOf": [
@@ -45896,7 +46120,7 @@
               "string",
               "null"
             ],
-            "description": "The connector type recorded when this play was observed."
+            "description": "`plex`, `jellyfin`, `emby`."
           },
           "name": {
             "type": "string"
@@ -54095,6 +54319,32 @@
           "transcode": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "ServerLink": {
+        "type": "object",
+        "description": "A title on one media server: where it opens there.",
+        "required": [
+          "server",
+          "kind",
+          "name",
+          "url"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`plex`, `jellyfin` or `emby`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string",
+            "description": "The integration id."
+          },
+          "url": {
+            "type": "string"
           }
         }
       },
