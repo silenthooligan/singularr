@@ -128,7 +128,7 @@ pub(super) async fn ask(
     let (Some(from), Some(to)) = (ask.folder.as_deref(), ask.to.as_deref()) else {
         return Err(AppError::bad_request(CHOOSE));
     };
-    let looked = look(deps, library, kind, ask.tmdb, ask.season).await?;
+    let looked = look(deps, library, kind, ask.tmdb, ask.season, None).await?;
     if !looked.view.can_move {
         return Err(no_access(MOVE));
     }

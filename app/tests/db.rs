@@ -138,6 +138,8 @@ mod movie_browse_index;
 mod movie_browse_worker;
 #[path = "db_cases/music_and_search.rs"]
 mod music_and_search;
+#[path = "db_cases/naming_settled.rs"]
+mod naming_settled;
 #[path = "db_cases/native_auto_search.rs"]
 mod native_auto_search;
 #[path = "db_cases/native_catalog.rs"]

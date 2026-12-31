@@ -70,12 +70,13 @@ use crate::lifecycle::client_folders;
 use crate::metadata::MetadataProvider;
 use crate::metadata::service::ProviderSet;
 use crate::policy::PolicyHandle;
+use crate::policy::conventions::{self as naming, Side, Unsettled};
+use crate::policy::saved::{self, SaveError};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use singularr_core::convention;
 use singularr_core::decision::Wanted;
 use singularr_core::edition::EditionList;
-use singularr_core::profile::Convention;
+use singularr_core::profile::{Convention, Model};
 use singularr_platform::storage::{folders, tree};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -119,6 +120,12 @@ pub const ADDED_AGAIN: &str = "Download added again";
 pub const PLACING: &str = "Placement in progress";
 pub const PACKED: &str = "Archives not unpacked yet";
 
+/// What holds an import while the manager its side is named after does not say how it names
+/// files: the manager's name and these words.
+pub fn naming_unread(manager: &str) -> String {
+    format!("{manager} naming unavailable")
+}
+
 /// How long after a Retry another is refused.
 const RETRY_COOLDOWN: i64 = 30;
 /// How long an import waits for a tool to unpack a torrent's archives, in minutes.
@@ -149,9 +156,10 @@ pub fn expected(class: &str) -> bool {
 
 /// The wait classes that mostly clear by themselves: a record a service gives later, a worker or
 /// a media server that comes back. Activity shows them as needing attention; no channel is told.
-const PASSING: [&str; 10] = [
+const PASSING: [&str; 11] = [
     "no_running_time",
     "no_episode_list",
+    "naming_unread",
     "placement_check",
     "worker_offline",
     "sync_off",
@@ -173,6 +181,8 @@ fn next_look(class: &str, waited: i64) -> Option<i64> {
     match class {
         "upgrade_held" | "protected" | "current_unknown" | "several_folders" => Some(15 * 60),
         "no_running_time" | "no_episode_list" => Some(waited.clamp(60, 60 * 60)),
+        // A manager that did not say how it names files is asked again, at most each quarter hour.
+        "naming_unread" => Some(waited.clamp(60, 15 * 60)),
         // A copy the worker has in hand: its receipt is read again each minute.
         "receipt_pending" => Some(60),
         "unpacking" => Some(30),
@@ -233,8 +243,12 @@ pub struct ImportDeps {
     /// The outbox the placements' acts are enqueued in.
     pub outbox: crate::core::outbox::Outbox,
     /// The media server's part (part 3): the servers the read-back reads and scans. `None`:
-    /// an import stands at `placed` as part 2 left it.
+    /// an import stands at `placed` as part 2 left it. Its managers are those a side's naming
+    /// is taken from (`policy::conventions`); `None`: none is asked.
     pub media: Option<Arc<crate::engines::service::EngineSet>>,
+    /// The model a first save of the naming conventions starts from: the policy in force, read
+    /// as a model.
+    pub seed: Arc<dyn Fn() -> Model + Send + Sync>,
     /// Singularr's own reading of the libraries' folders, which ends an import: no media server has
     /// to list its files. `None`: the media server's listing ends it.
     pub reading: Option<ReadingDeps>,
@@ -266,6 +280,15 @@ impl ImportDeps {
                 config.sync.enabled,
             ),
         );
+        let types: HashMap<String, crate::core::config::IntegrationType> = config
+            .integrations
+            .iter()
+            .map(|i| (i.id.clone(), i.kind))
+            .collect();
+        let in_force = policy.clone();
+        let seed: Arc<dyn Fn() -> Model + Send + Sync> = Arc::new(move || {
+            saved::imported_by(&in_force.current().policy, |id| types.get(id).copied())
+        });
         let mut deps = ImportDeps {
             pool,
             journal,
@@ -285,6 +308,7 @@ impl ImportDeps {
             access,
             outbox,
             media: None,
+            seed,
             reading: None,
         };
         deps.outbox = place::with_upgrade(deps.outbox.clone(), &deps, config.sync.enabled);
@@ -1437,15 +1461,42 @@ fn close_unplaced(next: Next, files: &[FileRow]) -> Next {
     }
 }
 
-/// The naming conventions in force: the saved model's, the detailed preset for a kind it names
-/// not.
-async fn conventions(pool: &PgPool) -> Result<Vec<Convention>, sqlx::Error> {
-    let saved = crate::policy::saved::latest(pool)
-        .await
-        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-    Ok(convention::in_force(
-        saved.as_ref().map_or(&[][..], |s| &s.model.naming[..]),
-    ))
+/// The naming conventions a file of this import's side is named by (`policy::conventions`): the
+/// saved model's; a kind it holds not as the side's manager names it, else the detailed preset.
+/// With `save` the side is saved so before a file is named, by this actor; without, nothing is
+/// saved: a review. A manager that does not say how it names files gives the wait.
+async fn conventions(
+    deps: &ImportDeps,
+    show: bool,
+    save: Option<&str>,
+) -> Result<Result<Vec<Convention>, Wait>, sqlx::Error> {
+    let side = if show { Side::Shows } else { Side::Movies };
+    let arrs = deps.media.as_ref().map_or(&[][..], |m| &m.arrs[..]);
+    let read = match save {
+        Some(actor) => {
+            naming::settle(
+                &deps.pool,
+                &deps.journal,
+                arrs,
+                side,
+                actor,
+                deps.seed.as_ref(),
+            )
+            .await
+        }
+        None => naming::look(&deps.pool, arrs, side)
+            .await
+            .map(|l| l.conventions),
+    };
+    match read {
+        Ok(all) => Ok(Ok(all)),
+        Err(Unsettled::Unanswered(id)) => {
+            let manager = deps.names.get(&id).map_or(id.as_str(), String::as_str);
+            Ok(Err(Wait::of("naming_unread", &naming_unread(manager))))
+        }
+        Err(Unsettled::Save(SaveError::Db(e))) => Err(e),
+        Err(Unsettled::Save(e)) => Err(sqlx::Error::Protocol(e.to_string())),
+    }
 }
 
 /// A decided file this part can name: one not held for a later part.
@@ -1471,7 +1522,10 @@ async fn name_step(
             Err(wait) => return Ok(next.waiting(wait)),
         };
         let found = decide::find_folder(&library.destinations, &title, listings).await;
-        let conventions = conventions(&deps.pool).await?;
+        let conventions = match conventions(deps, row.show(), Some(ACTOR)).await? {
+            Ok(all) => all,
+            Err(wait) => return Ok(next.waiting(wait)),
+        };
         // A title with a folder of its own gets its new folder there and nowhere else.
         let own = {
             let mut conn = deps.pool.acquire().await?;

@@ -51,13 +51,17 @@ pub fn origin(settings: &Settings) -> Origin {
 /// Movies or shows, for a lane: by the type of the integration its managers' profiles belong
 /// to, else by its words.
 pub fn kind_of(config: &Config) -> impl Fn(&Lane) -> TitleKind + '_ {
+    kind_by(move |id| config.integration(id).map(|i| i.kind))
+}
+
+/// The same, by what `of` says an integration's id is.
+pub fn kind_by<'a>(
+    of: impl Fn(&str) -> Option<IntegrationType> + 'a,
+) -> impl Fn(&Lane) -> TitleKind + 'a {
     move |lane: &Lane| {
         for p in &lane.arr_profiles {
             let id = p.split_once(':').map_or(p.as_str(), |(id, _)| id);
-            let kind = config
-                .integration(id)
-                .map(|i| i.kind)
-                .or_else(|| IntegrationType::parse(id));
+            let kind = of(id).or_else(|| IntegrationType::parse(id));
             match kind {
                 Some(IntegrationType::Radarr) => return TitleKind::Movie,
                 Some(IntegrationType::Sonarr) => return TitleKind::Show,
@@ -86,6 +90,12 @@ pub fn imported_as(
         model.naming = keep.naming.clone();
     }
     model
+}
+
+/// A policy file read into the model by what `of` says an integration's id is: for a caller
+/// that keeps the integrations' types and not the configuration.
+pub fn imported_by(file: &Policy, of: impl Fn(&str) -> Option<IntegrationType>) -> Model {
+    profile::import_as(file, kind_by(of), profile::ImportMode::Tiers)
 }
 
 /// One saved version.

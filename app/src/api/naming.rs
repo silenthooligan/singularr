@@ -17,7 +17,8 @@
 //! in `ASK_EVERY` whoever asks, and while it does not answer its last answer is used however old,
 //! with when it was read (`readAt`). A manager that has never answered is named in a preview that
 //! needs its custom formats; a save that needs one is refused (503). Each manager's formats, in Singularr's tokens, are the presets "From Radarr" and "From
-//! Sonarr", and the conventions of every kind a model names not. Names are written from what the
+//! Sonarr", and the conventions of every kind a model names not: an import names its files so
+//! too, and saves them the first time it does (`policy::conventions`). Names are written from what the
 //! file's manager reports (its quality with Proper or Repack, media info, group, edition, custom
 //! formats), so a file the manager named matches its own format.
 
@@ -33,6 +34,7 @@ use crate::core::error::AppError;
 use crate::core::http::Problem;
 use crate::core::schema::ProblemDoc;
 use crate::engines::{ArrNaming, EngineError, LibraryEngine};
+use crate::policy::conventions;
 use crate::policy::saved::{self, Change, SaveError};
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -391,38 +393,15 @@ async fn namings(state: &AppState, fresh: bool) -> Managers {
                 continue;
             }
         };
-        let formats = if movie {
-            vec![
-                (NameKind::MovieFolder, n.movie_folder),
-                (NameKind::MovieFile, n.movie_file),
-            ]
-        } else {
-            vec![
-                (NameKind::SeriesFolder, n.series_folder),
-                (NameKind::SeasonFolder, n.season_folder),
-                (NameKind::EpisodeFile, n.episode_file),
-            ]
-        };
-        let mut templates = Vec::new();
-        let mut dropped = Vec::new();
-        for (kind, format) in formats {
-            if let Some(format) = format {
-                let t = convention::from_manager(&format);
-                templates.push((kind, t.template));
-                dropped.extend(t.dropped);
-            }
-        }
+        // The same reading an import names a file by (`policy::conventions`).
+        let (templates, dropped) = conventions::translated(movie, n);
         if templates.is_empty() {
             continue;
         }
         let app = if movie { "Radarr" } else { "Sonarr" };
         let first = !out.iter().any(|m| m.movies() == movie);
         out.push(FromManager {
-            id: if first {
-                format!("from-{}", app.to_ascii_lowercase())
-            } else {
-                format!("from-{id}")
-            },
+            id: conventions::preset_id(movie, first, &id),
             label: if first {
                 format!("From {app}")
             } else {

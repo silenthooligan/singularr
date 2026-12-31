@@ -2,6 +2,8 @@
 //! local locks. The browser never supplies the values written to monitoring.
 use super::*;
 use crate::core::hold;
+use crate::policy::conventions::{self, Side, Unsettled};
+use crate::policy::saved::{self, SaveError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use singularr_sdk::kinds::LibraryEngine;
@@ -210,6 +212,18 @@ fn offline(service: &str) -> AppError {
     AppError::Upstream(format!(
         "{service} gave no complete answer, so current monitoring could not be verified. Try again."
     ))
+}
+
+/// The naming conventions of the library's side could not be read or saved.
+fn unnamed(s: &AppState, e: Unsettled) -> AppError {
+    match e {
+        Unsettled::Unanswered(id) => AppError::Upstream(format!(
+            "{} did not say how it names files. Try again.",
+            crate::api::panels::integration_name(&s.config, &id)
+        )),
+        Unsettled::Save(SaveError::Db(e)) => AppError::Db(e),
+        Unsettled::Save(e) => AppError::Internal(e.to_string()),
+    }
 }
 
 /// A read of `service` that failed: the log keeps why.
@@ -798,6 +812,27 @@ pub(super) async fn run(
         }
         proposed.sort_by_key(|w| (w.tmdb, w.season, w.episode));
     }
+    // What Singularr brings into this library from now on is named as the side's manager names
+    // files: a confirmed move saves that before its first title moves (`policy::conventions`),
+    // so the names do not change when the manager is disconnected later. A review says whose
+    // naming it is and saves nothing; taking a move back leaves the naming as it is.
+    let mut naming = None;
+    if body.restore.is_none() {
+        let side = Side::of(kind);
+        let arrs = &s.engines.arrs;
+        let now = conventions::look(&s.pool, arrs, side)
+            .await
+            .map_err(|e| unnamed(&s, e))?;
+        naming = now
+            .from
+            .map(|id| crate::api::panels::integration_name(&s.config, &id));
+        if body.confirm.is_some() && !now.adopt.is_empty() {
+            let seed = || saved::imported(&s.policy.current().policy, &s.config, None);
+            conventions::settle(&s.pool, &s.journal, arrs, side, &caller.actor(), &seed)
+                .await
+                .map_err(|e| unnamed(&s, e))?;
+        }
+    }
     let mut tx = s.journal.begin(&s.pool).await?;
     if let Some(h) = hold::held_locked(tx.conn()).await? {
         return Err(AppError::Held(h.refusal()));
@@ -915,7 +950,7 @@ pub(super) async fn run(
             })
             .collect();
         return Ok(answer(
-            json!({"absent":absent,"left":left,"notes":notes,"own":own,"sources":body.titles,"before":before,"after":after,"revision":revision,"titles":ids,"destination":library_name(&target),"profile":target.definition.choices.profile,"source":manager,"library":source_library,"target":target.id}),
+            json!({"absent":absent,"left":left,"notes":notes,"own":own,"naming":naming,"sources":body.titles,"before":before,"after":after,"revision":revision,"titles":ids,"destination":library_name(&target),"profile":target.definition.choices.profile,"source":manager,"library":source_library,"target":target.id}),
         ));
     };
     if revision != confirm || (!body.finalize && !body.importer_paused) {
