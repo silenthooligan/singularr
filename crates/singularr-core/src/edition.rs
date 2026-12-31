@@ -6,6 +6,8 @@
 //! edition: the first one of the list its name names, else an `other:` edition for a name
 //! the list does not know, else the default edition (Theatrical) when nothing names one.
 
+pub mod lengths;
+
 use crate::release::{self, ParsedRelease};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -110,16 +112,28 @@ pub fn normalize(text: &str) -> String {
     out
 }
 
-/// The key of an edition the list does not know: `other:taco-bell-cut`. `None` when the label
-/// has no letter or digit.
+/// The key of an edition the list does not know: `other:taco-bell-cut`. "The Rogue Cut" and
+/// "Rogue Cut" are one edition. `None` when the label has no letter or digit.
 pub fn other_key(label: &str) -> Option<String> {
-    let slug = normalize(label).replace(' ', "-");
+    let words = normalize(label);
+    let slug = words
+        .strip_prefix("the ")
+        .unwrap_or(&words)
+        .replace(' ', "-");
     (!slug.is_empty()).then(|| format!("{OTHER}{slug}"))
 }
 
 /// Spaces collapsed and trimmed: the label of an `other:` edition as written.
 fn tidy(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const BY_HAND: &str = "{edition-";
+
+/// An edition given to a file by hand, in the form it stands in for the file's own title: the
+/// whole text names the edition, and nothing else in the file or its record counts beside it.
+pub fn by_hand(label: &str) -> String {
+    format!("{BY_HAND}{label}}}")
 }
 
 impl EditionList {
@@ -258,7 +272,11 @@ impl EditionList {
         // One physical cut can carry both descriptors. Keep the numbered anniversary
         // distinct from other releases of the same film and keep its family for rules.
         if let Some(first) = found.first() {
+            let both = |key: &str| found.iter().any(|x| x.2 == key);
             let variant = match first.2.as_str() {
+                "directors-cut" | "roadshow" if both("directors-cut") && both("roadshow") => self
+                    .get("directors-cut-roadshow")
+                    .map(|e| (e.key.clone(), e.label.clone())),
                 "extended" | "unrated"
                     if found.iter().any(|x| x.2 == "extended")
                         && found.iter().any(|x| x.2 == "unrated") =>
@@ -363,6 +381,13 @@ impl EditionList {
             also: Vec::new(),
             evidence: Some(t.to_string()),
         })
+    }
+
+    /// The edition the owner gave a file by hand, from the evidence it is kept as ([`by_hand`]).
+    /// None for any other text.
+    pub fn read_by_hand(&self, evidence: &str) -> Option<EditionRead> {
+        let label = evidence.strip_prefix(BY_HAND)?.strip_suffix('}')?;
+        self.read_text(label)
     }
 
     /// Prefer an explicit Plex edition tag, including custom labels; otherwise read the release name.

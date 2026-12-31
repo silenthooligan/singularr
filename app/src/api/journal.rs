@@ -294,6 +294,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("original_returned", "file.returned"),
     ("original_removed", "file.released"),
     ("library_files_renamed", "file.renamed"),
+    ("file_edition_changed", "file.edition"),
     ("library_files_deleted", "file.deleted"),
     ("library_files_restored", "file.restored"),
     ("library_files_removed", "file.purged"),
@@ -810,6 +811,19 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 format!("Any edition in {}", library())
             } else {
                 format!("Editions {} in {}", wanted.join(", "), library())
+            }
+        }
+        "file_edition_changed" => {
+            let label = |key: &str| {
+                b.get(key)
+                    .and_then(|e| text(e, "label"))
+                    .unwrap_or("Unknown")
+            };
+            let file = text(b, "file").unwrap_or_default();
+            if label("to") == label("from") {
+                format!("{} confirmed: {file}", label("to"))
+            } else {
+                format!("{} instead of {}: {file}", label("to"), label("from"))
             }
         }
         "title_tags_changed" => {

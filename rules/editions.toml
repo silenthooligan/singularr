@@ -26,6 +26,18 @@
 # precedence after the cuts below and before this edition, the first presentation.
 others_before = "imax"
 
+# A director's cut shown with its overture and intermission: a cut of its own, longer than the
+# plain one (Kingdom of Heaven). A name that says both editions is this one.
+[[editions]]
+key = "directors-cut-roadshow"
+label = "Director's Cut Roadshow"
+aliases = ["DC Roadshow", "DC Roadshow Version", "Directors Cut Roadshow Version", "Roadshow Director's Cut"]
+
+[[editions]]
+key = "roadshow"
+label = "Roadshow"
+aliases = ["Roadshow Version", "Roadshow Edition", "Roadshow Cut"]
+
 [[editions]]
 key = "directors-cut"
 label = "Director's Cut"

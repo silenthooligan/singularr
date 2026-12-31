@@ -15,6 +15,10 @@ pub struct Released {
     pub quality: Option<String>,
     pub release_group: Option<String>,
     pub edition: Option<String>,
+    /// The edition the owner gave the file by hand. It outranks what the record and the file say.
+    pub edition_set: Option<String>,
+    /// The release the file was made from, when `edition` comes from that release's name.
+    pub made_from: Option<String>,
     pub proper: bool,
     pub repack: bool,
 }
@@ -31,7 +35,9 @@ struct Row {
 fn known(of: &str) -> String {
     format!(
         "SELECT DISTINCT ON (x.title_id, x.file) x.title_id, x.file, x.scene_name, x.original_path,
-                x.quality, x.release_group, x.edition, x.proper, x.repack
+                x.quality, x.release_group, coalesce(x.edition, s.made_edition) AS edition,
+                s.edition_set, CASE WHEN x.edition IS NULL THEN s.made_from END AS made_from,
+                x.proper, x.repack
            FROM (SELECT c.title_id, regexp_replace(c.relative_path, '^.*[/\\\\]', '') AS file,
                         c.scene_name, c.original_path, c.arr_quality AS quality,
                         c.arr_group AS release_group,
@@ -46,6 +52,7 @@ fn known(of: &str) -> String {
                  SELECT r.title_id, r.file, r.scene_name, r.original_path, r.quality,
                         r.release_group, r.edition, r.proper, r.repack, false, 0
                    FROM file_releases r WHERE r.title_id = ANY($1)) x
+           LEFT JOIN file_releases s ON s.title_id = x.title_id AND s.file = x.file
           ORDER BY x.title_id, x.file, x.held DESC, x.quality IS NULL, x.id DESC"
     )
 }
@@ -80,19 +87,57 @@ pub async fn renamed(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO file_releases (title_id, file, scene_name, original_path, quality,
-                                    release_group, edition, proper, repack)
+                                    release_group, edition, edition_set, made_from,
+                                    made_edition, proper, repack)
          SELECT k.title_id, $3, k.scene_name, k.original_path, k.quality, k.release_group,
-                k.edition, k.proper, k.repack
+                CASE WHEN k.made_from IS NULL THEN k.edition END, k.edition_set, k.made_from,
+                CASE WHEN k.made_from IS NOT NULL THEN k.edition END, k.proper, k.repack
            FROM ({}) k WHERE k.file = $2
              ON CONFLICT (title_id, file) DO UPDATE SET scene_name = EXCLUDED.scene_name,
                 original_path = EXCLUDED.original_path, quality = EXCLUDED.quality,
                 release_group = EXCLUDED.release_group, edition = EXCLUDED.edition,
+                edition_set = EXCLUDED.edition_set, made_from = EXCLUDED.made_from,
+                made_edition = EXCLUDED.made_edition,
                 proper = EXCLUDED.proper, repack = EXCLUDED.repack, kept_at = now()",
         known("true")
     )))
     .bind([title].as_slice())
     .bind(file_name(from))
     .bind(file_name(to))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// The edition the owner gave a file by hand.
+pub async fn edition_set(
+    conn: &mut PgConnection,
+    title: i64,
+    file: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT edition_set FROM file_releases WHERE title_id = $1 AND file = $2")
+        .bind(title)
+        .bind(file_name(file))
+        .fetch_optional(conn)
+        .await
+        .map(Option::flatten)
+}
+
+/// Keep the edition the owner gave a file by hand. None: the file and its record say it again.
+pub async fn set_edition(
+    conn: &mut PgConnection,
+    title: i64,
+    file: &str,
+    label: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO file_releases (title_id, file, edition_set) VALUES ($1, $2, $3)
+             ON CONFLICT (title_id, file) DO UPDATE SET edition_set = EXCLUDED.edition_set,
+                kept_at = now()",
+    )
+    .bind(title)
+    .bind(file_name(file))
+    .bind(label)
     .execute(conn)
     .await
     .map(|_| ())

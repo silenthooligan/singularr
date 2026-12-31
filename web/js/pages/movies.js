@@ -86,6 +86,7 @@
           (r.cutoffMet === false || (r.files === 0 && r.state !== 'unreleased' && !r.nativeLibraries?.length)) }] : []),
         { id: 'below', label: matchMedia('(min-width: 901px)').matches ? 'Cutoff unmet' : 'Can be upgraded', filter: r => r.cutoffMet === false },
         { id: 'editions', label: 'Multiple editions', filter: r => (r.editions || []).length > 1 || r.files > 1 },
+        { id: 'check', label: 'Check edition', filter: r => Boolean(r.offBy) },
         { id: 'recent', label: 'Recently added', filter: r => r.added && r.added >= since, sort: { key: 'added', dir: 'desc' } },
         { id: 'unreleased', label: 'Not released', filter: r => r.state === 'unreleased' },
         { id: 'unmonitored', label: 'Unmonitored', filter: r => r.monitored === false },

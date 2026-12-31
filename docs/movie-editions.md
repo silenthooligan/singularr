@@ -1,4 +1,33 @@
-# Movie editions on disk
+# Movie editions
+
+Singularr keeps the editions of a movie apart. Each one you want is searched, upgraded and replaced by itself, and a release without an edition never takes the place of a file that has one.
+
+## How Singularr knows the edition of a file
+
+TMDB has one record per movie, whatever editions exist. Singularr uses the first of these that names an edition:
+
+1. What you set on the title page.
+2. The file's name: `{edition-Director's Cut}`, or the words of a release name.
+3. What Radarr recorded about the file, kept after Radarr is gone.
+4. The title inside the video.
+5. The release the file was made from, when an encode lost the name.
+6. Its length, compared with a list of disc editions from [TheDiscDB](https://thediscdb.com).
+
+If none of them does and the file runs much longer or shorter than TMDB says, the title page and **Movies → Check edition** show both lengths.
+
+## Set the edition of a file
+
+On the title page, open **Files → Correct edition**, choose the file and select its edition. Singularr shows the new name first, renames the file and keeps your choice when it reads the library again. You can undo it under **History**.
+
+## Choose the editions you want
+
+On the title page, use **Files → Add edition**. Each can have its own quality profile, such as the theatrical release in 4K and the Extended Edition in 1080p. An edition you already hold is on the list, so a lost Director's Cut is searched as a Director's Cut.
+
+## When the lengths differ
+
+Before Singularr replaces a file by itself, it compares both running times. If they differ like two editions would, the import waits under **Downloads → Needs attention** and shows both. The 4 % of a PAL source is not a difference.
+
+## Names on disk
 
 A file named `Movie (2010) {edition-Unrated Extended} [1080p].mkv` carries its cut through a library rebuild. Use one marker per file. A numbered anniversary or a combined cut belongs in that marker. Leave an ordinary, unmarked release unlabelled.
 

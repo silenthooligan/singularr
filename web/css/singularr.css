@@ -1250,6 +1250,9 @@
   .mq-cut-btn:hover { background: var(--raised); color: var(--text); }
   .mq-cut-btn[aria-disabled="true"] { opacity: .5; }
   .mq-cut-btn + .mq-cut-btn { margin-inline-start: -6px; }
+  .mq-cut .mq-input { inline-size: auto; max-inline-size: 180px; min-block-size: 26px; padding-block: 1px; font-size: var(--fs-sm); }
+  .mq-cut-off { color: var(--warn); font-size: var(--fs-sm); text-decoration: underline; text-underline-offset: 3px; }
+  .mq-cut-off[aria-disabled="true"] { text-decoration: none; }
   .mq-cut-form { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .mq-cut-form .mq-input { inline-size: 200px; min-block-size: 32px; padding-block: 3px; }
   .mq-mon-cell { display: inline-flex; align-items: center; gap: 8px; }
@@ -1731,7 +1734,8 @@
     .mq-btn--icon { inline-size: 40px; }
     .mq-btn--icon.mq-btn--sm { inline-size: 36px; }
     .mq-chip { block-size: 36px; }
-    .mq-cut { min-block-size: 40px; }
+    .mq-cut { min-block-size: 40px; flex-wrap: wrap; }
+    .mq-cut .mq-input, .mq-cut-off { min-block-size: 36px; }
     .mq-cut-btn { inline-size: 36px; block-size: 36px; }
     .mq-fopt { min-block-size: 36px; }
     .mq-seg button, .mq-seg a { block-size: 38px; }

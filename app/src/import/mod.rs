@@ -54,8 +54,11 @@ use self::matching::{Matched, Title};
 use self::model::{FileRow, ImportLibrary, ImportRow, ImportView};
 use self::name::Naming;
 use crate::acquire::schedule;
+use crate::acquire::wanted::lane_of;
 use crate::catalog::configuration::Mode;
+use crate::catalog::cuts::{self, Cut};
 use crate::catalog::defined::{self, LibraryDefinition};
+use crate::catalog::file_releases;
 use crate::catalog::ingest::Assess;
 use crate::catalog::model::TitleKind;
 use crate::catalog::own;
@@ -77,6 +80,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use singularr_core::decision::Wanted;
 use singularr_core::edition::EditionList;
+use singularr_core::policy::{Lane, Policy};
 use singularr_core::profile::{Convention, Model};
 use singularr_platform::storage::{folders, tree};
 use sqlx::PgPool;
@@ -182,7 +186,9 @@ pub fn needs_owner(class: &str) -> bool {
 /// changes, with a growing pause for a title record TMDB did not give; `None`: the next pass.
 fn next_look(class: &str, waited: i64) -> Option<i64> {
     match class {
-        "upgrade_held" | "protected" | "current_unknown" | "several_folders" => Some(15 * 60),
+        "upgrade_held" | "other_length" | "protected" | "current_unknown" | "several_folders" => {
+            Some(15 * 60)
+        }
         "no_running_time" | "no_episode_list" => Some(waited.clamp(60, 60 * 60)),
         // A manager that did not say how it names files is asked again, at most each quarter hour.
         "naming_unread" => Some(waited.clamp(60, 15 * 60)),
@@ -192,6 +198,21 @@ fn next_look(class: &str, waited: i64) -> Option<i64> {
         "still_shared" => Some(10 * 60),
         _ => None,
     }
+}
+
+/// The classes of an import whose better file waits for the owner, or for the library's setting.
+pub const REPLACES: [&str; 2] = ["upgrade_held", "other_length"];
+
+pub fn replaces(class: Option<&str>) -> bool {
+    class.is_some_and(|c| REPLACES.contains(&c))
+}
+
+/// The quality profile a file is judged by: its edition's own, else the import's.
+fn lane_for<'p>(cuts: &[Cut], file: &FileRow, policy: &'p Policy, lane: &'p Lane) -> &'p Lane {
+    let cut = cuts
+        .iter()
+        .find(|c| file.cut.as_deref() == Some(c.key.as_str()));
+    lane_of(cut, policy, None).unwrap_or(lane)
 }
 
 /// What an open import waits for: a stable class and the reason in words.
@@ -214,6 +235,7 @@ impl Wait {
 pub fn class_of(reason: &str) -> &'static str {
     match reason {
         decide::UPGRADE_HELD => "upgrade_held",
+        decide::OTHER_LENGTH => "other_length",
         decide::PROTECTED => "protected",
         decide::SEVERAL => "several_folders",
         decide::UNKNOWN => "current_unknown",
@@ -655,6 +677,8 @@ async fn commit(
     if next.fulfill {
         // The library holds it now: the scheduled search reads the title again.
         schedule::title_due(tx.conn(), &row.library_id, row.tmdb_id).await?;
+        next.events
+            .extend(wanted_from_now(tx.conn(), deps, row, &next.files, actor).await?);
         // Its folder goes where its quality profile has one.
         let placed = next
             .files
@@ -723,6 +747,59 @@ async fn commit(
     }
     tx.commit().await?;
     Ok(true)
+}
+
+/// The editions a movie's import brought beside what the library held are wanted from now on
+/// (`cuts::came`). A replacement changes no list: its edition was held before.
+async fn wanted_from_now(
+    conn: &mut sqlx::PgConnection,
+    deps: &ImportDeps,
+    row: &ImportRow,
+    files: &[FileRow],
+    actor: &str,
+) -> Result<Vec<NewEvent>, sqlx::Error> {
+    let mut events = Vec::new();
+    if row.show() {
+        return Ok(events);
+    }
+    let standard = &deps.editions.default_edition().key;
+    for f in files.iter().filter(|f| f.state == "in_server") {
+        if f.decided().is_some_and(|d| d.replaced.is_some()) {
+            continue;
+        }
+        let Some(key) = f.cut.as_deref() else {
+            continue;
+        };
+        let label = f.cut_label.clone().or_else(|| {
+            let known = deps.editions.label(key);
+            known.map(str::to_string)
+        });
+        let cut = Cut::of(key, label.unwrap_or_else(|| key.to_string()));
+        // The owner said that it is another edition than its release says: it stays that one.
+        if let (Some(title), Some(to)) = (row.title_id, &f.destination)
+            && f.by_hand()
+            && deps.editions.read_file(f.name()).key != cut.key
+        {
+            file_releases::set_edition(&mut *conn, title, to, Some(&cut.label)).await?;
+        }
+        let library = &row.library_id;
+        let came = cuts::came(&mut *conn, library, row.tmdb_id, &cut, standard, actor).await?;
+        if let Some((before, after)) = came {
+            events.push(event(
+                "title_editions_changed",
+                "title",
+                row.title_id
+                    .map_or_else(|| format!("movie-{}", row.tmdb_id), |id| id.to_string()),
+                actor,
+                json!({
+                    "title_id": row.title_id, "kind": "movie", "tmdb_id": row.tmdb_id,
+                    "title": row.title, "library": library, "before": before, "after": after,
+                    "import": row.id,
+                }),
+            ));
+        }
+    }
+    Ok(events)
 }
 
 /// The fulfillments of an import that closes `imported`, in its transaction: one per request it
@@ -1385,6 +1462,18 @@ async fn decide_step(
             None => return Ok(unknown(next)),
         },
     };
+    let (mut held, mut cuts) = (held, Vec::new());
+    if !row.show() {
+        decide::recorded(
+            &deps.pool,
+            &row.library_id,
+            row.tmdb_id,
+            &mut held,
+            &deps.editions,
+        )
+        .await?;
+        cuts = cuts::of(&deps.pool, &row.library_id, row.tmdb_id).await?;
+    }
     let mut files = next.files.clone();
     let mut words: Vec<String> = Vec::new();
     for f in files.iter_mut().filter(|f| f.state == "matched") {
@@ -1394,7 +1483,7 @@ async fn decide_step(
             &title,
             &held,
             (&policy.policy, &policy.hash),
-            lane,
+            lane_for(&cuts, f, &policy.policy, lane),
             &deps.editions,
         )
         .await;
@@ -1539,7 +1628,7 @@ fn nameable(f: &FileRow) -> bool {
     f.state == "decided"
         && !matches!(
             f.reason.as_deref(),
-            Some(decide::UPGRADE_HELD | decide::PROTECTED)
+            Some(decide::UPGRADE_HELD | decide::OTHER_LENGTH | decide::PROTECTED)
         )
 }
 

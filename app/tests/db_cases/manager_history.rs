@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 const OWNER: &[(&str, &str)] = &[("x-auth-request-email", "owner@example.com")];
 
-async fn run(pool: &PgPool, key: &'static str) {
+pub(super) async fn run(pool: &PgPool, key: &'static str) {
     let ended = runtime::run_and_wait(pool, key, json!({}))
         .await
         .unwrap()
@@ -23,7 +23,7 @@ fn grabbed(n: i64, movie: i64) -> Value {
 }
 
 /// Radarr answers this page of its history.
-fn answer(recorded: &Recorded, page: u32, size: u32, records: &[Value]) {
+pub(super) fn answer(recorded: &Recorded, page: u32, size: u32, records: &[Value]) {
     recorded.answer(
         Method::Get,
         &format!("{RADARR}/api/v3/history?page={page}&pageSize={size}&sortKey=date"),

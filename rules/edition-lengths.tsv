@@ -1,0 +1,141 @@
+# How long the editions of a movie run, in seconds: TMDB id, edition, lengths, title.
+# Written by tools/edition_lengths.py; do not edit by hand.
+# Source: TheDiscDB (https://thediscdb.com), github.com/TheDiscDb/data at cbcbaaf 2026-12-31, MIT License.
+82	Alternate Cut	8357	Miami Vice
+82	Theatrical Cut	7934	Miami Vice
+174	Director's Cut	6801	Star Trek VI: The Undiscovered Country
+174	Theatrical Cut	6595	Star Trek VI: The Undiscovered Country
+241	Director's Cut	7315	Natural Born Killers
+241	Theatrical Cut	7136	Natural Born Killers
+348	Director's Cut	6949	Alien
+395	Theatrical	6047	Alien vs. Predator
+395	Unrated	6520	Alien vs. Predator
+671	Extended Version	9530	Harry Potter and the Philosopher's Stone
+672	Extended Version	10464	Harry Potter and the Chamber of Secrets
+679	Extended	9268	Aliens
+679	Theatrical	8235	Aliens
+694	International	7189	The Shining
+766	Director's Cut	5783	Army of Darkness
+766	International Cut	5331	Army of Darkness
+766	TV Cut	5583	Army of Darkness
+786	Bootleg Cut	9689	Almost Famous
+786	Theatrical Cut	7393	Almost Famous
+840	Director's Cut	8234	Close Encounters of the Third Kind
+840	Special Edition	7949	Close Encounters of the Third Kind
+840	Theatrical Version	8085	Close Encounters of the Third Kind
+855	Director's Cut	9110	Black Hawk Down
+855	Theatrical Cut	8658	Black Hawk Down
+941	Director's Cut	7022	Lethal Weapon
+941	Theatrical Cut	6571	Lethal Weapon
+1246	Director's Cut	6993	Rocky Balboa
+1374	Theatrical	5490	Rocky IV
+1374	Ultimate Director's Cut	5632	Rocky IV
+1495	Director's Cut	11372,11374	Kingdom of Heaven
+1495	Director's Cut Roadshow Version	11633	Kingdom of Heaven
+1495	Theatrical Cut	8677	Kingdom of Heaven
+2164	Extended	7793	Stargate
+2164	Theatrical	7257	Stargate
+2756	Extended	10261	The Abyss
+2756	Theatrical	8416	The Abyss
+2770	Theatrical Version	6275,6285	American Pie 2
+2770	Unrated Version	6643,6653	American Pie 2
+3176	Director's Cut	7272,7273	Battle Royale
+3176	Theatrical Cut	6788,6789	Battle Royale
+4723	Cannes Cut	9511	Southland Tales
+4964	Extended Version	7977	Knocked Up
+4964	Theatrical Version	7736	Knocked Up
+4982	Theatrical Version	9412,9417	American Gangster
+4982	Unrated Extended Edition	10545,10547	American Gangster
+6479	Alternate Version	6234	I Am Legend
+6479	Theatrical Version	6031	I Am Legend
+6957	Theatrical Version	6964,6969	The 40 Year Old Virgin
+6957	Unrated Version	7947,7948	The 40 Year Old Virgin
+7446	Director's Cut	7268	Tropic Thunder
+8273	Unrated Version	6177	American Wedding
+8681	Extended Cut	5605	Taken
+8681	Theatrical Cut	5455	Taken
+8960	Theatrical Version	5533	Hancock
+8960	Unrated Version	6134	Hancock
+9591	Extended Version	8853	That Thing You Do!
+9591	Theatrical Version	6463	That Thing You Do!
+9804	TV Cut	10561	Waterworld
+9804	Theatrical Cut	8109	Waterworld
+9870	Unrated Version	7034	Forgetting Sarah Marshall
+10285	Theatrical Cut	5267	Jason Goes to Hell: The Final Friday
+10285	Unrated Cut	5438	Jason Goes to Hell: The Final Friday
+10386	Signature Edition	5398	The Iron Giant
+10386	Theatrical Edition	5199	The Iron Giant
+10661	Theatrical Version	6767	You Don't Mess with the Zohan
+10661	Unrated Extended Cut	7013	You Don't Mess with the Zohan
+10776	Director's Cut	6191	Little Shop of Horrors
+10776	Theatrical	5633	Little Shop of Horrors
+11232	Director's Cut	7341	Kate & Leopold
+11232	Theatrical	7054	Kate & Leopold
+11393	Director's Cut	8619	The Natural
+11393	Theatrical	8266	The Natural
+11454	Director's Cut	7459	Manhunter
+11649	Preview Cut	6601	Masters of the Universe
+11649	Theatrical Cut	6343	Masters of the Universe
+13183	Director's Cut	11188	Watchmen
+13183	Ultimate Cut	12923	Watchmen
+13342	TV Cut	5707	Fast Times at Ridgemont High
+13820	TV Cut	5814	Repo Man
+14370	TV Cut	5699	Real Genius
+18785	Theatrical Version	5986	The Hangover
+18785	Unrated Version	6473	The Hangover
+19994	Theatrical	6141	Jennifer's Body
+19994	Unrated	6449	Jennifer's Body
+19995	Extended Cut	10708	Avatar
+19995	Special Edition Cut	10253	Avatar
+19995	Theatrical Cut	9722	Avatar
+20662	Director's Cut	9348	Robin Hood
+24128	Director's Cut	5935	Stop Making Sense
+24128	Extended Cut	5984	Stop Making Sense
+27576	Unrated Director's Cut	6244	Salt
+27576	Unrated Extended Cut	6064	Salt
+27578	Extended Director's Cut	6797	The Expendables
+32823	Extended	6831	Get Him to the Greek
+32823	Theatrical	6551	Get Him to the Greek
+47964	Extended Cut	6071	A Good Day to Die Hard
+47964	Theatrical Cut	5859	A Good Day to Die Hard
+51497	Extended Version	7895	Fast Five
+51497	Theatrical Version	7828	Fast Five
+55721	Theatrical	7497,7498	Bridesmaids
+55721	Unrated	7817,7818	Bridesmaids
+58595	Extended Edition	7873,7893	Snow White and the Huntsman
+58595	Theatrical Edition	7615,7634	Snow White and the Huntsman
+64635	Theatrical	7098	Total Recall
+64635	Unrated	7816	Total Recall
+72190	Extended	7384	World War Z
+72207	Theatrical Version	7436,7467	The Five-Year Engagement
+72207	Unrated Version	7847,7877	The Five-Year Engagement
+75656	Extended Edition	7488	Now You See Me
+77953	Extended Cut	5739	The Campaign
+77953	Theatrical Version	5129	The Campaign
+109428	Theatrical Cut	5475	Evil Dead
+109428	Unrated Cut	5783	Evil Dead
+136795	Extended Version	7220	The Heat
+136795	Theatrical Version	7024	The Heat
+209112	Extended Edition	10953	Batman v Superman: Dawn of Justice
+266294	Theatrical Version	7033,7066	Sisters
+266294	Unrated Version	7308,7344	Sisters
+277216	Unrated Director's Cut	10004	Straight Outta Compton
+286217	Extended Edition	9080	The Martian
+302699	Theatrical Version	6457	Central Intelligence
+302699	Unrated Version	6986	Central Intelligence
+339846	Extended Cut	7282,7283	Baywatch
+339846	Theatrical Cut	6987,6988	Baywatch
+383498	Super Duper Cut	8039	Deadpool 2
+385128	Director's Cut	8995	F9
+385128	Theatrical Cut	8572	F9
+426063	Extended	8157	Nosferatu
+426063	Theatrical	7949	Nosferatu
+449443	Theatrical	8428	Den of Thieves
+449443	Unrated	8929	Den of Thieves
+507086	Extended Edition	9640,9641	Jurassic World Dominion
+610253	Extended Cut	6547,6549	Halloween Kills
+639988	Extended Edition	9469	No Other Choice
+639988	Theatrical Cut	8343,8344	No Other Choice
+746036	Extended Cut	8786	The Fall Guy
+1062722	Reborn Cut	9523	Frankenstein
+1062722	Theatrical Version	9010	Frankenstein

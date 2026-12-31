@@ -288,6 +288,14 @@ pub struct Replaced {
     pub print: String,
 }
 
+/// The running times of a file and of the library's own it would replace, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Lengths {
+    pub file: i64,
+    pub held: i64,
+}
+
 /// The decision on one file of an import.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -317,6 +325,9 @@ pub struct Decided {
     pub held: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<Replaced>,
+    /// The two running times, where they say that the replacement is of another cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lengths: Option<Lengths>,
     /// The library holds no file in its place: no file of the episode, or of the cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vacant: bool,
@@ -648,7 +659,7 @@ impl ImportView {
             not_replaced: row
                 .replace_problem
                 .clone()
-                .filter(|_| !closed && row.wait_class.as_deref() == Some("upgrade_held")),
+                .filter(|_| !closed && super::replaces(row.wait_class.as_deref())),
             since: if closed {
                 row.closed_at
             } else {

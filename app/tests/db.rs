@@ -152,6 +152,9 @@ mod native_catalog;
 #[path = "db_cases/native_decision.rs"]
 mod native_decision;
 #[cfg(target_os = "linux")]
+#[path = "db_cases/native_editions.rs"]
+mod native_editions;
+#[cfg(target_os = "linux")]
 #[path = "db_cases/native_files.rs"]
 mod native_files;
 #[path = "db_cases/native_flows_down.rs"]

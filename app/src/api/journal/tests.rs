@@ -979,6 +979,14 @@ fn every_kind() -> Vec<Event> {
             json!({"change": "6f1c", "action": "rename", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": "Movies", "bytes": 4200, "files": [{"name": "matrix.mkv", "to": "The Matrix (1999).mkv"}]}),
         ),
         ev(
+            "file_edition_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "file": "The Matrix (1999) {edition-Extended}.mkv",
+                   "from": {"key": "theatrical", "label": "Theatrical"}, "to": {"key": "extended", "label": "Extended"}, "wanted_before": null, "wanted_after": null}),
+        ),
+        ev(
             "library_files_deleted",
             "title",
             "7",

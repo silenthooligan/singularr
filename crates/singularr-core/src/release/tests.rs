@@ -762,6 +762,14 @@ fn editions() {
             vec!["Encore Cut"],
         ),
         (
+            "Kingdom.of.Heaven.DC.Roadshow.Version.2005.2160p.DV.HEVC.DTS-HD.MA.5.1-GRP",
+            vec!["Director's Cut", "Roadshow"],
+        ),
+        (
+            "The.Hateful.Eight.2015.Roadshow.Edition.1080p.WEB-DL-GRP",
+            vec!["Roadshow"],
+        ),
+        (
             "Horrible Bosses (2011) {imdb-tt1499658} [Extended Cut][BluRay-1080p][Opus 5.1][HEVC 10bit HUSH]-[SHR].mkv",
             vec!["Extended"],
         ),

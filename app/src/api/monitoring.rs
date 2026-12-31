@@ -515,9 +515,16 @@ async fn view(
                 let out = wanted::released(&record.dates, now);
                 let on = chosen.title == Some(true);
                 let wants = cuts::of(pool, &library.id, tmdb).await?;
-                cuts_there = Some(editions::listed(&wants, &held, editions, |mine| {
+                cuts_there = Some(editions::listed(&wants, &held, editions, |mine, cut| {
+                    let lane = wanted::lane_of(cut, &active.policy, lane);
                     mark(wanted::movie_state(on, out, mine, &active.policy, lane))
                 }));
+                if let Some((key, minutes)) = cuts::unlike_listed(pool, &library.id, tmdb).await? {
+                    let mut there = cuts_there.iter_mut().flatten();
+                    if let Some(edition) = there.find(|e| e.key == key) {
+                        edition.off_by = Some(minutes);
+                    }
+                }
                 let parts = wanted::parts(&wants, &held);
                 let r = wanted::movie_overall(on, out, &parts, &active.policy, lane);
                 (Some(mark(r)), None)

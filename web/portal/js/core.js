@@ -43,6 +43,8 @@
     } catch { return ''; }
   };
 
+  /** How far a file's running time is from the listed one: likely another edition. */
+  MQ.offBy = n => `${fmtNum(Math.abs(n))} min ${n > 0 ? 'longer' : 'shorter'} than listed`;
   MQ.plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : many || one + 's'}`;
 
   /* ----------------------------------------------------------------------- icons */

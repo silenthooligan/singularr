@@ -657,6 +657,53 @@ async fn a_move_carries_the_profile_and_the_folder_and_restore_returns_them() {
     assert_eq!(own().await, [(510, uhd(), None)]);
 }
 
+/// A movie held in a named edition is wanted in it after the move. Radarr calls a file whose name
+/// lost its edition theatrical; the library read which one it is, and nothing is missing.
+#[tokio::test]
+async fn a_moved_movie_is_wanted_in_the_edition_its_file_is_read_as() {
+    let Some(db) = TestDb::new("watch_editions").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    sqlx::raw_sql(
+        "INSERT INTO libraries(id,name,kind,integration) VALUES ('films','Films','movie','singularr');
+         INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,relative_path,
+             release_name,name_source,size_bytes,parsed,held,edition_key,edition_label,edition_marked)
+         VALUES
+           (1,'radarr','radarr',10,101,'First.mkv','x','scene',1,'{}','{}','theatrical','Theatrical',false),
+           (1,'films','singularr',1,102,'/media/First/First.mkv','x','scene',1,'{}','{}',
+            'other:rogue-cut','The Rogue Cut',true),
+           (2,'radarr','radarr',20,201,'Second.mkv','x','scene',1,'{}','{}','extended','Extended',true);",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    transport.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/movie"),
+        200,
+        &json!([{"id":10,"tmdbId":510,"monitored":true},{"id":20,"tmdbId":511,"monitored":true}])
+            .to_string(),
+    );
+    let mut body = json!({"target":"films","manager":"radarr","titles":[10,20]});
+    let plan = submit(&app, &body, StatusCode::OK).await;
+    body["confirm"] = plan["revision"].clone();
+    body["importerPaused"] = json!(true);
+    submit(&app, &body, StatusCode::OK).await;
+    let wanted: Vec<(i64, String)> =
+        sqlx::query_as("SELECT tmdb_id,key FROM native_title_editions ORDER BY 1,2")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        wanted,
+        [
+            (510, "other:rogue-cut".to_string()),
+            (511, "extended".to_string())
+        ]
+    );
+}
+
 /// How the saved model names files, by kind's key.
 async fn naming_saved(pool: &PgPool) -> Vec<(String, String, Option<String>)> {
     singularr::policy::saved::latest(pool)

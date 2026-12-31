@@ -211,7 +211,13 @@ pub(super) async fn below(
           WHERE t.kind=$3 AND c.mq_score IS NOT NULL AND c.assessed_with LIKE $4 || ':%'
             AND ($5::text IS NULL OR c.engine=$5)
             AND (NOT $6 OR (c.library_id=$7 AND c.engine=$8
-                AND c.lane=coalesce((SELECT p.profile FROM native_title_profiles p
+                AND (t.kind<>'movie' OR NOT EXISTS (SELECT FROM native_title_editions e
+                      WHERE e.library_id=$10 AND e.tmdb_id=t.tmdb_id) OR EXISTS (
+                      SELECT FROM native_title_editions e WHERE e.library_id=$10
+                         AND e.tmdb_id=t.tmdb_id AND e.key=c.edition_key))
+                AND c.lane=coalesce((SELECT e.profile FROM native_title_editions e
+                      WHERE t.kind='movie' AND e.library_id=$10 AND e.tmdb_id=t.tmdb_id
+                        AND e.key=c.edition_key),(SELECT p.profile FROM native_title_profiles p
                       WHERE p.library_id=$10 AND p.kind=t.kind AND p.tmdb_id=t.tmdb_id),$9)
                 AND NOT EXISTS (SELECT FROM titles x WHERE x.kind=t.kind AND x.tmdb_id=t.tmdb_id AND x.id<>t.id)
                 AND (t.kind='movie' OR coalesce((
@@ -220,7 +226,8 @@ pub(super) async fn below(
                      AND ((m.season IS NULL AND c.season_number>0) OR m.season=c.season_number)
                      AND (m.episode IS NULL OR m.episode=ep.number)
                   ORDER BY m.episode NULLS LAST, m.season NULLS LAST LIMIT 1),false))))
-          GROUP BY c.title_id,c.library_id,c.lane,c.season_number,ep.number
+          GROUP BY c.title_id,c.library_id,c.lane,c.season_number,ep.number,
+                   CASE WHEN t.kind='movie' AND $6 THEN c.edition_key END
          HAVING max(c.mq_score) < min(l.cutoff)",
     )
     .bind(lanes).bind(cutoffs).bind(kind).bind(hash).bind(manager).bind(native)

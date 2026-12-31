@@ -24,6 +24,8 @@ pub mod manager_rules;
 #[cfg(feature = "ssr")]
 pub mod movie_imports;
 #[cfg(feature = "ssr")]
+pub mod origins;
+
 pub mod own;
 #[cfg(feature = "ssr")]
 pub mod reading;

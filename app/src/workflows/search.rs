@@ -460,9 +460,22 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
     {
         return Err(AppError::bad_request("Invalid movie edition."));
     }
+    let cut = match edition.as_deref() {
+        Some(edition) => {
+            let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
+                .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+            crate::acquire::grabs::cut_of(&editions.list, Some(edition))
+        }
+        None => None,
+    };
     let read = || async {
         let mut c = s.pool().acquire().await?;
-        own::library(&mut c, &q.library, kind.as_str(), tmdb).await
+        match own::library(&mut c, &q.library, kind.as_str(), tmdb).await? {
+            Some(l) => own::of_edition(&mut c, l, tmdb, cut.as_deref())
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
     };
     let library = read()
         .await?

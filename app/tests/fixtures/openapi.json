@@ -754,6 +754,23 @@
               "type": "integer",
               "format": "int32"
             }
+          },
+          {
+            "name": "file",
+            "in": "query",
+            "description": "One of a movie's files, by its `path`, and the edition it is to be, by key or name: the\nreview shows the file as that edition. Both, or neither.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "edition",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -28681,6 +28698,17 @@
             },
             "description": "The files that went with it, by name."
           },
+          "corrected": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EditionChange",
+                "description": "The edition the owner gave it with this change."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "edition": {
             "type": [
               "string",
@@ -31269,6 +31297,17 @@
             ],
             "description": "The quality profile, by its id."
           },
+          "lengths": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Lengths",
+                "description": "The two running times, where they say that the replacement is of another cut."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string",
             "description": "The name the decision read: the file's, or the release's where the file's names no\nquality."
@@ -32773,6 +32812,23 @@
         },
         "additionalProperties": false
       },
+      "EditionChange": {
+        "type": "object",
+        "description": "The edition of a movie's file, corrected by hand.",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "$ref": "#/components/schemas/EditionName",
+            "description": "What the file was taken for."
+          },
+          "to": {
+            "$ref": "#/components/schemas/EditionName"
+          }
+        }
+      },
       "EditionChoice": {
         "type": "object",
         "description": "An edition of the list.",
@@ -32876,6 +32932,21 @@
           "label": {
             "type": "string"
           },
+          "offBy": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Minutes its file runs longer (below zero: shorter) than the movie is listed with, when\nnothing says the file's edition and it is likely another one."
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The quality profile it has of its own. Null: the title's."
+          },
           "state": {
             "oneOf": [
               {
@@ -32896,6 +32967,22 @@
           "wanted": {
             "type": "boolean",
             "description": "Chosen. An edition held but not chosen stays, and nothing better is looked for."
+          }
+        }
+      },
+      "EditionName": {
+        "type": "object",
+        "description": "An edition by its key and the words it is named by.",
+        "required": [
+          "key",
+          "label"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
           }
         }
       },
@@ -34437,7 +34524,7 @@
         "properties": {
           "queued": {
             "type": "integer",
-            "description": "How many sets of files went to the placement worker: each moves together or not at all.",
+            "description": "How many sets of files went to the placement worker: each moves together or not at all.\nNone when only the edition kept of a file changed.",
             "minimum": 0
           }
         }
@@ -39993,6 +40080,24 @@
             "format": "int32"
           },
           "size_bytes": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "Lengths": {
+        "type": "object",
+        "description": "The running times of a file and of the library's own it would replace, in seconds.",
+        "required": [
+          "file",
+          "held"
+        ],
+        "properties": {
+          "file": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "held": {
             "type": "integer",
             "format": "int64"
           }
@@ -54526,6 +54631,13 @@
           "review"
         ],
         "properties": {
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Of a rename: the edition the owner gives a movie's file, as the review was asked with it."
+          },
           "path": {
             "type": "string",
             "description": "The file's `path` and its `review`, as the review gave them."
@@ -61844,6 +61956,19 @@
           "library": {
             "type": "string",
             "description": "The Native library's id."
+          },
+          "profiles": {
+            "type": "object",
+            "description": "Quality profiles of single editions, each by the edition as `editions` names it. Null follows\nthe title. An edition left out keeps the profile it has.",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         },
         "additionalProperties": false
@@ -63714,6 +63839,17 @@
           "import": {
             "type": "integer",
             "format": "int64"
+          },
+          "lengths": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Lengths",
+                "description": "The two running times, where they say that this file is another cut than the original."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "library": {
             "type": "string"

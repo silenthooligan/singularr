@@ -166,6 +166,7 @@ async fn refresh_with(
             lane: row.lane.as_deref(),
             tags: &engine.tags,
             original_language: row.original_language.as_deref(),
+            movie: row.movie(),
         };
         let result = assessor.assess_with_tag(&row.file_facts(), &context, title_tag.as_deref());
         let mut tx = pool.begin().await?;

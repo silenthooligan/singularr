@@ -90,7 +90,7 @@ pub(super) async fn busy(
     }
     let (importing, returning, processing): (bool, bool, bool) = sqlx::query_as(
         "SELECT EXISTS (SELECT FROM native_imports WHERE library_id=$1 AND kind=$2 AND tmdb_id=$3
-                AND state<>ALL($4) AND wait_class IS DISTINCT FROM 'upgrade_held'),
+                AND state<>ALL($4) AND coalesce(wait_class,'')<>ALL($7)),
             EXISTS (SELECT FROM native_replacements r JOIN acts a ON a.id=r.undo_act_id
                 WHERE r.library_id=$1 AND r.kind=$2 AND r.tmdb_id=$3 AND r.undone_at IS NULL
                   AND a.state NOT IN ('failed','cancelled')),
@@ -103,6 +103,7 @@ pub(super) async fn busy(
     .bind(CLOSED.as_slice())
     .bind(OPEN_STATES.as_slice())
     .bind(folder)
+    .bind(crate::import::REPLACES.as_slice())
     .fetch_one(conn)
     .await?;
     Ok([
@@ -128,7 +129,8 @@ pub(super) async fn ask(
     let (Some(from), Some(to)) = (ask.folder.as_deref(), ask.to.as_deref()) else {
         return Err(AppError::bad_request(CHOOSE));
     };
-    let looked = look(deps, library, kind, ask.tmdb, ask.season, None).await?;
+    let none = HashMap::new();
+    let looked = look(deps, library, kind, ask.tmdb, ask.season, &none, None).await?;
     if !looked.view.can_move {
         return Err(no_access(MOVE));
     }
@@ -184,6 +186,7 @@ fn shown(folder: &FolderMove) -> ChangedFile {
         season: None,
         episodes: Vec::new(),
         edition: None,
+        corrected: None,
         companions: Vec::new(),
     }
 }

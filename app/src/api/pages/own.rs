@@ -85,7 +85,9 @@ pub async fn wanted(state: &AppState) -> AppResult<Vec<WantedRow>> {
         "SELECT c.id,d.definition->>'kind' AS kind,c.tmdb_id,c.season,c.episode,
             c.edition_label AS edition,c.out_on,c.upgrade,
             greatest(c.checked_at,c.live_at) AS last_search,
-            coalesce(p.profile,d.definition->'choices'->>'profile') AS profile,
+            coalesce((SELECT e.profile FROM native_title_editions e WHERE e.library_id=c.library_id
+                       AND e.tmdb_id=c.tmdb_id AND e.key=c.edition),
+                p.profile,d.definition->'choices'->>'profile') AS profile,
             t.id AS title_id,
             CASE WHEN c.upgrade THEN (SELECT f.mq_quality FROM copies f
                  WHERE f.title_id=t.id AND f.engine=x.source AND f.library_id=x.library

@@ -345,12 +345,16 @@ async fn read_title(
         _ => None,
     };
     if kind == TitleKind::Movie {
+        // An edition may have a quality profile of its own.
+        let better = |part: &wanted::Part| {
+            better.and_then(|_| part.below(&policy.policy, part.lane(&policy.policy, lane)?))
+        };
         if schedule::movie_monitored(s.pool(), &library.id, tmdb).await? {
             let held = holding(s.pool(), library, title_id, None, editions, &named.tags);
             let held = held.await?;
             let wanted = cuts::of(s.pool(), &library.id, tmdb).await?;
             for part in wanted::parts(&wanted, &held) {
-                let below = better.and_then(|l| part.below(&policy.policy, l));
+                let below = better(&part);
                 if below.is_some() || matches!(part.held, Holding::Nothing) {
                     missing.push(Missing {
                         scope: None,

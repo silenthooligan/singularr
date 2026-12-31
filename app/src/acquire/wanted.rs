@@ -150,6 +150,11 @@ fn clearly_different(row: &store::CopyRow, editions: &EditionList, wanted: &str)
     {
         return false;
     }
+    // The owner said which it is.
+    let given = row.edition_tag.as_deref();
+    if given.and_then(|t| editions.read_by_hand(t)).is_some() {
+        return true;
+    }
     let agrees = |read: &singularr_core::edition::EditionRead| {
         let cuts = singularr_core::decision::cuts_named(editions, read);
         cuts.len() == 1 && cuts[0] == *key
@@ -449,6 +454,11 @@ pub struct Part {
 }
 
 impl Part {
+    /// The quality profile it is wanted in: its edition's own, else the one given.
+    pub fn lane<'p>(&self, policy: &'p Policy, lane: Option<&'p Lane>) -> Option<&'p Lane> {
+        lane_of(self.cut.as_ref(), policy, lane)
+    }
+
     /// What its file lacks of the target ([`below_target`]). Nothing better is looked for in place
     /// of a file that is another edition first and only names this one too.
     pub fn below(&self, policy: &Policy, lane: &Lane) -> Option<Below> {
@@ -461,6 +471,19 @@ impl Part {
         } else {
             below_target(&self.held, policy, lane)
         }
+    }
+}
+
+/// The quality profile an edition is wanted in: its own, else the one of its title (`lane`). One
+/// that left the policy leaves none, as a title's does.
+pub fn lane_of<'p>(
+    cut: Option<&Cut>,
+    policy: &'p Policy,
+    lane: Option<&'p Lane>,
+) -> Option<&'p Lane> {
+    match cut.and_then(|c| c.profile.as_deref()) {
+        Some(own) => policy.lane(own),
+        None => lane,
     }
 }
 
@@ -493,10 +516,7 @@ pub fn parts(wanted: &[Cut], held: &Holding) -> Vec<Part> {
     {
         cuts = files
             .iter()
-            .map(|f| Cut {
-                key: f.edition.key.clone(),
-                label: f.edition.label.clone(),
-            })
+            .map(|f| Cut::of(f.edition.key.clone(), f.edition.label.clone()))
             .collect();
         cuts.sort();
         cuts.dedup_by(|a, b| a.key == b.key);
@@ -530,7 +550,7 @@ pub fn movie_overall(
     overall(
         parts
             .iter()
-            .map(|p| movie_state(monitored, out, &p.held, policy, lane)),
+            .map(|p| movie_state(monitored, out, &p.held, policy, p.lane(policy, lane))),
     )
     .unwrap_or(Reading::of(Wanted::Unmonitored))
 }

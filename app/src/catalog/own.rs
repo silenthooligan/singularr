@@ -182,6 +182,22 @@ pub async fn seen_by(
     Ok(library)
 }
 
+/// The library as one edition of a movie sees it: with the quality profile that edition has of its
+/// own, where it has one. `cut`: its key; none for a search of any edition, or of a show.
+pub async fn of_edition(
+    conn: &mut PgConnection,
+    mut library: DefinedLibrary,
+    tmdb: i64,
+    cut: Option<&str>,
+) -> Result<DefinedLibrary, sqlx::Error> {
+    if let Some(cut) = cut
+        && let Some(profile) = super::cuts::profile(conn, &library.id, tmdb, cut).await?
+    {
+        library.definition.choices.profile = Some(profile);
+    }
+    Ok(library)
+}
+
 /// A library by its id, as one title sees it ([`seen_by`]).
 pub async fn library(
     conn: &mut PgConnection,

@@ -7,6 +7,9 @@
 //! - **The change** ([`ask`]): the owner returns the marks. Each file is read again: one that is
 //!   not as reviewed stops all of them. The placement worker moves a set together or not at all:
 //!   to other names in the same folder, or aside into the library's recovery folder.
+//! - **An edition given by hand**: a movie's file is named as the edition the owner says it is. The
+//!   edition is kept with the file's record ([`file_releases::set_edition`]) and outranks what the
+//!   file says of itself; the editions the library wants follow it.
 //! - **After it** ([`pass`]): Plex is asked to look, a deleted title is no longer looked for when
 //!   the owner said so, and the deleted files go once the library's days have passed.
 //! - **The way back** ([`restore`]): the same files return to their names, and what was looked for
@@ -20,13 +23,14 @@ use super::{ACTOR, ImportDeps, conventions, examine, replacements, server, subti
 use crate::acquire::schedule;
 use crate::acquire::wanted::Chosen;
 use crate::catalog::configuration::Mode;
+use crate::catalog::cuts::{self, Cut};
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::file_releases;
 use crate::catalog::model::TitleKind;
 use crate::catalog::own;
 use crate::catalog::store::{self as catalog, Choice};
 use crate::core::error::{AppError, AppResult};
-use crate::core::journal::event;
+use crate::core::journal::{NewEvent, event};
 use crate::core::model::{Area, Need, SINGULARR};
 use crate::core::outbox::{
     ACCESS, Act, Confirmation, Deliver, Delivered, EnqueueError, Enqueued, Held, NewAct, Outbox,
@@ -45,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use singularr_core::convention::clean_title;
 use singularr_core::decision::{Wanted, title_words};
-use singularr_core::edition::EditionList;
+use singularr_core::edition::{EditionList, EditionRead, lengths};
 use singularr_core::naming::parse_library_name;
 use singularr_platform::placement::{CHANGE_FILES, FileChange, Moved, Standing, sampled_print};
 use singularr_platform::storage::tree::{self, Entry, EntryKind};
@@ -120,6 +124,15 @@ pub struct LibraryFile {
     pub season: Option<i32>,
     pub episodes: Vec<i32>,
     pub edition: Option<String>,
+    /// The edition's key. None for an episode.
+    pub edition_key: Option<String>,
+    /// Minutes a movie's file runs longer (below zero: shorter) than the movie is listed with, when
+    /// nothing says its edition and it is likely another one.
+    pub off_by: Option<i32>,
+    /// The release the file was made from, where only that release says its edition.
+    pub made_from: Option<String>,
+    /// Its name does not say the edition, and its length is that edition's on disc.
+    pub by_length: bool,
     pub companions: Vec<Companion>,
     /// `changed`: a rename gives it `proposed`; `unchanged`; `conflict`: that name is in use;
     /// `skipped`: it has no name to get, or cannot be renamed now.
@@ -161,6 +174,8 @@ struct Looked {
     folder: Option<Folder>,
     blocks: Blocks,
     chosen: Chosen,
+    /// The editions given by hand, by the file's path.
+    corrected: HashMap<String, EditionChange>,
 }
 
 /// One folder of the title.
@@ -402,18 +417,42 @@ pub async fn read(
     kind: TitleKind,
     tmdb: i64,
     season: Option<i32>,
+    given: &HashMap<String, Cut>,
 ) -> AppResult<LibraryFiles> {
-    Ok(look(deps, library, kind, tmdb, season, None).await?.view)
+    Ok(look(deps, library, kind, tmdb, season, given, None)
+        .await?
+        .view)
 }
 
-/// `renames`: the actor of a rename about to be queued. The naming conventions of the title's
-/// side are saved before its files are named (`policy::conventions`); a review saves nothing.
+/// The edition a person gives one of a movie's files, by the file's path.
+pub fn given(
+    deps: &ImportDeps,
+    kind: TitleKind,
+    files: &[(&str, &str)],
+) -> AppResult<HashMap<String, Cut>> {
+    if !files.is_empty() && kind != TitleKind::Movie {
+        return Err(AppError::bad_request("An episode has no edition."));
+    }
+    files
+        .iter()
+        .map(|(path, edition)| {
+            let cut = Cut::named(&deps.editions, edition)
+                .ok_or_else(|| AppError::bad_request(cuts::UNNAMED))?;
+            Ok(((*path).to_string(), cut))
+        })
+        .collect()
+}
+
+/// `given`: the editions the owner says some files are. `renames`: the actor of a rename about to
+/// be queued. The naming conventions of the title's side are saved before its files are named
+/// (`policy::conventions`); a review saves nothing.
 async fn look(
     deps: &ImportDeps,
     id: &str,
     kind: TitleKind,
     tmdb: i64,
     season: Option<i32>,
+    given: &HashMap<String, Cut>,
     renames: Option<&str>,
 ) -> AppResult<Looked> {
     let library = {
@@ -481,6 +520,7 @@ async fn look(
         folder: None,
         blocks,
         chosen: Chosen::of(&rows),
+        corrected: HashMap::new(),
         library,
     };
     let record = if deps.metadata.tmdb.info().configured {
@@ -585,6 +625,11 @@ async fn look(
         _ => None,
     };
     let full = |below: &str| format!("{}/{below}", folder.root);
+    let editions = if show {
+        None
+    } else {
+        Some(decide::kept_editions(&deps.pool, id, tmdb).await?)
+    };
     let mut listed = 0;
     let mut files = Vec::new();
     for (at, e, its, episodes) in all {
@@ -600,13 +645,46 @@ async fn look(
         };
         let path = full(&below);
         let probed: Option<Probed> = deps.probes.read(&file, Path::new(&path), &version).await;
-        let cut = deps.editions.read_file(&e.relative);
         let mut f = FileRow::listed(0, &e.relative, &path, "video", size);
         f.probe = probed.and_then(|p| serde_json::to_value(p).ok());
         f.season = its;
         f.episodes = if show { episodes } else { Vec::new() };
-        f.cut = (!show).then(|| cut.key.clone());
-        f.cut_label = (!show && cut.marked).then(|| cut.label.clone());
+        let mut by_length = false;
+        if let Some(editions) = &editions {
+            let kept = editions.of(&e.relative, size);
+            let mut cut = decide::edition_of(&e.relative, kept.as_deref(), &deps.editions);
+            let runs = f.probed().and_then(|p| p.seconds).map(|s| s as i64);
+            let runs = runs.filter(|_| !deps.editions.read_file(&e.relative).marked);
+            if let Some(read) = lengths::read(&deps.editions, Some(tmdb), runs) {
+                by_length = !cut.marked || cut.key == read.key;
+                if by_length {
+                    cut = read;
+                }
+            }
+            if let Some(to) = given.get(&path) {
+                // As the title page shows it: the catalog may know more than the name says.
+                let from = kept
+                    .and_then(|k| deps.editions.read_text(&k))
+                    .unwrap_or(cut);
+                if from.key != to.key || !from.marked {
+                    let change = EditionChange {
+                        from: EditionName::of(from.key, from.label),
+                        to: EditionName::of(&to.key, &to.label),
+                    };
+                    looked.corrected.insert(path.clone(), change);
+                }
+                by_length = false;
+                cut = EditionRead {
+                    key: to.key.clone(),
+                    label: to.label.clone(),
+                    marked: true,
+                    also: Vec::new(),
+                    evidence: None,
+                };
+            }
+            f.cut_label = cut.marked.then_some(cut.label);
+            f.cut = Some(cut.key);
+        }
         let proposed = if show && (its.is_none() || f.episodes.is_empty()) {
             Err(NO_EPISODE.to_string())
         } else if let Err(wait) = &templates {
@@ -650,12 +728,27 @@ async fn look(
             });
         }
         listed += local.len();
-        files.push((at, f, path, proposed, local, companions));
+        let listed_with = record.as_ref().and_then(|r| r.runtime).map(f64::from);
+        let off_by = f
+            .cut
+            .as_ref()
+            .filter(|_| f.cut_label.is_none())
+            .and_then(|_| f.probed()?.seconds)
+            .zip(listed_with)
+            .and_then(|(seconds, minutes)| cuts::off_by(seconds / 60.0, minutes));
+        files.push((
+            at,
+            f,
+            path,
+            proposed,
+            local,
+            (companions, off_by, by_length),
+        ));
     }
     // The names a rename gives, against each other and against what is in each folder now.
     let mut wanted: HashMap<(usize, String), usize> = HashMap::new();
     let mut given: Vec<Result<Vec<String>, String>> = Vec::with_capacity(files.len());
-    for (at, f, _, proposed, _, companions) in &files {
+    for (at, f, _, proposed, _, (companions, ..)) in &files {
         let names = proposed.as_ref().map_err(Clone::clone).and_then(|to| {
             let rest = |c: &Companion| c.name[stem(f.name()).len()..].to_string();
             let mut names = vec![to.clone()];
@@ -683,12 +776,22 @@ async fn look(
                 .map(move |e| (at, e.relative.to_lowercase()))
         })
         .collect();
-    for ((at, f, path, _, mut local, mut companions), names) in files.into_iter().zip(given) {
+    for ((at, f, path, _, mut local, (mut companions, off_by, by_length)), names) in
+        files.into_iter().zip(given)
+    {
         let current: Vec<String> = std::iter::once(f.name().to_string())
             .chain(companions.iter().map(|c| c.name.clone()))
             .collect();
+        let corrected = looked.corrected.get(&path);
         let (status, reason) = match &names {
             Err(why) => ("skipped", Some(why.clone())),
+            // Its name says the edition already: only what is kept of it changes.
+            Ok(names) if *names == current && corrected.is_some() => {
+                match looked.blocks.why(false, &path, &f) {
+                    Some(why) => ("skipped", Some(why.to_string())),
+                    None => ("changed", None),
+                }
+            }
             Ok(names) if *names == current => ("unchanged", None),
             Ok(names) => {
                 let clash = names.iter().zip(&current).any(|(to, from)| {
@@ -715,12 +818,12 @@ async fn look(
             }
             proposed = names.into_iter().next();
         }
-        let mark = json!(
-            local
-                .iter()
-                .map(|l| json!([l.from, l.version, l.size, l.to]))
-                .collect::<Vec<_>>()
-        );
+        let mut mark: Vec<Value> = local
+            .iter()
+            .map(|l| json!([l.from, l.version, l.size, l.to]))
+            .collect();
+        mark.extend(corrected.map(|c| json!(c)));
+        let mark = json!(mark);
         let monitored = if show {
             its_episodes(&f).any(|(s, e)| looked.chosen.episode(s, e))
         } else {
@@ -732,6 +835,13 @@ async fn look(
             season: f.season,
             episodes: f.episodes.clone(),
             edition: f.cut_label.clone(),
+            edition_key: f.cut.clone(),
+            off_by,
+            by_length,
+            made_from: editions
+                .as_ref()
+                .and_then(|e| e.made_from(f.name()))
+                .map(str::to_string),
             companions,
             status: status.to_string(),
             proposed,
@@ -902,6 +1012,33 @@ pub struct ReviewedFile {
     /// The file's `path` and its `review`, as the review gave them.
     pub path: String,
     pub review: String,
+    /// Of a rename: the edition the owner gives a movie's file, as the review was asked with it.
+    #[serde(default)]
+    pub edition: Option<String>,
+}
+
+/// An edition by its key and the words it is named by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EditionName {
+    pub key: String,
+    pub label: String,
+}
+
+impl EditionName {
+    fn of(key: impl Into<String>, label: impl Into<String>) -> EditionName {
+        EditionName {
+            key: key.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// The edition of a movie's file, corrected by hand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EditionChange {
+    /// What the file was taken for.
+    pub from: EditionName,
+    pub to: EditionName,
 }
 
 /// A file as a change records it. Of a move: the title's folder, by its full path.
@@ -915,6 +1052,9 @@ pub struct ChangedFile {
     pub season: Option<i32>,
     pub episodes: Vec<i32>,
     pub edition: Option<String>,
+    /// The edition the owner gave it with this change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrected: Option<EditionChange>,
     /// The files that went with it, by name.
     pub companions: Vec<String>,
 }
@@ -979,7 +1119,17 @@ pub async fn ask(
         return Err(AppError::bad_request("Choose 1 to 500 files, each once."));
     }
     let renames = (!delete).then_some(actor);
-    let looked = look(deps, library, kind, ask.tmdb, ask.season, renames).await?;
+    let named_editions: Vec<(&str, &str)> = ask
+        .files
+        .iter()
+        .filter_map(|f| Some((f.path.as_str(), f.edition.as_deref()?)))
+        .collect();
+    if delete && !named_editions.is_empty() {
+        return Err(AppError::bad_request("Only a rename gives an edition."));
+    }
+    let given = given(deps, kind, &named_editions)?;
+    let season = ask.season;
+    let looked = look(deps, library, kind, ask.tmdb, season, &given, renames).await?;
     if !(if delete {
         looked.view.can_delete
     } else {
@@ -1014,7 +1164,12 @@ pub async fn ask(
     } else {
         HashMap::new()
     };
-    let sets = sets(&looked, folder, &picked, delete, stop).await?;
+    // A file whose name stays gets its edition here; the worker has nothing to move.
+    let (moved, kept): (Vec<usize>, Vec<usize>) = picked
+        .iter()
+        .copied()
+        .partition(|i| delete || looked.local[*i].iter().any(|l| l.to.is_some()));
+    let sets = sets(&looked, folder, &moved, delete, stop).await?;
     let mut tx = deps.journal.begin(&deps.pool).await?;
     // Read again behind the journal's lock, where imports and other changes are queued too.
     let now = catalog::library_for_change(tx.conn(), library).await?;
@@ -1073,8 +1228,101 @@ pub async fn ask(
         .await?;
         queued.push(id);
     }
+    let files: Vec<ChangedFile> = kept.iter().map(|i| looked.changed(*i, delete)).collect();
+    if !files.is_empty() {
+        let ids = catalog::titles_by_tmdb(tx.conn(), kind.as_str(), ask.tmdb).await?;
+        let of = Corrects {
+            library: &looked.library,
+            tmdb: ask.tmdb,
+            title: &looked.view.title,
+            title_id: ids.first().copied().filter(|_| ids.len() == 1),
+            actor,
+        };
+        let events = correct(tx.conn(), deps, &of, &files, false).await?;
+        let look: BTreeSet<String> = looked.view.folder.iter().cloned().collect();
+        let key = format!("editions:{}", Uuid::new_v4());
+        let named = (key.as_str(), of.title, of.title_id);
+        server::look_in(deps, &mut tx, &looked.library, named, &look).await?;
+        tx.append(events).await?;
+    }
     tx.commit().await?;
     Ok(queued)
+}
+
+impl Looked {
+    /// A picked file as its change records it.
+    fn changed(&self, i: usize, delete: bool) -> ChangedFile {
+        let f = &self.view.files[i];
+        ChangedFile {
+            name: f.name.clone(),
+            to: f.proposed.clone().filter(|_| !delete),
+            size: f.size,
+            season: f.season,
+            episodes: f.episodes.clone(),
+            edition: f.edition.clone(),
+            corrected: self.corrected.get(&f.path).cloned().filter(|_| !delete),
+            companions: f.companions.iter().map(|c| c.name.clone()).collect(),
+        }
+    }
+}
+
+/// The movie whose files' editions are corrected.
+struct Corrects<'a> {
+    library: &'a DefinedLibrary,
+    tmdb: i64,
+    title: &'a str,
+    title_id: Option<i64>,
+    actor: &'a str,
+}
+
+/// Keep the editions given by hand with the files' records, or take them back, and let the
+/// editions the library wants follow. The files' names are what they are after the change.
+async fn correct(
+    conn: &mut PgConnection,
+    deps: &ImportDeps,
+    of: &Corrects<'_>,
+    files: &[ChangedFile],
+    undo: bool,
+) -> Result<Vec<NewEvent>, sqlx::Error> {
+    let mut events = Vec::new();
+    let standard = &deps.editions.default_edition().key;
+    for f in files {
+        let Some(change) = &f.corrected else { continue };
+        let (from, to) = if undo {
+            (&change.to, &change.from)
+        } else {
+            (&change.from, &change.to)
+        };
+        let now = f.to.as_ref().filter(|_| !undo).unwrap_or(&f.name);
+        if let Some(title) = of.title_id.filter(|_| !undo) {
+            file_releases::set_edition(&mut *conn, title, now, Some(&to.label)).await?;
+        }
+        let cut = Cut::of(&to.key, &to.label);
+        // The catalog still has the file under the name it had.
+        let had = if undo {
+            f.to.as_ref().unwrap_or(&f.name)
+        } else {
+            &f.name
+        };
+        let was = (had.as_str(), from.key.as_str());
+        let library = &of.library.id;
+        let wanted =
+            cuts::corrected(&mut *conn, library, of.tmdb, was, &cut, standard, of.actor).await?;
+        let (before, after) = wanted.map_or((None, None), |(b, a)| (Some(b), Some(a)));
+        events.push(event(
+            "file_edition_changed",
+            "title",
+            of.title_id
+                .map_or_else(|| format!("movie-{}", of.tmdb), |id| id.to_string()),
+            of.actor,
+            json!({
+                "title_id": of.title_id, "kind": "movie", "tmdb_id": of.tmdb, "title": of.title,
+                "library": library, "file": now, "from": from, "to": to,
+                "wanted_before": before, "wanted_after": after,
+            }),
+        ));
+    }
+    Ok(events)
 }
 
 fn request(looked: &Looked, set: &Set, action: &str) -> Value {
@@ -1201,15 +1449,7 @@ async fn sets(
             _ => 2,
         };
         let bytes: i64 = looked.local[*i].iter().map(|l| l.size).sum();
-        let shown = ChangedFile {
-            name: f.name.clone(),
-            to: f.proposed.clone().filter(|_| !delete),
-            size: f.size,
-            season: f.season,
-            episodes: f.episodes.clone(),
-            edition: f.edition.clone(),
-            companions: f.companions.iter().map(|c| c.name.clone()).collect(),
-        };
+        let shown = looked.changed(*i, delete);
         let stop = stop.remove(i).unwrap_or_default();
         if let Some(last) = out.last_mut().filter(|s| s.change.folders == folders) {
             last.change.files.extend(moved.iter().cloned());
@@ -1469,7 +1709,12 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
         for f in &row.files {
             let Some(to) = &f.to else { continue };
             let (from, to) = if undo { (to, &f.name) } else { (&f.name, to) };
+            // What the owner gave the file before this change comes back with its name.
+            let given = file_releases::edition_set(tx.conn(), title, to).await?;
             file_releases::renamed(tx.conn(), title, from, to).await?;
+            if undo && f.corrected.is_some() {
+                file_releases::set_edition(tx.conn(), title, to, given.as_deref()).await?;
+            }
         }
     }
     let library_name = library.as_ref().map(|l| {
@@ -1477,6 +1722,16 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
         name.unwrap_or_else(|| l.id.clone())
     });
     let mut events = Vec::new();
+    if let Some(library) = &library {
+        let of = Corrects {
+            library,
+            tmdb: row.tmdb_id,
+            title: &row.title,
+            title_id,
+            actor: &row.asked_by,
+        };
+        events.extend(correct(tx.conn(), deps, &of, &row.files, undo).await?);
+    }
     for (scope, before, after) in looked_for(tx.conn(), &row, undo).await? {
         events.push(event(
             "monitoring_changed",
@@ -1514,11 +1769,12 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
     // A better file that waits was decided against the names before.
     let waiting: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM native_imports WHERE library_id=$1 AND kind=$2 AND tmdb_id=$3
-           AND state='decided' AND wait_class='upgrade_held'",
+           AND state='decided' AND wait_class=ANY($4)",
     )
     .bind(&row.library_id)
     .bind(&row.kind)
     .bind(row.tmdb_id)
+    .bind(super::REPLACES.as_slice())
     .fetch_all(&deps.pool)
     .await?;
     for id in waiting {

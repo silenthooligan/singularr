@@ -369,8 +369,13 @@ pub(super) async fn backlog(
             row.state = None;
             row.reason = Some("Refresh metadata before checking release dates");
         }
-        if let (Some(lane), Holding::Files(files)) = (lane, &holding) {
+        if let Holding::Files(files) = &holding {
             for f in files {
+                let mine = parts.iter().filter_map(|p| p.cut.as_ref());
+                let mine = mine.into_iter().find(|c| c.key == f.edition.key);
+                let Some(lane) = wanted::lane_of(mine, &active.policy, lane) else {
+                    continue;
+                };
                 let score = evaluate(&active.policy, lane, &f.parsed, &f.ctx);
                 row.files.push(BacklogMovieFile {
                     edition: label(f.edition.label.clone()),

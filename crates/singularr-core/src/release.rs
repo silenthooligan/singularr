@@ -327,6 +327,7 @@ pub const EDITIONS: &[&str] = &[
     "Open Matte",
     "Extended",
     "Director's Cut",
+    "Roadshow",
     "Theatrical",
     "Unrated",
     "Uncut",

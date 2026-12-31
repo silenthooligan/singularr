@@ -833,6 +833,7 @@ pub(super) async fn run(
                 .map_err(|e| unnamed(&s, e))?;
         }
     }
+    let standard = edition_list(&s)?.default_edition().key.clone();
     let mut tx = s.journal.begin(&s.pool).await?;
     if let Some(h) = hold::held_locked(tx.conn()).await? {
         return Err(AppError::Held(h.refusal()));
@@ -995,6 +996,10 @@ pub(super) async fn run(
         .bind(&ids)
         .execute(tx.conn())
         .await?;
+        if body.restore.is_none() {
+            // A movie held in a named edition stays wanted in it, should its file be lost.
+            cuts::brought(tx.conn(), &target.id, &manager, &ids, &standard, &actor).await?;
+        }
     }
     if let Some(wanted) = &own_after {
         own::set(tx.conn(), &target.id, kind, wanted, &actor).await?;

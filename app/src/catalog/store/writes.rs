@@ -10,6 +10,8 @@ pub struct LinkRow {
     pub engine_title_id: i64,
     pub title_id: i64,
     pub title: String,
+    /// A movie's TMDB id.
+    pub movie: Option<i64>,
     pub facts_hash: String,
     pub lane: Option<String>,
     pub tags: Vec<String>,
@@ -21,7 +23,8 @@ pub struct LinkRow {
 
 pub async fn engine_links(pool: &PgPool, engine: &str) -> Result<Vec<LinkRow>, sqlx::Error> {
     sqlx::query_as::<_, LinkRow>(
-        "SELECT te.engine_title_id, te.title_id, t.title, te.facts_hash, te.lane, te.tags,
+        "SELECT te.engine_title_id, te.title_id, t.title,
+                CASE WHEN t.kind = 'movie' THEN t.tmdb_id END AS movie, te.facts_hash, te.lane, te.tags,
                 t.original_language, te.file_count, te.files_synced_count, te.files_synced_at
          FROM title_engines te JOIN titles t ON t.id = te.title_id
          WHERE te.engine = $1",

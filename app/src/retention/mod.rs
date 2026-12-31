@@ -30,6 +30,7 @@ use crate::plays::service::{WHOLE_AT, followed};
 use crate::workflows::Runtime;
 use chrono::{DateTime, NaiveDate, Utc};
 use singularr_sdk::kinds::MediaServer;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -292,9 +293,16 @@ async fn remove(deps: &ImportDeps, library: &Saved, of: &Leaving) -> Result<Vec<
     } else {
         TitleKind::Movie
     };
-    let found = changes::read(deps, &library.library_id, kind, of.tmdb_id, of.season)
-        .await
-        .map_err(said)?;
+    let found = changes::read(
+        deps,
+        &library.library_id,
+        kind,
+        of.tmdb_id,
+        of.season,
+        &HashMap::new(),
+    )
+    .await
+    .map_err(said)?;
     if let Some(why) = found.problem {
         return Err(why);
     }
@@ -317,6 +325,7 @@ async fn remove(deps: &ImportDeps, library: &Saved, of: &Leaving) -> Result<Vec<
             .map(|f| ReviewedFile {
                 path: f.path,
                 review: f.review,
+                edition: None,
             })
             .collect(),
         folder: None,

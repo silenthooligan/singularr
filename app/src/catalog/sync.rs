@@ -497,6 +497,9 @@ pub(crate) async fn apply_titles_with_rules(
                         lane: facts.lane.as_deref(),
                         tags: &facts.tags,
                         original_language: facts.original_language.as_deref(),
+                        movie: facts
+                            .tmdb_id
+                            .filter(|_| facts.kind == super::model::TitleKind::Movie),
                     },
                     planner.as_ref(),
                 ),
@@ -727,12 +730,14 @@ pub async fn apply_files(
         .collect();
     let (lane, tags) = (link.lane.clone(), link.tags.clone());
     let (engine_id, language) = (engine.id.clone(), link.original_language.clone());
+    let movie = link.movie;
     let plan = tokio::task::spawn_blocking(move || {
         let title = TitleContext {
             engine: &engine_id,
             lane: lane.as_deref(),
             tags: &tags,
             original_language: language.as_deref(),
+            movie,
         };
         plan_files(&existing, files, &title, assess.as_ref())
     })
@@ -850,6 +855,7 @@ pub async fn reassess(
                         lane: row.lane.as_deref(),
                         tags: &tags,
                         original_language: row.original_language.as_deref(),
+                        movie: row.movie(),
                     };
                     let mut a = assessor.assess_with_tag(
                         &row.file_facts(),

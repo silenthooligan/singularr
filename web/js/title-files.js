@@ -1,5 +1,6 @@
 /* A title's files in a library Singularr manages, on its title page: read from the disk, then renamed to the naming
    convention or deleted, the picked ones together. A subtitle or an artwork file with a video's name goes with it.
+   A movie's file can be given another edition: its name then says it, and it is kept as that edition from then on.
    In a library with several folders the title's folder can move to another one, with everything in it.
    Below, what was changed, each with the way back. The owner's. Nothing moves before the button in the footer, and
    the server refuses a file that is not as it was shown. */
@@ -15,19 +16,25 @@
   const ends = f => f.companions.map(c => c.name.slice(f.name.replace(/\.[^.]*$/, '').length)).join(', ');
   const part = f => (f.season == null ? f.edition || '' : f.episodes.map(e => fmt.ep(f.season, e)).join(', '));
 
+  /* The edition a change gave a file; the name may have said it already. */
+  const given = f => (f?.corrected ? (f.corrected.to.key === f.corrected.from.key ? `${f.corrected.to.label} confirmed` : `${f.corrected.to.label} instead of ${f.corrected.from.label}`) : '');
+  const sameName = f => f.corrected && (!f.to || f.to === f.name);
+  const NEW = ':new';
+
   /** What a change did, in the columns of a list: `changes` rows of the API. */
   MQ.fileChange = c => {
     const first = c.files[0];
-    return { state: dot(STATE[c.state] || DONE[c.action] || [c.state, 'mute']),
+    return { state: dot(STATE[c.state] || (c.files.length === 1 && c.action === 'rename' && first.corrected ? ['Edition set', 'ok'] : DONE[c.action]) || [c.state, 'mute']),
       what: c.action === 'move' ? html`${first?.to || ''}<small>From ${first?.name || ''}</small>` : c.files.length > 1 ? html`${MQ.plural(c.files.length, 'file')}<small>${first.name} and ${fmt.num(c.files.length - 1)} more</small>`
-        : html`${first?.name || ''}${first?.to ? html`<small>New name: ${first.to}</small>` : ''}`,
+        : html`${first?.name || ''}${given(first) ? html`<small>${given(first)}</small>` : ''}${first?.to && !sameName(first) ? html`<small>New name: ${first.to}</small>` : ''}`,
       until: c.goesAt ? `Kept until ${fmt.datetime(c.goesAt)}` : c.action === 'delete' && c.state === 'done' && !c.problem ? 'Kept' : '',
       back: c.state === 'done' ? BACK[c.action] || '' : '' };
   };
 
-  MQ.titleFiles = ({ kind, tmdb, title, library, season = null, libraries }) => {
+  MQ.titleFiles = ({ kind, tmdb, title, library, season = null, libraries, editions = [] }) => {
     const show = kind === 'show';
-    const st = { library: libraries.some(l => l.id === library) ? library : libraries[0].id, season, action: 'rename', to: '', picked: new Set(), view: null, changes: [], stop: true, sending: false };
+    const st = { library: libraries.some(l => l.id === library) ? library : libraries[0].id, season, action: 'rename', to: '', picked: new Set(), view: null, changes: [], stop: true, sending: false,
+      /* The edition chosen for one file: {path, value: its key or a name, was: the key before}. */ given: null, naming: null };
     let reads = 0, timer = 0, closed = false;
     const dlg = MQ.dialog({
       title: `Files · ${title}`, wide: true, canClose: () => !st.sending,
@@ -43,18 +50,30 @@
     const allowed = () => (moving() ? st.view.canMove : st.action === 'rename' ? st.view.canRename : st.view.canDelete);
     const picked = () => (st.view?.files || []).filter(f => st.picked.has(f.path));
 
-    /* A rename starts with every file it would change; a deletion with none. */
+    /* A rename starts with every file it would change; a deletion with none. An edition chosen for a file is that file's change alone. */
     function pick() {
-      st.picked = new Set(st.action === 'rename' ? st.view.files.filter(able).map(f => f.path) : []);
+      st.picked = new Set(st.action === 'rename' ? st.view.files.filter(f => able(f) && (!st.given || st.given.path === f.path)).map(f => f.path) : []);
+    }
+    /* A movie's file and the edition it is of: another one can be chosen, or one by a name of its own. */
+    function edition(f) {
+      const known = new Map(editions.map(e => [e.key, e.label]));
+      if (f.editionKey && f.edition) known.set(f.editionKey, f.edition);
+      const now = st.given?.path === f.path || f.edition ? f.editionKey : '';
+      const option = (value, label) => html`<option value="${value}"${raw(value === now ? ' selected' : '')}>${label}</option>`;
+      const off = f.offBy ? html`<small class="tf-off">${MQ.offBy(f.offBy)}</small>` : '';
+      if (st.naming === f.path) return html`<form class="tf-edition" data-tf-name="${f.path}"><input class="mq-input" name="edition" maxlength="60" required aria-label="Edition name" placeholder="Edition name" autocomplete="off">
+        <button type="submit" class="mq-btn mq-btn--sm">Use</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-tf-unname>Cancel</button></form>`;
+      return html`<label class="tf-edition">Edition <select class="mq-select" data-tf-edition="${f.path}" aria-label="Edition of ${f.name}">${f.edition ? '' : option('', 'Not in the name')}${[...known].map(([k, label]) => option(k, label))}${option(NEW, 'Another edition…')}</select></label>${off}
+        ${f.madeFrom ? html`<small>From its release: ${f.madeFrom}</small>` : f.byLength ? html`<small>Its length is this edition’s</small>` : ''}`;
     }
     function file(f) {
       const can = able(f) && allowed();
       const why = st.action === 'rename' ? (f.status === 'changed' ? '' : f.reason || '') : f.kept || '';
       const word = st.action === 'rename' ? { changed: '', unchanged: 'Unchanged', conflict: 'Conflict', skipped: 'Skipped' }[f.status] : f.kept ? 'Kept' : '';
-      const with_ = ends(f);
+      const with_ = ends(f), choose = !show && st.action === 'rename' && allowed() && f.status !== 'skipped';
       return html`<tr${raw(able(f) ? '' : ' data-held')}><td><input type="checkbox" data-tf-pick="${f.path}" aria-label="${f.name}"${raw(st.picked.has(f.path) ? ' checked' : '')}${raw(can ? '' : ' disabled')}></td>
-        <td><small>${MQ.join([part(f), fmt.size(f.size)].filter(Boolean), ' · ')}</small>${f.name}${with_ ? html`<small>With ${with_}</small>` : ''}</td>
-        ${st.action === 'rename' ? html`<td data-label="New name">${f.status === 'changed' || f.status === 'conflict' ? f.proposed : ''}</td>` : ''}
+        <td><small>${MQ.join([choose ? '' : part(f), fmt.size(f.size)].filter(Boolean), ' · ')}</small>${f.name}${with_ ? html`<small>With ${with_}</small>` : ''}${choose ? edition(f) : ''}</td>
+        ${st.action === 'rename' ? html`<td data-label="New name">${(f.status === 'changed' || f.status === 'conflict') && f.proposed !== f.name ? f.proposed : ''}</td>` : ''}
         <td>${word ? html`<b>${word}</b>` : ''}${why ? html`<small>${why}</small>` : ''}</td></tr>`;
     }
     function list() {
@@ -102,7 +121,8 @@
       }
       const files = picked(), n = files.length;
       const verb = st.action === 'rename' ? 'Rename' : 'Delete';
-      go.textContent = n ? `${verb} ${MQ.plural(n, 'file')}${st.action === 'delete' ? `, ${fmt.size(files.reduce((sum, f) => sum + f.size + f.companions.reduce((s, c) => s + c.size, 0), 0))}` : ''}` : verb;
+      if (st.given && n === 1 && files[0].path === st.given.path && files[0].proposed === files[0].name) go.textContent = 'Set edition';
+      else go.textContent = n ? `${verb} ${MQ.plural(n, 'file')}${st.action === 'delete' ? `, ${fmt.size(files.reduce((sum, f) => sum + f.size + f.companions.reduce((s, c) => s + c.size, 0), 0))}` : ''}` : verb;
       go.disabled = !n || st.sending || !allowed();
       const all = $('[data-tf-all]', host), can = $$('[data-tf-pick]:not(:disabled)', host).length;
       if (all) { all.checked = n > 0 && n === can; all.indeterminate = n > 0 && n < can; all.disabled = !can; }
@@ -159,9 +179,17 @@
       if (!quiet || !st.view) host.innerHTML = '<div class="mq-loading" role="status">Loading</div>';
       const query = new URLSearchParams({ kind, tmdb });
       if (show && st.season != null) query.set('season', st.season);
+      if (st.given) { query.set('file', st.given.path); query.set('edition', st.given.value); }
       const [r, rows] = await Promise.all([MQ.send('GET', path(`?${query}`)), past().catch(() => null)]);
       if (closed || seq !== reads) return;
       host.removeAttribute('aria-busy');
+      if (!r.ok && st.given) {
+        /* The name says no edition, or the file is gone: as it was, with why. */
+        MQ.toast(r.data?.detail || "Couldn't set this edition", 'bad');
+        st.given = null;
+        load({ quiet: true });
+        return;
+      }
       if (!r.ok || !Array.isArray(r.data?.files)) {
         st.view = null;
         host.innerHTML = String(html`<p role="alert">${r.data?.detail || "Couldn't load files"} <button type="button" class="mq-link" data-tf-refresh>Retry</button></p>`);
@@ -179,7 +207,8 @@
       watch();
     }
     async function send() {
-      const files = moving() ? [] : picked().map(f => ({ path: f.path, review: f.review }));
+      const chosen = f => (st.given?.path === f.path ? { edition: st.given.value } : {});
+      const files = moving() ? [] : picked().map(f => ({ path: f.path, review: f.review, ...(st.action === 'rename' ? chosen(f) : {}) }));
       if ((!files.length && !moving()) || st.sending) return;
       const { action } = st;
       const what = action === 'move' ? { folder: st.view.folder, to: st.to } : { files, ...(action === 'delete' ? { stopLooking: st.stop } : {}) };
@@ -189,8 +218,9 @@
       const r = await MQ.send('POST', path('/changes'), { kind, tmdb, season: st.view.season, action, ...what });
       st.sending = false;
       go.removeAttribute('aria-busy');
-      const doing = action === 'move' ? 'Moving the folder' : `${action === 'rename' ? 'Renaming' : 'Deleting'} ${MQ.plural(files.length, 'file')}`;
+      const doing = action === 'move' ? 'Moving the folder' : st.given && files.length === 1 && files[0].edition ? 'Setting the edition' : `${action === 'rename' ? 'Renaming' : 'Deleting'} ${MQ.plural(files.length, 'file')}`;
       MQ.toast(r.ok ? doing : r.data?.detail || r.data?.title || `Couldn't ${action} the ${action === 'move' ? 'folder' : 'files'}`, r.ok ? 'ok' : 'bad');
+      st.given = null;
       if (!closed) load({ quiet: true });
     }
     async function back(button) {
@@ -205,21 +235,50 @@
       if (!b) return;
       if (b.dataset.tfAction) {
         st.action = b.dataset.tfAction;
+        st.naming = null;
         $$('[data-tf-action]', host).forEach(x => x.setAttribute('aria-pressed', String(x === b)));
         pick();
         body();
-      } else if ('tfRefresh' in b.dataset) load();
+      } else if ('tfRefresh' in b.dataset) { st.given = st.naming = null; load(); }
+      else if ('tfUnname' in b.dataset) { const path = st.naming; st.naming = null; body(); focusEdition(path); }
       else if (b.dataset.tfBack) back(b);
+    });
+    const focusEdition = path => $$('[data-tf-edition]', host).find(x => x.dataset.tfEdition === path)?.focus();
+    async function give(path, value) {
+      const f = st.view.files.find(x => x.path === path), was = st.given?.path === path ? st.given.was : f.edition ? f.editionKey : '';
+      st.naming = null;
+      st.given = !value || value === was ? null : { path, value, was };
+      await load({ quiet: true });
+      if (!closed) focusEdition(path);
+    }
+    host.addEventListener('submit', e => {
+      const form = e.target.closest('[data-tf-name]');
+      if (!form) return;
+      e.preventDefault();
+      const name = form.elements.edition.value.trim();
+      if (name) give(form.dataset.tfName, name);
+    });
+    host.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' || !e.target.closest('[data-tf-name]')) return;
+      e.preventDefault(); e.stopPropagation();
+      $('[data-tf-unname]', host).click();
     });
     host.addEventListener('change', e => {
       const x = e.target;
+      if (x.matches('[data-tf-edition]')) {
+        if (x.value !== NEW) { give(x.dataset.tfEdition, x.value); return; }
+        st.naming = x.dataset.tfEdition;
+        body();
+        $('[data-tf-name] input', host).focus();
+        return;
+      }
       if (x.matches('[data-tf-pick]')) { if (x.checked) st.picked.add(x.dataset.tfPick); else st.picked.delete(x.dataset.tfPick); count(); }
       else if (x.matches('[data-tf-all]')) {
         $$('[data-tf-pick]:not(:disabled)', host).forEach(c => { c.checked = x.checked; if (x.checked) st.picked.add(c.dataset.tfPick); else st.picked.delete(c.dataset.tfPick); });
         count();
       } else if (x.matches('[data-tf-stop]')) st.stop = x.checked;
       else if (x.matches('[data-tf-to]')) st.to = x.value;
-      else if (x.matches('[data-tf-library]')) { Object.assign(st, { library: x.value, season: null, changes: [] }); load(); }
+      else if (x.matches('[data-tf-library]')) { Object.assign(st, { library: x.value, season: null, changes: [], given: null, naming: null }); load(); }
       else if (x.matches('[data-tf-season]')) { st.season = Number(x.value); load(); }
     });
     go.addEventListener('click', send);

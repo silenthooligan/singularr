@@ -110,7 +110,8 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
             (SELECT count(*) FROM native_live_searches
              WHERE library_id=$1 AND asked_at>now()-interval '24 hours') AS live,
             (SELECT count(*) FROM native_imports
-             WHERE library_id=$1 AND state='decided' AND wait_class='upgrade_held') AS held,
+             WHERE library_id=$1 AND state='decided'
+               AND wait_class IN ('upgrade_held','other_length')) AS held,
             (SELECT count(*) FROM ({MADE}) m) AS replaced,
             (SELECT count(*) FROM native_replacements
              WHERE library_id=$1 AND released_at IS NULL) AS kept,

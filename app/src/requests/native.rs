@@ -787,7 +787,18 @@ pub(crate) async fn approve_edition_in(
             }),
         ));
     }
-    if let Some(c) = choice {
+    // The edition stays wanted beside the ones the library has until it is there. Asked in 4K beside
+    // others, it alone takes the 4K profile: theirs stay in the quality they are kept in.
+    let mut cut = edition.and_then(|e| Cut::read(EditionList::shipped(), e));
+    let mut alone = false;
+    if let (Some(cut), Some(c)) = (&mut cut, choice)
+        && intent.is_4k
+        && cuts::beside(tx.conn(), &library, intent.tmdb_id, &cut.key).await?
+    {
+        alone = true;
+        cut.profile = lane_beside(tx.conn(), c, intent.tmdb_id, &cut.key).await?;
+    }
+    if let Some(c) = choice.filter(|_| !alone) {
         // A title in HD that is asked in 4K takes the 4K profile. One in 4K keeps it when it is
         // asked in HD: its file plays for that viewer too.
         let take = intent.is_4k || rows.is_empty();
@@ -796,8 +807,7 @@ pub(crate) async fn approve_edition_in(
             events.push(told);
         }
     }
-    // The edition stays wanted beside the ones the library has until it is there.
-    if let Some(cut) = edition.and_then(|e| Cut::read(EditionList::shipped(), e))
+    if let Some(cut) = cut
         && let Some((before, after)) =
             cuts::add(tx.conn(), &library, intent.tmdb_id, &cut, actor).await?
     {
@@ -850,6 +860,30 @@ pub(crate) async fn approve_edition_in(
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     Ok(Decision::Made(Box::new(made)))
+}
+
+/// The profile an edition asked in 4K gets of its own. None: the one it follows is of that quality.
+async fn lane_beside(
+    conn: &mut PgConnection,
+    choice: &LibraryChoice,
+    tmdb: i64,
+    key: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let Some((wanted, _)) = choice.profiles.first() else {
+        return Ok(None);
+    };
+    let Some(library) = defined::read(&mut *conn, &choice.id).await? else {
+        return Ok(None);
+    };
+    let title = own::of(&mut *conn, &library.id, "movie", &[tmdb])
+        .await?
+        .pop();
+    let follows = cuts::profile(&mut *conn, &library.id, tmdb, key)
+        .await?
+        .or_else(|| title.and_then(|t| t.profile))
+        .or(library.definition.choices.profile);
+    let served = follows.is_some_and(|f| choice.profiles.iter().any(|(id, _)| *id == f));
+    Ok((!served).then(|| wanted.clone()))
 }
 
 /// The title takes the profile its library serves the request's quality with, unless the one it

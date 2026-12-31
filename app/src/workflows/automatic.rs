@@ -646,7 +646,7 @@ impl Ask {
     /// The movie's edition the search is for. None: any.
     fn wanted_cut(&self) -> Option<Cut> {
         let (key, label) = self.cut.clone().zip(self.edition.clone())?;
-        Some(Cut { key, label })
+        Some(Cut::of(key, label))
     }
 
     /// The movie or the one episode, as its grabs are found.
@@ -779,14 +779,22 @@ async fn editions_run(s: &impl Runtime, caller: &Caller, ask: &Ask, mut cuts: Ve
     if cuts.iter().any(lacks) {
         cuts.retain(lacks);
     }
+    let policy = s.policy().current();
     let parts = cuts
         .into_iter()
-        .map(|cut| Ask {
-            edition: Some(cut.label),
-            cut: Some(cut.key),
-            ..ask.clone()
+        .map(|cut| {
+            let mut part = Ask {
+                edition: Some(cut.label),
+                cut: Some(cut.key),
+                ..ask.clone()
+            };
+            if let Some(own) = cut.profile {
+                let label = policy.policy.lane(&own).map(|l| l.label.clone());
+                part.profile = label.unwrap_or_else(|| own.clone());
+                part.library.definition.choices.profile = Some(own);
+            }
+            (part, None)
         })
-        .map(|ask| (ask, None))
         .collect();
     in_turn(s, caller, parts, run).await;
 }
@@ -1286,7 +1294,11 @@ async fn search_one(
     // quality profile in the policy in force, the files it holds.
     let now = {
         let mut conn = s.pool().acquire().await?;
-        own::library(&mut conn, &library.id, ask.k(), ask.tmdb).await?
+        let now = own::library(&mut conn, &library.id, ask.k(), ask.tmdb).await?;
+        match now {
+            Some(now) => Some(own::of_edition(&mut conn, now, ask.tmdb, ask.cut.as_deref()).await?),
+            None => None,
+        }
     };
     let policy_now = s.policy().current();
     let lane_now = now
@@ -1669,7 +1681,9 @@ pub(super) async fn for_schedule(
     };
     let library = {
         let mut conn = s.pool().acquire().await?;
-        own::seen_by(&mut conn, library.clone(), kind.as_str(), check.tmdb_id).await?
+        let library =
+            own::seen_by(&mut conn, library.clone(), kind.as_str(), check.tmdb_id).await?;
+        own::of_edition(&mut conn, library, check.tmdb_id, check.edition.as_deref()).await?
     };
     let policy = s.policy().current();
     let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
@@ -1820,10 +1834,9 @@ pub(super) async fn for_request(
             .ok()?
     };
     let policy = s.policy().current();
-    let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
-        Ok(lane) => lane,
-        Err(block) => return failed(background_reason(block)),
-    };
+    if let Err(block) = eligibility::profile(&library, None, kind, &policy.policy) {
+        return failed(background_reason(block));
+    }
     if let Some(problem) = sendable(s, caller) {
         return Some(RequestSearch::Failed(
             problem.detail.unwrap_or(problem.title),
@@ -1847,6 +1860,16 @@ pub(super) async fn for_request(
         Some(key)
     } else {
         None
+    };
+    let library = {
+        let mut conn = s.pool().acquire().await.ok()?;
+        own::of_edition(&mut conn, library, tmdb, cut.as_deref())
+            .await
+            .ok()?
+    };
+    let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
+        Ok(lane) => lane,
+        Err(block) => return failed(background_reason(block)),
     };
     let ask = Ask {
         choices: None,
@@ -1916,11 +1939,11 @@ pub(super) async fn for_failure(
         own::seen_by(&mut conn, library, kind.as_str(), tmdb).await?
     };
     let policy = s.policy().current();
-    let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
-        Ok(lane) => lane,
+    match eligibility::profile(&library, None, kind, &policy.policy) {
+        Ok(_) => {}
         Err(Block::WrongKind) => return skipped("Not a movie or one episode"),
         Err(block) => return skipped(background_reason(block)),
-    };
+    }
     if let Some(only) = retry.only_client.as_deref() {
         if let Some(actor) = retry.key_actor.as_deref()
             && outbox::Outbox::key_hold(s.pool(), actor, Need::act(Area::Acquire, only, GRAB))
@@ -1981,6 +2004,14 @@ pub(super) async fn for_failure(
     };
     let several = candidates.len() > 1;
     let cut = grabs::cut_of(&editions.list, edition.as_deref());
+    let library = {
+        let mut conn = s.pool().acquire().await?;
+        own::of_edition(&mut conn, library, tmdb, cut.as_deref()).await?
+    };
+    let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
+        Ok(lane) => lane,
+        Err(block) => return skipped(background_reason(block)),
+    };
     let replacement = cut
         .as_deref()
         .filter(|_| retry.request.is_some() && kind == TitleKind::Movie);
@@ -2216,6 +2247,14 @@ pub(crate) async fn start(s: &impl Runtime, caller: &Caller, body: Search) -> Ap
         own::library(&mut conn, &body.library, kind.as_str(), tmdb).await?
     }
     .ok_or_else(|| AppError::not_found("This library does not exist."))?;
+    // A movie's scope is its cut, however its edition is written.
+    let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
+        .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+    let cut = grabs::cut_of(&editions.list, edition.as_deref());
+    let library = {
+        let mut conn = s.pool().acquire().await?;
+        own::of_edition(&mut conn, library, tmdb, cut.as_deref()).await?
+    };
     let policy = s.policy().current();
     let lane = match eligibility::profile(&library, Some(body.revision), kind, &policy.policy) {
         Ok(lane) => lane,
@@ -2225,14 +2264,11 @@ pub(crate) async fn start(s: &impl Runtime, caller: &Caller, body: Search) -> Ap
     if let Some(problem) = sendable(s, caller) {
         return Ok(Start::Refused(problem));
     }
-    // A movie's scope is its cut, however its edition is written.
-    let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
-        .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
     let ask = Ask {
         choices: None,
         kind,
         tmdb,
-        cut: grabs::cut_of(&editions.list, edition.as_deref()),
+        cut,
         edition,
         source: source.to_string(),
         profile: lane.label.clone(),
