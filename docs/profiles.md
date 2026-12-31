@@ -23,7 +23,7 @@ For an identified movie file or single episode with a bound profile, choose **Co
 A manager can stay connected for a while and only show what it would have done:
 
 1. In Radarr or Sonarr, switch off its download client and add **Torrent Blackhole** or **Usenet Blackhole** with an empty folder that no download client watches. Switch on **Save Magnet Files** for torrents. Give the manager's container read-only access to the media folders. It then takes releases, but nothing is downloaded, renamed or deleted.
-2. Switch off its import lists and its notifications. Otherwise it still adds titles and reports downloads that never happened.
+2. Switch off **Completed Download Handling**, its import lists and its notifications. With the first one on, it takes a release of the same quality again after 12 hours, because nothing ever arrived. With the others on, it still adds titles and reports downloads that never happened.
 3. Open **Downloads → Compare**. The tab is there once a title has moved and its manager is still connected.
 
 Each movie and episode shows the newest release either side took since the move, with its quality and its points in the title's quality profile. A title the library is given later counts as soon as the manager lists it too.
@@ -36,7 +36,7 @@ Each movie and episode shows the newest release either side took since the move,
 | Manager only | Singularr took nothing. **Reason** says what its profile or its last search found |
 | Singularr only | The manager took nothing |
 
-A manager reads its folders on its own schedule, so it can take a release that Singularr has already imported. It also takes the same release again as long as nothing arrives; the drawer says how often. The line above the list says when each manager's history was last read. Scripts can read `GET /api/v1/activity/compared?days=30`.
+A manager reads its folders on its own schedule, so it can take a release that Singularr has already imported. A search started by hand can take the same release again; the drawer says how often. The line above the list says when each manager's history was last read. Scripts can read `GET /api/v1/activity/compared?days=30`.
 
 Remove the manager when the list holds no surprises. Its history stays.
 

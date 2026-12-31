@@ -1035,7 +1035,7 @@
         const path = allFields().find(f => f.key === PATH);
         const pinned = path?.value === 'native' && path.source === 'environment';
         const manager = ['radarr', 'sonarr'].includes(t.type);
-        const launch = 'docker compose -f docker-compose.yml -f compose.instance.yml up -d --force-recreate singularr';
+        const launch = 'docker compose -f docker-compose.yml -f examples/compose.instance.yml up -d --force-recreate singularr';
         const dlg = MQ.dialog({
           title: 'Add ' + t.label, wide: true,
           body: html`<div class="st-install">
@@ -1056,7 +1056,7 @@
               </li>
               <li><h3>Apply and test</h3>
                 ${custom ? html`<p>Recreate the workspace with its existing deployment settings.</p>` :
-                  html`<p>For the standard Compose installation, include <code>compose.instance.yml</code> to mount the file. Keep any storage and worker files in your usual command.</p>
+                  html`<p>For the standard Compose installation, include <code>examples/compose.instance.yml</code> to mount the file. Keep any storage and worker files in your usual command.</p>
                   <pre class="mq-code">${launch}</pre>`}
                 <p>Return to Integrations, open the entry for your ID and run <b>Test</b>. Review saved permissions before changing <code>access = "read"</code>. Reusing an old ID can restore its previous permissions.${t.group === 'downloads' ? ' A successful test checks the connection. Review send access and library folders separately.' : ''}</p>
               </li>
@@ -1102,7 +1102,7 @@
             if (t.fields.some(f => f.key === 'username')) lines.push('# user = "username"');
             instructions = d.file && d.file !== '/etc/singularr/instance.toml'
               ? html`Add this to the mounted instance file <code>${d.file}</code>. Check the address and set <code>${variable}</code> in the application environment. With Compose, recreate the workspace using your active files.`
-              : html`Save this in <code>singularr.toml</code> beside <code>docker-compose.yml</code>. Check the address and set <code>${variable}</code> in <code>.env</code>. The optional Compose file mounts it read-only and sets <code>SINGULARR_INSTANCE=/etc/singularr/instance.toml</code>. Apply both files with <code>docker compose -f docker-compose.yml -f compose.instance.yml up -d --force-recreate singularr</code>.`;
+              : html`Save this in <code>singularr.toml</code> beside <code>docker-compose.yml</code>. Check the address and set <code>${variable}</code> in <code>.env</code>. The optional Compose file mounts it read-only and sets <code>SINGULARR_INSTANCE=/etc/singularr/instance.toml</code>. Apply both files with <code>docker compose -f docker-compose.yml -f examples/compose.instance.yml up -d --force-recreate singularr</code>.`;
             config = lines.join('\n');
             if (MQ.live && MQ.librarySetup.desktop()) {
               return serverSetup(d, t, config + '\naccess = "read"', variable, secret, t.fields.some(f => f.key === 'username'));

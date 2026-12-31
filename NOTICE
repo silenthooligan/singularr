@@ -33,3 +33,8 @@ Copyright (c) 2021 TRaSH. The catalog is not bundled. Singularr downloads it onc
 download is turned off. The page that shows the catalog credits TRaSH Guides. third_party/trash-guides
 holds those files at one commit as test data, beside the guide's LICENSE. Its SOURCE.txt names the
 commit.
+
+The list of edition running times, rules/edition-lengths.tsv, is made from the open data of TheDiscDB
+(https://thediscdb.com, https://github.com/TheDiscDb/data), licensed under the MIT License, Copyright
+(c) 2021 Luke Foust. rules/edition-lengths.LICENSE holds the license. The first lines of the list name
+the commit it was made from.

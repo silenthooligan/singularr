@@ -86,7 +86,7 @@ jobs:
   key-dialog:
     name: Owner setup and keys in Chromium
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check key creation, recovery and keyboard completion
@@ -116,6 +116,14 @@ jobs:
           python tools/test_request_admin.py
           WIDTHS=1280,1920 python tools/test_indexer_coverage.py
           WIDTHS=1280,1920 python tools/test_monitoring_transfer.py
+          WIDTHS=1280,1920 python tools/test_search_schedule.py
+          WIDTHS=1280,1920 python tools/test_file_changes.py
+          WIDTHS=1280,1920 python tools/test_manual_import.py
+          WIDTHS=1280,1920 python tools/test_subtitle_search.py
+          WIDTHS=1280,1920 python tools/test_written_subtitles.py
+          WIDTHS=1280,1920 python tools/test_cleanup.py
+          WIDTHS=1280,1920 python tools/test_service_connection.py
+          WIDTHS=1280,1920 python tools/test_automations.py
 
   release-scripts:
     name: release scripts

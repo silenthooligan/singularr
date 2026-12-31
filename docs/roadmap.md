@@ -1,12 +1,16 @@
 # Roadmap
 
-Singularr is built to manage a media library from one application. It manages libraries for Plex, reads Jellyfin and Emby beside it, and connects to the managers, indexers and download clients a household already runs.
+Singularr is built to manage a media library from one application. It manages libraries for Plex, Jellyfin and Emby, and connects to the managers, indexers and download clients a household already runs.
 
 ## Two ways to run a library
 
-**Singularr** manages a movie or show library using Plex, indexers and external download clients. Automatic placement needs its own worker and permissions. **Radarr or Sonarr** can keep managing selected libraries. Review each assignment in **Settings → Libraries** before changing the service that acts.
+**Singularr** manages a movie or show library using a media server, indexers and external download clients. Automatic placement needs its own worker and permissions. **Radarr or Sonarr** can keep managing selected libraries. Review each assignment in **Settings → Libraries** before changing the service that acts.
 
 ## Releases
+
+### 0.4.4 beta
+
+A library Singularr manages can now run by itself: it searches for what is missing, takes better files within a daily limit, imports, renames, finds subtitles and cleans up. Everything automatic starts off, library by library, and a replaced or deleted file can be brought back. Libraries can stand on Plex, Jellyfin or Emby. Move a whole library from Radarr or Sonarr after one review, leave them on, and **Downloads → Compare** shows what they would have taken. Tdarr processes files by rules, with one plugin and no scripts. [Services to connect](connected-services.md) lists what each outside service adds.
 
 ### 0.4.3 beta
 
@@ -73,14 +77,14 @@ The milestone also includes the existing processing, metadata and platform work.
 
 - **[Product launch](https://github.com/silenthooligan/singularr/milestone/2):** every job on the roadmap
   is native: subtitles, retention, download cleanup, collections and gaps. A light theme and documentation at singularr.org. [Documentation](https://github.com/silenthooligan/singularr/issues/49)
-- **[Jellyfin and Emby](https://github.com/silenthooligan/singularr/milestone/6)** are read beside Plex. Libraries managed for them, and sign-in to Singularr Requests with their accounts, come later.
+- **[Jellyfin and Emby](https://github.com/silenthooligan/singularr/milestone/6)** can hold managed libraries since 0.4.4. Sign-in to Singularr Requests with their accounts comes later. Emby was not tried with a real server.
 
 ## Principles
 
 - **Built in:** logic over the library. Profiles and naming, requests, statistics, subtitles,
   retention, download cleanup, notifications and processing rules.
 - **Integrated:** engines that run as their own services. Media servers, download clients, the indexer
-  manager (Prowlarr or Jackett) and the transcoder (Tdarr). Singularr reads their state and configures and drives
+  manager (Prowlarr or Jackett), the transcoder (Tdarr), and a Whisper or AI service for subtitles. Singularr reads their state and configures and drives
   them through their APIs. Daily work does not need their own interfaces.
 - **Access:** every integration starts with read access. A feature that changes a service needs write
   access for that integration (Settings, Integrations). That page lists each kind of change.
@@ -92,30 +96,28 @@ The milestone also includes the existing processing, metadata and platform work.
 Singularr takes over each job separately. Run Singularr beside an existing setup and retire one app at
 a time.
 
-| Job | Available in 0.4.3 | Next checks |
+| Job | Available in 0.4.4 | Next checks |
 |---|---|---|
-| Catalog and playback | Plex libraries, movie editions, episode files, sessions and play history. Jellyfin and Emby libraries and sessions | More layouts, managed libraries for Jellyfin and Emby |
-| Quality | Profile editor, format and list weights, release comparison, file score and upgrade decision | Verify more release names against owner expectations |
-| Search and download | Direct indexers, supported external clients and optional managers | More provider and client combinations |
-| Import | Destination mapping, placement checks and recovery for supported movie and episode imports | Large libraries, path mapping and duplicate editions |
-| Requests | Plex sign-in, household rules, HD and 4K destinations, viewer updates, a move from Seerr and optional Seerr | Watchlist checks between sign-ins, help from a second person with reports |
-| Subtitles | Embedded tracks, separate files and simulated provider results | Language coverage and provider workflows |
-| Processing | Manage supported workflows on a separate Tdarr server and node | Validate more worker environments and outputs |
-| Manager access | Library switching, monitoring transfer and limited Radarr folder changes | Expand supported edits with review and verification |
+| Catalog and playback | Libraries, episode files, sessions and play history of Plex, Jellyfin and Emby. Editions with a profile and upgrades of their own. Shows TMDB does not list | A match corrected by hand, more layouts, a real Emby server, notifications on playback |
+| Quality | Profile editor, a profile for one title, format and list weights, release comparison, automatic upgrades within a daily limit | Verify more release names against owner expectations |
+| Search and download | Search on request, by schedule and as releases appear, through Prowlarr, Jackett or direct indexers, also for several editions of a movie, and import lists. qBittorrent, Transmission, Deluge, SABnzbd and NZBGet. Another release after a failed or refused download | A delay before a download |
+| Import | Checked imports of movies and episodes by copy, hard link, symbolic link or move, from a download client or any folder. Rename, move and delete, each with a way back | Duplicate editions |
+| Requests | Plex sign-in, household rules, HD and 4K destinations, updates by email or on a person's own device, a move from Seerr and optional Seerr | Watchlist checks between sign-ins, help from a second person with reports |
+| Subtitles | From the download, OpenSubtitles.com, Whisper or an AI service, timed to the sound, replaced when better | More providers, files other tools wrote |
+| Cleanup | Rules for watched and unplayed titles, and for stuck, failed and finished torrents | Rules by rating, a collection of what leaves, usenet downloads |
+| Processing | Flows on a separate Tdarr server and node, started on import, through a library, on request or from another tool. The step runner, trials, and a track's language confirmed by its speech | Encoders other than NVENC and software, more worker environments |
+| Manager access | Library switching, moving a whole library's monitoring with a way back, limited Radarr folder changes | Expand supported edits with review and verification |
 
 ## Services
 
-Plex supplies media and playback, and Jellyfin and Emby can be read beside it. TMDB and TVDB can supply metadata. Use an external client such as qBittorrent for downloads. Direct Torznab and Newznab sources can run without Prowlarr or Jackett. Radarr, Sonarr and Seerr remain optional. Tdarr is required only for Tdarr processing features.
+Plex, Jellyfin and Emby supply media and playback. TMDB supplies metadata. TVDB or TVmaze stands in for a show TMDB does not list. Use an external client such as qBittorrent for downloads. Direct Torznab and Newznab sources can run without Prowlarr or Jackett. Radarr, Sonarr and Seerr remain optional. Tdarr is required only for Tdarr processing features.
 
 ## Features to match
 
-- **Tautulli:** history per person with pauses and percent watched; delivery per stream (direct play,
-  direct stream, transcode); platforms and players; home network or outside; concurrent streams;
-  graphs by day, hour and weekday; newsletters and notifications on playback.
-- **Bazarr:** wanted subtitles per file and language; providers with scores and a minimum score; forced
-  and hearing-impaired handling; sync to the audio; upgrades of earlier subtitles; a blocklist.
-- **Maintainerr:** rules over plays, age, ratings and requester; a media server collection of the
-  titles about to leave; a grace period; exclusions; the action on removal.
-- **Cleanuparr:** strikes for stalled, slow, failed-import and metadata-stuck downloads; detection of
-  fake or unwanted files in a torrent; removal with or without a blocklist entry; a new search after
-  removal; seeding rules by tracker.
+Still open, by the application a household may run today:
+
+- **Tautulli:** newsletters and notifications on playback.
+- **Radarr and Sonarr:** a delay before a download, changes to several titles at once.
+- **Bazarr:** more providers; the timing of subtitles other tools wrote.
+- **Maintainerr:** rules by rating or size; a media server collection of the titles about to leave.
+- **Cleanuparr:** a least speed; seeding rules by tracker; usenet downloads.

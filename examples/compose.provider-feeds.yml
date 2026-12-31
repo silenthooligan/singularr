@@ -1,4 +1,4 @@
-# Use with docker-compose.yml and compose.acquisition-vpn.yml.
+# Use with docker-compose.yml and examples/compose.acquisition-vpn.yml.
 services:
   singularr:
     environment:

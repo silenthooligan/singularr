@@ -5,6 +5,8 @@ import unittest
 
 CHANGELOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, "CHANGELOG.md")
 WORDS = 300
+# The pull requests a line comes from, as links at its end. They are no words of the text.
+LINKS = re.compile(r" \((?:\[#(\d+)\]\(https://github\.com/silenthooligan/singularr/pull/\1\)(?:, (?=\[))?)+\)")
 
 
 class ChangelogTests(unittest.TestCase):
@@ -14,7 +16,14 @@ class ChangelogTests(unittest.TestCase):
         self.assertTrue(sections)
         for version, text in sections:
             with self.subTest(version=version):
-                self.assertLessEqual(len(text.split()), WORDS, "docs/releases.md, Release notes")
+                self.assertLessEqual(len(LINKS.sub("", text).split()), WORDS, "docs/releases.md, Release notes")
+
+    def test_only_whole_links_are_left_out(self):
+        link = "[#12](https://github.com/silenthooligan/singularr/pull/12)"
+        self.assertEqual(LINKS.sub("", f"- One line ({link}, {link})"), "- One line")
+        for kept in (f"- One line {link}", "- One line ([#12](https://example.com/pull/12))",
+                     "- One line ([#12](https://github.com/silenthooligan/singularr/pull/13))"):
+            self.assertEqual(LINKS.sub("", kept), kept)
 
 
 if __name__ == "__main__":

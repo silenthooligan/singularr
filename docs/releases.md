@@ -9,6 +9,8 @@ changelog's section for that version.
 ## Release notes
 
 The changelog's section is the release text, 300 words at most (`.github/scripts/test_changelog.py`).
+Each line under **Your files and data**, **Security**, **New** and **Fixed** ends with links to the pull
+requests it comes from, which do not count as words.
 Use these headings, and only those that apply:
 
 - **Before upgrading**: what to do first, such as a backup, and what stops working without it.

@@ -12,9 +12,9 @@ The workspace reaches a private feed gateway by its Compose service name. The ga
 4. Start the stack from the directory containing `docker-compose.yml`.
 
 ```sh
-docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml config --quiet
-docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml up -d
-docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml ps
+docker compose -f docker-compose.yml -f examples/compose.acquisition-vpn.yml config --quiet
+docker compose -f docker-compose.yml -f examples/compose.acquisition-vpn.yml up -d
+docker compose -f docker-compose.yml -f examples/compose.acquisition-vpn.yml ps
 ```
 
 On an unreleased source checkout, add `--build` to `up` to use the workspace from that checkout. An installation using another Compose overlay can pass it with an additional `-f`.
@@ -25,11 +25,11 @@ Singularr sends the provider key over the dedicated Compose bridge to the gatewa
 
 ## Operate the connection
 
-- **Provider changes.** Edit the route map and recreate the feed service with `docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml up -d --force-recreate acquisition-feeds`. Use **Test** again after changing a route or rotating a provider key.
-- **Tunnel health.** Check the Gluetun container health with `docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml ps`. The gateway returns an unavailable response while the tunnel or its health service is unavailable. Singularr reports the affected source on the results screen. A Compose-managed replacement of Gluetun also restarts the dependent feed gateway. If you replace Gluetun outside Compose, recreate the namespace-sharing services with Compose.
+- **Provider changes.** Edit the route map and recreate the feed service with `docker compose -f docker-compose.yml -f examples/compose.acquisition-vpn.yml up -d --force-recreate acquisition-feeds`. Use **Test** again after changing a route or rotating a provider key.
+- **Tunnel health.** Check the Gluetun container health with `docker compose -f docker-compose.yml -f examples/compose.acquisition-vpn.yml ps`. The gateway returns an unavailable response while the tunnel or its health service is unavailable. Singularr reports the affected source on the results screen. A Compose-managed replacement of Gluetun also restarts the dependent feed gateway. If you replace Gluetun outside Compose, recreate the namespace-sharing services with Compose.
 - **Verify isolation.** Stop only `acquisition-feeds` with the same two `-f` arguments and choose **Test** in Singularr. The routed source should become unavailable while the workspace stays accessible. Start `acquisition-feeds` again and repeat the test.
 - **Different host paths.** Set `SINGULARR_ACQUISITION_WG_FILE` or `SINGULARR_ACQUISITION_FEEDS_FILE` to change the two bind mounts. `SINGULARR_ACQUISITION_VPN_DNS` selects the resolver used inside the VPN namespace. Its default is Gluetun's local resolver at `127.0.0.1`.
-- **Remove the helper.** Pause the routed sources, then run `docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml rm --stop --force acquisition-feeds acquisition-vpn`. Return to the base command for subsequent starts.
+- **Remove the helper.** Pause the routed sources, then run `docker compose -f docker-compose.yml -f examples/compose.acquisition-vpn.yml rm --stop --force acquisition-feeds acquisition-vpn`. Return to the base command for subsequent starts.
 
 ## Add a download client to the same VPN
 
@@ -70,7 +70,7 @@ Create `instance/providers.json` and the directory `secrets/provider-feeds/`. Ea
 Available adapters are `1337x`, `bitsearch`, `glodls`, `knaben`, `magnetcat`, `nyaasi`, `thepiratebay`, `torrentbyte`, `torrentcore`, `torrentdownload`, `torrenting`, `torrentqq`, `uindex` and `yts`. For YTS and The Pirate Bay use the origin of the provider's JSON API. YTS supports movies only. For Torrenting, add an entry with `adapter` and `origin`, then enter the session in Settings. To supply the initial session from a file, optionally set `cookieFile` to a name such as `tracker.cookie` and place it under `secrets/provider-feeds/`. Restrict that file to the operator and the worker's UID or group 65532. Only the configured HTTPS origin receives the session cookie.
 
 ```sh
-docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml -f compose.provider-feeds.yml up -d --build
+docker compose -f docker-compose.yml -f examples/compose.acquisition-vpn.yml -f examples/compose.provider-feeds.yml up -d --build
 ```
 
 In **Indexers → Add indexer**, choose a configured provider or enter a custom Torznab or Newznab endpoint. The provider picker fills in the worker address. Run an interactive search to verify upstream results. Restart the worker after editing its route file.
