@@ -125,7 +125,7 @@ fn matching_tracks<'a>(entries: &'a [Entry], file: &str) -> Option<Vec<(&'a str,
 /// The subtitle files beside a video: their paths below the root, and what their names say.
 pub(crate) fn files(root: &Path, relative: &str) -> Option<Vec<(String, Sidecar)>> {
     let (folder, name) = relative.rsplit_once('/').unwrap_or(("", relative));
-    let entries = tree::list(root, folder, FOLDER_LIMIT).ok()??;
+    let entries = tree::held::list(root, folder, FOLDER_LIMIT).ok()??;
     let below = |file: &str| match folder {
         "" => file.to_string(),
         folder => format!("{folder}/{file}"),
@@ -149,7 +149,7 @@ fn scan(root: &Path, v: &Video, folders: &mut HashMap<String, Listing>) -> Optio
         return None;
     }
     let (folder, name) = relative.rsplit_once('/').unwrap_or(("", relative));
-    let file = tree::open(root, relative).ok()?;
+    let file = tree::held::open(root, relative).ok()?;
     let meta = file.metadata().ok()?;
     if v.size <= 0 || meta.len() != v.size as u64 || !meta.is_file() {
         return None;
@@ -182,11 +182,19 @@ fn scan(root: &Path, v: &Video, folders: &mut HashMap<String, Listing>) -> Optio
                 } else {
                     format!("{folder}/{}", entry.relative)
                 };
-                tree::stat(root, &path).ok().flatten() == Some((entry.kind, entry.size))
+                // A linked file changes without its folder: its size is read again.
+                match entry.link {
+                    Some(_) => tree::held::open(root, &path)
+                        .and_then(|f| f.metadata())
+                        .is_ok_and(|m| m.len() == entry.size),
+                    None => {
+                        tree::stat(root, &path).ok().flatten() == Some((entry.kind, entry.size))
+                    }
+                }
             })
     });
     if !fresh {
-        let entries = tree::list(root, folder, FOLDER_LIMIT).ok()??;
+        let entries = tree::held::list(root, folder, FOLDER_LIMIT).ok()??;
         folders.insert(
             folder.to_owned(),
             Listing {
@@ -201,7 +209,7 @@ fn scan(root: &Path, v: &Video, folders: &mut HashMap<String, Listing>) -> Optio
     if directory()? != version {
         return None;
     }
-    let after = tree::open(root, relative).ok()?.metadata().ok()?;
+    let after = tree::held::open(root, relative).ok()?.metadata().ok()?;
     if crate::import::examine::version(&meta) != crate::import::examine::version(&after) {
         return None;
     }
@@ -364,6 +372,8 @@ mod tests {
             size: 12,
             modified: None,
             inode: None,
+            link: None,
+            target: None,
         }
     }
 

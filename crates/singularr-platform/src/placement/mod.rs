@@ -11,6 +11,8 @@ mod filesystem;
 #[cfg(target_os = "linux")]
 mod folders;
 #[cfg(target_os = "linux")]
+mod links;
+#[cfg(target_os = "linux")]
 mod moves;
 #[cfg(target_os = "linux")]
 mod subtitles;
@@ -28,6 +30,14 @@ pub const LINK_MOUNT: &str = "Hard link not possible. Mount downloads and librar
 /// Linux lets nobody link a file they neither own nor may write.
 pub const LINK_OWNER: &str =
     "Hard link not allowed. Give the worker the download's owner, or set the library to Copy.";
+/// A link's path is read by the media server and by every tool that lists the library.
+pub const SYMLINK_PATH: &str =
+    "Symbolic link not possible. The download's path holds a control character.";
+/// A file system without symbolic links, such as an exFAT disk or some network shares.
+pub const SYMLINK_SUPPORT: &str =
+    "Symbolic link not possible in this library folder. Choose another import method.";
+/// A move takes the file out of its folder.
+pub const MOVE_SOURCE: &str = "Move not possible. Give the worker write access to the source folder, or choose another import method.";
 /// The library was reopened on a different mount while a journal was still held.
 pub const JOURNAL_MISMATCH: &str = "Placement mount changed. Check the library and recovery folder mounts, then restart the worker.";
 
@@ -137,6 +147,21 @@ pub enum Destination {
     MoveToFolder,
 }
 
+/// How a library gets a download's file.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Method {
+    /// A file of its own. Instant and without space where the file system can clone one.
+    #[default]
+    Copy,
+    /// One more name of the download's file.
+    Hardlink,
+    /// A link to the download's file by its full path: that file stays where it is.
+    Symlink,
+    /// The download's file itself: it leaves its folder once the library has it.
+    Move,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
@@ -159,6 +184,27 @@ pub struct Placement {
     /// Left out when false, as `folders` at 0.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub link: bool,
+    /// A symbolic link or a move. Left out for a copy and a hard link (`link`), so the intent of
+    /// every placement before them keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<Method>,
+}
+
+impl Placement {
+    pub fn arrives(&self) -> Method {
+        self.method.unwrap_or(if self.link {
+            Method::Hardlink
+        } else {
+            Method::Copy
+        })
+    }
+
+    /// The same placement by another method.
+    pub fn arriving(mut self, method: Method) -> Placement {
+        self.link = method == Method::Hardlink;
+        self.method = matches!(method, Method::Symlink | Method::Move).then_some(method);
+        self
+    }
 }
 
 /// The most folders a placement makes: the title's and a season folder.
@@ -297,6 +343,21 @@ pub struct Receipt {
     pub id: Uuid,
     pub path: PathBuf,
     pub output: Content,
+    /// A move whose source is still in its folder: it changed meanwhile, or could not be removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
+}
+
+/// Which methods a folder of files and a library folder allow, as the worker sees both.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Methods {
+    /// The library folder can be written: without it none is possible.
+    pub writable: bool,
+    /// Both are on one mount.
+    pub hardlink: bool,
+    /// A file can be taken out of its folder.
+    pub movable: bool,
 }
 
 #[cfg(all(test, target_os = "linux"))]

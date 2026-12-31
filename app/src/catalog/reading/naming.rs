@@ -9,6 +9,7 @@ use super::{Library, ReadingDeps};
 use crate::catalog::model::TitleKind;
 use crate::core::error::{AppError, AppResult};
 use crate::core::model::SINGULARR;
+use crate::metadata::service::ProviderSet;
 use singularr_core::decision::title_key;
 use singularr_sdk::metadata::TitleIds;
 use singularr_sdk::model::TitleKind as SdkKind;
@@ -277,9 +278,10 @@ async fn ask(
         if Instant::now() >= until {
             return Ok(());
         }
-        let answers = some
-            .iter()
-            .map(|(unit, says)| async move { (unit, found(deps, library.kind, says).await) });
+        let answers = some.iter().map(|(unit, says)| async move {
+            let answer = found(&deps.pool, &deps.metadata, library.kind, says).await;
+            (unit, answer)
+        });
         for (unit, answer) in futures::future::join_all(answers).await {
             match answer {
                 Ok(Ok(named)) => save(&deps.pool, library, &unit.folder, &named).await?,
@@ -306,11 +308,12 @@ async fn ask(
 
 /// The title TMDB has for what a folder says, or why there is none.
 async fn found(
-    deps: &ReadingDeps,
+    pool: &PgPool,
+    metadata: &ProviderSet,
     kind: TitleKind,
     says: &Says,
 ) -> AppResult<Result<Named, &'static str>> {
-    let records = deps.metadata.records(&deps.pool);
+    let records = metadata.records(pool);
     let mut by = "id";
     let mut tmdb = says.tmdb;
     if tmdb.is_none() && says.id() {
@@ -324,8 +327,7 @@ async fn found(
             imdb: says.imdb.clone(),
         };
         if ids.tvdb.is_some() || ids.imdb.is_some() {
-            tmdb = deps
-                .metadata
+            tmdb = metadata
                 .tmdb
                 .resolve(&ids)
                 .await
@@ -361,6 +363,80 @@ async fn found(
         year: record.year,
         by,
     }))
+}
+
+/// A title for files that are no library's yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggested {
+    pub tmdb: i64,
+    pub title: String,
+    pub year: Option<i32>,
+}
+
+/// The title of each group of files, by what the names of its files and folders say: the catalog's,
+/// else TMDB's, asked until `until`. Or why there is none.
+pub async fn suggest(
+    pool: &PgPool,
+    metadata: &ProviderSet,
+    kind: TitleKind,
+    groups: &[Vec<Says>],
+    until: Instant,
+) -> Result<Vec<Result<Suggested, &'static str>>, sqlx::Error> {
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let movies = kind == TitleKind::Movie;
+    let catalog = Catalog::read(pool, kind).await?;
+    let title = |t: &Title| {
+        t.tmdb_id.map(|tmdb| Suggested {
+            tmdb,
+            title: t.title.clone(),
+            year: t.year,
+        })
+    };
+    let mut out = Vec::new();
+    let mut ask: Vec<(usize, Says)> = Vec::new();
+    for (at, said) in groups.iter().enumerate() {
+        let id = said.iter().find(|s| s.id());
+        let known = match id {
+            Some(s) => catalog.by_id(s),
+            None => said.iter().find_map(|s| catalog.by_name(s, movies)),
+        };
+        out.push(match known.and_then(title) {
+            Some(known) => Ok(known),
+            None => match id.cloned().map_or_else(|| searchable(said, movies), Ok) {
+                Ok(says) => {
+                    ask.push((at, says));
+                    Err(NO_ANSWER)
+                }
+                Err(why) => Err(why),
+            },
+        });
+    }
+    let mut refused = 0;
+    for some in ask.chunks(AT_ONCE) {
+        if refused >= REFUSED || Instant::now() >= until {
+            break;
+        }
+        let answers = some
+            .iter()
+            .map(|(at, says)| async move { (*at, found(pool, metadata, kind, says).await) });
+        for (at, answer) in futures::future::join_all(answers).await {
+            match answer {
+                Ok(Ok(named)) => {
+                    out[at] = named.tmdb.ok_or(NONE_FOUND).map(|tmdb| Suggested {
+                        tmdb,
+                        title: named.title,
+                        year: named.year,
+                    });
+                }
+                Ok(Err(why)) => out[at] = Err(why),
+                Err(AppError::Db(e)) => return Err(e),
+                Err(_) => refused += 1,
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The folders Singularr's own imports placed files in hold the titles those were for.

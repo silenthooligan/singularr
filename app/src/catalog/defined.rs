@@ -1,6 +1,7 @@
 //! Owner-defined library records. Archiving retires an identity while preserving it for old jobs.
 use super::configuration::{Binding, Choices};
 use serde::{Deserialize, Serialize};
+use singularr_platform::placement::Method;
 use sqlx::{PgConnection, PgPool, types::Json};
 use std::collections::HashMap;
 use utoipa::ToSchema;
@@ -55,9 +56,9 @@ pub struct LibraryDefinition {
         skip_serializing_if = "Option::is_none"
     )]
     pub download_category: Option<String>,
-    /// How an import's file arrives: `copy`, a file of its own, or `hardlink`, one more name of the
-    /// download's file. A hard link needs downloads and library under one mount and is refused
-    /// elsewhere. Absent: a copy.
+    /// How an import's file arrives: `copy`, a file of its own; `hardlink`, one more name of the
+    /// source file; `symlink`, a link to it by its path; `move`, the source file itself. A hard
+    /// link needs source and library under one mount and is refused elsewhere. Absent: a copy.
     #[serde(
         default,
         rename = "importMode",
@@ -71,6 +72,42 @@ pub struct LibraryDefinition {
 pub enum ImportMode {
     Copy,
     Hardlink,
+    /// A link to the download's file by its path. The download stays where it is.
+    Symlink,
+    /// The download's file itself, which leaves its folder.
+    Move,
+}
+
+impl ImportMode {
+    pub fn parse(word: &str) -> Option<ImportMode> {
+        match word {
+            "copy" => Some(ImportMode::Copy),
+            "hardlink" => Some(ImportMode::Hardlink),
+            "symlink" => Some(ImportMode::Symlink),
+            "move" => Some(ImportMode::Move),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportMode::Copy => "copy",
+            ImportMode::Hardlink => "hardlink",
+            ImportMode::Symlink => "symlink",
+            ImportMode::Move => "move",
+        }
+    }
+}
+
+impl From<ImportMode> for Method {
+    fn from(mode: ImportMode) -> Method {
+        match mode {
+            ImportMode::Copy => Method::Copy,
+            ImportMode::Hardlink => Method::Hardlink,
+            ImportMode::Symlink => Method::Symlink,
+            ImportMode::Move => Method::Move,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ToSchema)]

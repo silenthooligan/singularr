@@ -1109,6 +1109,11 @@ async fn owner_generation(
         .await
         .map_err(|e| format!("the notification channels could not be read: {e}"))?;
     tracing::info!(channels, "notification channels loaded");
+    // The request site subscribes a person's device with the public half of this key. It can read
+    // that half and cannot make the key, so a start does.
+    if let Err(e) = notify.push_public_key().await {
+        tracing::warn!(error = %e, "no device can be told anything: the push signing key could not be made or read");
+    }
     for (key, listed) in outbound.targets().list() {
         let (host, label) = (listed.host(), listed.label);
         tracing::info!(target: "singularr::outbound", key = %key, host = %host, label = %label, "notification target");

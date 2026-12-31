@@ -1224,7 +1224,7 @@
       if (kind === 'music') return [sub('Albums'), sub('Artists', { tab: 'artists' })];
       return [sub('Timeline'), sub('Table', { tab: 'table' })];
     };
-    const activity = [sub('Queue', { tab: 'queue' }), sub(desktop ? 'Download history' : 'History', { tab: 'history' }), sub('Wanted', { tab: 'wanted' })];
+    const activity = [sub('Queue', { tab: 'queue' }), ...(desktop ? [] : [sub('History', { tab: 'history' })]), sub('Wanted', { tab: 'wanted' })];
     if (MQ.workspace?.counts?.moved) activity.push(sub('Compare', { tab: 'compared' }));
     if (desktop && MQ.permits('library')) activity.push(sub('Storage', { tab: 'storage' }));
     const watching = [
@@ -1250,7 +1250,7 @@
         children:[sub('Inventory'),...(MQ.caller?.kind==='owner'?[sub('Automatic search',{tab:'search'})]:[]),sub('Preferences',{tab:'preferences'}),sub('File details',{tab:'preview'})] }] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'lists', label:'Import lists', icon:'layers', page:'library', query:{workspace:'lists',library:MQ.param('workspace')==='lists'?MQ.param('library'):null} }] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'cleanup', label:'Cleanup', icon:'trash', page:'library', query:{workspace:'cleanup',library:MQ.param('workspace')==='cleanup'?MQ.param('library'):null} }] : []),
-      ...(desktop ? watching : []),
+      ...(desktop ? [{ id: 'history', label: 'History', icon: 'clock', page: 'activity', hash: { tab: 'history' } }, ...watching] : []),
       { group: desktop ? 'Acquire' : 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: desktop && MQ.live && MQ.caller?.kind === 'owner' ? [
         sub('Overview', { tab: 'overview' }), sub('Pending approval', { view: 'waiting' }), sub('All requests'),
@@ -1333,7 +1333,10 @@
     button.setAttribute('aria-expanded', String(open));
     button.parentElement.nextElementSibling.hidden = !open;
   }
-  function navRows(ws, current) {
+  /* Files are imported from the History's page: both are under its entry. */
+  const ofHistory = h => ['history', 'import'].includes(h.tab);
+  function navRows(ws, page) {
+    const current = page === 'activity' && desktopNav?.matches && ofHistory(readHash()) ? 'history' : page;
     const child = (it, k) => {
       const link = html`<a class="mq-nav-subitem" href="${childHref(it, k)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`;
       return desktopNav?.matches && it.page === 'settings' && k.hash?.tab === 'integrations' ? integrationLinks(it, link) : link;
@@ -1375,11 +1378,18 @@
         else a?.removeAttribute('aria-current');
       }
     }
+    if (here === 'activity' && desktopNav?.matches) {
+      for (const id of ['activity', 'history']) {
+        const a = $('.mq-nav-group[data-nav="' + id + '"] .mq-nav-item');
+        if ((id === 'history') === ofHistory(h)) a?.setAttribute('aria-current', 'page');
+        else a?.removeAttribute('aria-current');
+      }
+    }
     $$('.mq-nav-group').forEach(g => {
       const subs = $$('.mq-nav-subitem', g); if (!subs.length) return;
       const keys = new Set(subs.flatMap(a => Object.keys(JSON.parse(a.dataset.hash))));
       const library = $('.mq-nav-item', g);
-      const active = !['movies', 'shows', 'library'].includes(here) || library.hasAttribute('aria-current');
+      const active = !['movies', 'shows', 'library', ...(desktopNav?.matches ? ['activity'] : [])].includes(here) || library.hasAttribute('aria-current');
       const state = { ...h };
       if (desktopNav?.matches && here === 'settings' && h.tab === 'folders') state.tab = 'libraries';
       if (here === 'processing' && h.tab === 'runs') delete state.tab;

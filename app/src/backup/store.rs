@@ -223,6 +223,12 @@ pub async fn end_sessions(conn: &mut PgConnection) -> Result<(u64, u64), sqlx::E
             .execute(&mut *conn)
             .await?;
     }
+    // A device may have moved to another person since. Its owner turns it on again.
+    if has_table(conn, "request_devices").await? {
+        sqlx::query("DELETE FROM request_devices")
+            .execute(&mut *conn)
+            .await?;
+    }
     let owner = if has_table(conn, "owner_sessions").await? {
         sqlx::query("DELETE FROM owner_sessions")
             .execute(&mut *conn)
@@ -502,6 +508,20 @@ pub async fn release_links(conn: &mut PgConnection) -> Result<Vec<ReleaseLink>, 
 // the roles an earlier role script gave it: after a load with no grant there is none to take.
 const PRIVILEGES: &[(i64, &[&str])] = &[
     (
+        165,
+        &[
+            r#"REVOKE ALL ON TABLE request_devices FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_current_devices FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE face_request_devices FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE face_push_key FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_device_notices FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.request_update_told(text,text) FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.queue_request_notices() FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_device_choices FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.choose_request_device() FROM PUBLIC;"#,
+        ],
+    ),
+    (
         162,
         &[r#"REVOKE ALL ON TABLE push_signing_key FROM PUBLIC;"#],
     ),
@@ -696,6 +716,12 @@ pub async fn set_privileges(conn: &mut PgConnection, versions: &[i64]) -> Result
 
 /// The relations the migrations take every privilege of from PUBLIC.
 const CLOSED_RELATIONS: &[&str] = &[
+    "request_devices",
+    "request_current_devices",
+    "face_request_devices",
+    "face_push_key",
+    "request_device_notices",
+    "request_device_choices",
     "request_withdrawals",
     "request_availability",
     "face_request_decisions",
@@ -742,6 +768,9 @@ const CLOSED_RELATIONS: &[&str] = &[
 
 /// The functions the migrations take EXECUTE of from PUBLIC.
 const CLOSED_FUNCTIONS: &[&str] = &[
+    "request_update_told",
+    "queue_request_notices",
+    "choose_request_device",
     "accept_request_withdrawal",
     "accept_request_issue",
     "accept_watchlist_choice",

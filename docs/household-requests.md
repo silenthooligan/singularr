@@ -183,9 +183,19 @@ A changed route, revision or policy can prevent a pending request from proceedin
 
 **Before upgrading**, check Notifications and let pending email finish. Older queued emails have no saved channel revision. The new worker refuses to send them because it cannot confirm the destination is still the one the owner approved. Review any refused messages after the upgrade.
 
-Sign in with Plex and open **My requests → Updates and email**. Updates show when Singularr received a request, which seasons it kept, and what happens next. If a request needs attention, open **My requests** for the owner's explanation. A server error stays with the owner. Availability means the server lists the selection. Plex library sharing still determines who can play it.
+Sign in with Plex and open **My requests → Updates and notifications**. Updates show when Singularr received a request, which seasons it kept, and what happens next. If a request needs attention, open **My requests** for the owner's explanation. A server error stays with the owner. Availability means the server lists the selection. Plex library sharing still determines who can play it.
 
 The inbox starts with new Singularr requests. Seerr keeps sending its own notifications while it manages a request. No webhook, mail server or approval bridge is needed for the inbox. A change of account access or portal revision can hide an earlier timeline. Upgrading an existing portal also requires applying the supplied Requests role script again so the restricted login can read the two new views and submit preferences.
+
+### Get notices on a phone or computer
+
+1. Open **My requests → Updates and notifications** on the device.
+2. On an iPhone or iPad, tap **Share**, then **Add to Home Screen**, and open Requests from there first.
+3. Choose **Turn on for this device** and allow notifications.
+
+The device then hears when a request is approved or declined, when only part of it was accepted, when it is ready to watch and when a reported problem is resolved. Requests that approve themselves send no approval. A device hears nothing from before it was turned on, and only of its own person's requests. **Send a test** and **Turn off** are beside each device. A person can have ten.
+
+The owner sets nothing up: the portal needs an `https` address, and Singularr sends the notices itself. While Seerr manages the requests, the devices are not offered. A person whose access ends gets no more notices. After a restore from a backup, each person turns their devices on again.
 
 ### Verify an email recipient
 
@@ -194,7 +204,7 @@ Email is optional. The owner needs a working SMTP server. Try this with a dispos
 1. Create a dedicated email channel under Notifications with one recipient and **no event subscriptions**. Enable it. Keep the household's normal notification channels separate. Use a separate channel for each viewer.
 2. In the owner API, find the viewer's Plex account number in `GET /api/v1/requests/viewers` and the channel's `id` and `updatedAt` in `GET /api/v1/notifications`. The owner must have configured the destination.
 3. Send `POST /api/v1/requests/recipients/{account}/invite` with `channelId`, `revision` set to that exact timestamp, and `confirm` set to true. This sends a code immediately. It expires after 15 minutes. The address is never taken from a Plex profile.
-4. The recipient signs in with the matching Plex account, opens **My requests → Updates and email**, pastes the code and chooses **Approvals** or **Ready to watch**, or both. Clearing both stops email. This applies to future updates only.
+4. The recipient signs in with the matching Plex account, opens **My requests → Updates and notifications**, pastes the code and chooses **Approvals** or **Ready to watch**, or both. Clearing both stops email. This applies to future updates only.
 5. Check `GET /api/v1/requests/recipients` as the owner. A changed channel or stale Plex access invalidates delivery. To replace an invitation, remove the old recipient with `DELETE /api/v1/requests/recipients/{id}` and verify again. Use the recipient number from the list for deletion.
 
 A restored workspace cancels unsent private mail and clears recipient verification. Review access and invite recipients again after recovery. This prevents an old backup from repeating mail the original server may already have delivered.
@@ -422,7 +432,7 @@ Owners use **Requests > Issues**. Confirm the file and playback before marking a
 ## Follow a Plex Watchlist
 
 1. The owner enables household rules in **Requests > Policies** and selects an explicit HD destination in **Overview**. In **People**, choose a Singularr viewer under **Plex Watchlist**. Allow movies or series and save the permission.
-2. The viewer opens **My requests > Updates, Watchlist and email**, checks the desired types and saves. Sign in with Plex again to establish the starting list. Existing titles are skipped.
+2. The viewer opens **My requests → Updates and notifications**, checks the desired types and saves. Sign in with Plex again to establish the starting list. Existing titles are skipped.
 3. Add a movie or series to the Plex Watchlist. At the next Plex sign-in Singularr checks up to five additions. It requests a missing HD movie or missing regular seasons using the same approvals, limits and receipts as an interactive request. Clear both choices to stop. Removing a title from Plex does not withdraw a request.
 4. Check the last result in **People** or **Updates**. A paused or incomplete check calls for reviewing access, Plex availability, title identity and the selected HD library. Wait for a complete, nonempty Plex scan of the selected library within the last two hours and try another sign-in. A failed scan pauses automatic requests. No Watchlist access token is retained. Unlike [Seerr's periodic check](https://docs.seerr.dev/using-seerr/plex/watchlist-auto-request/), this checks only at sign-in. There is no background polling, 4K choice or episode subscription. Lists over 500 entries need manual requests. After 2,000 distinct followed items, save choices again to reset the starting list.
 

@@ -109,7 +109,7 @@
         ${can.retry && MQ.delivery?.enabled() ? html`<dl class="rq-guidance" id="request-retry-hint">
           <dt>Retry request</dt><dd>Recheck a failed import or start a new search.</dd>
           <dt>Search again</dt><dd>Look for another release.</dd>
-          <dt>Retry import</dt><dd>Check the same download in Download history.</dd>
+          <dt>Retry import</dt><dd>Check the same download in History.</dd>
         </dl>` : ''}
         <div class="rq-native-acts">
           ${can.approve ? html`<button type="button" class="mq-btn mq-btn--primary" data-native-act="approve">Approve</button>` : ''}

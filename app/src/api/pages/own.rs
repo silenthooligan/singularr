@@ -1,20 +1,18 @@
-//! What the libraries Singularr manages miss, and what was done for them: the rows of Wanted and
-//! History no manager has.
+//! What the libraries Singularr manages miss: the rows of Wanted no manager has.
 //!
 //! What is wanted is what a library's scheduled search last read (`acquire::schedule`), on trial
 //! too: a missing movie or episode that is out, and a file below the cutoff quality. A library
 //! whose search is off has none.
 
-use super::activity::{HISTORY_ROWS, parent, sentence, wants};
+use super::activity::wants;
 use super::cards::Cards;
 use super::labels;
 use super::managers::WANTED_LIMIT;
-use super::model::{EpisodeLine, HistoryRow, TitleCard, WantedRow};
+use super::model::{EpisodeLine, TitleCard, WantedRow};
 use crate::acquire::schedule;
 use crate::api::state::AppState;
 use crate::core::error::AppResult;
 use chrono::{DateTime, NaiveDate, Utc};
-use singularr_core::release::{self, Quality};
 use sqlx::PgPool;
 
 /// The libraries that search by themselves.
@@ -143,124 +141,4 @@ fn episode(season: Option<i32>, episodes: &[i32]) -> Option<EpisodeLine> {
         }),
         _ => None,
     }
-}
-
-/// What a row of several episodes covers: `Season 2, 8 episodes. `.
-fn covers(season: Option<i32>, episodes: &[i32]) -> String {
-    match (season, episodes.len()) {
-        (Some(season), 0) => format!("Season {season}. "),
-        (Some(season), n) if n > 1 => format!("Season {season}, {n} episodes. "),
-        _ => String::new(),
-    }
-}
-
-#[derive(sqlx::FromRow)]
-struct Done {
-    id: String,
-    at: DateTime<Utc>,
-    event: String,
-    kind: String,
-    tmdb_id: i64,
-    title: String,
-    season: Option<i32>,
-    episodes: Vec<i32>,
-    release: Option<String>,
-    indexer: Option<String>,
-    path: Option<String>,
-    original: Option<String>,
-    reason: Option<String>,
-    size: Option<i64>,
-    title_id: Option<i64>,
-}
-
-/// Each kind of record by its own newest rows, then the newest of them all.
-const DONE: &str = "WITH done AS (
-     (SELECT 'grab-'||g.act_id AS id,coalesce(a.sent_at,g.created_at) AS at,'grabbed' AS event,
-             g.kind,g.tmdb_id,g.title,g.season,g.episodes,g.release,g.indexer,NULL::text AS path,
-             NULL::text AS original,NULL::text AS reason,g.size_bytes AS size
-        FROM native_grabs g JOIN acts a ON a.id=g.act_id
-       WHERE a.state IN ('sent','confirmed') ORDER BY 2 DESC LIMIT $1)
-     UNION ALL
-     (SELECT CASE WHEN i.grab_act_id IS NULL THEN 'hand-' ELSE 'file-' END||i.id||'-'||f.ordinal,
-             f.placed_at,CASE WHEN r.act_id IS NULL THEN 'imported' ELSE 'upgraded' END,
-             i.kind,i.tmdb_id,i.title,coalesce(f.season,i.season),f.episodes,i.release,NULL,
-             f.destination,r.original,r.reason,f.size_bytes
-        FROM native_import_files f JOIN native_imports i ON i.id=f.import_id
-        LEFT JOIN native_replacements r ON r.import_id=f.import_id AND r.ordinal=f.ordinal
-       WHERE f.placed_at IS NOT NULL AND f.kind='video' ORDER BY 2 DESC LIMIT $1)
-     UNION ALL
-     (SELECT 'processed-'||r.act_id,r.replaced_at,'processed',r.kind,r.tmdb_id,r.title,r.season,
-             r.episodes,r.release,NULL,r.installed,NULL,r.reason,r.bytes
-        FROM native_replacements r WHERE r.import_id IS NULL ORDER BY 2 DESC LIMIT $1)
-     UNION ALL
-     (SELECT 'failed-'||f.act_id,f.failed_at,'failed',f.kind,f.tmdb_id,f.title,f.season,f.episodes,
-             f.release,f.indexer,NULL,NULL,f.message,NULL
-        FROM failed_releases f ORDER BY 2 DESC LIMIT $1)
-     UNION ALL
-     (SELECT 'deleted-'||c.id,c.done_at,'removed',c.kind,c.tmdb_id,c.title,NULL,'{}',NULL,NULL,NULL,
-             NULL,CASE jsonb_array_length(c.files) WHEN 1 THEN '1 file deleted'
-                  ELSE jsonb_array_length(c.files)||' files deleted' END,c.bytes
-        FROM native_file_changes c
-       WHERE c.action='delete' AND c.done_at IS NOT NULL AND c.undone_at IS NULL
-       ORDER BY 2 DESC LIMIT $1))
- SELECT d.*,(SELECT min(t.id) FROM titles t WHERE t.kind=d.kind AND t.tmdb_id=d.tmdb_id) AS title_id
-   FROM done d ORDER BY d.at DESC,d.id LIMIT $1";
-
-/// The quality a path's file name says.
-fn quality_of(path: &str) -> Option<String> {
-    release::parse(labels::file_name(path))
-        .quality()
-        .map(Quality::label)
-}
-
-/// What was sent, imported, replaced, processed and deleted for these libraries, and what
-/// failed, newest first.
-pub async fn history(state: &AppState) -> AppResult<Vec<HistoryRow>> {
-    let rows: Vec<Done> = sqlx::query_as(DONE)
-        .bind(HISTORY_ROWS as i64)
-        .fetch_all(&state.pool)
-        .await?;
-    let ids: Vec<i64> = rows.iter().filter_map(|r| r.title_id).collect();
-    let cards = Cards::of_titles(&state.pool, &ids).await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            let release = r.release.clone().unwrap_or_default();
-            let read = release::parse(&release);
-            let words = match (r.event.as_str(), &r.path, &r.reason) {
-                ("grabbed", _, _) => match &r.indexer {
-                    Some(from) => format!("From {from}: {release}"),
-                    None => release.clone(),
-                },
-                ("processed", _, Some(by)) => by.clone(),
-                ("imported" | "upgraded", Some(path), _) => {
-                    format!("{} into {}", labels::file_name(path), parent(path))
-                }
-                (_, _, Some(why)) => sentence(why),
-                _ => release.clone(),
-            };
-            let quality = read
-                .quality()
-                .map(Quality::label)
-                .or_else(|| r.path.as_deref().and_then(quality_of));
-            HistoryRow {
-                id: format!("h-singularr-{}", r.id),
-                at: r.at,
-                title: card(&cards, r.title_id, &r.kind, r.tmdb_id, &r.title),
-                kind: r.kind,
-                episode: episode(r.season, &r.episodes),
-                detail: format!("{}{words}", covers(r.season, &r.episodes)),
-                source: quality
-                    .as_deref()
-                    .and_then(labels::source_of_quality)
-                    .map(str::to_string),
-                quality,
-                from: r.original.as_deref().and_then(quality_of),
-                event: r.event,
-                size: r.size,
-                group: read.group,
-                indexer: r.indexer,
-            }
-        })
-        .collect())
 }

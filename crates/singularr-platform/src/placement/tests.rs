@@ -1,9 +1,10 @@
 use super::*;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 mod folders;
+mod methods;
 mod moves;
 mod subtitles;
 mod way_back;
@@ -43,6 +44,7 @@ fn fixture() -> (Library, WriterRoots, Placement) {
         original,
         folders: 0,
         link: false,
+        method: None,
     };
     (
         Library(root),
@@ -498,6 +500,28 @@ fn processing_input_keeps_the_approved_bytes_independently_of_later_library_writ
     let other = roots.staging[0].join("second.mkv");
     assert!(stage_input(&roots.staging[0], &other, &job.original, &expected).is_err());
     assert!(!other.exists());
+}
+
+#[test]
+fn processing_reads_a_linked_title_and_takes_only_its_approved_bytes() {
+    let (area, roots, job) = fixture();
+    let (queued, expected) = (roots.staging[0].join("input.mkv"), job.expected.unwrap());
+    let download = area.0.join("download.mkv");
+    fs::rename(&job.original, &download).unwrap();
+    symlink(&download, &job.original).unwrap();
+    stage_input(&roots.staging[0], &queued, &job.original, &expected).unwrap();
+    assert_eq!(digest(&queued), expected);
+    assert!(!fs::symlink_metadata(&queued).unwrap().is_symlink());
+    // Led elsewhere since it was approved, or to nothing.
+    let other = roots.staging[0].join("second.mkv");
+    fs::write(area.0.join("else.mkv"), b"another file").unwrap();
+    for target in ["else.mkv", "gone.mkv"] {
+        fs::remove_file(&job.original).unwrap();
+        symlink(area.0.join(target), &job.original).unwrap();
+        assert!(stage_input(&roots.staging[0], &other, &job.original, &expected).is_err());
+        assert!(!other.exists());
+    }
+    assert_eq!(digest(&download), expected);
 }
 
 #[test]
@@ -1146,7 +1170,7 @@ fn a_ping_answers_while_four_connections_send_nothing() {
     // An import check and a status read have their own turn too.
     let staged = roots.staging[0].join("processed.mkv");
     let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
-    super::socket::check_import(&socket, staged, slot, 24, 1, false).unwrap();
+    super::socket::check_import(&socket, staged, slot, 24, 1, Method::Copy).unwrap();
     let never = import_job(&roots, "Other (2003)/Other (2003).mkv", 0);
     assert_eq!(
         super::socket::receipt(&socket, &never).unwrap_err().kind(),
@@ -1198,9 +1222,11 @@ fn a_made_folder_has_the_worker_s_group_and_its_parent_s_openness_whatever_the_u
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o2770)).unwrap();
     let job = import_job(&roots, "Shared/Film (2002)/Film (2002).mkv", 1);
     place(&roots, &job).unwrap();
+    // Its group may write where it is the parent's too.
+    let mode = if other { 0o2750 } else { 0o2770 };
     assert_eq!(
         made(&shared.join("Film (2002)")),
-        (0o2750, group),
+        (mode, group),
         "parent of another group: {other}"
     );
 }
@@ -1328,7 +1354,7 @@ fn a_place_queued_behind_four_copies_reads_pending_while_reads_answer() {
     super::socket::ping(&socket).unwrap();
     let staged = roots.staging[0].join("processed.mkv");
     let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
-    super::socket::check_import(&socket, staged, slot, 24, 1, false).unwrap();
+    super::socket::check_import(&socket, staged, slot, 24, 1, Method::Copy).unwrap();
     let never = import_job(&roots, "Other (2003)/Other (2003).mkv", 0);
     assert_eq!(
         super::socket::receipt(&socket, &never).unwrap_err().kind(),
@@ -1563,8 +1589,8 @@ fn an_import_check_refuses_a_real_mount_inside_the_library() {
     );
     roots.libraries = vec![PathBuf::from("/")];
     let slot = Path::new("/proc/Film.mkv");
-    let refused =
-        super::filesystem::check_import(&roots, &job.staged, slot, 24, 0, false).unwrap_err();
+    let refused = super::filesystem::check_import(&roots, &job.staged, slot, 24, 0, Method::Copy)
+        .unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(
         refused.to_string(),
@@ -1584,7 +1610,7 @@ fn an_accept_that_fails_ends_no_later_connection() {
     super::socket::ping(&socket).unwrap();
     let staged = roots.staging[0].join("processed.mkv");
     let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
-    super::socket::check_import(&socket, staged, slot, 24, 1, false).unwrap();
+    super::socket::check_import(&socket, staged, slot, 24, 1, Method::Copy).unwrap();
 }
 
 #[test]
@@ -1712,11 +1738,11 @@ fn a_hard_link_across_mounts_is_refused_before_and_by_the_placement_and_never_co
     let mut job = link_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
     roots.staging = vec![PathBuf::from("/proc")];
     job.staged = PathBuf::from("/proc/version");
-    let check = |link: bool| {
-        super::filesystem::check_import(&roots, &job.staged, &job.destination, 24, 1, link)
+    let check = |method: Method| {
+        super::filesystem::check_import(&roots, &job.staged, &job.destination, 24, 1, method)
     };
-    check(false).unwrap();
-    let refused = check(true).unwrap_err();
+    check(Method::Copy).unwrap();
+    let refused = check(Method::Hardlink).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(refused.to_string(), LINK_MOUNT);
     assert_eq!(place(&roots, &job).unwrap_err().to_string(), LINK_MOUNT);
@@ -1728,14 +1754,26 @@ fn a_hard_link_across_mounts_is_refused_before_and_by_the_placement_and_never_co
 }
 
 #[test]
-fn the_check_of_a_hard_link_asks_for_no_room() {
+fn only_the_check_of_a_copy_asks_for_room_on_one_mount() {
     let (_area, roots, _) = fixture();
     let (_ipc, socket) = served(&roots);
     let staged = roots.staging[0].join("processed.mkv");
     let slot = roots.libraries[0].join("New Film (2002)/New Film (2002).mkv");
-    let check = |link: bool| {
-        super::socket::check_import(&socket, staged.clone(), slot.clone(), u64::MAX / 2, 1, link)
+    let check = |method: Method| {
+        super::socket::check_import(
+            &socket,
+            staged.clone(),
+            slot.clone(),
+            u64::MAX / 2,
+            1,
+            method,
+        )
     };
-    assert_eq!(check(false).unwrap_err().to_string(), "Not enough space");
-    check(true).unwrap();
+    assert_eq!(
+        check(Method::Copy).unwrap_err().to_string(),
+        "Not enough space"
+    );
+    for without in [Method::Hardlink, Method::Symlink, Method::Move] {
+        check(without).unwrap();
+    }
 }

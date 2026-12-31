@@ -23,7 +23,7 @@ Start with a single library and a title you know. Keep a [verified backup](backu
 | Find a missing episode | Open **Shows → Wanted**. Open the show and check the season, episode and monitoring state. | Open **Downloads → Wanted** for the manager's list. Check the same episode in the mapped library. |
 | Inspect subtitles | Open the file details. Check embedded tracks and separate subtitle files independently. | Check the same details. Missing track information can mean the file has not been inspected. |
 | Understand a rejection | In interactive search open the release details. Check the failed condition, then **Rules → How scoring works**. A high score cannot override a failed requirement. | Compare the manager's verdict with the Singularr score. Changing a local rule does not change the manager's rules. |
-| Find a failed delivery | Open **Requests → Needs attention** and select **Manage**. Follow the attempt into **Download history**. | Open the receipt under **Requests → Needs attention**. Check the decision in Seerr and the job in the responsible manager before attempting another request. |
+| Find a failed delivery | Open **Requests → Needs attention** and select **Manage**. Follow the attempt into **History**. | Open the receipt under **Requests → Needs attention**. Check the decision in Seerr and the job in the responsible manager before attempting another request. |
 | Locate a viewer | **Playback → Now playing** shows current viewers. From a delivery use the watch history link for a single episode or the whole show. | The same playback views use media server data. An empty watch history says nothing about whether the library has a file. |
 
 **Retry import** checks the existing download again and may place missing files. **Retry request** checks for a failed import first and may start a new search. **Search again** looks for another release. Check the destination and existing attempts first. Available actions depend on the state of the job and the caller's permissions.
@@ -115,6 +115,8 @@ SINGULARR_NATIVE_MOVIE_ROOT=/library/movies
 SINGULARR_NATIVE_SHOW_ROOT=/library/shows
 SINGULARR_NATIVE_DOWNLOAD_ROOT=/downloads/complete
 ```
+
+To import videos no download client brought, such as ripped discs or files from another machine, name their folders in `SINGULARR_NATIVE_IMPORT_ROOT`, separated by commas. See [Import files from any folder](#import-files-from-any-folder).
 
 A download client in a container of its own can name the same folder by another path, `/data/complete` for example. Leave it as it is. The first finished download shows Singularr where the client's folder lies, by its name and size, and the pair then stands on the client in **Settings → Integrations**. The files must be in the completed downloads folder or in a folder directly below it.
 
@@ -234,20 +236,26 @@ Then open **Settings → Integrations → Placement worker** and select **Test**
 - Keep the destination on the same mount as its library root. If a folder inside the library is mounted separately, add that mount as a separate library root. The worker checks mount IDs when Linux provides them, including for bind mounts. Without mount IDs it checks device numbers only, so a bind mount on the same device can pass this check and fail when the worker links the file.
 - If the worker reports **Placement mount changed**, verify the library and its recovery folder point to the intended mount. Restore that mount before restarting the worker. A pending job stays in its journal while the mounts disagree. Restart can recognize a published copy or resume recovery after displacement. For an unpublished file the controller can retry automatically. After three refusals, review the cause before selecting Retry. Keep the source and journal intact.
 - The placement is sent once. After a restart of either process, Singularr asks the worker for the same placement's receipt, and the worker answers with the file it placed: one file and one receipt, whichever process stopped.
-- The placed file has one name. The worker keeps a small record of each placement in `.singularr-recovery` inside the library, but no second name or copy of the file, so deleting the file from the library frees its space. A hard link is the exception: its space is free once the download client has deleted its file too.
+- The placed file has one name. The worker keeps a small record of each placement in `.singularr-recovery` inside the library, but no second name or copy of the file, so deleting the file from the library frees its space. A hard link or a symbolic link is the exception: the space is free once the download client has deleted its file too.
 - A download that changed after it was examined is examined again and placed as it is. Each file stands for itself: a file already placed keeps its place and its receipt, and only the files that changed are examined again. When the download is then removed, the import fails with **Download removed** and its timeline says which files were placed and which were not; the placed files stay in the library.
 - A placed file that reads back otherwise stays where it is, and the import fails with **Placed file differs** once no other file of it is being placed. The files placed beside it keep their receipts.
 - A grab asked for with an API key is placed only while the key's **Acquire** grant includes the placement worker's `place` action. A key that lacks it leaves the import waiting with **Not in the key's grants**. A key's Retry of an import needs that action too, unless the import is already placed, and so does a key's **Use current settings** while the import is Decided or Named.
 - Mount the downloads and the library at the same paths in Singularr and in the worker. The download client may use other paths.
 
-#### Copy or hard link
+<a id="copy-or-hard-link"></a>
 
-**Settings → Libraries → Imported files** says how a download gets into the library.
+#### Import methods
 
-- **Copy** is the default. On ZFS, Btrfs and XFS the worker shares the data blocks where the file system can, so the copy takes no space until one of the two changes. On other file systems a torrent that is still shared takes its space twice.
-- **Hard link** gives the download's file a second name in the library, on every Linux file system, and takes no more space. The torrent goes on sharing the same file.
+**Settings → Libraries → Imported files** says how files get into the library. The form says when a method is not possible for the folders you chose, and from where. If a method turns out not to be possible, the import waits and says so. Singularr never uses another one instead.
 
-A hard link has two conditions. If one is not met, the import waits and says so. Singularr never copies instead.
+| Method | Space while a torrent is shared | The download's file | Choose it when |
+| --- | --- | --- | --- |
+| **Copy** (default) | Twice. Once on ZFS, Btrfs and XFS where the file system can share the data blocks | Stays | Downloads and library are on different disks, or you are not sure |
+| **Hard link** | Once, on every Linux file system | Stays, and is the same file | Both are on one file system and you share torrents |
+| **Symbolic link** | Once, across disks and servers | Stays, and must never go | The downloads stay where they are for good, such as on a large archive or a remote mount |
+| **Move** | Once | Leaves the download folder | You do not share, or the files are your own |
+
+**Hard link** has two conditions:
 
 - The downloads and the library are one mount in the worker. Two mounts of the same disk count as two, so mount their common parent once. The worker then needs write access to that parent. For example, mount `/srv/media` at `/media` and list the folders in `roots.json`:
 
@@ -257,7 +265,44 @@ A hard link has two conditions. If one is not met, the import waits and says so.
 
 - The worker owns the downloaded files, or may read and write them. The simplest way is to run it as the user of the download client.
 
-Both names are one file. The library's file keeps the owner and permissions the download client gave it, so Plex and the other readers need access to those. Whatever changes the file under one name changes it under the other. Do not let another program edit the library's files in place while the torrent is shared. Singularr always puts a new file in place of the old one, so its own processing and upgrades leave the torrent as it was.
+Both names are one file. The library's file keeps the owner and permissions the download client gave it, so Plex and the other readers need access to those. Whatever changes the file under one name changes it under the other. Do not let another program edit the library's files in place while the torrent is shared. Singularr always puts a new file in place of the old one, so its own processing and upgrades leave the torrent as it was. The file it replaces is kept as a copy of its own, and that copy is what comes back if you undo the replacement.
+
+**Symbolic link** puts a link in the library that holds the download's full path, as the worker sees it:
+
+- Everything that reads the library must see the downloads at that same path: Singularr, Plex, Jellyfin or Emby, and Tdarr. Mount the downloads folder into each of them, read-only is enough. A program without it shows the title as missing.
+- The download is the only copy. Singularr's own cleanup keeps a download while the library links to it or a replaced link is still kept. A download removed in the client itself, or by another program, leaves a **Broken link**. The library lists it, and a new import may take its place.
+- Singularr follows only links to files below the folders it is given.
+
+**Move** takes the file out of the folder it came from:
+
+- The worker needs write access to that folder. Mount it without `read_only` in the worker. Singularr itself still only reads.
+- A torrent that still seeds is not touched. The import waits with **Moved once the torrent stops seeding**.
+- Between two mounts the worker copies the file, checks the copy in the library and only then removes the source.
+- Only the video leaves. Its subtitles are copied. They, other files and empty folders stay behind.
+
+<a id="import-files-from-any-folder"></a>
+
+#### Import files from any folder
+
+**History → Import files** brings in videos whatever put them there: a ripped disc, a folder from another machine, or a download Singularr did not ask for. No download client is needed. Only the owner sees the page.
+
+1. Name the folders in `.env`. The completed downloads folder is always offered.
+
+   ```dotenv
+   SINGULARR_NATIVE_IMPORT_ROOT=/import/ripped,/import/old-disk
+   ```
+
+2. Mount each one at the same path in Singularr, read-only, and in the placement worker. The worker needs write access only if you want to move files. Add each folder to `staging` in the worker's `roots.json`:
+
+   ```json
+   {"libraries":["/library/movies","/library/shows"],"staging":["/downloads/complete","/import/ripped","/import/old-disk"]}
+   ```
+
+3. Open **History → Import files** and go to the folder. Each title is listed with its files, by what their names say. Tick the titles and choose **Import**. **Match files** or **Choose title** is there for a name that does not say enough.
+
+You can choose another method for these files than their library has. **Source, if no name says it** tells Singularr where files with plain names came from, for example **Blu-ray** for your own rips. Files you import this way go in even if the library's quality profile would not download them, but never in place of a file the library already has. A better one waits for your review. A file that changed within the last minute counts as still being copied. Files a client is still downloading cannot be imported.
+
+#### After the import
 
 Once each file is placed, Singularr reads it in the library's folder: what is in it, which title it is and the subtitle files beside it. The import then closes as **In the library** and its request is Available. No media server is needed for that. When the library is linked to one (Plex, Jellyfin or Emby), Singularr asks it to scan the new file's folder, once the integration's action **Scan a library folder** has write access in **Settings → Integrations**. Jellyfin and Emby do not know the folder of a library that never held a title: for its first files, all of the server's libraries are scanned.
 

@@ -84,9 +84,8 @@ pub(super) fn subtitle(
     let (root, parent) = opened(roots, folder)?;
     // A subtitle is taken away from a video that is gone as well.
     if request.content.is_some() {
-        let there = present(&parent, video)
+        let there = super::links::media(roots, &parent, video)
             .ok()
-            .flatten()
             .and_then(|f| f.metadata().ok())
             .is_some_and(|m| m.len() == request.video_bytes);
         if !there {

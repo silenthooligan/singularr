@@ -193,6 +193,7 @@ fn two_replacements_in_a_row_go_back_to_the_first_original() {
         staged,
         folders: 0,
         link: false,
+        method: None,
     };
     place(&roots, &second).unwrap();
     // The first original's days pass: the title has a file.

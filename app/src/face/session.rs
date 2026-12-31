@@ -154,15 +154,13 @@ pub fn own_cookies(header: Option<&str>) -> HashMap<&'static str, String> {
 
 /// A change asked for by a page of another site is refused: browsers say where a request
 /// comes from in `Sec-Fetch-Site`, and in `Origin`, which must then be the face's own.
+/// `Origin: null` is a page whose referrer policy withholds its address, as a proxy in front may
+/// set it: it passes only when the browser itself says that the page is of this site.
 pub fn same_origin(sec_fetch_site: Option<&str>, origin: Option<&str>, public_url: &str) -> bool {
-    if let Some(site) = sec_fetch_site
-        && !matches!(site, "same-origin" | "none")
-    {
-        return false;
-    }
-    match origin {
-        Some(o) => o.trim_end_matches('/') == public_url,
-        None => true,
+    match (sec_fetch_site, origin) {
+        (Some(site), _) if !matches!(site, "same-origin" | "none") => false,
+        (Some("same-origin"), Some("null")) | (_, None) => true,
+        (_, Some(o)) => o.trim_end_matches('/') == public_url,
     }
 }
 
@@ -526,6 +524,11 @@ mod tests {
             me
         ));
         assert!(!same_origin(None, Some("https://evil.example"), me));
+        // A page that withholds its address: only the browser's own word counts.
+        assert!(same_origin(Some("same-origin"), Some("null"), me));
+        for site in [None, Some("none"), Some("same-site"), Some("cross-site")] {
+            assert!(!same_origin(site, Some("null"), me), "{site:?}");
+        }
     }
 
     #[test]

@@ -388,10 +388,10 @@ pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&
     let below = format!("{}/{name}", path.join("/"));
     // An occupied name: nothing is written over a file the decision did not choose to replace.
     let (r, b) = (root.clone(), below.clone());
-    match blocking(move || tree::stat(Path::new(&r), &b)).await {
-        Ok(Ok(None)) => {}
-        Ok(Ok(Some(_))) if original == Some(format!("{root}/{below}").as_str()) => {}
-        Ok(Ok(Some(_))) => return Naming::Wait("occupied", OCCUPIED.to_string()),
+    match blocking(move || tree::held::free(Path::new(&r), &b)).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) if original == Some(format!("{root}/{below}").as_str()) => {}
+        Ok(Ok(false)) => return Naming::Wait("occupied", OCCUPIED.to_string()),
         _ => return Naming::Wait("folder_unavailable", UNAVAILABLE.to_string()),
     }
     Naming::Named {

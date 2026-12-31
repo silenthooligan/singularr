@@ -12,7 +12,7 @@
 //! - **Removed** ([`pass`]): a failed or stuck download once its search was settled, never while its
 //!   client is in trouble (`failed_releases.client_hold`); a finished one once every grab it serves
 //!   is in the library, and it seeded for the set days or to the set ratio, or its client stopped
-//!   seeding it. One act each, `remove-download`, at most once a day, with a last look at the client
+//!   seeding it. Never while the library links to it ([`linked`]). One act each, `remove-download`, at most once a day, with a last look at the client
 //!   before it goes out.
 //! - **Refused for what it held** (`acquire::failed::refused`): one that held no playable video goes
 //!   by the switch of the failed ones, a disc, an archive or another container by the same switch
@@ -206,6 +206,49 @@ fn seeded(d: &ClientDownload, rules: &Rules) -> bool {
     }
 }
 
+/// Why a download stays: an import placed a link to it, not a file.
+const LINKED: &str = "The library links to it";
+
+/// The downloads, of those with these ids and contents, whose files the library still needs, for
+/// it holds links to them: one of its files leads there, was placed so within a day and is not
+/// read yet, or was, and is kept to come back.
+async fn linked(
+    pool: &PgPool,
+    client: &str,
+    ids: &[String],
+    contents: &[Option<String>],
+) -> Result<HashSet<String>, sqlx::Error> {
+    let found: Vec<String> = sqlx::query_scalar(
+        "SELECT d.id FROM unnest($2::text[], $3::text[]) AS d(id, content)
+         WHERE EXISTS (SELECT FROM library_files l
+                       WHERE l.link = rtrim(d.content, '/')
+                          OR starts_with(l.link, rtrim(d.content, '/') || '/'))
+            OR EXISTS (
+               SELECT FROM native_imports i JOIN native_import_files f ON f.import_id = i.id
+               WHERE ((i.client = $1 AND i.download_id = d.id)
+                      -- Files of it taken as a folder's.
+                      OR (i.client = 'folder' AND (f.source = rtrim(d.content, '/')
+                          OR starts_with(f.source, rtrim(d.content, '/') || '/'))))
+                 AND f.placement->>'method' = 'symlink' AND f.act_id IS NOT NULL
+                 AND (f.state = 'placing'
+                      OR f.placed_at > now() - interval '1 day'
+                      OR EXISTS (SELECT FROM library_files l WHERE l.link = f.source)
+                      OR EXISTS (SELECT FROM native_replacements r
+                                 WHERE r.library_id = i.library_id AND r.kind = i.kind
+                                   AND r.tmdb_id = i.tmdb_id AND r.released_at IS NULL)
+                      OR EXISTS (SELECT FROM native_file_changes c
+                                 WHERE c.library_id = i.library_id AND c.kind = i.kind
+                                   AND c.tmdb_id = i.tmdb_id AND c.action = 'delete'
+                                   AND c.purged_at IS NULL AND c.undone_at IS NULL)))",
+    )
+    .bind(client)
+    .bind(ids)
+    .bind(contents)
+    .fetch_all(pool)
+    .await?;
+    Ok(found.into_iter().collect())
+}
+
 /// One download to take out of its client, and the grab that names it.
 #[derive(Debug, sqlx::FromRow)]
 struct Due {
@@ -236,6 +279,11 @@ async fn due(
         .map(|d| d.status == DownloadStatus::Failed)
         .collect();
     let tries: Vec<bool> = downloads.iter().map(trying).collect();
+    let contents: Vec<Option<String>> = downloads.iter().map(|d| d.content_path.clone()).collect();
+    let held: Vec<String> = linked(pool, client, &ids, &contents)
+        .await?
+        .into_iter()
+        .collect();
     let done: Vec<bool> = downloads.iter().map(|d| seeded(d, rules)).collect();
     // One download can serve several grabs (a season pack): it goes once each of them is done.
     sqlx::query_as(
@@ -274,7 +322,7 @@ async fn due(
               AND lower(g.category) IS NOT DISTINCT FROM lower(d.category)
              JOIN acts a ON a.id = g.act_id AND a.state = 'confirmed'
              LEFT JOIN failed_releases f ON f.act_id = g.act_id
-             WHERE g.protocol = 'torrent' AND g.removed_at IS NULL
+             WHERE g.protocol = 'torrent' AND g.removed_at IS NULL AND NOT (d.id = ANY($15))
          ), judged AS (
              SELECT *, bool_and(why IS NOT NULL) OVER (PARTITION BY download_id) AS every FROM named
          )
@@ -296,6 +344,7 @@ async fn due(
     .bind(UNSEEN_HOURS)
     .bind(PER_PASS)
     .bind(FAKE.as_slice())
+    .bind(&held)
     .fetch_all(pool)
     .await
 }
@@ -458,6 +507,13 @@ impl Deliver for Removals {
         };
         if let Some(why) = changed_since(act, d) {
             return no(why, REFUSED);
+        }
+        let ids = [id_of(d)];
+        let paths = std::slice::from_ref(&d.content_path);
+        match linked(&self.pool, &act.integration, &ids, paths).await {
+            Ok(held) if held.is_empty() => {}
+            Ok(_) => return no(LINKED, REFUSED),
+            Err(_) => return no("Database unavailable", UNAVAILABLE),
         }
         if text(act, "why") == "refused" {
             match still_refused(&self.pool, act).await {

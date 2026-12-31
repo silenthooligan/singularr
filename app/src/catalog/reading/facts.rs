@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use singularr_core::tracks::{self, Text};
 use singularr_platform::storage::tree;
 use singularr_sdk::kinds::{ServerFile, SubtitleTrack, audio_layout};
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// The version of this reader: a file an older one read is read again.
@@ -52,13 +53,17 @@ pub enum Unread {
     Later(String),
 }
 
-/// Read a file below a library's folder, opened without following a link.
+/// Read a file below a library's folder. A link is followed as [`tree::held`] says.
 pub async fn read(root: &Path, relative: &str) -> Result<Facts, Unread> {
     let (at, below) = (root.to_path_buf(), relative.to_string());
-    let opened = tokio::task::spawn_blocking(move || tree::open(&at, &below))
+    let opened = tokio::task::spawn_blocking(move || tree::held::open(&at, &below))
         .await
         .map_err(|e| Unread::Later(e.to_string()))?;
-    let file = opened.map_err(|e| Unread::Later(format!("It cannot be opened: {e}")))?;
+    let file = opened.map_err(|e| match e.kind() {
+        // A link that leads to no file stays so until it leads to one.
+        ErrorKind::InvalidData => Unread::File(e.to_string()),
+        _ => Unread::Later(format!("It cannot be opened: {e}")),
+    })?;
     let path = root.join(relative);
     let probe = examine::probe(&file, &path).await.map_err(why)?;
     let video = probe

@@ -402,6 +402,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("request_recipient_invited", "request.recipient_invited"),
     ("request_recipient_removed", "request.recipient_removed"),
     ("request_issue_changed", "request.issue_changed"),
+    ("request_device_on", "request.device_on"),
     (
         "request_watchlist_permission",
         "request.watchlist_permission",
@@ -1602,6 +1603,10 @@ pub fn summary(e: &Event, names: &Names) -> String {
         "request_issue_changed" => match text(b, "stage") {
             Some("issueResolved") => "Resolved a request problem".into(),
             _ => "A viewer reported a request problem".into(),
+        },
+        "request_device_on" => match text(b, "name") {
+            Some(name) => format!("A viewer turned on notifications on {name}"),
+            None => "A viewer turned on notifications on a device".into(),
         },
         "request_watchlist_permission" => "Changed a viewer's Plex Watchlist permission".into(),
         "request_mail_retried" => "Queued a refused request email for another attempt".into(),

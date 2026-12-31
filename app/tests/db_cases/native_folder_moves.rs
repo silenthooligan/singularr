@@ -1,7 +1,7 @@
 //! A title's folder moved to another folder of its library (#755): with everything in it, by the
 //! owner's word, and back. What was kept before the move waits until the folder is back, or goes
 //! after its days all the same. The placement worker runs as its own process on the test's folders.
-use super::library_reading::reader;
+use super::library_reading::{outside, reader};
 use super::native_files::{finish, known};
 use super::native_import::{
     FILM, Fx, OWNER, deps_of, feature_download, kinds_after, library, settle, video, write,
@@ -465,6 +465,11 @@ async fn an_import_brings_a_title_to_the_folder_of_its_profile() {
     let there = fx.movies.join("HD").join(NAME);
     assert!(there.exists() && !folder.exists());
     assert_eq!(moves(&fx).await.len(), 1);
+    // Read again, the folder it moved to holds nothing others put there.
+    singularr::catalog::reading::pass(&reader(&fx))
+        .await
+        .unwrap();
+    assert!(outside(&fx).await.iter().all(|(what, _)| what == "read"));
     fx.db.drop_db().await;
 }
 

@@ -1,14 +1,13 @@
 //! Activity: the queue from the downloads the server tracks (joined with what the managers'
 //! queues say, stored by the sync, and with the native grabs that name them), the grabs no
-//! download is listed for yet, the managers' history and their wanted lists.
+//! download is listed for yet, and the wanted lists. What happened is in [`super::history`].
 
-use super::cache::ManagerList;
 use super::cards::Cards;
 use super::labels::{self, HeldFacts};
 use super::managers;
 use super::model::{
-    Activity, EpisodeLine, HistoryRow, Pack, QueueAttention, QueueRemoval, QueueRow, TimelineStep,
-    TitleCard, TraceStep, WantedRow,
+    Activity, EpisodeLine, Pack, QueueAttention, QueueRemoval, QueueRow, TimelineStep, TitleCard,
+    TraceStep, WantedRow,
 };
 use super::own;
 use crate::acquire::grabs::store::{self as grabs, GrabRow};
@@ -20,10 +19,8 @@ use crate::core::config::ArrKind;
 use crate::core::error::AppResult;
 use crate::core::model::Event;
 use crate::core::store as core_store;
-use crate::engines::HistoryEntry;
 use crate::import::model::ImportRow;
 use crate::import::store as import_store;
-use crate::lifecycle::history::{self, Kept, KeptTitle};
 use crate::lifecycle::model::Download;
 use crate::lifecycle::store as downloads_store;
 use chrono::{DateTime, Utc};
@@ -31,9 +28,6 @@ use singularr_core::EvalContext;
 use singularr_core::policy::{Lane, evaluate};
 use singularr_core::release::{self, MediaKind, ParsedRelease};
 use std::collections::HashMap;
-
-/// History rows the page gets, newest first.
-pub const HISTORY_ROWS: usize = 500;
 
 /// One download as the queue shows it.
 #[derive(Debug, Clone)]
@@ -80,7 +74,7 @@ fn kind_of(
     }
 }
 
-fn integration_name(state: &AppState, id: Option<&str>) -> Option<String> {
+pub(super) fn integration_name(state: &AppState, id: Option<&str>) -> Option<String> {
     let id = id?;
     Some(
         state
@@ -398,7 +392,6 @@ pub async fn selected_queue(state: &AppState, hashes: &[String]) -> AppResult<Ac
     let rows = queue_rows(state, true, downloads).await?;
     Ok(Activity {
         queue: Some(rows.into_iter().map(|q| q.row).collect()),
-        history: None,
         wanted: None,
     })
 }
@@ -842,163 +835,6 @@ async fn queue_rows(
     Ok(out)
 }
 
-/// What one manager did: what it answers now, and what was kept of it
-/// ([`crate::lifecycle::history`]), newest first.
-struct Done {
-    engine: String,
-    kind: TitleKind,
-    entries: Vec<(HistoryEntry, KeptTitle)>,
-}
-
-/// Every manager's list. A manager that was removed or does not answer has what was kept.
-fn done_by_managers(live: &[ManagerList<HistoryEntry>], kept: Vec<Kept>) -> Vec<Done> {
-    let mut out: Vec<Done> = live
-        .iter()
-        .map(|l| Done {
-            engine: l.engine.clone(),
-            kind: l.kind,
-            entries: l
-                .entries
-                .iter()
-                .map(|e| (e.clone(), KeptTitle::default()))
-                .collect(),
-        })
-        .collect();
-    for k in kept {
-        let at = match out
-            .iter()
-            .position(|d| d.engine == k.manager && d.kind == k.kind)
-        {
-            Some(at) => at,
-            None => {
-                out.push(Done {
-                    engine: k.manager,
-                    kind: k.kind,
-                    entries: Vec::new(),
-                });
-                out.len() - 1
-            }
-        };
-        let entries = &mut out[at].entries;
-        // A manager made anew uses its numbers again: the live record keeps the number.
-        match entries.iter_mut().find(|(e, _)| e.id == k.entry.id) {
-            Some((e, title)) if e.at == k.entry.at => *title = k.title,
-            Some(_) => {}
-            None => entries.push((k.entry, k.title)),
-        }
-    }
-    for done in &mut out {
-        done.entries
-            .sort_by(|(a, _), (b, _)| b.at.cmp(&a.at).then(b.id.cmp(&a.id)));
-        done.entries.truncate(HISTORY_ROWS);
-    }
-    out
-}
-
-/// The managers' history, with upgrades folded into one row, and what Singularr did itself, newest
-/// first. A manager's records stay after it is removed.
-pub async fn history(state: &AppState) -> AppResult<Vec<HistoryRow>> {
-    let kept = history::newest(&state.pool, HISTORY_ROWS as i64).await?;
-    let lists = done_by_managers(&managers::history(state).await, kept);
-    let wanted: Vec<(String, Vec<i64>)> = lists
-        .iter()
-        .map(|l| {
-            (
-                l.engine.clone(),
-                l.entries
-                    .iter()
-                    .filter_map(|(e, _)| e.engine_title_id)
-                    .collect(),
-            )
-        })
-        .collect();
-    let cards = Cards::of_engine_titles(&state.pool, &wanted).await?;
-    let known: Vec<i64> = lists
-        .iter()
-        .flat_map(|l| l.entries.iter().filter_map(|(_, t)| t.title_id))
-        .collect();
-    let kept_cards = Cards::of_titles(&state.pool, &known).await?;
-    let mut rows = Vec::new();
-    for list in &lists {
-        let events: Vec<labels::Event<'_>> = list
-            .entries
-            .iter()
-            .map(|(e, _)| labels::Event {
-                at: e.at,
-                title: e.engine_title_id,
-                episode: e.episode.as_ref().map(|x| (x.season, x.number)),
-                event: &e.event,
-                reason: e.reason.as_deref(),
-                quality: e.quality.as_deref(),
-            })
-            .collect();
-        let kind = list.kind.as_str();
-        for ((e, kept), folded) in list.entries.iter().zip(labels::fold_upgrades(&events)) {
-            let Some((event, from)) = folded else {
-                continue;
-            };
-            let release = e.source_title.clone().unwrap_or_default();
-            // A record whose title the catalog does not hold is named as it was kept, else by
-            // its release.
-            let title = match kept.title_id.and_then(|id| kept_cards.card(id)) {
-                Some(card) => card,
-                None => {
-                    let name = kept.name.as_deref().unwrap_or(&release);
-                    let mut card =
-                        cards.card_for(&list.engine, e.engine_title_id.unwrap_or(0), kind, name);
-                    if card.id.is_none() && kept.name.is_some() {
-                        card.id = labels::title_id(kind, kept.tmdb_id);
-                        card.year = kept.year;
-                    }
-                    card
-                }
-            };
-            let detail = match event {
-                "grabbed" => match &e.indexer {
-                    Some(i) => format!("From {i}: {release}"),
-                    None => release.clone(),
-                },
-                "imported" | "upgraded" => match &e.imported_path {
-                    Some(p) => format!("{} into {}", labels::file_name(p), parent(p)),
-                    None => release.clone(),
-                },
-                _ => e
-                    .reason
-                    .as_deref()
-                    .map(sentence)
-                    .unwrap_or_else(|| release.clone()),
-            };
-            rows.push(HistoryRow {
-                id: format!("h-{}-{}", list.engine, e.id),
-                at: e.at,
-                kind: kind.to_string(),
-                title,
-                episode: e.episode.as_ref().map(|x| EpisodeLine {
-                    season: x.season,
-                    number: x.number,
-                    title: x.title.clone(),
-                }),
-                event: event.to_string(),
-                source: e
-                    .quality
-                    .as_deref()
-                    .and_then(labels::source_of_quality)
-                    .map(str::to_string),
-                quality: e.quality.clone(),
-                from: from.map(str::to_string),
-                detail,
-                size: e.size,
-                group: e.group.clone(),
-                indexer: e.indexer.clone(),
-            });
-        }
-    }
-    rows.extend(own::history(state).await?);
-    rows.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
-    rows.truncate(HISTORY_ROWS);
-    Ok(rows)
-}
-
 /// The folder a path is in.
 pub(super) fn parent(path: &str) -> &str {
     path.trim_end_matches(['/', '\\'])
@@ -1076,7 +912,6 @@ pub async fn wanted(state: &AppState) -> AppResult<Vec<WantedRow>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Parts {
     pub queue: bool,
-    pub history: bool,
     pub wanted: bool,
 }
 
@@ -1084,25 +919,17 @@ impl Parts {
     /// The queue alone (`GET /api/v1/activity/queue`).
     pub const QUEUE: Parts = Parts {
         queue: true,
-        history: false,
-        wanted: false,
-    };
-    /// The managers' history alone (`GET /api/v1/activity/history`).
-    pub const HISTORY: Parts = Parts {
-        queue: false,
-        history: true,
         wanted: false,
     };
     /// The managers' wanted lists alone (`GET /api/v1/activity/wanted`).
     pub const WANTED: Parts = Parts {
         queue: false,
-        history: false,
         wanted: true,
     };
 }
 
 /// One part of the answer when it is wanted. A part that is not wanted is never started, so
-/// what it would read (the managers, for history and wanted) is not asked.
+/// what it would read (the managers, for wanted) is not asked.
 async fn part<T>(wanted: bool, read: impl Future<Output = AppResult<T>>) -> AppResult<Option<T>> {
     if wanted {
         read.await.map(Some)
@@ -1113,14 +940,12 @@ async fn part<T>(wanted: bool, read: impl Future<Output = AppResult<T>>) -> AppR
 
 /// The Activity answer: the parts asked for, read side by side.
 pub async fn activity(state: &AppState, parts: Parts) -> AppResult<Activity> {
-    let (queue, history, wanted) = tokio::join!(
+    let (queue, wanted) = tokio::join!(
         part(parts.queue, queue(state, true)),
-        part(parts.history, history(state)),
         part(parts.wanted, wanted(state)),
     );
     Ok(Activity {
         queue: queue?.map(|rows| rows.into_iter().map(|q| q.row).collect()),
-        history: history?,
         wanted: wanted?,
     })
 }

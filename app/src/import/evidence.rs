@@ -82,7 +82,7 @@ pub struct ListingRead {
 
 pub(crate) async fn inspect(
     pool: &PgPool,
-    downloads: Option<&str>,
+    given: &[String],
     row: &ImportRow,
     observation: ListingRead,
 ) -> Result<Option<ImportEvidence>, sqlx::Error> {
@@ -97,7 +97,7 @@ pub(crate) async fn inspect(
     } else {
         saved
     };
-    let held = route_hold(pool, downloads, &HashMap::new(), row, listing, content).await?;
+    let held = route_hold(pool, given, &HashMap::new(), row, listing, content).await?;
     let block = held
         .err()
         .map(|w| w.class)
@@ -136,7 +136,7 @@ pub(crate) async fn inspect(
             })
             .map(|d| d.owner.is_some()),
         client_reported_content: current.is_some(),
-        mapped_to_workspace: mapped_content(downloads, current).is_some(),
+        mapped_to_workspace: mapped_content(given, current).is_some(),
         route_block: block.or(observation.block),
         observation,
         recorded_wait: row.wait_class.clone(),

@@ -86,6 +86,7 @@
       for (const select of selected.querySelectorAll('[data-folder-profile]')) select.value = chosen[Number(select.dataset.folderProfile)].profile || '';
       selected.hidden = !chosen.length;
       updatePick();
+      host.dispatchEvent(new CustomEvent('mq:folders', { bubbles: true, detail: chosen.map(pathOf) }));
     }
     function focusDestination(index) {
       let target = selected.children[index]?.querySelector('code');

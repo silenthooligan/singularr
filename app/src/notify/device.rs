@@ -139,20 +139,40 @@ pub fn notice(checked: &Checked, draft: Draft, delivery: Option<i64>) -> Result<
         return Err("The message does not match this channel".into());
     };
     let text = |key: &str| checked.text(key).unwrap_or_default();
-    let device = push::Device::read(text("endpoint"), text("p256dh"), text("auth"))
-        .map_err(|e| e.to_string())?;
     let tag = delivery.map_or_else(|| "test".to_string(), |id| format!("d-{id}"));
-    let shown = Shown {
-        title: &title,
-        body: &body,
-        path: &path,
-        tag: &tag,
-    };
+    sealed_for(
+        To {
+            endpoint: text("endpoint"),
+            p256dh: text("p256dh"),
+            auth: text("auth"),
+            origin: text("origin"),
+        },
+        &Shown {
+            title: &title,
+            body: &body,
+            path: &path,
+            tag: &tag,
+        },
+        urgent,
+    )
+}
+
+/// A device as it was saved: its address, its keys and the address it was turned on at.
+#[derive(Clone, Copy)]
+pub struct To<'a> {
+    pub endpoint: &'a str,
+    pub p256dh: &'a str,
+    pub auth: &'a str,
+    pub origin: &'a str,
+}
+
+/// The message that shows `shown` on a device. Its address is judged again here.
+pub fn sealed_for(to: To<'_>, shown: &Shown<'_>, urgent: bool) -> Result<Notice, String> {
     Ok(Notice {
-        device,
+        device: push::Device::read(to.endpoint, to.p256dh, to.auth).map_err(|e| e.to_string())?,
         shown: shown.bytes().map_err(|e| e.to_string())?,
         urgent,
-        contact: Some(text("origin"))
+        contact: Some(to.origin)
             .filter(|origin| origin.starts_with("https://"))
             .map(str::to_string),
     })

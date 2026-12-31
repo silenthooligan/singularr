@@ -1,7 +1,8 @@
 """Isolated HTTP answers for the Native request smoke. All media is synthetic."""
 from email import policy
 from email.parser import BytesParser
-from http.server import ThreadingHTTPServer
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from test_native_viewers import IdentityProvider
 import json
 import os
@@ -216,13 +217,41 @@ class Services(IdentityProvider):
         pass
 
 
+class RequestSite(BaseHTTPRequestHandler):
+    """The HTTPS proxy in front of the request site: a real browser's headers reach it unchanged."""
+
+    def forward(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        site = HTTPConnection("portal", 3000, timeout=20)
+        try:
+            site.request(self.command, self.path, body or None, dict(self.headers))
+            answer = site.getresponse()
+            content = answer.read()
+        finally:
+            site.close()
+        self.send_response(answer.status)
+        for name, value in answer.getheaders():
+            if name.lower() not in ("connection", "content-length", "transfer-encoding"):
+                self.send_header(name, value)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    do_GET = do_POST = forward
+
+    def log_message(self, *_):
+        pass
+
+
 def serve():
-    for port in (8080, 8081, 9696, 32400, 443):
-        server = ThreadingHTTPServer(("", port), Services)
-        if port == 443:
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain("/tmp/service.crt", "/tmp/service.key")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain("/tmp/service.crt", "/tmp/service.key")
+    for port, handler in ((8080, Services), (8081, Services), (9696, Services), (32400, Services),
+                          (8443, RequestSite), (443, Services)):
+        server = ThreadingHTTPServer(("", port), handler)
+        if port in (443, 8443):
             server.socket = context.wrap_socket(server.socket, server_side=True)
+        if port == 443:
             server.serve_forever()
         else:
             Thread(target=server.serve_forever, daemon=True).start()

@@ -28,10 +28,12 @@ mod backlog;
 mod policy_intake;
 #[path = "request_availability.rs"]
 mod request_availability;
+#[path = "request_devices.rs"]
+mod request_devices;
 #[path = "request_updates.rs"]
 mod request_updates;
 #[path = "scheduled_search.rs"]
-mod scheduled_search;
+pub(super) mod scheduled_search;
 #[path = "season_releases.rs"]
 mod season_releases;
 #[path = "seerr_migration.rs"]

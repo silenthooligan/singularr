@@ -39,7 +39,7 @@ use serde_json::{Map, Value, json};
 use singularr_core::release;
 use singularr_platform::placement::{
     Content, Destination, FOLDERS, JOURNAL_MISMATCH, LINK_MOUNT, LINK_OWNER, MOUNT_MISMATCH,
-    Placement,
+    MOVE_SOURCE, Method, Placement, SYMLINK_PATH, SYMLINK_SUPPORT,
 };
 use singularr_platform::storage::tree;
 use sqlx::PgPool;
@@ -81,7 +81,9 @@ pub(super) use singularr_platform::placement::socket as wire;
 /// Placement needs the worker's Unix socket: elsewhere every call says so.
 #[cfg(not(target_os = "linux"))]
 pub(super) mod wire {
-    use singularr_platform::placement::{FileChange, Placement, Receipt, Standing, SubtitleFile};
+    use singularr_platform::placement::{
+        FileChange, Method, Methods, Placement, Receipt, Standing, SubtitleFile,
+    };
     use std::io::{Error, Result};
     use std::path::{Path, PathBuf};
 
@@ -93,7 +95,10 @@ pub(super) mod wire {
     pub fn ping(_: &Path) -> Result<()> {
         none()
     }
-    pub fn check_import(_: &Path, _: PathBuf, _: PathBuf, _: u64, _: u8, _: bool) -> Result<()> {
+    pub fn check_import(_: &Path, _: PathBuf, _: PathBuf, _: u64, _: u8, _: Method) -> Result<()> {
+        none()
+    }
+    pub fn methods(_: &Path, _: PathBuf, _: PathBuf) -> Result<Methods> {
         none()
     }
     pub fn submit(_: &Path, _: &Placement) -> Result<Receipt> {
@@ -169,17 +174,21 @@ pub async fn ping(socket: Option<&str>) -> Result<(), String> {
 /// folder it cannot reach, a download that changed. The worker names the download's side first
 /// ("Source unreadable: ..."), so an error of the download never reads as the library's. The
 /// worker's own text stays in the act's error.
-fn words(refusal: &str) -> &'static str {
+pub(super) fn words(refusal: &str) -> &'static str {
     let text = refusal.to_ascii_lowercase();
     let says = |parts: &[&str]| parts.iter().any(|p| text.contains(p));
-    if refusal == JOURNAL_MISMATCH {
-        JOURNAL_MISMATCH
-    } else if refusal == MOUNT_MISMATCH {
-        MOUNT_MISMATCH
-    } else if refusal == LINK_MOUNT {
-        LINK_MOUNT
-    } else if refusal == LINK_OWNER {
-        LINK_OWNER
+    // The worker's own words, which name what to do.
+    const OWN: [&str; 7] = [
+        JOURNAL_MISMATCH,
+        MOUNT_MISMATCH,
+        LINK_MOUNT,
+        LINK_OWNER,
+        SYMLINK_PATH,
+        SYMLINK_SUPPORT,
+        MOVE_SOURCE,
+    ];
+    if let Some(own) = OWN.iter().find(|w| **w == refusal) {
+        own
     } else if text.starts_with("source unreadable") {
         UNREADABLE
     } else if says(&[
@@ -243,7 +252,7 @@ fn refusal(words: &str, bytes: u64) -> Wait {
 /// Who asked for what an import places: the owner who matched its files by hand, else the grab's
 /// actor; the pass for an import no act names.
 async fn actor_of(pool: &PgPool, row: &ImportRow) -> Result<String, sqlx::Error> {
-    if let Some(owner) = &row.matched_by {
+    if let Some(owner) = row.matched_by.as_ref().or(row.by_names.as_ref()) {
         return Ok(owner.clone());
     }
     let Some(act) = row.grab_act_id else {
@@ -339,7 +348,11 @@ pub(super) async fn named(
             reason: held.error,
         }));
     }
-    let link = super::store::links_files(&deps.pool, &row.library_id).await?;
+    let method = super::store::method_of(&deps.pool, row).await?;
+    // Never a copy instead: the owner wants the space, or the file out of there.
+    if method == Method::Move && super::store::still_shared(&deps.pool, row).await? {
+        return Ok(next.waiting(Wait::of("still_shared", super::STILL_SHARED)));
+    }
     // Every file to place is checked and read first: the import moves once each one is.
     let files = next.files.clone();
     let mut planned = Vec::new();
@@ -364,7 +377,7 @@ pub(super) async fn named(
         let bytes = u64::try_from(f.size_bytes.unwrap_or(0)).unwrap_or(0);
         let (source, target) = (PathBuf::from(&f.source), PathBuf::from(&destination));
         let checked = call(deps.socket.as_deref(), move |s| {
-            wire::check_import(s, source, target, bytes, folders, link)
+            wire::check_import(s, source, target, bytes, folders, method)
         })
         .await;
         match checked {
@@ -376,7 +389,7 @@ pub(super) async fn named(
         }
         let content = match content_of(root, f).await {
             Read::Same(content) => content,
-            Read::Changed => return Ok(super::changed(next)),
+            Read::Changed => return Ok(super::changed(row, next)),
             Read::Unreadable => {
                 return Ok(next.waiting(Wait::of("download_unreadable", UNREADABLE)));
             }
@@ -390,8 +403,10 @@ pub(super) async fn named(
             expected: None,
             output: content,
             folders,
-            link,
-        };
+            link: false,
+            method: None,
+        }
+        .arriving(method);
         planned.push((f.ordinal, intent, open_key, made));
     }
     if planned.is_empty() {
@@ -400,7 +415,11 @@ pub(super) async fn named(
     let detail = format!(
         "{} to {}",
         crate::core::units::counted(planned.len() as i64, "file", "files"),
-        if link { "link" } else { "place" }
+        match method {
+            Method::Copy => "place",
+            Method::Hardlink | Method::Symlink => "link",
+            Method::Move => "move",
+        }
     );
     for (ordinal, intent, open_key, made) in planned {
         let Some(file) = next.files.iter_mut().find(|f| f.ordinal == ordinal) else {
@@ -437,6 +456,24 @@ pub(super) async fn named(
         ));
     }
     Ok(next.to("placing").detail(detail))
+}
+
+/// How a placement put its file in the library.
+pub(super) fn method_of(f: &FileRow) -> Method {
+    f.placement
+        .clone()
+        .and_then(|p| serde_json::from_value::<Placement>(p).ok())
+        .map_or(Method::Copy, |p| p.arrives())
+}
+
+/// The same in words.
+pub(super) fn method_words(method: Method) -> &'static str {
+    match method {
+        Method::Copy => "Copy",
+        Method::Hardlink => "Hard link",
+        Method::Symlink => "Symbolic link",
+        Method::Move => "Move",
+    }
 }
 
 fn replacing(f: &FileRow) -> bool {
@@ -520,7 +557,7 @@ async fn read_back(f: &FileRow, receipt: &Value) -> Result<(), Back> {
         .ok_or(Back::Differs)?;
     let (bytes, print) = (intent.output.bytes, f.print.clone());
     let read = tokio::task::spawn_blocking(move || -> io::Result<bool> {
-        let file = tree::open(Path::new(&root), &relative)?;
+        let file = tree::held::open(Path::new(&root), &relative)?;
         let meta = file.metadata()?;
         Ok(meta.is_file()
             && meta.len() == bytes
@@ -676,7 +713,8 @@ pub(super) async fn placing(
                             ACTOR,
                             json!({"file": file.name(), "source": file.source,
                                    "destination": file.destination, "receipt": receipt,
-                                   "act": act.id, "mode": if replacing(file) {"replace"} else {"copy"}}),
+                                   "act": act.id, "mode": if replacing(file) {"replace"} else {"copy"},
+                                   "method": method_of(file), "left": receipt["left"] == true}),
                         );
                         if replacing(file) {
                             event.subject_type = "native_replacement".into();
@@ -758,7 +796,7 @@ pub(super) async fn placing(
             .iter()
             .any(|f| f.state == "named" && f.reason.as_deref() == Some(CHANGED))
         {
-            return Ok(super::changed(next));
+            return Ok(super::changed(row, next));
         }
         if let Some(why) = next
             .files

@@ -12,7 +12,7 @@ use crate::core::outbox::{Act, NewAct};
 use crate::engines::access::{PLACE, PLACEMENT, REPLACE_IMPORT};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use singularr_platform::placement::{Content, Destination, Placement, sampled_print};
+use singularr_platform::placement::{Content, Destination, Method, Placement, sampled_print};
 use singularr_platform::storage::tree;
 use std::path::Path;
 use utoipa::ToSchema;
@@ -315,9 +315,18 @@ async fn check(
 
 // Full reads use the same descriptor as the version and sampled identity check.
 // The worker verifies both contents again before moving the original.
-fn content(root: &str, path: &str, version: &str, print: &str, bytes: i64) -> Option<Content> {
+/// `held`: the library's own file, which may be a link.
+fn content(
+    root: &str,
+    path: &str,
+    version: &str,
+    print: &str,
+    bytes: i64,
+    held: bool,
+) -> Option<Content> {
     let relative = path.strip_prefix(&format!("{}/", root.trim_end_matches('/')))?;
-    let file = tree::open(Path::new(root), relative).ok()?;
+    let open = if held { tree::held::open } else { tree::open };
+    let file = open(Path::new(root), relative).ok()?;
     if examine::version(&file.metadata().ok()?) != version {
         return None;
     }
@@ -364,22 +373,26 @@ pub async fn review(
         return Err(changed());
     }
     let root = named.root.clone();
-    let download = deps.downloads.clone().ok_or_else(changed)?;
-    let link = store::links_files(&deps.pool, &row.library_id).await?;
+    let (download, _) = mapped(deps, Some(&confirm.source)).ok_or_else(changed)?;
+    let method = store::method_of(&deps.pool, &row).await?;
+    if method == Method::Move && store::still_shared(&deps.pool, &row).await? {
+        return Err(AppError::bad_request(super::STILL_SHARED));
+    }
     let intent = tokio::task::spawn_blocking(move || {
         let old = &confirm.original;
-        let expected = content(&root, &old.path, &old.version, &old.print, old.size)?;
+        let expected = content(&root, &old.path, &old.version, &old.print, old.size, true)?;
         let output = content(
             &download,
             &confirm.source,
             &confirm.version,
             &confirm.print,
             confirm.bytes,
+            false,
         )?;
         if expected == output {
             return None;
         }
-        Some(Placement {
+        let intent = Placement {
             mode: Destination::Replace,
             id: uuid::Uuid::new_v4(),
             original: old.path.clone().into(),
@@ -388,8 +401,10 @@ pub async fn review(
             expected: Some(expected),
             output,
             folders: 0,
-            link,
-        })
+            link: false,
+            method: None,
+        };
+        Some(intent.arriving(method))
     })
     .await
     .ok()

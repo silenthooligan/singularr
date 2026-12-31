@@ -44,7 +44,7 @@ impl Says {
     }
 
     /// Enough to know a movie by: an id, or a name with a year.
-    fn movie(&self) -> bool {
+    pub fn movie(&self) -> bool {
         self.id() || (self.title.is_some() && self.year.is_some())
     }
 }
@@ -115,12 +115,12 @@ fn season(folder: &str) -> Option<i32> {
 }
 
 /// The name of a release of an episode or a season.
-fn episodic(folder: &str) -> bool {
+pub fn episodic(folder: &str) -> bool {
     let release = release::parse(folder);
     release.season.is_some() || !release.episodes.is_empty() || release.air_date.is_some()
 }
 
-fn stem(file: &str) -> &str {
+pub fn stem(file: &str) -> &str {
     file.rsplit_once('.').map_or(file, |(stem, _)| stem)
 }
 

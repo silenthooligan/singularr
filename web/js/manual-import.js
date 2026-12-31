@@ -1,5 +1,5 @@
-/* A finished download imported by hand, from Downloads: what it is (a library Singularr manages, the title and, for a
-   show, the season), then what each of its videos is. The second step also matches the files of an import that could
+/* A finished download imported by hand, from Downloads, or files of a folder, from Import files: what it is (a library
+   Singularr manages, the title and, for a show, the season), then what each of its videos is. The second step also matches the files of an import that could
    not be told by itself. The server shows each file's new name and the decision on it before anything is written, and
    takes only the answer it showed. The owner's. */
 (() => {
@@ -22,8 +22,13 @@
     return null;
   }
 
-  /** `download`: a row of the queue; `importId`: an import whose files need a match. `done`: called once something changed. */
-  function open({ download = null, importId = null, done = () => {} }) {
+  /** `download`: a row of the queue; `folder`: files of a folder ({files, name, size, kind, title, tmdbId, season, library, method,
+      origin}); `importId`: an import whose files need a match. `done`: called once something changed. */
+  function open({ download = null, folder = null, importId = null, done = () => {} }) {
+    if (folder) {
+      download = { release: folder.name, size: folder.size, kind: folder.kind, nativeLibraryId: folder.library,
+        title: { title: folder.title, id: folder.tmdbId ? `${folder.kind}-${folder.tmdbId}` : '' }, episode: { season: folder.season } };
+    }
     const st = { id: importId, view: null, choices: null, picks: new Map(), review: null, sending: false,
       library: null, title: null, season: null, words: '' };
     let closed = false, seq = 0, timer = 0;
@@ -105,8 +110,10 @@
       const alert = $('[data-mi-alert]', host);
       alert.textContent = '';
       busy(true);
-      const show = library().kind === 'show';
-      const r = await MQ.send('POST', '/imports', { client: download.clientId, downloadId: download.id.replace(/^q-/, ''), library: st.library, tmdbId: tmdbOf(st.title.id), ...(show ? { season: st.season } : {}) });
+      const what = { library: st.library, tmdbId: tmdbOf(st.title.id), ...(library().kind === 'show' ? { season: st.season } : {}) };
+      const r = folder
+        ? await MQ.send('POST', '/imports/folder', { files: folder.files, ...what, ...(folder.method ? { method: folder.method } : {}), ...(folder.origin ? { origin: folder.origin } : {}) })
+        : await MQ.send('POST', '/imports', { client: download.clientId, downloadId: download.id.replace(/^q-/, ''), ...what });
       busy(false);
       if (closed) return;
       if (!r.ok || !Number.isSafeInteger(r.data?.id)) { alert.textContent = said(r, "Couldn't start the import"); ready(); return; }
@@ -238,7 +245,7 @@
       }
       st.review = null;
       results();
-      $('[data-mi-alert]', host).innerHTML = String(html`${said(r, "Couldn't confirm the import. Check Downloads.")} <button type="button" class="mq-link" data-mi-again>Read again</button>`);
+      $('[data-mi-alert]', host).innerHTML = String(html`${said(r, folder || st.view?.fromFolder ? "Couldn't confirm the import. Check Import files." : "Couldn't confirm the import. Check Downloads.")} <button type="button" class="mq-link" data-mi-again>Read again</button>`);
     }
     /* Another title is another import: this one is canceled first. Nothing was written for it. */
     async function restart() {

@@ -373,6 +373,7 @@ pub(super) async fn place(
         output,
         folders: 0,
         link: false,
+        method: None,
     };
     let act = NewAct {
         integration: PLACEMENT.into(),

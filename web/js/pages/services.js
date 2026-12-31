@@ -133,7 +133,7 @@
     const pane = MQ.el(html`<div class="sv" hidden>
       <div class="sv-top" hidden>
         <nav class="sv-views" aria-label="Integration views">
-          ${backDownloads ? html`<a class="mq-link" href="${backDownloads}">Back to ${backTab === 'queue' ? 'queue' : 'download history'}</a>` : ''}
+          ${backDownloads ? html`<a class="mq-link" href="${backDownloads}">Back to ${backTab === 'queue' ? 'queue' : 'history'}</a>` : ''}
           <a class="sv-back" href="#tab=integrations">Services</a>
           <button type="button" data-filter="all">Services <b></b></button>
           <button type="button" data-filter="issues">Needs attention <b></b></button>

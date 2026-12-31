@@ -361,7 +361,7 @@ async fn found(
 pub(crate) async fn read(root: &str, below: &str) -> std::io::Result<Vec<u8>> {
     let (root, below) = (root.to_string(), below.to_string());
     tokio::task::spawn_blocking(move || {
-        let file = tree::open(Path::new(&root), &below)?;
+        let file = tree::held::open(Path::new(&root), &below)?;
         let mut content = Vec::new();
         file.take(SUBTITLE_BYTES + 1).read_to_end(&mut content)?;
         Ok(content)

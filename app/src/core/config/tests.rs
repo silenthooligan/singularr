@@ -114,6 +114,23 @@ fn native_storage_assignments_are_explicit_container_paths() {
         env.insert("SINGULARR_NATIVE_DOWNLOAD_ROOT", invalid);
         assert!(Config::from(&env).is_err());
     }
+    // Further folders an import may read, beside the finished downloads and never within them.
+    env.insert("SINGULARR_NATIVE_DOWNLOAD_ROOT", "/media/downloads");
+    env.insert("SINGULARR_NATIVE_IMPORT_ROOT", "/media/incoming, /discs/");
+    let storage = Config::from(&env).unwrap().native_storage;
+    assert_eq!(
+        storage.given(),
+        ["/media/downloads", "/media/incoming", "/discs"]
+    );
+    for invalid in [
+        "/media/downloads",
+        "/media",
+        "/media/downloads/done",
+        "discs",
+    ] {
+        env.insert("SINGULARR_NATIVE_IMPORT_ROOT", invalid);
+        assert!(Config::from(&env).is_err(), "{invalid}");
+    }
 }
 
 #[test]

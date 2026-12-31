@@ -109,7 +109,7 @@
     const block = acquisition(l,row,route.native,services);
     if (block) return block;
     if (row.link === 'matched' && row.discovery?.state !== 'ready') return problem('Check the media server',row.discovery?.next || 'No current section observation.','Review media server',server());
-    if (missingHistory) return problem('Check delivery history','History unavailable. Confirm the last attempt before submitting again.','Download history',MQ.to('activity',null,{tab:'history'}));
+    if (missingHistory) return problem('Check delivery history','History unavailable. Confirm the last attempt before submitting again.','History',MQ.to('activity',null,{tab:'history'}));
     if (delivery && ['bad','warn'].includes(delivery.state[1])) return problem(delivery.state[0],delivery.state[2],'Review receipt',delivery.href);
     return {task:'Check a title',why:'Library checks passed. A specific release, final placement and playback still need confirmation.',label:'Check library',href:check(l)};
   }

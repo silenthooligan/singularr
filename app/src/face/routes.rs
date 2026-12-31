@@ -39,6 +39,10 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 /// from this face, images from here and TMDB, forms only to this face and to Plex's sign-in.
 pub const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' https://image.tmdb.org; font-src 'self'; manifest-src 'self'; form-action 'self' https://app.plex.tv; base-uri 'none'; frame-ancestors 'none'";
 
+/// The policy of the one page with a script: the Updates page, when this person can turn a device
+/// on. The script and the service worker come from this face and reach nothing.
+pub const CSP_DEVICES: &str = "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' https://image.tmdb.org; font-src 'self'; manifest-src 'self'; form-action 'self' https://app.plex.tv; base-uri 'none'; frame-ancestors 'none'";
+
 /// New requests one person may make in an hour (the database refuses more than 30).
 pub use requests_store::REQUESTS_PER_HOUR;
 
@@ -206,6 +210,9 @@ pub fn router(state: FaceState) -> Router {
             "/requests/updates",
             get(request_updates).post(save_request_mail),
         )
+        .route("/requests/devices", post(choose_device))
+        .route("/sw.js", get(service_worker))
+        .route("/assets/device.js", get(device_script))
         .route("/assets/requests.css", get(stylesheet))
         .route("/assets/fonts/{file}", get(font))
         .route("/brand/{file}", get(brand))
@@ -243,17 +250,17 @@ async fn face_headers(mut req: Request, next: Next) -> Response {
     }
     let mut res = next.run(req).await;
     let h = res.headers_mut();
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
-    );
+    // Only the Updates page sets a policy of its own.
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(CSP));
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // With `no-referrer` a browser sends `Origin: null` with the site's own forms.
     h.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(
@@ -1368,7 +1375,12 @@ async fn request_updates(
         Ok(items) => items,
         Err(e) => return failed(e, "request updates could not be read"),
     };
-    html_response(
+    let devices = match requests_store::devices::of_session(&state.pool, &token).await {
+        Ok(devices) => devices,
+        Err(e) => return failed(e, "the person's devices could not be read"),
+    };
+    let block = html::devices::block(&devices, q.get("device").map(String::as_str));
+    let mut page = html_response(
         StatusCode::OK,
         html::updates_page(
             &shell(&me, rules.as_ref(), Here::MyRequests),
@@ -1377,8 +1389,82 @@ async fn request_updates(
             q.contains_key("saved"),
             prefs.as_ref(),
             q.contains_key("watchlist"),
+            &block,
         ),
-    )
+    );
+    if !block.is_empty() {
+        page.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP_DEVICES),
+        );
+    }
+    page
+}
+
+/// Turn a device on, or one of the person's own off, or ask for a test. The device a browser
+/// names is checked here and again by the database, and its address at each send.
+async fn choose_device(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (_, token) = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 8 * 1024).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    let field = |key: &str| {
+        pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or("", |(_, v)| v.trim())
+    };
+    let device = field("device").parse::<i64>().ok().filter(|id| *id > 0);
+    let action = field("action");
+    let made = match (action, device) {
+        ("on", None) => {
+            let (endpoint, p256dh, auth) = (field("endpoint"), field("p256dh"), field("auth"));
+            if singularr_platform::push::Device::read(endpoint, p256dh, auth).is_err() {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let name: String = field("name")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect();
+            let name = Some(name.trim()).filter(|n| !n.is_empty());
+            requests_store::devices::turn_on(
+                &state.pool,
+                &token,
+                requests_store::devices::Given {
+                    name: name.unwrap_or("Browser"),
+                    endpoint,
+                    p256dh,
+                    auth,
+                    origin: &state.config.public_url,
+                },
+            )
+            .await
+        }
+        ("off", Some(id)) => requests_store::devices::turn_off(&state.pool, &token, id).await,
+        ("test", Some(id)) => requests_store::devices::test(&state.pool, &token, id).await,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match made {
+        Ok(true) => see_other(&format!("/requests/updates?device={action}#devices"), &[]),
+        Ok(false) => html_response(
+            StatusCode::CONFLICT,
+            html::message(
+                None,
+                "Notifications unchanged",
+                "Wait a moment, then open Updates and try again.",
+            ),
+        ),
+        Err(e) => failed(e, "the person's device could not be saved"),
+    }
 }
 
 async fn save_request_mail(
@@ -1628,6 +1714,10 @@ pub fn brand_file(name: &str) -> Option<(&'static [u8], &'static str)> {
         ),
         "icon-512.png" => (
             include_bytes!("../../../web/brand/icon-512.png").as_slice(),
+            "image/png",
+        ),
+        "badge-96.png" => (
+            include_bytes!("../../../web/brand/badge-96.png").as_slice(),
             "image/png",
         ),
         "share-card.png" => (
@@ -1971,6 +2061,27 @@ async fn stylesheet() -> Response {
         html::STYLESHEET.as_str(),
     )
         .into_response()
+}
+
+fn script(text: &'static str, cache: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, cache),
+        ],
+        text,
+    )
+        .into_response()
+}
+
+async fn device_script() -> Response {
+    script(html::devices::SCRIPT, "public, max-age=3600")
+}
+
+/// The service worker of a device that is on: the workspace's own, which shows a notice and
+/// opens its page below the address it was registered at. A browser asks for it again each time.
+async fn service_worker() -> Response {
+    script(include_str!("../../../web/sw.js"), "no-cache")
 }
 
 async fn robots() -> Response {
@@ -2912,7 +3023,7 @@ connection: close
         assert_eq!(h[header::CONTENT_SECURITY_POLICY], CSP);
         assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
-        assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(h[header::REFERRER_POLICY], "same-origin");
         assert!(
             h[header::CONTENT_TYPE]
                 .to_str()
@@ -2921,6 +3032,21 @@ connection: close
         );
         assert!(CSP.contains("script-src") || CSP.starts_with("default-src 'none'"));
         assert!(!CSP.contains("'unsafe-inline'"));
+        // The Updates page's own policy differs in the two words that let its script run.
+        let scripts = "script-src 'self'; worker-src 'self'; ";
+        assert_eq!(CSP_DEVICES.replacen(scripts, "", 1), CSP);
+        for path in ["/sw.js", "/assets/device.js"] {
+            let res = get(&app, path, &[]).await;
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            let h = res.headers();
+            assert_eq!(h[header::CONTENT_SECURITY_POLICY], CSP, "{path}");
+            assert!(
+                h[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/javascript")
+            );
+        }
         let res = get(&app, "/healthz", &[]).await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
@@ -2941,6 +3067,7 @@ connection: close
             ("/brand/icon-192.png", "image/png"),
             ("/brand/icon-512.png", "image/png"),
             ("/brand/share-card.png", "image/png"),
+            ("/brand/badge-96.png", "image/png"),
             ("/assets/fonts/DMSans.ttf", "font/ttf"),
             ("/assets/fonts/IBMPlexMono-Regular.ttf", "font/ttf"),
             ("/manifest.webmanifest", "application/manifest+json"),

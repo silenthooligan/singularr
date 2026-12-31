@@ -120,7 +120,7 @@ impl Disk {
         let (root, below) = self.below(path)?;
         let (root, below) = (root.to_string(), below.to_string());
         tokio::task::spawn_blocking(move || {
-            let file = tree::open(Path::new(&root), &below).ok()?;
+            let file = tree::held::open(Path::new(&root), &below).ok()?;
             let meta = file.metadata().ok()?;
             (meta.is_file() && i64::try_from(meta.len()) == Ok(bytes)).then_some(file)
         })

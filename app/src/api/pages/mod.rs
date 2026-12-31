@@ -13,6 +13,7 @@ mod cache;
 mod calendar;
 pub(in crate::api) mod cards;
 mod compared;
+mod history;
 mod home;
 mod inbox;
 pub(in crate::api) mod labels;
@@ -39,7 +40,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use model::{Activity, Calendar, Compared, Home, LibraryTable, RequestsPage, Workspace};
+use model::{
+    Activity, Calendar, Compared, HistoryPage, Home, LibraryTable, RequestsPage, Workspace,
+};
 use sha2::{Digest, Sha256};
 use utoipa::OpenApi;
 
@@ -269,14 +272,18 @@ async fn activity_queue(
     ))
 }
 
-/// Activity's history: the managers' and what Singularr did itself, newest first, at most 500 rows,
-/// an upgrade as one row. Each row says whether it is a movie or a show.
+/// What happened to the libraries, newest first: what Singularr did, what others did in the folders
+/// of the libraries it manages, and the managers' history, an upgrade as one row. `next` asks for
+/// the page after, as `before` with the same filters.
 #[utoipa::path(get, path = "/api/v1/activity/history", tag = "pages",
-    responses((status = 200, description = "`{history}`", body = Activity), (status = 401, body = ProblemDoc)))]
-async fn activity_history(State(state): State<AppState>) -> ApiResult<Activity> {
-    Ok(Json(
-        activity::activity(&state, activity::Parts::HISTORY).await?,
-    ))
+    params(history::HistoryQuery),
+    responses((status = 200, body = HistoryPage), (status = 400, body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn activity_history(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<history::HistoryQuery>,
+) -> ApiResult<HistoryPage> {
+    Ok(Json(history::page(&state, &query).await?))
 }
 
 /// Activity's wanted list: the missing titles and episodes of the managers and of the libraries

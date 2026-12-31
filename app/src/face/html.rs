@@ -9,6 +9,7 @@ use crate::requests::model::{FaceMyRequest, FaceRules, FaceSession};
 use crate::requests::rules::seasons_text;
 use std::sync::LazyLock;
 
+pub(super) mod devices;
 mod placeholder;
 
 /// Text for an HTML text node or a quoted attribute.
@@ -130,14 +131,14 @@ fn document(title: &str, nav: &str, main: &str, signin: bool) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <title>{} · Singularr Requests</title>
 {theme}<meta name="theme-color" content="#0e0d15">
 <link rel="icon" href="/brand/favicon.ico" sizes="48x48">
 <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
-<link rel="stylesheet" href="/assets/requests.css?v=signin-280">
+<link rel="stylesheet" href="/assets/requests.css?v=devices-789">
 </head>
 <body>
 <header class="rq-top"><a class="rq-brand" href="/">{picture}<img src="/brand/requests-dark.svg" alt="Singularr Requests" width="1232" height="178">{end_picture}</a>{nav}</header>
@@ -268,8 +269,8 @@ pub fn waiting() -> String {
 <p><a href="/signin/plex">Check now</a> or <a href="/signin">start again</a>.</p>"#,
     )
     .replacen(
-        "<meta name=\"referrer\" content=\"no-referrer\">",
-        "<meta name=\"referrer\" content=\"no-referrer\">\n<meta http-equiv=\"refresh\" content=\"3\">",
+        "<meta name=\"referrer\" content=\"same-origin\">",
+        "<meta name=\"referrer\" content=\"same-origin\">\n<meta http-equiv=\"refresh\" content=\"3\">",
         1,
     )
 }
@@ -1134,8 +1135,10 @@ pub(super) fn updates_page(
     saved: bool,
     watchlist: Option<&crate::requests::store::watchlists::Preference>,
     watch_saved: bool,
+    devices: &str,
 ) -> String {
     let mut body = String::from(r#"<a href="/requests">My requests</a><h1>Updates</h1>"#);
+    body.push_str(devices);
     if saved {
         body.push_str(r#"<p class="rq-note" role="status">Email preferences saved.</p>"#)
     }
@@ -1479,7 +1482,7 @@ pub(super) fn personal_history(
         shell,
         "My requests",
         &format!(
-            r#"<div class="rq-section-links"><h1>My requests</h1><a href="/requests/updates">Updates, Watchlist and email</a></div>{note}{list}{nav}"#
+            r#"<div class="rq-section-links"><h1>My requests</h1><a href="/requests/updates">Updates and notifications</a></div>{note}{list}{nav}"#
         ),
     )
 }
@@ -2450,6 +2453,92 @@ mod tests {
         println!(
             "DESKTOP_VIEWER_ART {}",
             serde_json::json!({"detail":detail,"discover":list,"plain":plain,"csp":crate::face::routes::CSP})
+        );
+    }
+
+    /// The Updates page as the site draws it, for `tools/test_request_devices.py` (its log, with
+    /// `--nocapture`).
+    #[test]
+    fn the_updates_page_with_devices_for_the_browser_test() {
+        use crate::requests::store::devices::{Devices, ViewerDevice};
+        use chrono::TimeZone;
+        let who = person(false);
+        let shell = Shell {
+            person: &who,
+            quality: Default::default(),
+            owner_url: None,
+            poster_sources: None,
+            here: Here::MyRequests,
+        };
+        let at = |minute| {
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 31, 1, minute, 0)
+                .unwrap()
+        };
+        let update = |id, stage: &str, title: &str| crate::requests::store::updates::Update {
+            id,
+            intent_id: id,
+            stage: stage.into(),
+            happened_at: at(4),
+            kind: "movie".into(),
+            tmdb_id: 603,
+            title: Some(title.into()),
+            is_4k: false,
+            episode_number: None,
+            seasons: vec![],
+            kept: vec![],
+            decision: None,
+        };
+        let updates = [
+            update(2, "available", "Signal Coast"),
+            update(
+                1,
+                "approved",
+                "The Longest Title of a Movie Anyone Asked For This Winter",
+            ),
+        ];
+        // The address of the browser test's device, and one of another browser.
+        let device = |id, name: &str, endpoint: &str, last_ok| ViewerDevice {
+            id,
+            name: name.into(),
+            mark: crate::notify::device::mark(endpoint),
+            created_at: at(1),
+            last_at: Some(at(3)),
+            last_ok: Some(last_ok),
+        };
+        let mine = vec![
+            device(
+                8,
+                "Chrome on Windows",
+                "https://fcm.googleapis.com/fcm/send/this-device",
+                true,
+            ),
+            device(
+                7,
+                "Safari on iPhone",
+                "https://web.push.apple.com/another",
+                false,
+            ),
+        ];
+        let key = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+        let with = |mine: Vec<ViewerDevice>, word| {
+            let devices = Devices {
+                key: Some(key.into()),
+                mine,
+            };
+            let block = devices::block(&devices, word);
+            updates_page(&shell, &updates, None, false, None, false, &block)
+        };
+        let off = with(vec![], None);
+        assert_eq!(off.matches("<script").count(), 1);
+        println!(
+            "REQUEST_DEVICES {}",
+            serde_json::json!({
+                "csp": crate::face::routes::CSP_DEVICES,
+                "none": updates_page(&shell, &updates, None, false, None, false, ""),
+                "off": off,
+                "on": with(mine, Some("on")),
+            })
         );
     }
 

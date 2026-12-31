@@ -30,6 +30,7 @@ pub use singularr_platform::config::{
 use singularr_platform::config::{seconds, set};
 use singularr_sdk::manifest::Manifest;
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 /// The kinds of integration this version knows. Each has a manifest (`engines::manifests`). The
@@ -495,10 +496,11 @@ pub struct FolderConfig {
 /// The variables shown where they are used rather than as settings: each kind's mount on the
 /// libraries of the kind, the movie scan's folders on the movie libraries that hold them, and the
 /// completed downloads folder on each download client.
-pub const SHOWN_WHERE_USED: [&str; 7] = [
+pub const SHOWN_WHERE_USED: [&str; 8] = [
     "SINGULARR_NATIVE_MOVIE_ROOT",
     "SINGULARR_NATIVE_SHOW_ROOT",
     "SINGULARR_NATIVE_DOWNLOAD_ROOT",
+    "SINGULARR_NATIVE_IMPORT_ROOT",
     "SINGULARR_MUSIC_ROOT",
     "SINGULARR_HOME_MOVIES_ROOT",
     "SINGULARR_VIDEOS_ROOT",
@@ -515,12 +517,13 @@ pub struct MovieFoldersConfig {
 }
 
 /// The mounts the libraries Singularr runs take their folders from, movies and shows each on one or
-/// several, and the folder finished downloads lie in.
+/// several, and the folders imports read: the one finished downloads lie in, and any further ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeStorageRoots {
     pub movies: Vec<String>,
     pub shows: Vec<String>,
     pub downloads: Option<String>,
+    pub imports: Vec<String>,
 }
 
 impl NativeStorageRoots {
@@ -531,6 +534,15 @@ impl NativeStorageRoots {
             "show" => &self.shows,
             _ => &[],
         }
+    }
+
+    /// The folders an import may read, the finished downloads' first.
+    pub fn given(&self) -> Vec<String> {
+        self.downloads
+            .iter()
+            .chain(&self.imports)
+            .cloned()
+            .collect()
     }
 }
 
@@ -585,6 +597,25 @@ fn native_roots(env: &dyn Env, key: &'static str) -> Result<Vec<String>, ConfigE
             ));
         }
         roots.push(root);
+    }
+    Ok(roots)
+}
+
+/// The further folders an import may read. None is the finished downloads' folder or holds it: that
+/// one is given already.
+fn import_roots(env: &dyn Env) -> Result<Vec<String>, ConfigError> {
+    const KEY: &str = "SINGULARR_NATIVE_IMPORT_ROOT";
+    let roots = native_roots(env, KEY)?;
+    let downloads = native_root(env, "SINGULARR_NATIVE_DOWNLOAD_ROOT")?;
+    if let Some(downloads) = downloads
+        && roots
+            .iter()
+            .any(|r| Path::new(r).starts_with(&downloads) || Path::new(&downloads).starts_with(r))
+    {
+        return Err(ConfigError::Invalid(
+            KEY,
+            "name no folder that is, holds or lies in the finished downloads' folder".into(),
+        ));
     }
     Ok(roots)
 }
@@ -2331,6 +2362,7 @@ impl Config {
                 movies: native_roots(env, "SINGULARR_NATIVE_MOVIE_ROOT")?,
                 shows: native_roots(env, "SINGULARR_NATIVE_SHOW_ROOT")?,
                 downloads: native_root(env, "SINGULARR_NATIVE_DOWNLOAD_ROOT")?,
+                imports: import_roots(env)?,
             },
             library_scan,
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),

@@ -759,7 +759,7 @@ async fn what_own_libraries_miss_and_did_is_listed_without_a_manager() {
 
 /// A grab, two imports (the second in place of a file), a processed file, a failed download and a
 /// deletion, a minute apart.
-const DONE: &str = r#"
+pub(in super::super) const DONE: &str = r#"
     INSERT INTO acts(integration,kind,action,idempotency_key,request_hash,request,actor,state,sent_at)
         SELECT 'test','test','send','done-'||n,'','{}','user:o','confirmed',now()-interval '10 minutes'
         FROM generate_series(1,6) n;

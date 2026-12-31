@@ -283,6 +283,9 @@ async fn seed_pending_request_mail(pool: &PgPool) {
         FROM request_viewer_access a CROSS JOIN request_portal_policy p WHERE a.plex_account_id=7012;
         INSERT INTO request_inventory_checks(server,library_id,library_revision,observed_at)
             VALUES ('plex','test_library',1,now());
+        INSERT INTO request_devices(plex_account_id,generation,portal_revision,name,endpoint,p256dh,auth,origin,mark)
+            VALUES (7012,99,1,'Phone','https://push.example/x',repeat('B',87),repeat('A',22),
+                'https://requests.example.org',repeat('ab',32));
         WITH channel AS (
         INSERT INTO notification_channels(type,name,created_by,updated_by,destination_by)
         VALUES('email','Private','user:fixture','user:fixture','user:fixture') RETURNING id,updated_at
@@ -624,7 +627,10 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
                     "{table}"
                 );
             }
-            "request_recipients" | "request_watchlists" | "request_inventory_checks" => {
+            "request_recipients"
+            | "request_watchlists"
+            | "request_inventory_checks"
+            | "request_devices" => {
                 assert_eq!(
                     rows_of(&source.pool, table, "true").await.len(),
                     1,

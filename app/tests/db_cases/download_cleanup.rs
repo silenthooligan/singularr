@@ -502,6 +502,52 @@ async fn a_finished_download_goes_once_imported_and_seeded() {
     fx.t.drop_db().await;
 }
 
+/// A download the library only links to stays, however long it seeded: without it the library has
+/// nothing. The last look before the removal goes out sees a link made since.
+#[tokio::test]
+async fn a_download_the_library_links_to_stays() {
+    let Some(fx) = setup("download_cleanup_linked").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let act = grabbed(&fx).await;
+    settings(&fx, json!({"removeFinished": true, "seedDays": 3})).await;
+    permit(&fx).await;
+    import(pool, act, "placed").await;
+    sqlx::query("UPDATE native_imports SET state = 'imported', closed_at = now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    let job = with(torrent("stalledUP", 100), "seeding_time", json!(3 * DAY));
+    lists(
+        &fx,
+        &[with(job, "content_path", json!("/downloads/Fixture.Film"))],
+    );
+    let links = |to: &'static str| async move {
+        sqlx::query(
+            "INSERT INTO library_files (library_id, folder, path, size_bytes, modified_at, link)
+             VALUES ('films', '/movies/Films/Fixture Film (1999)',
+                     '/movies/Films/Fixture Film (1999)/Fixture Film (1999).mkv', 1000, now(), $1)
+             ON CONFLICT (library_id, path) DO UPDATE SET link = $1",
+        )
+        .bind(to)
+        .execute(pool)
+        .await
+        .unwrap();
+    };
+    links("/downloads/Fixture.Film/Fixture.Film.mkv").await;
+    assert_eq!(read(&fx).await, (0, 0), "the library links to it");
+    // A link to another download of a like name holds nothing of this one.
+    links("/downloads/Fixture.Film.2/Fixture.Film.mkv").await;
+    assert_eq!(read(&fx).await, (0, 1));
+    links("/downloads/Fixture.Film/Fixture.Film.mkv").await;
+    deliver_acts(&fx.st).await;
+    assert_eq!(removals(&fx), 0);
+    let (_, error, _) = removal(pool).await;
+    assert_eq!(error.as_deref(), Some("The library links to it"));
+    fx.t.drop_db().await;
+}
+
 /// A download its import refused for what it holds counts as failed, healthy as its client calls
 /// it: its release is refused, the title is free, and another release is taken for it.
 #[tokio::test]

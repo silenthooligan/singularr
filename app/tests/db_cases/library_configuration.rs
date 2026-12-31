@@ -434,6 +434,8 @@ async fn owned_libraries_round_trip_without_changing_files_or_discovered_section
     for (said, kept) in [
         (Some("hardlink"), json!("hardlink")),
         (None, json!("hardlink")),
+        (Some("symlink"), json!("symlink")),
+        (Some("move"), json!("move")),
         (Some("copy"), json!(null)),
         (Some("copy"), json!(null)),
     ] {
@@ -447,8 +449,8 @@ async fn owned_libraries_round_trip_without_changing_files_or_discovered_section
         assert_eq!(now["definition"]["importMode"], kept, "{said:?}");
         revision = now["revision"].clone();
     }
-    assert_eq!(revision, 3, "the same choice again is no change");
-    show["importMode"] = json!("move");
+    assert_eq!(revision, 5, "the same choice again is no change");
+    show["importMode"] = json!("borrow");
     let body = json!({"revision": revision, "definition": show}).to_string();
     let refused = call(&app, "PATCH", &shows, OWNER, Some(&body)).await.0;
     assert!(refused.is_client_error(), "{refused}");

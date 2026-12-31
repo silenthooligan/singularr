@@ -13,6 +13,7 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, Need, Page, Paging};
 use crate::core::schema::ProblemDoc;
 use crate::engines::access::{PLACE, PLACEMENT};
+use crate::import::folder::{self, FolderAsk, FolderLook, FolderMethods};
 use crate::import::manual::{ImportAsk, MatchAsk, MatchChoices, MatchReview};
 use crate::import::model::{ImportQuery, ImportView};
 use crate::import::upgrade::{UpgradeAsk, UpgradeReview};
@@ -270,6 +271,82 @@ async fn import_start(
     Ok((StatusCode::CREATED, Json(one(&state, row.id).await?)).into_response())
 }
 
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct FolderQuery {
+    /// The folder, by its full path. Omit it for the folders Singularr is given.
+    path: Option<String>,
+}
+
+/// What a folder holds to import: its folders, and the videos in it and below it, grouped by the
+/// title their names say.
+#[utoipa::path(get, path = "/api/v1/imports/folder", tag = "acquire", params(FolderQuery),
+    responses((status = 200, body = FolderLook),
+        (status = 400, description = "Singularr is not given this folder, or it is a library's", body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn import_folder(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiQuery(q): ApiQuery<FolderQuery>,
+) -> AppResult<Json<FolderLook>> {
+    caller.owner_only("Importing by hand")?;
+    let deps = deps(&state)?;
+    Ok(Json(
+        folder::look(&deps, q.path.as_deref(), &caller.actor()).await?,
+    ))
+}
+
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct MethodsQuery {
+    /// A library, by its id.
+    library: Option<String>,
+    /// Or a folder for one, by its full path.
+    folder: Option<String>,
+}
+
+/// Which ways to import are possible into a library's folder, from each folder Singularr is given:
+/// a copy, a hard link, a symbolic link or a move, as the placement worker finds them.
+#[utoipa::path(get, path = "/api/v1/imports/methods", tag = "acquire", params(MethodsQuery),
+    responses((status = 200, body = Vec<FolderMethods>), (status = 403, body = ProblemDoc),
+        (status = 400, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn import_methods(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiQuery(q): ApiQuery<MethodsQuery>,
+) -> AppResult<Json<Vec<FolderMethods>>> {
+    caller.owner_only("Importing by hand")?;
+    let deps = deps(&state)?;
+    let folders = match (q.library, q.folder) {
+        (Some(id), None) => folder::of_library(&state.pool, &id).await?,
+        (None, Some(folder)) => vec![folder],
+        _ => return Err(AppError::bad_request("Name a library or a folder.")),
+    };
+    Ok(Json(
+        folder::methods(&deps, &folders, &caller.actor()).await?,
+    ))
+}
+
+/// Import videos of a folder, whether or not a download client brought them. With `byNames` each
+/// file is imported as what its name says it is; else the import waits for the match of its files.
+#[utoipa::path(post, path = "/api/v1/imports/folder", tag = "acquire", request_body = FolderAsk,
+    responses((status = 201, body = ImportView),
+        (status = 400, description = "Singularr is not given a file, it is no video, it is still downloaded, another import of it is open, or the library takes no import", body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn import_folder_start(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(ask): ApiJson<FolderAsk>,
+) -> AppResult<Response> {
+    caller.owner_only("Importing by hand")?;
+    let deps = deps(&state)?;
+    let row = folder::start(&deps, ask, &caller.actor()).await?;
+    Ok((StatusCode::CREATED, Json(one(&state, row.id).await?)).into_response())
+}
+
 /// What the files of an import can be matched to: the season's episodes or the editions, and
 /// each video with what its name says it is.
 #[utoipa::path(get, path = "/api/v1/imports/{id}/match", tag = "acquire",
@@ -333,6 +410,11 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/activity/deliveries", get(deliveries))
         .route("/imports", get(imports_list).post(import_start))
+        .route(
+            "/imports/folder",
+            get(import_folder).post(import_folder_start),
+        )
+        .route("/imports/methods", get(import_methods))
         .route("/imports/{id}", get(import_get))
         .route(
             "/imports/{id}/match",
@@ -352,6 +434,9 @@ pub fn router() -> Router<AppState> {
         delivery::deliveries,
         imports_list,
         import_start,
+        import_folder,
+        import_folder_start,
+        import_methods,
         import_get,
         import_match_choices,
         import_match,
@@ -366,6 +451,13 @@ pub fn router() -> Router<AppState> {
         UpgradeAsk,
         UpgradeReview,
         ImportAsk,
+        FolderAsk,
+        FolderLook,
+        folder::FolderEntry,
+        folder::FolderFile,
+        folder::FolderGroup,
+        FolderMethods,
+        folder::Origin,
         MatchAsk,
         MatchChoices,
         MatchReview,

@@ -30,15 +30,18 @@ change settings or behavior.
 - **Step runner**: one plugin for Tdarr, downloaded from **Processing → Flows**, makes the steps Tdarr's own plugins cannot, such as a bitrate cap, a choice by probe, Opus, and tracks by language. It needs no other container.
 - Singularr sends downloads to Transmission, Deluge and NZBGet, as it does to qBittorrent and SABnzbd. Download cleanup works with Transmission and Deluge too.
 - A library Singularr manages names its files as your Radarr or Sonarr does, colons included, and saves that the first time. Disconnecting the manager later changes no name. **Rules → Naming** shows each template's colon rule.
-- A library can take its imports as hard links instead of copies. A torrent that is still shared then takes its space once on every file system.
+- **Import methods**: each library takes its files by copy, hard link, symbolic link or move. The library's form says which ones your folders allow. Singularr keeps a download while the library links to it.
+- **Import files**, under **History**, brings in videos from any folder you name in `SINGULARR_NATIVE_IMPORT_ROOT`, such as ripped discs. No download client is needed. A title goes in by its files' names, or you match them.
 - A download client may name its folders by other paths than Singularr. The first finished download shows where they are, with nothing to set up.
 - Finished downloads of Transmission, Deluge and NZBGet can be imported by hand
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
 - Jackett connects as an indexer manager with `JACKETT_URL` and `JACKETT_API_KEY`. All of its indexers can be searched, on request and by schedule.
 - A torrent from Prowlarr or Jackett that nobody shares is not taken.
 - Releases are found by every name TMDB lists for a title, however they write its accents, `&` or part number. An episode needs no year unless another known show has the same name.
-- **Wanted**, **History** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
+- **History** has its own place in the sidebar. One list shows what came into your libraries, what changed and what left: downloads, imports by hand, processing, cleanup, Radarr and Sonarr, and files somebody added, renamed or removed in the folders. Each row says how it came about. Filter by event, way and library, and load as far back as it goes.
+- **Wanted** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
 - **Notifications on this device** sends Singularr's notifications straight to a phone, tablet or computer, without Slack or another service. Turn each one on under **Settings → Notifications**. An iPhone or iPad needs Singularr on its Home Screen first. Messages are encrypted for the device.
+- People who request can turn on their own devices too, under **My requests** on Singularr Requests. They hear when a request is answered and when it is ready to watch.
 - Notifications tell what Singularr itself imported, upgraded or deleted, once per download, and which download needs a hand. **Download failed** is new in a channel's events.
 - The automatic search uses its daily searches for missing titles and files below the cutoff quality. A better score alone comes from new releases.
 - What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit
@@ -50,7 +53,7 @@ change settings or behavior.
 - A title keeps its genres, collection, dates and episode counts without Radarr or Sonarr, and the calendar shows what a library here monitors. TMDB gives them.
 - A title keeps the tags Radarr or Sonarr gave it when it moves. **Edit tags** on its page changes them, also those that protect its files from replacement.
 - A file keeps the release name, quality and group Radarr or Sonarr recorded after they are disconnected, and with them its score and its protection
-- The history of Radarr and Sonarr stays on **Downloads → History** after they are disconnected
+- The history of Radarr and Sonarr stays in **History** after they are disconnected
 - A title keeps its plays and the day it was added after the media server is disconnected, and a better file does not make it new
 - A library Singularr manages has its files read while Radarr or Sonarr stay connected beside it
 - New releases of the indexers in Prowlarr or Jackett are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
@@ -84,6 +87,7 @@ change settings or behavior.
 
 ### Fixed
 
+- Singularr Requests takes its own forms again in Chrome and Edge. Signing in, requesting and every other form ended on an empty page (error 403).
 - A menu near the edge of the window opens inside it
 - A show's monitoring can be moved from Sonarr. Every show was refused before.
 - One show that Sonarr gives no complete answer for no longer stops the review of the others. It is listed with the reason.
