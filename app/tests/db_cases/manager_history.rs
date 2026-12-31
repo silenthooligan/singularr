@@ -117,10 +117,10 @@ async fn a_removed_managers_history_is_still_listed() {
     t.drop_db().await;
 }
 
-/// The page reads as many kept records of each manager as it reads of one that answers: a busy one
-/// does not push the other's out.
+/// The page goes on to the oldest kept record of each manager, in the order of their times: a busy
+/// one does not push the other's out. An upgrade is one row wherever a page ends.
 #[tokio::test]
-async fn every_removed_manager_has_its_newest_records() {
+async fn the_pages_go_on_to_the_oldest_record_of_every_manager() {
     let Some(t) = TestDb::new("history_each").await else {
         return;
     };
@@ -130,21 +130,69 @@ async fn every_removed_manager_has_its_newest_records() {
          FROM generate_series(1, 20) n;
          INSERT INTO manager_history (manager, record_id, at, kind, event, title, tmdb_id, season, episode)
          SELECT 'sonarr', n, now() - n * interval '1 day', 'show', 'grabbed', 'Fixture Show', 1396, 1, n
-         FROM generate_series(1, 20) n;",
+         FROM generate_series(1, 20) n;
+         INSERT INTO manager_history (manager, record_id, at, kind, event, engine_title_id, title,
+                 season, episode, quality, reason)
+         SELECT 'sonarr', 100 + 2 * n + d, now() - n * interval '1 day' - interval '1 hour'
+                    + (1 - d) * interval '5 seconds', 'show',
+                CASE d WHEN 0 THEN 'downloadFolderImported' ELSE 'episodeFileDeleted' END, 7,
+                'Fixture Show', 2, n, CASE d WHEN 0 THEN 'Bluray-1080p' ELSE 'HDTV-720p' END,
+                CASE d WHEN 1 THEN 'Upgrade' END
+         FROM generate_series(1, 5) n, generate_series(0, 1) d;
+         -- Its file went and no better one came, and one of another episode did.
+         INSERT INTO manager_history (manager, record_id, at, kind, event, engine_title_id, title,
+                 season, episode, quality, reason)
+         VALUES ('sonarr', 200, now() - interval '30 days', 'show', 'episodeFileDeleted', 7,
+                 'Fixture Show', 3, 1, 'HDTV-720p', 'Upgrade'),
+                ('sonarr', 201, now() - interval '30 days', 'show', 'downloadFolderImported', 7,
+                 'Fixture Show', 3, 2, 'HDTV-720p', NULL),
+                ('sonarr', 202, now() - interval '31 days', 'show', 'episodeFileRenamed', 7,
+                 'Fixture Show', 3, 2, 'HDTV-720p', NULL);",
     )
     .execute(&t.pool)
     .await
     .unwrap();
-    let rows = singularr::lifecycle::history::newest(&t.pool, 5)
-        .await
-        .unwrap();
-    let seen: Vec<(&str, i64)> = rows
-        .iter()
-        .map(|k| (k.manager.as_str(), k.entry.id))
-        .collect();
-    let of = |manager: &'static str| (1..=5).map(move |n| (manager, n));
-    let all: Vec<(&str, i64)> = of("radarr").chain(of("sonarr")).collect();
-    assert_eq!(seen, all);
+    let app = routes::router(state_on(&t.pool, Journal::new(), &[], Recorded::new()));
+    let mut rows: Vec<Value> = Vec::new();
+    let mut before = String::new();
+    loop {
+        let url = format!("/api/v1/activity/history?limit=3{before}");
+        let (status, _, body) = call(&app, "GET", &url, OWNER, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        rows.extend(body["history"].as_array().unwrap().iter().cloned());
+        let Some(next) = body["next"].as_str() else {
+            break;
+        };
+        before = format!("&before={next}");
+    }
+    let of = |manager: &str, event: &str| {
+        let id = format!("h-{manager}-");
+        rows.iter()
+            .filter(|r| r["id"].as_str().unwrap().starts_with(&id) && r["event"] == event)
+            .count()
+    };
+    assert_eq!((of("radarr", "grabbed"), of("sonarr", "grabbed")), (20, 20));
+    assert_eq!((of("sonarr", "upgraded"), of("sonarr", "imported")), (5, 1));
+    assert_eq!((of("sonarr", "removed"), rows.len()), (1, 47));
+    assert!(rows.iter().all(|r| r["by"] == "manager"));
+    assert!(
+        rows.iter()
+            .filter(|r| r["event"] == "upgraded")
+            .all(|r| r["from"] == "HDTV-720p" && r["quality"] == "Bluray-1080p"),
+        "{rows:#?}"
+    );
+    let times: Vec<&str> = rows.iter().map(|r| r["at"].as_str().unwrap()).collect();
+    assert!(times.is_sorted_by(|a, b| a >= b), "{times:?}");
+    // One manager alone, by its id.
+    let (_, _, body) = call(
+        &app,
+        "GET",
+        "/api/v1/activity/history?by=radarr",
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(body["history"].as_array().unwrap().len(), 20);
     t.drop_db().await;
 }
 

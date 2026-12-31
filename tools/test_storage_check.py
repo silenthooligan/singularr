@@ -157,7 +157,7 @@ def check(browser, base, width):
     state["reply"] = "ok"
     refresh.press("Enter")
     expect(row.filter(has_text="/media/shows")).to_contain_text("Ready")
-    page.get_by_role("tab",name="Download history" if width >= 901 else "History",exact=True).click()
+    page.get_by_role("tab",name="Wanted",exact=False).click()
     expect(panel).to_have_count(0)
     expect(page.get_by_role("searchbox",name="Filter",exact=True)).to_be_visible()
     page.get_by_role("tab",name="Queue",exact=False).click()
@@ -181,7 +181,7 @@ def check(browser, base, width):
     state["kind"] = "key"
     page.goto("about:blank")
     page.goto(base + "/activity#tab=storage")
-    expect(page.get_by_role("tab",name="Download history" if width >= 901 else "History",exact=True)).to_be_visible()
+    expect(page.get_by_role("tab",name="Queue",exact=False)).to_be_visible()
     expect(tab).to_have_count(0)
     assert len(reads) == count
     for grant in ("library","all"):

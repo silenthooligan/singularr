@@ -1,0 +1,37 @@
+/* The history of the libraries: one list, newest first, and the names of a row's files. */
+.hi-bar .mq-inputwrap { margin-inline-start: auto; }
+.hi-chips { flex-wrap: wrap; gap: 6px; }
+.hi-from { gap: 5px; }
+.hi-from b { font-weight: 550; }
+.hi-panel[aria-busy="true"] [data-rows] { opacity: .6; }
+.hi-detail { margin-block: 0 var(--s4); overflow-wrap: anywhere; }
+.hi-files { display: grid; gap: var(--s3); margin: 0; padding: 0; list-style: none; }
+.hi-files li { display: grid; gap: 3px; min-inline-size: 0; padding-block-end: var(--s3); border-block-end: 1px solid var(--line); }
+.hi-files li:last-child { border: 0; }
+.hi-files code { color: var(--text); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.hi-to { display: flex; gap: 6px; align-items: baseline; min-inline-size: 0; }
+.hi-to .mq-icon { flex: none; color: var(--text-3); transform: translateY(2px); }
+/* Two lines of a long name, the whole of it in the row's details. */
+.hi-line { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
+/* On a desktop the sidebar leads here and Downloads keeps its own tabs. */
+@media (min-width: 901px) {
+  [data-view-tab="history"] :is(.mq-tabrow, .mq-head-actions, .mq-head-meta) { display: none; }
+  .mq-tabrow [data-tab="history"] { display: none; }
+  .hi-panel .mq-table { table-layout: fixed; }
+}
+@media (max-width: 900px) {
+  .hi-bar .mq-inputwrap { margin-inline-start: 0; inline-size: 100%; }
+  .hi-chips { flex-wrap: nowrap; inline-size: 100%; overflow-x: auto; scrollbar-width: none; }
+  .hi-chips::-webkit-scrollbar { display: none; }
+  .hi-chips .mq-chip { flex: none; }
+}
+/* On a phone the time, the way and the quality share one line under the title. */
+@media (max-width: 720px) {
+  .hi-panel .mq-table tbody tr[data-id] { display: flex; flex-wrap: wrap; gap: 4px 0; }
+  .hi-panel .mq-table td.m-main { order: 0; flex: 1 1 calc(100% - 130px); }
+  .hi-panel .mq-table td.m-side { order: 1; flex: none; }
+  .hi-panel .mq-table td.m-sub { order: 2; flex: none; padding-inline-start: 43px; color: var(--text-2); font-size: var(--fs-sm); }
+  .hi-panel .mq-table td.m-sub:empty { display: none; }
+  .hi-panel .mq-table td.m-sub ~ td.m-sub { padding-inline-start: 0; }
+  .hi-panel .mq-table td.m-sub ~ td.m-sub:not(:empty)::before { content: "·"; padding-inline: 6px; }
+}

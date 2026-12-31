@@ -14,7 +14,6 @@
   /* No longer in motion: a torrent that seeds, a usenet download its client is done with, a download whose import
      was refused. */
   const done = q => ['seeding', 'completed', 'failed', 'refused'].includes(q.stage);
-  const EVENT = { grabbed: ['Grabbed', 'info'], imported: ['Imported', 'ok'], upgraded: ['Upgraded', 'ok'], processed: ['Processed', 'proc'], failed: ['Failed', 'bad'], removed: ['Removed', 'mute'] };
   const epLine = x => (x.episode ? html`<span class="mq-cell-two"><b class="mq-coord">${fmt.ep(x.episode.season, x.episode.number)}</b><small>${x.episode.title || ''}</small></span>` : x.pack ? html`<span class="mq-cell-two"><b style="font-weight:550">Season ${x.pack.season}</b><small>Full season</small></span>` : '');
   const epText = x => (x.episode ? `${fmt.ep(x.episode.season, x.episode.number)} ${x.episode.title || ''}` : x.pack ? `Season ${x.pack.season}` : '');
   /* A removal is about one copy of a download. Keep the normal stage and any import reason intact. */
@@ -435,7 +434,7 @@
   // exact attempt and import before offering any existing recovery action.
   async function deliveryDrawer(act) {
     if (!MQ.delivery.enabled() || !Number.isSafeInteger(act) || act < 1) return;
-    const drawer = MQ.drawer({wide:true, title:'Delivery details', sub:'Download history',
+    const drawer = MQ.drawer({wide:true, title:'Delivery details', sub:'History',
       body:html`<div data-attempt role="status">Reading delivery…</div>`,
       foot:html`<span data-recovery-actions class="mq-row"></span><button class="mq-btn" type="button" data-refresh-delivery>Refresh status</button>
         <span class="mq-spacer"></span><button class="mq-btn" type="button" data-close>Close</button>`,
@@ -502,29 +501,6 @@
     await refresh();
   }
   let refreshHistory = () => {};
-  function historyColumns(kind) {
-    return [
-      { key: 'at', label: 'Date', type: 'rel', always: true, width: '96px', cls: 'c-dim', m: 'sub' },
-      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, m: 'main', value: r => r.title.title, width: '26%', render: r => MQ.titleCell(r.title, r.group || '') },
-      kind === 'show' && { key: 'episode', label: 'Episode', m: 'sub', value: r => epText(r), render: epLine },
-      { key: 'event', label: 'Event', value: r => r.label || (EVENT[r.event] || [r.event])[0], render: r => { const e = r.delivery ? [r.label,r.tone] : EVENT[r.event] || [r.event, 'mute']; return html`<span class="mq-state" data-tone="${e[1]}"><span class="mq-dot"></span>${e[0]}</span>`; } },
-      { key: 'quality', label: 'Quality', value: r => fmt.quality(r.quality), render: r => (r.from ? html`<span class="mq-inline" style="gap:5px"><span class="muted">${fmt.quality(r.from)}</span>${icon('right', 'mq-icon--sm')}<b style="font-weight:550">${fmt.quality(r.quality)}</b></span>` : fmt.quality(r.quality)) },
-      { key: 'source', label: 'Source', cls: 'hide-lg c-dim' },
-      { key: 'detail', label: 'Detail', cls: 'hide-md c-dim', sort: false },
-      { key: 'size', label: 'Size', type: 'size', cls: 'hide-lg' },
-    ].filter(Boolean);
-  }
-  function historyDrawer(h) {
-    if (h.delivery) { MQ.hash.set({delivery:h.delivery.act}); return; }
-    const e = EVENT[h.event] || [h.event, 'mute'];
-    MQ.drawer({
-      title: h.title.title, sub: MQ.join([h.kind === 'show' ? epText(h) : h.title.year, fmt.datetime(h.at)], raw(' · ')), art: MQ.art(h.title.poster, 'w154', h.title.title),
-      head: html`<div class="mq-row" style="margin-top:6px"><span class="mq-badge" data-tone="${e[1]}">${e[0]}</span></div>`,
-      body: html`<h4>Details</h4><p>${h.detail || ''}</p><div style="margin-top:12px">${MQ.kv([['Quality', h.from ? `${fmt.quality(h.from)} to ${fmt.quality(h.quality)}` : fmt.quality(h.quality)], ['Source', h.source], ['Release group', h.group], ['Size', fmt.size(h.size)], ['Date', fmt.datetime(h.at)]])}</div>`,
-      foot: html`<a class="mq-btn" href="${MQ.to('journal', null, { q: h.title.title })}">${icon('journal', 'mq-icon--sm')}Open in Journal</a><span class="mq-spacer"></span><a class="mq-btn mq-btn--ghost" href="${MQ.link(h.title.id)}">Open title${icon('right', 'mq-icon--sm')}</a>`,
-      onClose: MQ.table.unmark,
-    });
-  }
 
   /* ------------------------------------------------------------------ wanted */
   function movieBacklog(host) {
@@ -777,7 +753,7 @@
   }
 
   /* A row of a library Singularr manages: its own schedule searches, not a manager. */
-  const ownRow = r => /^[hw]-singularr-/.test(r.id);
+  const ownRow = r => /^w-singularr-/.test(r.id);
   /* A wanted title with a release or air date still ahead: there is nothing to search for yet. */
   const notOut = w => w.why !== 'upgrade' && !!w.released && new Date(w.released) > MQ.now;
   /* Ask the managers to search for wanted movies and episodes: at most 50 at a time, one command per manager. */
@@ -799,10 +775,10 @@
     id: 'activity', title: MQ.downloadsLabel(),
     async render(root) {
       /* The page does not wait for its records. Live, each tab reads its own part of the activity record (queue,
-         history, wanted): the shown tab's first, the others after it, so a slow or failed part stays inside its tab
-         with its own Retry. The demo reads its whole sample at once. */
+         wanted): the shown tab's first, the others after it, so a slow or failed part stays inside its tab with its
+         own Retry. The history pages and searches at the server ([`MQ.history`]). The demo reads its sample at once. */
       const live = MQ.live;
-      const data = live ? { queue: [], history: [], wanted: [] } : await MQ.data('activity.json');
+      const data = live ? { queue: [], wanted: [] } : await MQ.data('activity.json');
       /* What the processing services did and are doing: read when the installation has one. */
       const proc = MQ.proc ? await MQ.proc.summary() : null;
       /* Runs are read when their tab opens: the page does not wait for them. */
@@ -815,7 +791,7 @@
         return MQ.join([queueRead ? `${moving} active` : '', queueRead && attention ? `${attention} need attention` : '', queueRead && speed ? fmt.speed(speed) : '', proc?.counts?.open ? `${proc.counts.open} processing` : ''], ', ');
       };
       root.innerHTML = String(html`<div class="mq-wrap">
-        <header class="mq-head"><h1>${MQ.downloadsLabel()}<span class="mq-head-meta">${headMeta()}</span></h1>
+        <header class="mq-head"><h1><span data-heading>${MQ.downloadsLabel()}</span><span class="mq-head-meta">${headMeta()}</span></h1>
           <div class="mq-head-actions"><button class="mq-btn mq-btn--ghost" data-jump-requests hidden>Viewer requests</button>${MQ.act('Search missing', { icon: 'search', needs: 'manager' })}${MQ.act('Pause all', { icon: 'pause', ghost: true, needs: 'downloads' })}</div></header>
         <div class="mq-kindbar" id="kind"></div>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title, release, indexer" aria-label="Filter"></div></div>
@@ -963,13 +939,6 @@
           summary: rows => { const sp = rows.reduce((n, q) => n + (q.speed || 0), 0); return [count(rows.filter(q => !q.attention && q.stage === 'downloading').length, 'downloading', 'downloading'), count(rows.filter(q => q.attention).length, 'needs attention', 'need attention'), sp ? fmt.speed(sp) : '']; },
           empty: { title: 'Queue is empty' },
         },
-        history: {
-          part: 'history', rows: data.history, dflt: 'all', api: 'GET /api/v1/activity/history',
-          chips: [['all', 'All', () => true], ...(MQ.delivery?.enabled() ? [['native','Singularr',h => !!h.delivery || ownRow(h)]] : []), ...Object.entries(EVENT).map(([k, v]) => [k, v[0], h => h.event === k, k === 'failed' ? 'bad' : ''])],
-          columns: historyColumns, sort: { key: 'at', dir: 'desc' }, onRow: historyDrawer, search: h => `${h.title.title} ${epText(h)} ${h.detail} ${h.source} ${h.quality} ${h.delivery?.downloadId || ''} ${h.label || ''}`, pageSize: 50,
-          summary: rows => { const last = rows.reduce((m, h) => (h.at > m ? h.at : m), ''); return [last ? `last event ${fmt.rel(last)}` : '', count(rows.filter(h => h.event === 'failed').length, 'failed', 'failed')]; },
-          empty: { title: 'No history' },
-        },
         wanted: {
           part: 'wanted', rows: data.wanted, dflt: 'all', api: 'GET /api/v1/activity/wanted',
           chips: [['all', 'Wanted now', w => !notOut(w)], ['missing', 'Missing', w => w.why === 'missing' && !notOut(w)], ['upgrade', 'Can be upgraded', w => w.why === 'upgrade'], ['later', 'Not released', notOut]],
@@ -1066,43 +1035,8 @@
       }
 
       /* A part of the record: read when its tab is shown or after the shown tab's part, and again on Retry. */
-      const WHAT = { queue: 'the queue', history: 'history', wanted: 'the wanted list', compared: 'the comparison' };
+      const WHAT = { queue: 'the queue', wanted: 'the wanted list', compared: 'the comparison' };
       /* After an act on a download, the queue is read again. */
-      if (MQ.delivery?.enabled()) {
-        const set = SETS.history;
-        // The deliveries below name these releases and files, with their steps.
-        set.elsewhere = /^h-singularr-(grab|file|failed)-/;
-        let epoch = 0;
-        const further = async () => {
-          if (set.loadingMore === epoch) return;
-          const started = epoch;
-          set.loadingMore = started;
-          try {
-            const {items,total} = await MQ.delivery.page({}, set.next);
-            if (started !== epoch) return;
-            const ids = new Set(set.rows.map(r => r.id));
-            set.rows.push(...items.map(MQ.delivery.row).filter(r => !ids.has(r.id)));
-            set.remaining = items.length ? Math.max(0,total - set.next * 50) : 0;
-            set.next++;
-            set.failed = false;
-          } catch { if (started === epoch) set.failed = true; }
-          finally { if (started === epoch) set.loadingMore = null; }
-        };
-        set.load = async () => { await further(); if (draw.tab === 'history') draw('history'); };
-        set.more = () => set.failed ? {text:'Singularr delivery history unavailable', button:'Try again'}
-          : set.remaining ? {text:set.remaining + ' older Singularr deliveries',button:'Load older'} : null;
-        set.start = async rows => {
-          ++epoch;
-          set.rows = rows;
-          set.next = 1;
-          await further();
-        };
-        refreshHistory = () => {
-          ++epoch;
-          if (set.pending) set.reload = true;
-          else loadPart(set);
-        };
-      }
       reread = () => { if (live && !SETS.queue.pending) loadPart(SETS.queue); };
       for (const set of Object.values(SETS)) if (set.part) set.state = live ? 'idle' : 'ready';
       let tabsCtl = null;
@@ -1133,20 +1067,11 @@
         if (SETS[draw.tab] === set) draw(draw.tab);
         set.pending = (async () => {
           try {
-            let rows;
-            try {
-              const answer = await MQ.fetchJson(`/activity/${set.part}`);
-              rows = answer?.[set.part];
-              if (!Array.isArray(rows)) throw Object.assign(new Error('Incomplete answer'), { kind: 'parse', url: `/api/v1/activity/${set.part}` });
-              if (set.elsewhere) rows = rows.filter(r => !set.elsewhere.test(r.id));
-              if (set.start) set.head = '';
-              set.take?.(answer);
-            } catch (error) {
-              if (!set.start) throw error;
-              rows = [];
-              set.head = html`<p role="status">Manager history unavailable. <button class="mq-btn mq-btn--sm" data-reload-history>Try again</button></p>`;
-            }
-            if (set.start && !set.reload) await set.start(rows);
+            const answer = await MQ.fetchJson(`/activity/${set.part}`);
+            let rows = answer?.[set.part];
+            if (!Array.isArray(rows)) throw Object.assign(new Error('Incomplete answer'), { kind: 'parse', url: `/api/v1/activity/${set.part}` });
+            if (set.elsewhere) rows = rows.filter(r => !set.elsewhere.test(r.id));
+            set.take?.(answer);
             // An import can start a reread before a simultaneous removal finishes.
             // Its older answer cannot restore a confirmed row or clear a pending one.
             if (version == null || version === queueVersion) {
@@ -1160,10 +1085,6 @@
             set.state = 'error'; set.error = e;
           }
           set.pending = null;
-          if (set.reload) {
-            set.reload = false;
-            return loadPart(set);
-          }
           countTabs();
           if (SETS[draw.tab] === set) draw(draw.tab);
         })();
@@ -1188,6 +1109,13 @@
         showReceipts();
       }
 
+      /* The history has its own place in a desktop's sidebar: there the page is the history's alone. */
+      function heading() {
+        const name = draw.tab === 'history' && matchMedia('(min-width: 901px)').matches ? 'History' : MQ.downloadsLabel();
+        $('[data-heading]', root).textContent = name;
+        $('.mq-wrap', root).dataset.viewTab = draw.tab;
+        document.title = `${name} · ${MQ.workspace?.name || 'Singularr'}`;
+      }
       function draw(tab) {
         const set = SETS[tab];
         const kind = MQ.hash.get('kind', 'all');
@@ -1202,8 +1130,9 @@
         };
         showBacklogs();
         view.hidden = backlog && !hasManagers;
-        q.parentElement.hidden = tab === 'storage';
-        $('#kind', root).hidden = tab === 'storage';
+        const apart = ['storage', 'history'].includes(tab);
+        q.parentElement.hidden = apart;
+        $('#kind', root).hidden = apart;
         if (view.hidden) {
           draw.tables = null; draw.kind = kind;
           draw.pick = () => { syncSearch(); showBacklogs(); };
@@ -1215,6 +1144,12 @@
           draw.tables = null; draw.pick = null; draw.kind = kind;
           view.onclick = null;
           if (!$('.sc-panel', view)) MQ.storageCheck.mount(view, Number(MQ.hash.get('requiredBytes')));
+          return;
+        }
+        if (tab === 'history') {
+          draw.tables = null; draw.pick = null; draw.kind = kind;
+          view.onclick = null;
+          if (!$('.hi-panel', view)) { const list = MQ.history.mount(view); refreshHistory = () => list.reload(); }
           return;
         }
         /* A part not read yet is asked for now; while it is on its way, or when it failed, the tab says so. */
@@ -1276,7 +1211,6 @@
           if (note) { more.dataset.view = chip[0]; more.dataset.words = words.join(' '); more.innerHTML = String(html`<span>${note.text}</span>${note.button ? html`<button class="mq-btn mq-btn--sm" data-load>${note.button}</button>` : ''}`); }
         };
         view.onclick = e => {
-          if (e.target.closest('[data-reload-history]')) { refreshHistory(); return; }
           const c = e.target.closest('[data-chip]'); if (c) { MQ.hash.set({ state: c.dataset.chip === set.dflt ? null : c.dataset.chip }); return; }
           if (e.target.closest('#clear')) { q.value = ''; MQ.hash.set({ q: null, state: null, kind: null, seriesPage: null, seriesChoice: null, seriesSeason: null, backlogPage: null }); return; }
           const only = e.target.closest('[data-only]'); if (only) { e.preventDefault(); MQ.hash.set({ kind: only.dataset.only }); scrollTo({ top: 0 }); return; }
@@ -1336,12 +1270,13 @@
       const wsc = MQ.workspace?.counts || {};
       tabsCtl = MQ.tabs.mount($('#tabs', root), [
         { id: 'queue', label: 'Queue', count: live ? wsc.queue ?? null : data.queue.filter(q => !done(q)).length, tone: (live ? wsc.attention : data.queue.some(q => q.attention)) ? 'bad' : '' },
-        { id: 'history', label: matchMedia('(min-width: 901px)').matches ? 'Download history' : 'History' },
+        { id: 'history', label: 'History' },
         { id: 'wanted', label: 'Wanted', count: live ? null : data.wanted.filter(w => !notOut(w)).length },
         moved && { id: 'compared', label: 'Compare' },
         MQ.storageCheck.available() && { id: 'storage', label: 'Storage' },
         proc && { id: 'processing', label: 'Processing', count: proc.counts?.open || 0, tone: proc.counts?.stuck ? 'warn' : '' },
-      ].filter(Boolean), tab => { if (draw.tab) MQ.hash.set({ state: null }); draw.tab = tab; draw(tab); });
+      ].filter(Boolean), tab => { if (draw.tab) MQ.hash.set({ state: null, by: null, library: null }); draw.tab = tab; heading(); draw(tab); });
+      matchMedia('(min-width: 901px)').addEventListener('change', heading);
       // A link from a queue drawer changes only the hash on the live page.
       function followDelivery() {
         const wanted = MQ.hash.get('delivery');
@@ -1358,7 +1293,7 @@
       if (live) {
         (async () => {
           if (SETS[draw.tab]?.pending) await SETS[draw.tab].pending;
-          for (const id of ['queue', 'history', 'wanted']) if (SETS[id].state === 'idle') await loadPart(SETS[id]);
+          for (const id of ['queue', 'wanted']) if (SETS[id].state === 'idle') await loadPart(SETS[id]);
         })();
       }
     },

@@ -341,61 +341,6 @@ pub fn gate_result(result: &str) -> &'static str {
 
 // The managers' lists -----------------------------------------------------------------------------
 
-/// A manager's history event in the client's words. Events the pages do not show (renames,
-/// ignored downloads) are `None`.
-pub fn history_event(event: &str) -> Option<&'static str> {
-    match event {
-        "grabbed" => Some("grabbed"),
-        "downloadFolderImported" | "movieFolderImported" | "seriesFolderImported" => {
-            Some("imported")
-        }
-        "downloadFailed" => Some("failed"),
-        "movieFileDeleted" | "episodeFileDeleted" => Some("removed"),
-        _ => None,
-    }
-}
-
-/// One history record as the folding reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event<'a> {
-    pub at: DateTime<Utc>,
-    pub title: Option<i64>,
-    pub episode: Option<(i32, i32)>,
-    pub event: &'a str,
-    pub reason: Option<&'a str>,
-    pub quality: Option<&'a str>,
-}
-
-/// What each record becomes: its event word and, for an upgrade, the quality it replaced.
-/// A file deleted because a better one came is folded into that import, which becomes
-/// `upgraded`; the deletion itself is dropped. Records are given newest first.
-pub fn fold_upgrades<'a>(records: &[Event<'a>]) -> Vec<Option<(&'static str, Option<&'a str>)>> {
-    let mut out: Vec<Option<(&'static str, Option<&'a str>)>> = records
-        .iter()
-        .map(|r| history_event(r.event).map(|e| (e, None)))
-        .collect();
-    for (i, r) in records.iter().enumerate() {
-        let is_upgrade_delete = history_event(r.event) == Some("removed")
-            && r.reason.is_some_and(|x| x.eq_ignore_ascii_case("upgrade"));
-        if !is_upgrade_delete {
-            continue;
-        }
-        // The import that replaced it: same title and episode, at most ten minutes apart.
-        let import = records.iter().enumerate().find(|(j, o)| {
-            *j != i
-                && out[*j].is_some_and(|(e, _)| e == "imported")
-                && o.title == r.title
-                && o.episode == r.episode
-                && (o.at - r.at).num_seconds().abs() <= 600
-        });
-        if let Some((j, _)) = import {
-            out[j] = Some(("upgraded", r.quality));
-            out[i] = None;
-        }
-    }
-    out
-}
-
 /// The last folder or file name of a path.
 pub fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
@@ -635,60 +580,6 @@ mod tests {
             !queue_done("downloading") && !queue_done("importing") && !queue_done("unassigned")
         );
         assert_eq!(stream("direct play"), "Direct play");
-    }
-
-    #[test]
-    fn a_deleted_file_and_the_import_that_replaced_it_are_one_upgrade() {
-        let at =
-            |m: i64| Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap() + Duration::minutes(m);
-        let records = [
-            Event {
-                at: at(1),
-                title: Some(7),
-                episode: Some((1, 4)),
-                event: "downloadFolderImported",
-                reason: None,
-                quality: Some("Bluray-1080p"),
-            },
-            Event {
-                at: at(0),
-                title: Some(7),
-                episode: Some((1, 4)),
-                event: "episodeFileDeleted",
-                reason: Some("Upgrade"),
-                quality: Some("HDTV-1080p"),
-            },
-            Event {
-                at: at(-30),
-                title: Some(7),
-                episode: Some((1, 4)),
-                event: "grabbed",
-                reason: None,
-                quality: Some("Bluray-1080p"),
-            },
-            Event {
-                at: at(-60),
-                title: Some(9),
-                episode: None,
-                event: "movieFileDeleted",
-                reason: Some("MissingFromDisk"),
-                quality: None,
-            },
-            Event {
-                at: at(-90),
-                title: Some(9),
-                episode: None,
-                event: "movieFileRenamed",
-                reason: None,
-                quality: None,
-            },
-        ];
-        let folded = fold_upgrades(&records);
-        assert_eq!(folded[0], Some(("upgraded", Some("HDTV-1080p"))));
-        assert_eq!(folded[1], None, "the deletion is part of the upgrade");
-        assert_eq!(folded[2], Some(("grabbed", None)));
-        assert_eq!(folded[3], Some(("removed", None)));
-        assert_eq!(folded[4], None, "a rename is not shown");
     }
 
     #[test]

@@ -37,7 +37,8 @@ change settings or behavior.
 - Jackett connects as an indexer manager with `JACKETT_URL` and `JACKETT_API_KEY`. All of its indexers can be searched, on request and by schedule.
 - A torrent from Prowlarr or Jackett that nobody shares is not taken.
 - Releases are found by every name TMDB lists for a title, however they write its accents, `&` or part number. An episode needs no year unless another known show has the same name.
-- **Wanted**, **History** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
+- **History** has its own place in the sidebar. One list shows what came into your libraries, what changed and what left: downloads, imports by hand, processing, cleanup, Radarr and Sonarr, and files somebody added, renamed or removed in the folders. Each row says how it came about. Filter by event, way and library, and load as far back as it goes.
+- **Wanted** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
 - **Notifications on this device** sends Singularr's notifications straight to a phone, tablet or computer, without Slack or another service. Turn each one on under **Settings → Notifications**. An iPhone or iPad needs Singularr on its Home Screen first. Messages are encrypted for the device.
 - Notifications tell what Singularr itself imported, upgraded or deleted, once per download, and which download needs a hand. **Download failed** is new in a channel's events.
 - The automatic search uses its daily searches for missing titles and files below the cutoff quality. A better score alone comes from new releases.
@@ -50,7 +51,7 @@ change settings or behavior.
 - A title keeps its genres, collection, dates and episode counts without Radarr or Sonarr, and the calendar shows what a library here monitors. TMDB gives them.
 - A title keeps the tags Radarr or Sonarr gave it when it moves. **Edit tags** on its page changes them, also those that protect its files from replacement.
 - A file keeps the release name, quality and group Radarr or Sonarr recorded after they are disconnected, and with them its score and its protection
-- The history of Radarr and Sonarr stays on **Downloads → History** after they are disconnected
+- The history of Radarr and Sonarr stays in **History** after they are disconnected
 - A title keeps its plays and the day it was added after the media server is disconnected, and a better file does not make it new
 - A library Singularr manages has its files read while Radarr or Sonarr stay connected beside it
 - New releases of the indexers in Prowlarr or Jackett are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.

@@ -268,7 +268,7 @@ def check(browser, base, width, observe=None):
         pending = page.get_by_role("region", name="Placed files")
         expect(pending).to_contain_text("Awaiting confirmation")
         expect(pending).to_contain_text("available once it was read there")
-        expect(pending.get_by_role("link", name="Download history · #38")).to_have_attribute(
+        expect(pending.get_by_role("link", name="History · #38")).to_have_attribute(
             "href", "/activity#tab=history&delivery=38")
         expect(pending).to_contain_text("Spanish · ASS · Forced · SDH")
         expect(pending.get_by_role("button", name="Copy file name")).to_have_attribute("data-copy", "Next.Extended.mkv")

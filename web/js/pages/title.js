@@ -972,7 +972,7 @@
         return html`<div><strong>${MQ.join([file.library, file.edition, episodes].filter(Boolean), ' · ')}</strong>
           ${copyableName(file.fileName, html`<span class="mono mq-copy-filename" title="${file.fileName}">${filenameText(file.fileName)}</span>`)}
           <span>Separate subtitles · ${Array.isArray(tracks) ? tracks.length ? tracks.map(trackWords).join(' / ') : 'None found' : 'Not checked'}</span>
-          ${history ? html`<a class="mq-link" href="${history}">Download history · #${file.deliveryAct}</a>` : ''}</div>`;
+          ${history ? html`<a class="mq-link" href="${history}">History · #${file.deliveryAct}</a>` : ''}</div>`;
       })}
     </section>`;
   }

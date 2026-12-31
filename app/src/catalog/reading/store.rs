@@ -6,6 +6,7 @@
 //! than half of its files: a share that is not mounted leaves an empty folder behind.
 
 use super::facts::{Facts, READER, Unread};
+use super::outside::{self, Seen};
 use super::walk::{Found, Walk};
 use super::{Library, ReadingDeps};
 use crate::catalog::defined::HERE;
@@ -131,7 +132,7 @@ fn same(k: &Known, f: &Found) -> bool {
     k.size_bytes == f.size && k.modified_at == f.modified
 }
 
-fn within(folder: &str, path: &str) -> bool {
+pub(super) fn within(folder: &str, path: &str) -> bool {
     path.strip_prefix(trimmed(folder))
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
@@ -195,6 +196,9 @@ pub async fn apply(
     let mut kept: Vec<String> = Vec::new();
     // The names at the top that were read, as paths.
     let mut tops: Vec<String> = Vec::new();
+    // The library's folders without a complete reading before this one: what is in them came to
+    // be known, not to be there.
+    let mut new_places: Vec<String> = Vec::new();
     for place in places {
         let read = match place.read {
             Ok(read) => read,
@@ -208,6 +212,9 @@ pub async fn apply(
         let folder = trimmed(&place.folder);
         let first = !stored.contains_key(&place.folder);
         let now = read.walk.files.len();
+        if first {
+            new_places.push(folder.to_string());
+        }
         if only.is_none() {
             let before = known.iter().filter(|k| within(folder, &k.path)).count();
             let before = if first && before == 0 {
@@ -251,6 +258,10 @@ pub async fn apply(
             .bind(&read.inode)
             .execute(&mut *tx)
             .await?;
+            if first {
+                let bytes = read.walk.files.iter().map(|f| f.size).sum();
+                outside::first(&mut tx, &library.id, folder, now, bytes).await?;
+            }
         }
         for name in only.into_iter().flatten() {
             let top = super::walk::under(folder, name);
@@ -329,6 +340,47 @@ pub async fn apply(
             file_releases::renamed(&mut tx, title, &k.path, &f.path).await?;
         }
     }
+    let seen: Vec<Seen<'_>> = add
+        .iter()
+        .map(|r| (r, "found"))
+        // Written to again and as large as before says nothing happened.
+        .chain(change.iter().filter(|r| r.other).map(|r| (r, "changed")))
+        .filter(|(r, what)| {
+            *what == "found" || by_path.get(r.path).is_some_and(|k| k.size_bytes != r.size)
+        })
+        .map(|(r, what)| Seen {
+            what,
+            folder: r.folder,
+            season: r.season,
+            path: r.path,
+            to: None,
+            size: r.size,
+        })
+        .chain(moved.iter().map(|(k, f)| Seen {
+            what: "renamed",
+            folder: &f.folder,
+            season: k.season,
+            path: &k.path,
+            to: Some(&f.path),
+            size: f.size,
+        }))
+        .chain(
+            // Those of a folder that is no longer the library's are still where they were.
+            gone.iter()
+                .filter(|k| library.folders.iter().any(|(_, f)| within(f, &k.path)))
+                .map(|k| Seen {
+                    what: "gone",
+                    folder: &k.folder,
+                    season: k.season,
+                    path: &k.path,
+                    to: None,
+                    size: k.size_bytes,
+                }),
+        )
+        .filter(|s| !new_places.iter().any(|p| within(p, s.to.unwrap_or(s.path))))
+        .collect();
+    outside::note(&mut tx, &library.id, &seen).await?;
+    outside::name(&mut tx, &library.id).await?;
     tidy(&mut tx, library).await?;
     if first {
         // A file the catalog knows came when it says; any other, when it was last written to.

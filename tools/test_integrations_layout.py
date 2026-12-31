@@ -329,7 +329,7 @@ def check(browser, base, width):
         expect(page.locator("[data-missing-service]")).to_contain_text("retired-client")
         expect(page.locator(".sv-inspector")).to_be_hidden()
         expect(page.locator('[data-pick][aria-pressed=true]')).to_have_count(0)
-        back = page.get_by_role("link", name="Back to download history", exact=True)
+        back = page.get_by_role("link", name="Back to history", exact=True)
         assert "delivery=35" in back.get_attribute("href")
         page.locator("[data-pick]").first.click()
         expect(page.locator("[data-missing-service]")).to_be_hidden()

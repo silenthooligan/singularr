@@ -621,6 +621,109 @@ async fn a_linked_section_hands_its_files_over_and_keeps_the_plays() {
     fx.db.drop_db().await;
 }
 
+/// What the readings found that others did: the kind of change and the number of files.
+pub(super) async fn outside(fx: &Fx) -> Vec<(String, i32)> {
+    sqlx::query_as("SELECT what, count FROM library_outside_changes ORDER BY id")
+        .fetch_all(fx.pool())
+        .await
+        .unwrap()
+}
+
+/// What others do in the library's folders has its row: a folder's first reading is one, then each
+/// title's files that came, got another name, were replaced or went, with the title.
+#[tokio::test]
+async fn what_others_do_in_a_library_is_in_its_history() {
+    let Some(fx) = two_films("read_outside").await else {
+        return;
+    };
+    let app = routes::router(fx.st.clone());
+    let films = fx.movies.join("Films");
+    let seen = async || {
+        let all = get_ok(&app, "/api/v1/activity/history?by=outside").await;
+        all["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let of = |v: &Value| v.as_str().unwrap_or("-").to_string();
+                (of(&r["event"]), of(&r["title"]["id"]), r["files"].clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = ("read".to_string(), "-".to_string(), Value::Null);
+    assert_eq!(
+        seen().await,
+        std::slice::from_ref(&first),
+        "one row, not one for each file"
+    );
+    read(&fx).await;
+    assert_eq!(seen().await.len(), 1, "nothing happened");
+
+    // A disc somebody ripped, and a file written to again that is as large as before.
+    fx.recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/movie/4245?",
+        200,
+        &json!({"id": 4245, "title": "Third Film", "release_date": "1999-05-01",
+                "original_language": "en"})
+        .to_string(),
+    );
+    held(&films.join("Third Film (1999) {tmdb-4245}/ripped.mkv"), 24);
+    aged(&films.join("Long Film (1999) {tmdb-4244}/two.mkv"), 12);
+    read(&fx).await;
+    let found = (
+        "found".to_string(),
+        "movie-4245".to_string(),
+        json!([{"name": "ripped.mkv"}]),
+    );
+    assert_eq!(seen().await, [found.clone(), first.clone()]);
+
+    // Another name, another content, and gone with its folder: the title stays with the row.
+    let disc = films.join("Third Film (1999) {tmdb-4245}");
+    std::fs::rename(disc.join("ripped.mkv"), disc.join("Third Film.mkv")).unwrap();
+    titled(
+        &films.join("Long Film (1999) {tmdb-4244}/two.mkv"),
+        &"longer ".repeat(400),
+    );
+    std::fs::remove_dir_all(films.join("Fixture Film (1999) {tmdb-4242}")).unwrap();
+    read(&fx).await;
+    let mut now = seen().await;
+    now.truncate(3);
+    now.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        now,
+        [
+            (
+                "changed".to_string(),
+                "movie-4244".to_string(),
+                json!([{"name": "two.mkv"}])
+            ),
+            (
+                "removed".to_string(),
+                "movie-4242".to_string(),
+                json!([{"name": "one.mkv"}])
+            ),
+            (
+                "renamed".to_string(),
+                "movie-4245".to_string(),
+                json!([{"name": "ripped.mkv", "to": "Third Film.mkv"}])
+            ),
+        ]
+    );
+    // A folder that is no longer the library's lost nothing.
+    let before = outside(&fx).await.len();
+    sqlx::raw_sql(
+        "UPDATE defined_libraries SET definition=jsonb_set(definition,'{destinations}','[]'),
+             revision=revision+1",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    read(&fx).await;
+    assert_eq!(outside(&fx).await.len(), before);
+    fx.db.drop_db().await;
+}
+
 #[tokio::test]
 async fn an_import_ends_in_the_library_without_a_media_server() {
     let Some((fx, _top, _worker)) = with_worker("read_import").await else {
@@ -668,6 +771,24 @@ async fn an_import_ends_in_the_library_without_a_media_server() {
             .await
             .unwrap();
     assert_eq!(due, [4242], "the imported movie alone is read again");
+    // What Singularr put there is its import, never a file from outside.
+    assert_eq!(outside(&fx).await, [("read".to_string(), 1)]);
+    let history = get_ok(&routes::router(fx.st.clone()), "/api/v1/activity/history").await;
+    let words: Vec<(&str, &str)> = history["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["event"].as_str().unwrap(), r["by"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        words,
+        [
+            ("imported", "download"),
+            ("grabbed", "download"),
+            ("read", "outside")
+        ],
+        "{history:#}"
+    );
     // The next reading of the whole library finds nothing new.
     let events = kinds(fx.pool(), 0).await.len();
     let report = read(&fx).await;

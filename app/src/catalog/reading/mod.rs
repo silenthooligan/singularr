@@ -11,6 +11,7 @@
 pub mod facts;
 pub mod names;
 mod naming;
+mod outside;
 pub mod owner;
 mod publish;
 mod store;

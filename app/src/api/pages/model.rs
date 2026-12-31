@@ -66,14 +66,12 @@ pub struct LibraryTable {
 
 // Activity ----------------------------------------------------------------------------------------
 
-/// The answer of `GET /api/v1/activity/queue`, `/history` and `/wanted`: the part asked for,
-/// each row with its kind; the other parts are absent.
+/// The answer of `GET /api/v1/activity/queue` and `/wanted`: the part asked for, each row with its
+/// kind; the other part is absent.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct Activity {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<Vec<QueueRow>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub history: Option<Vec<HistoryRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wanted: Option<Vec<WantedRow>>,
 }
@@ -318,7 +316,26 @@ pub struct TimelineStep {
     pub detail: String,
 }
 
-/// One record of a manager's history, or of what Singularr did itself.
+/// One page of the history, newest first.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct HistoryPage {
+    pub history: Vec<HistoryRow>,
+    /// What to ask for the next page with, as `before`. None: these were the last rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// A file a row is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct HistoryFile {
+    pub name: String,
+    /// Its name since then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+/// One thing that happened to a library: what Singularr did, what others did in its folders, or a
+/// record of a manager's history.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct HistoryRow {
     /// `h-<integration>-<the manager's record id>`, or `h-singularr-<what>-<its id>`.
@@ -328,8 +345,19 @@ pub struct HistoryRow {
     pub title: TitleCard,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub episode: Option<EpisodeLine>,
-    /// `grabbed`, `imported`, `upgraded`, `processed`, `failed` or `removed`.
+    /// `grabbed`, `imported`, `upgraded`, `processed`, `changed`, `renamed`, `moved`, `removed`,
+    /// `restored`, `found`, `read` (a folder's first reading), `taken` (a library taken over from a
+    /// manager), `returned` (and given back) or `failed`.
     pub event: String,
+    /// How it came about: `download`, `person` (by hand), `flow`, `cleanup`, `outside` (not by
+    /// Singularr) or `manager`.
+    pub by: String,
+    /// The manager's or the flow's name, or the cleanup rule's reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The library's name, of a library Singularr manages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
     /// The manager's quality name: `WEBDL-1080p`.
     pub quality: Option<String>,
     /// For an upgrade: the quality of the file it replaced.
@@ -337,12 +365,18 @@ pub struct HistoryRow {
     pub from: Option<String>,
     pub source: Option<String>,
     pub detail: String,
+    /// The files, at most 50 of them, of a row about several or with a new name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<HistoryFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexer: Option<String>,
+    /// The delivery it belongs to (`GET /api/v1/activity/deliveries?act=`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub act: Option<i64>,
 }
 
 /// One entry of a manager's wanted lists, or of what a library Singularr manages wants.

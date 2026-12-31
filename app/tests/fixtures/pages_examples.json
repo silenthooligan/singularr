@@ -907,7 +907,9 @@
      "title": "Max Verstappen: Whatever It Takes",
      "year": 2020,
      "ratingSources": []
-    }
+    },
+    "by": "manager",
+    "via": "Sonarr"
    },
    {
     "at": "2026-11-19T21:48:00Z",
@@ -934,7 +936,9 @@
      "title": "Band of Brothers",
      "year": 2001,
      "ratingSources": []
-    }
+    },
+    "by": "manager",
+    "via": "Sonarr"
    },
    {
     "at": "2026-11-22T23:45:00Z",
@@ -961,7 +965,91 @@
      "title": "The Expanse",
      "year": 2015,
      "ratingSources": []
-    }
+    },
+    "by": "manager",
+    "via": "Sonarr"
+   },
+   {
+    "kind": "show",
+    "title": {
+     "id": "show-3797",
+     "kind": "show",
+     "poster": "/4zTDeRJxdMqH3Si2fIZjQi44k17.jpg",
+     "rating": 7.6,
+     "state": "partial",
+     "title": "Life (2007)",
+     "year": 2007
+    },
+    "quality": "1080p WEBRip",
+    "source": "WEBRip",
+    "size": 2260034654,
+    "id": "h-s3",
+    "at": "2026-11-22T13:16:40Z",
+    "event": "renamed",
+    "by": "person",
+    "detail": "3 files renamed",
+    "library": "Shows",
+    "files": [
+     {
+      "name": "life.s01e01.1080p.mkv",
+      "to": "Life - S01E01.mkv"
+     },
+     {
+      "name": "life.s01e02.1080p.mkv",
+      "to": "Life - S01E02.mkv"
+     },
+     {
+      "name": "life.s01e03.1080p.mkv",
+      "to": "Life - S01E03.mkv"
+     }
+    ]
+   },
+   {
+    "kind": "movie",
+    "title": {
+     "id": null,
+     "kind": "movie",
+     "poster": null,
+     "rating": null,
+     "ratingSources": [],
+     "state": null,
+     "title": "Movies",
+     "year": null
+    },
+    "id": "h-s8",
+    "at": "2026-11-21T14:22:06Z",
+    "event": "read",
+    "by": "outside",
+    "detail": "4470 files in /media/movies",
+    "library": "Movies"
+   },
+   {
+    "kind": "show",
+    "title": {
+     "id": "show-3797",
+     "kind": "show",
+     "poster": "/4zTDeRJxdMqH3Si2fIZjQi44k17.jpg",
+     "rating": 7.6,
+     "state": "partial",
+     "title": "Life (2007)",
+     "year": 2007
+    },
+    "quality": "1080p WEBRip",
+    "source": "WEBRip",
+    "size": 2477657010,
+    "id": "h-s10",
+    "at": "2026-11-21T05:56:11Z",
+    "event": "imported",
+    "by": "download",
+    "detail": "Life (2007) - S01E02 - Tear Asunder [WEBRip-1080p][EAC3 5.1][x265].mkv into /media/shows/Life (2007) {tvdb-80352}/Season 01",
+    "library": "Shows",
+    "group": null,
+    "episode": {
+     "number": 2,
+     "season": 1,
+     "title": "Tear Asunder"
+    },
+    "act": 41207
    }
   ],
   "wanted": [

@@ -50,14 +50,6 @@
     if (d.acceptedAt) return ['Accepted','info','Waiting for a download report.'];
     return [d.sentAt ? 'Sent' : 'Pending', 'info', 'Waiting for the client to confirm the job.'];
   }
-  function row(d) {
-    const [label,tone] = status(d);
-    return {id:'delivery-' + d.act, delivery:d, at:latest(d), kind:d.kind,
-      title:{id:titleId(d), title:d.title, kind:d.kind},
-      episode:d.episodes.length === 1 ? {season:d.season,number:d.episodes[0]} : null,
-      source:d.client, detail:d.release, event:tone === 'bad' ? 'failed' : imported(d) ? 'imported' : 'delivery',
-      label, tone};
-  }
   const words = {import_started:'Import started', found:'Found', examined:'Files examined', matched:'Matched', unmatched:'No match',
     decided:'Profile checked', named:'Destination selected', placing:'Placement started', placed:'Placement recorded',
     failed:'Import failed', refused:'Import refused', cancelled:'Import canceled', not_needed:'No import needed',
@@ -92,7 +84,7 @@
         ${d.checkedAt ? html`<small>Connection checked · ${fmt.datetime(d.checkedAt)}</small>` : ''}
         ${d.availableAt ? '' : html`<small>Availability unconfirmed</small>`}${trail(d)}` : ''}
       <nav>${full && d.intent ? html`<a class="mq-link" href="${MQ.to('requests', null, {kind:d.kind, id:'native-' + d.intent})}">Request #${d.intent}</a>` : ''}
-        ${full ? '' : html`<a class="mq-link" href="${historyLink(d)}">Download history · #${d.act}</a>`}
+        ${full ? '' : html`<a class="mq-link" href="${historyLink(d)}">History · #${d.act}</a>`}
         <a class="mq-link" href="${MQ.to('title',{id},{at:'library'})}">Files</a>
         <a class="mq-link" href="${MQ.to('stats', null, watch)}">${single ? fmt.ep(d.season, d.episodes[0]) + ' watch history' : d.kind === 'show' ? 'Show watch history' : 'Watch history'}</a>
       </nav></section>`;
@@ -107,5 +99,5 @@
         ${total > items.length ? html`<small>Showing the latest ${items.length} of ${total} attempts.</small>` : ''}`);
     } catch { host.textContent = 'Delivery history unavailable.'; }
   }
-  MQ.delivery = {enabled, page, row, summary, attach, service, status};
+  MQ.delivery = {enabled, page, summary, attach, service, status};
 })();

@@ -3033,16 +3033,90 @@
         "tags": [
           "pages"
         ],
-        "summary": "Activity's history: the managers' and what Singularr did itself, newest first, at most 500 rows,\nan upgrade as one row. Each row says whether it is a movie or a show.",
+        "summary": "What happened to the libraries, newest first: what Singularr did, what others did in the folders\nof the libraries it manages, and the managers' history, an upgrade as one row. `next` asks for\nthe page after, as `before` with the same filters.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "activity_history",
+        "parameters": [
+          {
+            "name": "what",
+            "in": "query",
+            "description": "What happened: one or several of the event words, comma-separated.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "description": "How it came about: `download`, `person`, `flow`, `cleanup`, `outside`, `manager`, or a\nmanager's id.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "library",
+            "in": "query",
+            "description": "A library Singularr manages. A manager does not say which library a record is about.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "`movie` or `show`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Words of the title, the release or the file names; `S01E02` for an episode.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `next` of the page before.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Rows, 1 to 500. Without it: 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "`{history}`",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Activity"
+                  "$ref": "#/components/schemas/HistoryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -25852,17 +25926,8 @@
       },
       "Activity": {
         "type": "object",
-        "description": "The answer of `GET /api/v1/activity/queue`, `/history` and `/wanted`: the part asked for,\neach row with its kind; the other parts are absent.",
+        "description": "The answer of `GET /api/v1/activity/queue` and `/wanted`: the part asked for, each row with its\nkind; the other part is absent.",
         "properties": {
-          "history": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "$ref": "#/components/schemas/HistoryRow"
-            }
-          },
           "queue": {
             "type": [
               "array",
@@ -36924,6 +36989,25 @@
           }
         }
       },
+      "HistoryFile": {
+        "type": "object",
+        "description": "A file a row is about.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its name since then."
+          }
+        }
+      },
       "HistoryItem": {
         "type": "object",
         "description": "One event of a title's history.",
@@ -36996,21 +37080,56 @@
           }
         }
       },
+      "HistoryPage": {
+        "type": "object",
+        "description": "One page of the history, newest first.",
+        "required": [
+          "history"
+        ],
+        "properties": {
+          "history": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoryRow"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to ask for the next page with, as `before`. None: these were the last rows."
+          }
+        }
+      },
       "HistoryRow": {
         "type": "object",
-        "description": "One record of a manager's history, or of what Singularr did itself.",
+        "description": "One thing that happened to a library: what Singularr did, what others did in its folders, or a\nrecord of a manager's history.",
         "required": [
           "id",
           "at",
           "kind",
           "title",
           "event",
+          "by",
           "detail"
         ],
         "properties": {
+          "act": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The delivery it belongs to (`GET /api/v1/activity/deliveries?act=`)."
+          },
           "at": {
             "type": "string",
             "format": "date-time"
+          },
+          "by": {
+            "type": "string",
+            "description": "How it came about: `download`, `person` (by hand), `flow`, `cleanup`, `outside` (not by\nSingularr) or `manager`."
           },
           "detail": {
             "type": "string"
@@ -37027,7 +37146,14 @@
           },
           "event": {
             "type": "string",
-            "description": "`grabbed`, `imported`, `upgraded`, `processed`, `failed` or `removed`."
+            "description": "`grabbed`, `imported`, `upgraded`, `processed`, `changed`, `renamed`, `moved`, `removed`,\n`restored`, `found`, `read` (a folder's first reading), `taken` (a library taken over from a\nmanager), `returned` (and given back) or `failed`."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoryFile"
+            },
+            "description": "The files, at most 50 of them, of a row about several or with a new name."
           },
           "from": {
             "type": [
@@ -37055,6 +37181,13 @@
           "kind": {
             "type": "string"
           },
+          "library": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The library's name, of a library Singularr manages."
+          },
           "quality": {
             "type": [
               "string",
@@ -37077,6 +37210,13 @@
           },
           "title": {
             "$ref": "#/components/schemas/TitleCard"
+          },
+          "via": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The manager's or the flow's name, or the cleanup rule's reason."
           }
         }
       },
