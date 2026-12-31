@@ -321,33 +321,9 @@ pub async fn examine(
     {
         return Ok(Exam::Incomplete);
     }
-    let root_path = PathBuf::from(root);
-    for f in files.iter_mut().filter(|f| f.kind == "video") {
-        let path = below(content, &f.relative, one_file);
-        match read_video(&root_path, &path).await? {
-            Read::Video {
-                size,
-                version,
-                links,
-                print,
-                probed,
-                settled,
-            } => {
-                // A tool still unpacks it: a cut-off video reads well up to where it ends.
-                if torrent && archives > 0 && !settled {
-                    return Ok(Exam::Incomplete);
-                }
-                f.size_bytes = Some(size);
-                f.version = Some(version);
-                f.links = links;
-                f.print = Some(print);
-                f.probe = serde_json::to_value(&probed).ok();
-                f.state = "examined".to_string();
-            }
-            Read::Unreadable => f.refuse(UNREADABLE),
-            Read::Container(name) => f.refuse(&off_list(name.as_deref())),
-            Read::Changed => return Ok(Exam::Incomplete),
-        }
+    let unpacking = torrent && archives > 0;
+    if !read_videos(root, &mut files, unpacking).await? {
+        return Ok(Exam::Incomplete);
     }
     // A video under a fifth of the longest one's running time is a sample.
     let longest = files
@@ -363,6 +339,50 @@ pub async fn examine(
             f.kind = "sample".to_string();
         }
     }
+    Ok(judged(files))
+}
+
+/// Read each video listed. `false`: one is not done, for it changed while it was read or, with
+/// `settled_only`, was written to within the last minute.
+async fn read_videos(root: &str, files: &mut [FileRow], settled_only: bool) -> io::Result<bool> {
+    let prefix = format!("{root}/");
+    let root_path = PathBuf::from(root);
+    for f in files
+        .iter_mut()
+        .filter(|f| f.kind == "video" && f.state == "listed")
+    {
+        let path = f.source.strip_prefix(&prefix).unwrap_or(&f.source);
+        match read_video(&root_path, path).await? {
+            Read::Video {
+                size,
+                version,
+                links,
+                print,
+                probed,
+                settled,
+            } => {
+                // It is still unpacked or copied: a cut-off video reads well up to where it ends.
+                if settled_only && !settled {
+                    return Ok(false);
+                }
+                f.size_bytes = Some(size);
+                f.version = Some(version);
+                f.links = links;
+                f.print = Some(print);
+                f.probe = serde_json::to_value(&probed).ok();
+                f.state = "examined".to_string();
+            }
+            Read::Unreadable => f.refuse(UNREADABLE),
+            Read::Container(name) => f.refuse(&off_list(name.as_deref())),
+            Read::Changed => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// What the files read come to: every other one set aside, and refused whole when no video is
+/// left.
+fn judged(mut files: Vec<FileRow>) -> Exam {
     for f in files.iter_mut() {
         if f.kind != "video" && f.state != "refused" {
             let why = skipped_why(&f.kind);
@@ -388,9 +408,141 @@ pub async fn examine(
         } else {
             NO_VIDEO.to_string()
         };
-        return Ok(Exam::Refused(why, files));
+        return Exam::Refused(why, files);
     }
-    Ok(Exam::Files(files))
+    Exam::Files(files)
+}
+
+/// The entries of one folder read for the files picked in it.
+const BESIDE: usize = 50_000;
+/// A picked file that is gone.
+pub const FILE_GONE: &str = "File removed";
+
+/// Examine the videos the owner picked in the folder `content` below `root`, by their paths in it,
+/// with the subtitles beside them. Nothing else of the folder is looked at: it may hold anything.
+pub async fn picked(root: &str, content: &str, picks: &[String]) -> io::Result<Exam> {
+    let listed = {
+        let (root, content, picks) = (root.to_string(), content.to_string(), picks.to_vec());
+        blocking(move || beside(&root, &content, &picks)).await??
+    };
+    let Some(mut files) = listed else {
+        return Ok(Exam::Missing);
+    };
+    if !read_videos(root, &mut files, true).await? {
+        return Ok(Exam::Incomplete);
+    }
+    Ok(judged(files))
+}
+
+fn joined(folder: &str, below: &str) -> String {
+    match (folder, below) {
+        ("", below) => below.to_string(),
+        (folder, "") => folder.to_string(),
+        (folder, below) => format!("{folder}/{below}"),
+    }
+}
+
+/// The picked videos and their subtitles as their folders list them. `None`: none is there.
+fn beside(root: &str, content: &str, picks: &[String]) -> io::Result<Option<Vec<FileRow>>> {
+    let at = Path::new(root);
+    let folder_of = |pick: &str| {
+        pick.rsplit_once('/')
+            .map_or("", |(folder, _)| folder)
+            .to_string()
+    };
+    let mut folders: Vec<String> = picks.iter().map(|p| folder_of(p)).collect();
+    folders.sort();
+    folders.dedup();
+    let mut found: Vec<(String, &'static str, u64)> = Vec::new();
+    let mut gone: Vec<&String> = picks.iter().collect();
+    for folder in &folders {
+        let Some(entries) = tree::list(at, &joined(content, folder), BESIDE)? else {
+            continue;
+        };
+        let file = |e: &tree::Entry| e.kind == EntryKind::File;
+        let videos = entries
+            .iter()
+            .filter(|e| file(e) && kind_of(&e.relative) == "video")
+            .count();
+        let mine: Vec<String> = picks
+            .iter()
+            .filter(|p| folder_of(p) == *folder)
+            .cloned()
+            .collect();
+        for pick in &mine {
+            let name = pick.rsplit('/').next().unwrap_or(pick);
+            if let Some(e) = entries.iter().find(|e| file(e) && e.relative == name) {
+                found.push((pick.clone(), "video", e.size));
+                gone.retain(|g| *g != pick);
+            }
+        }
+        let stems: Vec<String> = mine
+            .iter()
+            .map(|p| super::subtitles::names::stem(p).to_lowercase())
+            .collect();
+        // Beside other videos too, only what is named after one that was picked is its own.
+        let theirs = |relative: &str| {
+            videos <= 1
+                || stems.iter().any(|stem| {
+                    relative.split('/').any(|part| {
+                        part.to_lowercase()
+                            .strip_prefix(stem.as_str())
+                            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+                    })
+                })
+        };
+        let mut subtitles: Vec<(String, u64)> = entries
+            .iter()
+            .filter(|e| file(e))
+            .map(|e| (e.relative.clone(), e.size))
+            .collect();
+        for sub in entries.iter().filter(|e| {
+            e.kind == EntryKind::Folder
+                && ["subs", "sub", "subtitles"].contains(&e.relative.to_ascii_lowercase().as_str())
+        }) {
+            let below = joined(&joined(content, folder), &sub.relative);
+            if let Walked::Folder { entries, .. } = tree::walk(at, &below, 2, ENTRIES)? {
+                subtitles.extend(
+                    entries
+                        .into_iter()
+                        .filter(|e| e.kind == EntryKind::File)
+                        .map(|e| (format!("{}/{}", sub.relative, e.relative), e.size)),
+                );
+            }
+        }
+        for (relative, size) in subtitles {
+            if kind_of(&relative) == "subtitle"
+                && theirs(&relative)
+                && folders::valid_relative(&relative)
+            {
+                found.push((joined(folder, &relative), "subtitle", size));
+            }
+        }
+    }
+    if found.iter().all(|(_, kind, _)| *kind != "video") {
+        return Ok(None);
+    }
+    let row = |ordinal: usize, relative: &str, kind: &str, size: u64| {
+        FileRow::listed(
+            i32::try_from(ordinal).unwrap_or(i32::MAX),
+            relative,
+            &joined(root, &joined(content, relative)),
+            kind,
+            i64::try_from(size).unwrap_or(i64::MAX),
+        )
+    };
+    found.sort();
+    let mut files: Vec<FileRow> = found
+        .iter()
+        .enumerate()
+        .map(|(i, (relative, kind, size))| row(i, relative, kind, *size))
+        .collect();
+    for pick in gone {
+        let mut f = row(files.len(), pick, "video", 0);
+        f.refuse(FILE_GONE);
+        files.push(f);
+    }
+    Ok(Some(files))
 }
 
 /// What reading one video found.

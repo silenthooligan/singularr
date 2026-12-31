@@ -280,7 +280,7 @@ async fn a_season_is_matched_file_by_file() {
     let of = |ordinal: i32, episodes: &[i32]| json!({"ordinal": ordinal, "episodes": episodes});
     for (files, why) in [
         (json!([]), "Choose at least one file."),
-        (json!([of(99, &[1])]), "Choose a video of this download."),
+        (json!([of(99, &[1])]), "Choose a video of this import."),
         (json!([of(a, &[1]), of(a, &[2])]), "A file is named twice."),
         (
             json!([of(a, &[1, 2]), of(b, &[2])]),

@@ -2,8 +2,10 @@
 //! the downloads and the libraries.
 
 use super::model::{FileRow, ImportQuery, ImportRow};
+use crate::catalog::defined::ImportMode;
 use crate::core::model::Paging;
 use chrono::{DateTime, Utc};
+use singularr_platform::placement::Method;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 
 const IMPORT: &str = "SELECT i.id, i.grab_act_id, i.client, i.download_id, i.library_id,
@@ -11,7 +13,7 @@ const IMPORT: &str = "SELECT i.id, i.grab_act_id, i.client, i.download_id, i.lib
         i.edition, i.profile, i.request_id, i.intent_id, i.release, i.protocol, i.content_path,
         i.size_bytes, i.save_path, i.state, i.wait_class, i.wait_reason, i.waiting_since,
         i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why, i.replace_problem,
-        i.matched_by
+        i.matched_by, i.method, i.picked, i.by_names, i.origin
     FROM native_imports i";
 
 const FILE: &str = "SELECT f.import_id, f.ordinal, f.relative, f.source, f.size_bytes, f.version,
@@ -57,7 +59,7 @@ pub async fn start(conn: &mut PgConnection) -> Result<Vec<ImportRow>, sqlx::Erro
              i.episodes, i.edition, i.profile, i.request_id, i.intent_id, i.release, i.protocol,
              i.content_path, i.size_bytes, i.save_path, i.state, i.wait_class, i.wait_reason,
              i.waiting_since, i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why,
-             i.replace_problem, i.matched_by",
+             i.replace_problem, i.matched_by, i.method, i.picked, i.by_names, i.origin",
     )
     .fetch_all(conn)
     .await
@@ -73,8 +75,10 @@ pub async fn start_by_hand(
     let id: Option<i64> = sqlx::query_scalar(
         "INSERT INTO native_imports (client, download_id, download_added_at, library_id,
              library_revision, kind, tmdb_id, title_id, title, year, season, episodes, profile,
-             release, protocol, content_path, size_bytes, save_path)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+             release, protocol, content_path, size_bytes, save_path, method, picked, by_names,
+             origin)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+                 $19, $20, $21, $22)
          ON CONFLICT DO NOTHING RETURNING id",
     )
     .bind(&row.client)
@@ -95,6 +99,10 @@ pub async fn start_by_hand(
     .bind(&row.content_path)
     .bind(row.size_bytes)
     .bind(&row.save_path)
+    .bind(&row.method)
+    .bind(&row.picked)
+    .bind(&row.by_names)
+    .bind(&row.origin)
     .fetch_optional(&mut *conn)
     .await?;
     match id {
@@ -507,16 +515,72 @@ pub async fn slot_held(pool: &PgPool, open_key: &str) -> Result<bool, sqlx::Erro
         .await
 }
 
-/// Whether a library's imports are hard links of the download's files.
-pub async fn links_files(pool: &PgPool, library: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT coalesce(definition->>'importMode','copy')='hardlink'
-         FROM defined_libraries WHERE id=$1",
-    )
-    .bind(library)
-    .fetch_optional(pool)
+/// The file `p.path` is the download `d`'s, or lies in its folder.
+const HOLDS: &str = "d.content_path IS NOT NULL AND (p.path = rtrim(d.content_path, '/')
+    OR starts_with(p.path, rtrim(d.content_path, '/') || '/'))";
+
+/// The files of these paths a download client still fetches.
+pub async fn unfinished(pool: &PgPool, paths: &[&str]) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT p.path FROM unnest($1::text[]) AS p(path)
+         JOIN downloads d ON d.absent_since IS NULL AND {HOLDS}
+         WHERE NOT CASE WHEN d.protocol = 'usenet' THEN coalesce(d.status = 'completed', false)
+                        ELSE d.progress >= 1 END"
+    )))
+    .bind(paths)
+    .fetch_all(pool)
     .await
-    .map(Option::unwrap_or_default)
+}
+
+/// The files of these paths an open import has: one of its folder, or its download.
+pub async fn importing(pool: &PgPool, paths: &[&str]) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT p.path FROM unnest($1::text[]) AS p(path)
+         WHERE EXISTS (SELECT FROM native_imports d
+                       WHERE d.closed_at IS NULL AND d.state <> 'placed'
+                         AND CASE WHEN d.picked IS NULL THEN {HOLDS}
+                                  ELSE p.path = ANY (SELECT rtrim(d.content_path, '/') || '/' || x
+                                                     FROM unnest(d.picked) x) END)"
+    )))
+    .bind(paths)
+    .fetch_all(pool)
+    .await
+}
+
+/// How an import's files get into its library: as the owner chose for it, else as the library's do.
+pub async fn method_of(pool: &PgPool, row: &ImportRow) -> Result<Method, sqlx::Error> {
+    let word = match &row.method {
+        Some(chosen) => Some(chosen.clone()),
+        None => sqlx::query_scalar::<_, Option<String>>(
+            "SELECT definition->>'importMode' FROM defined_libraries WHERE id=$1",
+        )
+        .bind(&row.library_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten(),
+    };
+    Ok(word
+        .as_deref()
+        .and_then(ImportMode::parse)
+        .unwrap_or(ImportMode::Copy)
+        .into())
+}
+
+/// Whether the client of a download still shares it: its file is not the library's to take. A
+/// client that lists it no more shares nothing.
+pub async fn still_shared(pool: &PgPool, row: &ImportRow) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT FROM downloads d
+          WHERE protocol = 'torrent' AND absent_since IS NULL
+            AND status IS DISTINCT FROM 'completed'
+            AND ((client = $1 AND hash = $2)
+                 OR EXISTS (SELECT FROM unnest($3::text[]) AS p(path) WHERE {HOLDS})))"
+    )))
+    .bind(&row.client)
+    .bind(&row.download_id)
+    .bind(row.picks())
+    .fetch_one(pool)
+    .await
 }
 
 /// A download as the client last listed it, for an import that reads it.
@@ -584,12 +648,15 @@ pub async fn shared(pool: &PgPool, row: &ImportRow, content: &str) -> Result<boo
     .await
 }
 
-/// The open imports that wait on something their owner can act on, and the refused and failed
-/// ones, of downloads listed and neither stuck nor without a manager: what Activity marks
+/// The open imports that wait on something their owner can act on, those of a folder's files among
+/// them, and the refused and failed ones of downloads listed and neither stuck nor without a manager: what Activity marks
 /// as needing attention. `expected`: the wait classes that need nothing of the owner.
 pub async fn attention(pool: &PgPool, expected: &[&str]) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT count(*) FROM downloads d
+        "SELECT (SELECT count(*) FROM native_imports f
+                 WHERE f.client = 'folder' AND f.closed_at IS NULL AND f.wait_class IS NOT NULL
+                   AND f.wait_class <> ALL($1))
+              + count(*) FROM downloads d
          JOIN LATERAL (SELECT n.state, n.wait_class, n.closed_at FROM native_imports n
                        WHERE n.client = d.client AND n.download_id = d.hash
                        ORDER BY n.id DESC LIMIT 1) i ON true
@@ -711,6 +778,9 @@ pub async fn list(
         {
             qb.push(" AND i.library_id = ")
                 .push_bind(library.to_string());
+        }
+        if let Some(client) = q.client.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND i.client = ").push_bind(client.to_string());
         }
     }
     let mut count = QueryBuilder::<Postgres>::new("SELECT count(*) FROM native_imports i");

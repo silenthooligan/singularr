@@ -268,7 +268,7 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
     d.choices.display_name = Some(name.to_owned());
     d.download_category = category_of(d.download_category.take())?;
     // A copy is what a library without the choice does: one word for one fact.
-    d.import_mode = d.import_mode.filter(|m| *m == ImportMode::Hardlink);
+    d.import_mode = d.import_mode.filter(|m| *m != ImportMode::Copy);
     if !defined::KINDS.contains(&d.kind.as_str()) || d.choices.mode == Mode::Discovery {
         return Err(AppError::bad_request(
             "Choose a library type and its management mode.",

@@ -59,6 +59,15 @@ pub struct ImportRow {
     pub replace_problem: Option<String>,
     /// The owner who matched its files by hand.
     pub matched_by: Option<String>,
+    /// How its files get into the library, when the owner chose it for this import.
+    pub method: Option<String>,
+    /// The files of its folder it takes, below its content; none: all of them.
+    pub picked: Option<Vec<String>>,
+    /// The owner who started it and takes what its files' names say they are.
+    pub by_names: Option<String>,
+    /// Where the owner's files came from, for names that do not say: `bluray`, `dvd`, `web` or
+    /// `tv`.
+    pub origin: Option<String>,
 }
 
 impl ImportRow {
@@ -72,12 +81,20 @@ impl ImportRow {
         self.kind == "show"
     }
 
+    /// Files of a folder the owner chose: no download client's.
+    pub fn from_folder(&self) -> bool {
+        self.protocol == FOLDER
+    }
+
     /// Started by the owner for a download no grab names: nothing of it is placed before the
-    /// owner matched its files.
+    /// owner matched its files, or said that their names are right.
     pub fn by_hand(&self) -> bool {
         self.grab_act_id.is_none()
     }
 }
+
+/// The client and the protocol of an import of files no download client brought.
+pub const FOLDER: &str = "folder";
 
 /// How a file the owner matched by hand says so (`matched_by`).
 pub const HAND: &str = "hand";
@@ -376,8 +393,12 @@ pub struct ImportFileView {
     /// Where it would go, in full.
     pub destination: Option<String>,
     pub probe: Option<Probed>,
-    /// How the placement worker puts it there: `Copy` (a clone where the filesystem can).
+    /// How the placement worker puts it there: `Copy` (a clone where the filesystem can),
+    /// `Hard link`, `Symbolic link`, `Move` or, for a better file, `Replace`.
     pub mode: Option<String>,
+    /// It was moved, and its source is still where it was: it could not be removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
     /// Its placement in words: `Placing`, `Placed`, `In Plex` (or the server's name), or why the
     /// installed file was not recorded.
     pub result: Option<String>,
@@ -456,10 +477,15 @@ pub struct ImportView {
     /// Started by the owner: no grab names the download.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_hand: bool,
-    /// The download client, by integration id, and the download's id there.
+    /// Files of a folder the owner chose: no download client brought them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_folder: bool,
+    /// The download client, by integration id, and the download's id there. For the files of a
+    /// folder: `folder` and the first file.
     pub client: String,
     pub download_id: String,
     pub release: String,
+    /// The download's file or folder, or the folder the files are in.
     pub content_path: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -577,9 +603,10 @@ impl ImportFileView {
                 if p["expected"].is_object() {
                     "Replace".to_string()
                 } else {
-                    "Copy".to_string()
+                    super::place::method_words(super::place::method_of(f)).to_string()
                 }
             }),
+            left: f.receipt.as_ref().is_some_and(|r| r["left"] == true),
             result: match f.state.as_str() {
                 "placing" => Some(f.reason.clone().unwrap_or_else(|| "Placing".to_string())),
                 "placed" => Some("Placed".to_string()),
@@ -637,6 +664,7 @@ impl ImportView {
             edition: row.edition.clone(),
             profile: row.profile.clone(),
             by_hand: row.by_hand(),
+            from_folder: row.from_folder(),
             actions: {
                 let mut out = actions(row, &library);
                 if super::manual::matchable(row, files) {
@@ -671,6 +699,8 @@ pub struct ImportQuery {
     pub open: Option<bool>,
     /// A library, by its id.
     pub library: Option<String>,
+    /// What brought the files: a download client, by integration id, or `folder`.
+    pub client: Option<String>,
     pub page: Option<u32>,
     pub per_page: Option<u32>,
 }

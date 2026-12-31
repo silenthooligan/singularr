@@ -94,7 +94,8 @@
       <div class="mq-toolbar hi-bar"><span data-kinds></span>
         ${pick('by', 'How it came about', 'Any way', [...Object.entries(HOW).filter(([k]) => k !== 'manager'), ...managers().map(m => [m.id, m.name])])}
         ${own.length ? pick('library', 'Library', 'All libraries', own.map(l => [l.id, MQ.choiceName(l, own)])) : ''}
-        <div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" data-words placeholder="Title, release or file name" aria-label="Search the history"></div></div>
+        <div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" data-words placeholder="Title, release or file name" aria-label="Search the history"></div>
+        ${MQ.folderImport?.available() ? html`<a class="mq-btn" href="${MQ.to('activity', null, { tab: 'import' })}">${icon('folder', 'mq-icon--sm')}Import files</a>` : ''}</div>
       <div class="mq-toolbar"><span class="mq-row hi-chips" data-chips role="group" aria-label="What happened"></span><button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-clear-history hidden>${icon('x', 'mq-icon--sm')}Clear filters</button></div>
       <div data-rows></div><div class="mq-more" data-older hidden></div></section>`);
     host.replaceChildren(panel);

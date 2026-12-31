@@ -1,5 +1,8 @@
 //! Local IPC. Only the dedicated process needs writable library mounts or a recovery journal.
-use super::{FileChange, Placement, Receipt, SUBTITLE_BYTES, Standing, SubtitleFile, WriterRoots};
+use super::{
+    FileChange, Method, Methods, Placement, Receipt, SUBTITLE_BYTES, Standing, SubtitleFile,
+    WriterRoots,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Error, Read, Write};
@@ -33,6 +36,14 @@ enum Request {
         /// The download is to be linked, not copied.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         link: bool,
+        /// A symbolic link or a move, as in a placement.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<Method>,
+    },
+    /// Which import methods the two folders allow.
+    Methods {
+        source: PathBuf,
+        library: PathBuf,
     },
     Place {
         placement: Placement,
@@ -86,6 +97,9 @@ enum Request {
 #[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
 enum Reply {
     Ready,
+    Methods {
+        methods: Methods,
+    },
     Placed {
         receipt: Receipt,
     },
@@ -205,7 +219,10 @@ fn request_with(socket: &Path, body: Request, after: &[u8]) -> io::Result<Reply>
     conn.set_write_timeout(Some(Duration::from_secs(10)))?;
     let seconds = if matches!(
         body,
-        Request::Ping | Request::CheckPaths { .. } | Request::CheckImport { .. }
+        Request::Ping
+            | Request::CheckPaths { .. }
+            | Request::CheckImport { .. }
+            | Request::Methods { .. }
     ) {
         2
     } else {
@@ -245,7 +262,7 @@ pub fn check_paths(
 }
 
 /// An import's check: `Ok` when the worker can place `bytes` from `source` at `destination`,
-/// making at most `folders` missing folders, as a hard link with `link`. A refusal is
+/// making at most `folders` missing folders, by `method`. A refusal is
 /// `InvalidInput` with the worker's words.
 pub fn check_import(
     socket: &Path,
@@ -253,7 +270,7 @@ pub fn check_import(
     destination: PathBuf,
     bytes: u64,
     folders: u8,
-    link: bool,
+    method: Method,
 ) -> io::Result<()> {
     match request(
         socket,
@@ -262,10 +279,21 @@ pub fn check_import(
             destination,
             bytes,
             folders,
-            link,
+            link: method == Method::Hardlink,
+            method: matches!(method, Method::Symlink | Method::Move).then_some(method),
         },
     )? {
         Reply::Ready => Ok(()),
+        Reply::Review { message } => Err(Error::new(io::ErrorKind::InvalidInput, message)),
+        _ => Err(Error::other("unexpected placement worker response")),
+    }
+}
+
+/// Which import methods bring a file from `source` into `library`, both folders. A folder the
+/// worker cannot reach is `InvalidInput` with its words.
+pub fn methods(socket: &Path, source: PathBuf, library: PathBuf) -> io::Result<Methods> {
+    match request(socket, Request::Methods { source, library })? {
+        Reply::Methods { methods } => Ok(methods),
         Reply::Review { message } => Err(Error::new(io::ErrorKind::InvalidInput, message)),
         _ => Err(Error::other("unexpected placement worker response")),
     }
@@ -560,16 +588,26 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
             bytes,
             folders,
             link,
+            method,
         } => {
+            let method = method.unwrap_or(if link { Method::Hardlink } else { Method::Copy });
             match super::filesystem::check_import(
                 roots,
                 &source,
                 &destination,
                 bytes,
                 folders,
-                link,
+                method,
             ) {
                 Ok(()) => Reply::Ready,
+                Err(e) => Reply::Review {
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::Methods { source, library } => {
+            match super::filesystem::methods(roots, &source, &library) {
+                Ok(methods) => Reply::Methods { methods },
                 Err(e) => Reply::Review {
                     message: e.to_string(),
                 },

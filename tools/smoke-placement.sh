@@ -5,7 +5,7 @@ trap 'echo "placement smoke failed at line $LINENO" >&2' ERR
 : "${SMOKE_IMAGE:?provide the image under test}"
 client_image='python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e'
 id="singularr-placement-test-$$-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d '[:space:]')"
-volumes=(library staging ipc config)
+volumes=(library staging one ipc config)
 cleanup() {
   docker rm -f "$id" "$id-reader" >/dev/null 2>&1 || true
   for volume in limited "${volumes[@]}"; do docker volume rm "$id-$volume" >/dev/null 2>&1 || true; done
@@ -16,8 +16,11 @@ docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
   --opt o=size=1m,uid=12001,gid=12001,mode=0755 "$id-limited" >/dev/null
 for volume in "${volumes[@]}"; do docker volume create "$id-$volume" >/dev/null; done
 docker run --rm -i --network none --user 0:0 --entrypoint sh \
-  -v "$id-library:/library" -v "$id-staging:/staging" -v "$id-config:/config" \
+  -v "$id-library:/library" -v "$id-staging:/staging" -v "$id-one:/one" -v "$id-config:/config" \
   "$SMOKE_IMAGE" -ec '
+    # Downloads and a library in one mount, as a hard link needs them.
+    mkdir /one/library /one/downloads
+    for method in copy hardlink symlink move; do printf "by %s" "$method" >"/one/downloads/$method.mkv"; done
     mkdir /library/Mounted
     printf original >/library/Film.mkv
     printf verified >/staging/output.mkv
@@ -27,10 +30,10 @@ docker run --rm -i --network none --user 0:0 --entrypoint sh \
     printf anniversary >/staging/anniversary.mkv
     dd if=/dev/zero of=/staging/large.mkv bs=1048576 count=2 2>/dev/null
     cat >/config/roots.json
-    chown -R 12001:12001 /library /staging
+    chown -R 12001:12001 /library /staging /one
     chmod 0666 /library/Film.mkv /staging/output.mkv
   ' <<'ROOTS'
-{"libraries":["/library","/limited"],"staging":["/staging"]}
+{"libraries":["/library","/limited","/one/library"],"staging":["/staging","/one/downloads"]}
 ROOTS
 docker run -d --name "$id-reader" --network none --read-only --cap-drop ALL --user 12001:12001 \
   -v "$id-limited:/limited" "$client_image" python -u -c '
@@ -61,7 +64,7 @@ docker run -d --name "$id" --network none --read-only --cap-drop ALL \
   -v "$id-limited:/library/Mounted:ro" \
   -e SINGULARR_PLACEMENT_CONFIG=/config/roots.json -e SINGULARR_PLACEMENT_SOCKET=/run/singularr-placement/worker.sock \
   -v "$id-ipc:/run/singularr-placement" -v "$id-library:/library" \
-  -v "$id-staging:/staging:ro" -v "$id-config:/config:ro" \
+  -v "$id-staging:/staging:ro" -v "$id-one:/one" -v "$id-config:/config:ro" \
   "$SMOKE_IMAGE" /app/singularrd placement-worker >/dev/null
 for _ in $(seq 1 30); do
   if docker exec "$id" /app/singularrd placement-health >/dev/null 2>&1; then break; fi
@@ -205,4 +208,53 @@ docker exec "$id" sh -ec '
   touch /limited/restarted
 '
 test "$(docker wait "$id-reader")" = 0
-echo 'PLACEMENT_SMOKE_OK packaged writer, retained original, read-only client, low-space restart with open reader'
+# The four import methods: what each leaves in the library and in the download folder.
+docker run --rm -i --network none --read-only --cap-drop ALL --user 10001:10001 --group-add 12001 \
+  -v "$id-ipc:/ipc:ro" -v "$id-one:/one:ro" "$client_image" python - <<'PY'
+import hashlib
+import json
+import pathlib
+import socket
+import uuid
+
+
+def request(payload, status):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10)
+        s.connect("/ipc/worker.sock")
+        s.sendall(json.dumps(payload).encode() + bytes([10]))
+        reply = json.loads(s.makefile("rb").readline())
+        assert reply["status"] == status, reply
+        return reply
+
+
+def methods(source, library):
+    return request(dict(operation="methods", source=source, library=library), "methods")["methods"]
+
+
+assert methods("/one/downloads", "/one/library") == dict(writable=True, hardlink=True, movable=True)
+# Two mounts, and the downloads read-only: neither a hard link nor a move.
+assert methods("/staging", "/library") == dict(writable=True, hardlink=False, movable=False)
+for method in ("copy", "hardlink", "symlink", "move"):
+    source, slot = (pathlib.Path("/one", d, method + ".mkv") for d in ("downloads", "library"))
+    body, before = source.read_bytes(), source.stat()
+    more = {"hardlink": dict(link=True), "copy": {}}.get(method, dict(method=method))
+    output = dict(bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+    placement = dict(id=str(uuid.uuid5(uuid.NAMESPACE_DNS, "method." + method)), original=str(slot), destination=str(slot),
+                     staged=str(source), expected=None, output=output, **more)
+    receipt = request(dict(operation="place", placement=placement), "placed")["receipt"]
+    assert receipt == request(dict(operation="status", placement=placement), "placed")["receipt"]
+    assert receipt["output"] == output and slot.read_bytes() == body
+    assert slot.is_symlink() == (method == "symlink") and source.exists() == (method != "move")
+    assert (slot.stat().st_ino == before.st_ino) == (method != "copy"), method
+    if method == "symlink":
+        assert slot.readlink() == source
+PY
+# The download client removes its downloads. Only what was a link to one goes with it.
+docker exec "$id" sh -ec '
+  rm /one/downloads/*.mkv
+  for method in copy hardlink move; do test "$(cat "/one/library/$method.mkv")" = "by $method"; done
+  test -L /one/library/symlink.mkv
+  test ! -e /one/library/symlink.mkv
+'
+echo 'PLACEMENT_SMOKE_OK packaged writer, retained original, read-only client, low-space restart with open reader, four import methods'

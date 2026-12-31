@@ -183,7 +183,7 @@ struct Known {
 async fn places(folder: &Folder, show: bool) -> Option<Vec<Place>> {
     let listed = |below: String| {
         let root = folder.root.clone();
-        blocking(move || tree::list(Path::new(&root), &below, examine::ENTRIES))
+        blocking(move || tree::held::list(Path::new(&root), &below, examine::ENTRIES))
     };
     let top = listed(folder.below.clone()).await.ok()?.ok()??;
     let mut out = Vec::new();
@@ -239,7 +239,7 @@ fn carried<'a>(file: &str, videos: &[&'a str]) -> Option<&'a str> {
 /// A regular file below the library's root, its version and its size.
 async fn opened(root: &str, below: &str) -> Option<(File, String, i64)> {
     let (r, b) = (root.to_string(), below.to_string());
-    let file = blocking(move || tree::open(Path::new(&r), &b))
+    let file = blocking(move || tree::held::open(Path::new(&r), &b))
         .await
         .ok()?
         .ok()?;
@@ -291,6 +291,10 @@ fn as_import(
         closed_why: None,
         replace_problem: None,
         matched_by: None,
+        method: None,
+        picked: None,
+        by_names: None,
+        origin: None,
     }
 }
 
@@ -799,7 +803,7 @@ pub(super) async fn stands(
     let (folder, file) = below.rsplit_once('/').unwrap_or(("", &below));
     let listed = {
         let (root, folder) = (root.clone(), folder.to_string());
-        blocking(move || tree::list(Path::new(&root), &folder, examine::ENTRIES)).await
+        blocking(move || tree::held::list(Path::new(&root), &folder, examine::ENTRIES)).await
     };
     let Ok(Ok(entries)) = listed else {
         return Ok(Err(name::UNAVAILABLE.to_string()));
@@ -817,7 +821,7 @@ pub(super) async fn stands(
     };
     let below = join(folder, name);
     let read = blocking(move || {
-        let file = tree::open(Path::new(&root), &below).ok()?;
+        let file = tree::held::open(Path::new(&root), &below).ok()?;
         Some(Standing {
             path: PathBuf::from(format!("{root}/{below}")),
             bytes: file.metadata().ok()?.len(),
@@ -1166,7 +1170,7 @@ async fn sets(
         let moved = blocking(move || {
             read.into_iter()
                 .map(|(from, to, version, size)| {
-                    let file = tree::open(Path::new(&root), &from).ok()?;
+                    let file = tree::held::open(Path::new(&root), &from).ok()?;
                     if examine::version(&file.metadata().ok()?) != version {
                         return None;
                     }

@@ -320,7 +320,7 @@ async fn every_kind_of_record_says_what_happened_and_how() {
     }
 
     // The way back from 0163 leaves what every other record says.
-    sqlx::raw_sql(include_str!("../../rollback/0163_library_history.sql"))
+    sqlx::raw_sql(crate::rollbacks::back_to(162))
         .execute(&fx.t.pool)
         .await
         .unwrap();

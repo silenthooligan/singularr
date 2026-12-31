@@ -32,11 +32,16 @@ pub(super) fn socket_in(top: &Path) -> PathBuf {
 /// Start the worker on these roots, its socket and roots file in `top`. A socket an earlier
 /// worker left there is removed first.
 pub(super) fn start(top: &Path, libraries: &[&Path], staging: &Path) -> Worker {
+    start_with(top, libraries, &[staging])
+}
+
+/// The same, with several folders it reads from.
+pub(super) fn start_with(top: &Path, libraries: &[&Path], staging: &[&Path]) -> Worker {
     let socket = socket_in(top);
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&socket);
     let roots = top.join("roots.json");
-    let selected = json!({"libraries": libraries, "staging": [staging]});
+    let selected = json!({"libraries": libraries, "staging": staging});
     std::fs::write(&roots, selected.to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_singularrd"))
         .arg("placement-worker")

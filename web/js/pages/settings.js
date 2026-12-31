@@ -1165,6 +1165,13 @@
         const profName = id => (ws.profiles || []).find(p => p.id === id)?.label || id;
         /* Music, home videos and other videos are catalogs of their own folders; what each type does today, in one line. */
         const FOLDER_KINDS = ['music', 'homevideo', 'video'];
+        /* How a download gets into a library: the name, and what it means for the files. */
+        const IMPORT_MODES = {
+          copy: ['Copy', 'A file of its own beside the download'],
+          hardlink: ['Hard link', 'No extra space while seeding. Downloads and library need one mount'],
+          symlink: ['Symbolic link', 'The library holds a link. The download must stay where it is'],
+          move: ['Move', 'Takes the file out of the download, once it no longer seeds'],
+        };
         const TYPE_NOTE = {
           movie: 'Movies from the media server, with search and grabs by quality profile',
           show: 'Series and episodes, with search and grabs by quality profile',
@@ -1386,7 +1393,7 @@
               <label class="mq-field" data-manager-field><span id="lc-manager-label">Manager</span><select class="mq-input" aria-labelledby="lc-manager-label" name="manager"></select></label>
               <label class="mq-field" data-profile-field><span id="lc-profile-label">Default quality profile</span><select class="mq-input" aria-labelledby="lc-profile-label" name="profile"></select></label>
               ${owned ? html`<label class="mq-field" data-category-field>Download category<input class="mq-input" name="downloadCategory" maxlength="64" list="lc-categories" autocomplete="off" value="${current.definition?.downloadCategory || ''}" aria-describedby="lc-category-note"><datalist id="lc-categories"></datalist><small id="lc-category-note" data-category-note></small></label>
-              <label class="mq-field" data-import-field><span id="lc-import-label">Imported files</span><select class="mq-input" name="importMode" aria-labelledby="lc-import-label" aria-describedby="lc-import-note"><option value="copy">Copy</option><option value="hardlink">Hard link</option></select><small id="lc-import-note" data-import-note></small></label>` : ''}
+              <label class="mq-field" data-import-field><span id="lc-import-label">Imported files</span><select class="mq-input" name="importMode" aria-labelledby="lc-import-label" aria-describedby="lc-import-note">${Object.entries(IMPORT_MODES).map(([m, [name]]) => html`<option value="${m}">${name}</option>`)}</select><small id="lc-import-note" data-import-note></small></label>` : ''}
               ${owned ? html`<div data-library-folders></div>` : ''}
               <label><input type="checkbox" class="mq-check" name="visible"> Show in the workspace sidebar</label>
               ${!owned && !forced && current.revision ? html`<button type="button" class="mq-btn mq-btn--ghost" data-library-defaults>Use discovery defaults</button>` : ''}
@@ -1509,14 +1516,34 @@
             category.addEventListener('input', check);
             check();
           }
-          /* A hard link is one more name of the download's file: no space of its own, but one mount for both. */
+          /* What each way means, and where the worker cannot do it: from which folder into the ones chosen here. */
           const imports = form.elements.importMode;
           if (imports) {
-            const says = () => { $('[data-import-note]', form).textContent = imports.value === 'hardlink'
-              ? 'No extra space while seeding. Downloads and library need one mount' : 'A file of its own beside the download'; };
+            const ways = new Map();
+            let into = (current.definition?.destinations || []).map(d => d.relative ? d.root.replace(/\/$/, '') + '/' + d.relative : d.root);
+            const says = () => {
+              const found = into.flatMap(f => ways.get(f) || []);
+              const not = [...new Set(found.filter(w => !w[imports.value]).map(w => w.source))];
+              const why = found.find(w => w.problem)?.problem;
+              const note = $('[data-import-note]', form);
+              note.textContent = IMPORT_MODES[imports.value][1];
+              if (not.length) note.append(MQ.el(html`<span class="tone-warn"> ${why || `Not possible from ${not.join(' or ')}`}</span>`));
+            };
+            const ask = async () => {
+              if (!MQ.live || MQ.caller?.kind !== 'owner' || mode.value !== 'native') return;
+              for (const f of into.filter(f => !ways.has(f))) {
+                ways.set(f, null);
+                const r = await MQ.send('GET', '/imports/methods?folder=' + encodeURIComponent(f));
+                if (r.ok && Array.isArray(r.data)) ways.set(f, r.data); else ways.delete(f);
+              }
+              if (form.isConnected) says();
+            };
             imports.value = current.definition?.importMode || 'copy';
             imports.addEventListener('change', says);
+            form.addEventListener('mq:folders', e => { into = e.detail; says(); ask(); });
+            mode.addEventListener('change', ask);
             says();
+            ask();
           }
           const nativeFields = () => { $$('[data-category-field], [data-import-field]', form).forEach(f => { f.hidden = mode.value !== 'native'; });
             const folders = $('[data-library-folders]',form);

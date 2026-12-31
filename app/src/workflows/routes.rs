@@ -512,13 +512,8 @@ pub(crate) async fn check_with(
             now,
             sync.downloads.saturating_mul(2).saturating_add(sync.jitter),
         );
-        let Some(result) = evidence::inspect(
-            s.pool(),
-            s.config().native_storage.downloads.as_deref(),
-            &row,
-            seen,
-        )
-        .await?
+        let Some(result) =
+            evidence::inspect(s.pool(), &s.config().native_storage.given(), &row, seen).await?
         else {
             return Ok(Checked::Changed);
         };

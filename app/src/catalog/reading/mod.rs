@@ -10,7 +10,7 @@
 
 pub mod facts;
 pub mod names;
-mod naming;
+pub mod naming;
 mod outside;
 pub mod owner;
 mod publish;

@@ -674,10 +674,15 @@ mod tests {
         );
         assert_eq!(scanned_in(&config, &["/storage".into()]).len(), 2);
         assert!(scanned_in(&config, &["/storage/movies-old".into()]).is_empty());
-        // Every variable shown where it is used has its place here or on a download client.
+        // Every variable shown where it is used has its place here, on a download client or, for the
+        // folders files are imported from, on the page that lists them.
+        let elsewhere = [
+            "SINGULARR_NATIVE_DOWNLOAD_ROOT",
+            "SINGULARR_NATIVE_IMPORT_ROOT",
+        ];
         for var in crate::core::config::SHOWN_WHERE_USED {
             assert!(
-                all.iter().any(|m| m.variable == var) || var == "SINGULARR_NATIVE_DOWNLOAD_ROOT",
+                all.iter().any(|m| m.variable == var) || elsewhere.contains(&var),
                 "{var}"
             );
         }

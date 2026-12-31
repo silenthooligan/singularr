@@ -30,7 +30,8 @@ change settings or behavior.
 - **Step runner**: one plugin for Tdarr, downloaded from **Processing → Flows**, makes the steps Tdarr's own plugins cannot, such as a bitrate cap, a choice by probe, Opus, and tracks by language. It needs no other container.
 - Singularr sends downloads to Transmission, Deluge and NZBGet, as it does to qBittorrent and SABnzbd. Download cleanup works with Transmission and Deluge too.
 - A library Singularr manages names its files as your Radarr or Sonarr does, colons included, and saves that the first time. Disconnecting the manager later changes no name. **Rules → Naming** shows each template's colon rule.
-- A library can take its imports as hard links instead of copies. A torrent that is still shared then takes its space once on every file system.
+- **Import methods**: each library takes its files by copy, hard link, symbolic link or move. The library's form says which ones your folders allow. Singularr keeps a download while the library links to it.
+- **Import files**, under **History**, brings in videos from any folder you name in `SINGULARR_NATIVE_IMPORT_ROOT`, such as ripped discs. No download client is needed. A title goes in by its files' names, or you match them.
 - A download client may name its folders by other paths than Singularr. The first finished download shows where they are, with nothing to set up.
 - Finished downloads of Transmission, Deluge and NZBGet can be imported by hand
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.

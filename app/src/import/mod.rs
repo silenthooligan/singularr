@@ -35,6 +35,7 @@ pub mod changes;
 pub mod decide;
 pub mod evidence;
 pub mod examine;
+pub mod folder;
 pub mod manual;
 pub mod matching;
 pub mod model;
@@ -119,6 +120,7 @@ pub const RETRIED: &str = "Retry already requested";
 pub const ADDED_AGAIN: &str = "Download added again";
 pub const PLACING: &str = "Placement in progress";
 pub const PACKED: &str = "Archives not unpacked yet";
+pub const STILL_SHARED: &str = "Moved once the torrent stops seeding";
 
 /// What holds an import while the manager its side is named after does not say how it names
 /// files: the manager's name and these words.
@@ -139,7 +141,7 @@ const BUDGET: Duration = Duration::from_secs(60);
 /// what clears on its own (a copy the worker has in hand among it) or waits for a later part.
 /// Activity shows them as Waiting, not as needing attention. `place` read-only is the owner's to
 /// switch on: it needs attention.
-pub const EXPECTED: [&str; 7] = [
+pub const EXPECTED: [&str; 8] = [
     "no_placement_worker",
     "incomplete",
     "download_changed",
@@ -147,6 +149,7 @@ pub const EXPECTED: [&str; 7] = [
     "protected",
     "receipt_pending",
     "unpacking",
+    "still_shared",
 ];
 
 /// Whether a wait of this class needs nothing of the owner.
@@ -186,6 +189,7 @@ fn next_look(class: &str, waited: i64) -> Option<i64> {
         // A copy the worker has in hand: its receipt is read again each minute.
         "receipt_pending" => Some(60),
         "unpacking" => Some(30),
+        "still_shared" => Some(10 * 60),
         _ => None,
     }
 }
@@ -228,6 +232,8 @@ pub struct ImportDeps {
     /// `SINGULARR_NATIVE_DOWNLOAD_ROOT`: the folder of completed downloads as the workspace sees
     /// it.
     pub downloads: Option<String>,
+    /// The folders an import may read: that one, and the further ones given.
+    pub given: Vec<String>,
     pub policy: PolicyHandle,
     pub editions: Arc<EditionList>,
     pub metadata: Arc<ProviderSet>,
@@ -263,6 +269,7 @@ impl ImportDeps {
         editions: Arc<EditionList>,
         metadata: Arc<ProviderSet>,
     ) -> ImportDeps {
+        tree::held::given(config.native_storage.given());
         let socket = config
             .placement_socket
             .clone()
@@ -293,6 +300,7 @@ impl ImportDeps {
             pool,
             journal,
             downloads: config.native_storage.downloads.clone(),
+            given: config.native_storage.given(),
             policy,
             editions,
             metadata,
@@ -798,17 +806,20 @@ async fn listed_here(
     Ok(listed)
 }
 
-/// Where a download's content lies below the download root: the root, and the path below it.
+/// Where an import's content lies below a folder it may read: that folder, and the path below it.
 fn mapped(deps: &ImportDeps, content: Option<&str>) -> Option<(String, String)> {
-    mapped_content(deps.downloads.as_deref(), content)
+    mapped_content(&deps.given, content)
 }
 
-fn mapped_content(root: Option<&str>, content: Option<&str>) -> Option<(String, String)> {
-    let root = root?;
+fn mapped_content(given: &[String], content: Option<&str>) -> Option<(String, String)> {
     let content = content?.trim_end_matches('/');
-    let below = content.strip_prefix(root)?.strip_prefix('/')?;
-    (!below.is_empty() && folders::valid_relative(below))
-        .then(|| (root.to_string(), below.to_string()))
+    given.iter().find_map(|root| {
+        let below = match content.strip_prefix(root.as_str())? {
+            "" => "",
+            below => below.strip_prefix('/')?,
+        };
+        folders::valid_relative(below).then(|| (root.clone(), below.to_string()))
+    })
 }
 
 /// A library destination's folder as the workspace sees it.
@@ -839,21 +850,13 @@ async fn hold(
     listed: Option<&store::Listed>,
     content: Option<&str>,
 ) -> Result<Result<LibraryDefinition, Wait>, sqlx::Error> {
-    route_hold(
-        &deps.pool,
-        deps.downloads.as_deref(),
-        &deps.names,
-        row,
-        listed,
-        content,
-    )
-    .await
+    route_hold(&deps.pool, &deps.given, &deps.names, row, listed, content).await
 }
 
 /// This is also the read-only rehearsal. No file, connector or worker call belongs here.
 async fn route_hold(
     pool: &PgPool,
-    downloads: Option<&str>,
+    given: &[String],
     names: &HashMap<String, String>,
     row: &ImportRow,
     listed: Option<&store::Listed>,
@@ -891,11 +894,20 @@ async fn route_hold(
         }
     }
     let Some(content) = content
-        .filter(|_| mapped_content(downloads, content).is_some())
+        // A download that is the whole folder of them is none.
+        .filter(|_| {
+            mapped_content(given, content).is_some_and(|(_, b)| row.from_folder() || !b.is_empty())
+        })
         .map(|c| c.trim_end_matches('/'))
     else {
-        return Ok(Err(Wait::of("not_mapped", NOT_MAPPED)));
+        return Ok(Err(Wait::of("not_mapped", said(row, NOT_MAPPED))));
     };
+    if row.from_folder() {
+        return Ok(match folder::standing(pool, row, &at.definition).await? {
+            Some(wait) => Err(wait),
+            None => Ok(at.definition),
+        });
+    }
     // The save folder the client lists, else the one it listed when the import was made.
     let saved = listed
         .and_then(|l| l.save_path.as_deref())
@@ -917,6 +929,19 @@ async fn route_hold(
         return Ok(Err(Wait::of("library_overlap", OVERLAP)));
     }
     Ok(Ok(at.definition))
+}
+
+/// The words of a wait or an end, for files no download client brought.
+fn said(row: &ImportRow, words: &'static str) -> &'static str {
+    match words {
+        _ if !row.from_folder() => words,
+        NOT_MAPPED => "Folder not given to Singularr",
+        INCOMPLETE => "Still being copied",
+        CHANGED => "Files changed",
+        UNREADABLE => "Files not readable",
+        REMOVED => "Files removed",
+        _ => words,
+    }
 }
 
 /// The step an import stands at.
@@ -950,24 +975,24 @@ async fn plan(
         Err(wait) => return Ok(next.waiting(wait)),
     };
     let Some((root, below)) = mapped(deps, next.content_path.as_deref()) else {
-        return Ok(next.waiting(Wait::of("not_mapped", NOT_MAPPED)));
+        return Ok(next.waiting(Wait::of("not_mapped", said(row, NOT_MAPPED))));
     };
     match row.state.as_str() {
         "found" => Ok(examine_step(row, next, listed.as_ref(), &root, &below).await),
         "examined" | "unmatched" | "matched" | "decided" | "named" => {
             match verify(&root, &below, files, listed.is_some()).await {
                 Verified::Same => {}
-                Verified::Changed => return Ok(changed(next)),
+                Verified::Changed => return Ok(changed(row, next)),
                 Verified::Removed => {
                     let left = unplaced(&next.files);
-                    let closed = next.closed("failed", REMOVED);
+                    let closed = next.closed("failed", said(row, REMOVED));
                     return Ok(match left {
                         Some(left) => closed.detail(left),
                         None => closed,
                     });
                 }
                 Verified::Unreadable => {
-                    return Ok(next.waiting(Wait::of("download_unreadable", UNREADABLE)));
+                    return Ok(next.waiting(Wait::of("download_unreadable", said(row, UNREADABLE))));
                 }
             }
             match row.state.as_str() {
@@ -993,14 +1018,15 @@ async fn plan(
 /// A download changed since its examination: examined again, its files read anew. A file placed
 /// before stays as it is, with its receipt; beside it the others stay as they were until the
 /// examination replaces them, so an import that closes meanwhile names the files not placed.
-fn changed(next: Next) -> Next {
+fn changed(row: &ImportRow, next: Next) -> Next {
+    let words = said(row, CHANGED);
     let mut next = next
         .to("found")
-        .waiting(Wait::of("download_changed", CHANGED));
+        .waiting(Wait::of("download_changed", words));
     if !next.files.iter().any(|f| model::kept(&f.state)) {
         next.files.clear();
     }
-    next.detail(CHANGED.to_string())
+    next.detail(words.to_string())
 }
 
 /// What an import with placed files says when it ends with files left unplaced: `1 of 2 files
@@ -1093,7 +1119,12 @@ async fn examine_step(
     let kept = !placed.is_empty();
     // The files to place beside them before this examination, not placed: named if it ends.
     let left = unplaced(&next.files);
-    match examine::examine(root, below, next.size_bytes, row.protocol == "torrent").await {
+    let removed = said(row, REMOVED);
+    let exam = match &row.picked {
+        Some(picks) => examine::picked(root, below, picks).await,
+        None => examine::examine(root, below, next.size_bytes, row.protocol == "torrent").await,
+    };
+    match exam {
         Ok(Exam::Files(files)) => {
             let files = beside_placed(placed, files);
             let videos = files.iter().filter(|f| f.state == "examined").count();
@@ -1104,7 +1135,7 @@ async fn examine_step(
             }
             if kept && videos == 0 {
                 // No video left beside the placed files: a file that was to place is gone.
-                return beside_left(next, Some(files), left, "failed", REMOVED);
+                return beside_left(next, Some(files), left, "failed", removed);
             }
             Next { files, ..next }.to("examined").detail(words)
         }
@@ -1123,18 +1154,18 @@ async fn examine_step(
             next.waiting(Wait::of("unpacking", PACKED))
         }
         Ok(Exam::Refused(why, files)) => Next { files, ..next }.closed("refused", &why),
-        Ok(Exam::Incomplete) => next.waiting(Wait::of("incomplete", INCOMPLETE)),
+        Ok(Exam::Incomplete) => next.waiting(Wait::of("incomplete", said(row, INCOMPLETE))),
         Ok(Exam::Shared) => next.waiting(Wait::of("shared_folder", SHARED)),
         // Nothing where the client lists it: its path is not this one. Nothing where it was
         // listed, by a client that lists it no more: removed.
         Ok(Exam::Missing) if listed.is_some() => next.waiting(Wait::of("not_mapped", NOT_MAPPED)),
         // Its rows stay as they were, the placed ones with their receipts, as at the read before
         // a step.
-        Ok(Exam::Missing) if kept => beside_left(next, None, left, "failed", REMOVED),
-        Ok(Exam::Missing) => next.closed("failed", REMOVED),
+        Ok(Exam::Missing) if kept => beside_left(next, None, left, "failed", removed),
+        Ok(Exam::Missing) => next.closed("failed", removed),
         Err(e) => {
             tracing::warn!(import = row.id, error = %e, "a download could not be read");
-            next.waiting(Wait::of("download_unreadable", UNREADABLE))
+            next.waiting(Wait::of("download_unreadable", said(row, UNREADABLE)))
         }
     }
 }
@@ -1283,7 +1314,7 @@ async fn match_step(deps: &ImportDeps, row: &ImportRow, next: Next) -> Result<Ne
         Err(wait) => return Ok(next.waiting(wait)),
     };
     let matched = matching::match_files(row, next.files.clone(), &title, &deps.editions);
-    if row.by_hand() {
+    if row.by_hand() && !(row.by_names.is_some() && matches!(matched, Matched::Files(_))) {
         // What the names say is a suggestion: the owner says what each file is.
         let files = matching::suggested(matched);
         return Ok(Next { files, ..next }
@@ -1387,8 +1418,12 @@ async fn decide_step(
                 f.state = "not_needed".to_string();
                 f.reason = Some(decided.label.clone());
             }
-            // The owner takes it all the same, where the library holds nothing in its place.
-            Verdict::Refused if f.confirmed_by.is_some() && decided.vacant => {
+            // The owner takes it all the same, where the library holds nothing in its place: said in
+            // the match, or by choosing the file in its folder.
+            Verdict::Refused
+                if decided.vacant && (f.confirmed_by.is_some() || row.by_names.is_some()) =>
+            {
+                f.confirmed_by = f.confirmed_by.take().or_else(|| row.by_names.clone());
                 f.state = "decided".to_string();
                 f.reason = None;
             }

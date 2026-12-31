@@ -9,8 +9,9 @@
 use super::filesystem::{
     KEPT_CHANGED, KEPT_GONE, RECOVERY, RELEASED, UNDOING, UNDONE, check_journal_mount, check_mount,
     child, chosen, lock_named, make_all, nearest, open_directory, present, publish_record, refused,
-    remove_partial, same_file,
+    remove_partial, same_file, there,
 };
+use super::links::{bytes_of, held};
 use super::{CHANGE_FILES, FOLDERS, FileChange, WriterRoots, sampled_print};
 use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat, unlinkat};
 use rustix::io::Errno;
@@ -52,6 +53,7 @@ pub(super) fn not_begun() -> Error {
 
 /// A file's folder, its name there and where it goes: another name there, or the job's folder.
 struct Spot<'a> {
+    roots: &'a WriterRoots,
     parent: File,
     from: &'a OsStr,
     to: Option<&'a OsStr>,
@@ -70,7 +72,7 @@ impl Spot<'_> {
 
     /// Whether the entry is this very file.
     fn at(&self, dir: &File, name: &OsStr) -> io::Result<bool> {
-        Ok(match entry(dir, name)? {
+        Ok(match entry(self.roots, dir, name)? {
             Some(file) => {
                 let m = file.metadata()?;
                 (m.ino(), m.len()) == (self.inode, self.bytes)
@@ -80,9 +82,10 @@ impl Spot<'_> {
     }
 }
 
-/// The regular file of this name. A link, a folder or anything else is none.
-fn entry(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
-    match present(dir, name) {
+/// The media file of this name: a regular file, or an import's link to one. A broken link, a
+/// folder or anything else is none.
+fn entry(roots: &WriterRoots, dir: &File, name: &OsStr) -> io::Result<Option<File>> {
+    match held(roots, dir, name) {
         Err(e)
             if e.kind() == ErrorKind::InvalidData
                 || e.raw_os_error() == Some(Errno::LOOP.raw_os_error()) =>
@@ -157,7 +160,7 @@ fn root_of(roots: &WriterRoots, request: &FileChange) -> io::Result<File> {
 /// The set's files where the request names them. `make`: folders of a file set aside that are gone
 /// are made again, as many as the change may have removed.
 fn spots<'a>(
-    roots: &WriterRoots,
+    roots: &'a WriterRoots,
     request: &'a FileChange,
     inodes: &[u64],
     make: bool,
@@ -183,6 +186,7 @@ fn spots<'a>(
         let (root, parent) = opened?;
         check_mount(roots, folder, &root, &parent).map_err(|e| refused(&e.to_string()))?;
         spots.push(Spot {
+            roots,
             parent,
             from,
             to: file.to.as_deref().and_then(Path::file_name),
@@ -257,6 +261,7 @@ pub(super) fn change(roots: &WriterRoots, request: &FileChange, begin: bool) -> 
             let mut inodes = Vec::with_capacity(found.len());
             for (spot, file) in found.iter().zip(&request.files) {
                 inodes.push(as_reviewed(
+                    roots,
                     &spot.parent,
                     spot.from,
                     file.bytes,
@@ -291,8 +296,14 @@ pub(super) fn change(roots: &WriterRoots, request: &FileChange, begin: bool) -> 
 }
 
 /// The file a review saw: its size and its sampled print. Answers its inode.
-pub(super) fn as_reviewed(dir: &File, name: &OsStr, bytes: u64, print: &str) -> io::Result<u64> {
-    let file = entry(dir, name)?.ok_or_else(|| refused(FILE_CHANGED))?;
+pub(super) fn as_reviewed(
+    roots: &WriterRoots,
+    dir: &File,
+    name: &OsStr,
+    bytes: u64,
+    print: &str,
+) -> io::Result<u64> {
+    let file = entry(roots, dir, name)?.ok_or_else(|| refused(FILE_CHANGED))?;
     if file.metadata()?.len() != bytes || sampled_print(&file)? != print {
         return Err(refused(FILE_CHANGED));
     }
@@ -435,7 +446,7 @@ pub(super) fn undo(roots: &WriterRoots, request: &FileChange, begin: bool) -> io
     if !begun {
         for (spot, file) in files.iter().zip(&request.files) {
             let (dir, name) = spot.target(&job);
-            if as_reviewed(dir, name, file.bytes, &file.print)? != spot.inode {
+            if as_reviewed(roots, dir, name, file.bytes, &file.print)? != spot.inode {
                 return Err(refused(FILE_CHANGED));
             }
             free(&spot.parent, spot.from)?;
@@ -483,10 +494,8 @@ pub(super) fn purge(roots: &WriterRoots, request: &FileChange) -> io::Result<u64
     let mut freed = 0;
     for (i, file) in record.change.files.iter().enumerate() {
         let name = format!("file-{i}");
-        if file.to.is_none()
-            && let Some(kept) = present(&job, name.as_ref())?
-        {
-            freed += kept.metadata()?.len();
+        if file.to.is_none() && there(&job, name.as_ref())? {
+            freed += bytes_of(&job, name.as_ref())?;
             remove_partial(&job, &name)?;
         }
     }
@@ -517,7 +526,7 @@ pub(super) fn intact(roots: &WriterRoots, request: &FileChange) -> io::Result<()
     for (i, file) in request.files.iter().enumerate() {
         if file.to.is_none() {
             let name = format!("file-{i}");
-            let Some(kept) = entry(&job, name.as_ref())? else {
+            let Some(kept) = entry(roots, &job, name.as_ref())? else {
                 return Err(refused(KEPT_GONE));
             };
             if kept.metadata()?.len() != file.bytes || sampled_print(&kept)? != file.print {

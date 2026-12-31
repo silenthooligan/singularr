@@ -17,7 +17,7 @@ use super::{
     decide_step, ev, hold, listed_here, mapped, name_step, nameable, store, title_of, verify,
 };
 use crate::catalog::configuration::Mode;
-use crate::catalog::defined;
+use crate::catalog::defined::{self, DefinedLibrary, ImportMode};
 use crate::catalog::model::TitleKind;
 use crate::catalog::own;
 use crate::core::error::{AppError, AppResult};
@@ -47,6 +47,8 @@ pub struct ImportAsk {
     pub tmdb_id: i64,
     /// A show's season; none for a movie.
     pub season: Option<i32>,
+    /// How the files get into the library. Omit it for the library's own way.
+    pub method: Option<ImportMode>,
 }
 
 /// What one file of the download is.
@@ -175,7 +177,7 @@ fn changed() -> AppError {
     AppError::bad_request(CHANGED)
 }
 
-fn owner(actor: &str) -> AppResult<()> {
+pub(super) fn owner(actor: &str) -> AppResult<()> {
     if actor.starts_with("user:") {
         return Ok(());
     }
@@ -201,6 +203,136 @@ struct Finished {
     finished: bool,
 }
 
+/// What the files of an import by hand are.
+pub(super) struct Target {
+    library: DefinedLibrary,
+    kind: TitleKind,
+    tmdb_id: i64,
+    title_id: Option<i64>,
+    title: String,
+    year: Option<i32>,
+    season: Option<i32>,
+    episodes: Vec<i32>,
+    profile: String,
+}
+
+/// A title as the owner names it, and its season, in a library that takes imports.
+pub(super) async fn target(
+    deps: &ImportDeps,
+    library: &str,
+    tmdb_id: i64,
+    season: Option<i32>,
+) -> AppResult<Target> {
+    let mut conn = deps.pool.acquire().await?;
+    let library = defined::read(&mut conn, library)
+        .await?
+        .filter(|l| !l.archived)
+        .ok_or_else(|| AppError::not_found("Library not found."))?;
+    if library.definition.choices.mode != Mode::Native {
+        return Err(AppError::bad_request(NOT_NATIVE));
+    }
+    let (kind, season) = match (library.definition.kind.as_str(), season) {
+        ("movie", None) => (TitleKind::Movie, None),
+        ("show", Some(n)) if n >= 0 => (TitleKind::Show, Some(n)),
+        ("show", _) => return Err(AppError::bad_request("Choose a season.")),
+        ("movie", _) => return Err(AppError::bad_request("A movie has no season.")),
+        _ => return Err(AppError::bad_request("Choose a movie or show library.")),
+    };
+    let library = own::seen_by(&mut conn, library, kind.as_str(), tmdb_id).await?;
+    let policy = deps.policy.current();
+    let profile = library
+        .definition
+        .choices
+        .profile
+        .clone()
+        .filter(|p| policy.policy.lane(p).is_some())
+        .ok_or_else(|| AppError::bad_request("The library has no quality profile."))?;
+    if !deps.metadata.tmdb.info().configured {
+        return Err(AppError::bad_request("Importing by hand needs TMDB."));
+    }
+    let ids = crate::catalog::store::titles_by_tmdb(&mut conn, kind.as_str(), tmdb_id).await?;
+    drop(conn);
+    let records = deps.metadata.records(&deps.pool);
+    let record = records.title(kind, tmdb_id).await?;
+    let episodes = match season {
+        Some(n) => {
+            let mut listed: Vec<i32> = records
+                .season(tmdb_id, n)
+                .await?
+                .episodes
+                .iter()
+                .map(|e| e.number)
+                .collect();
+            listed.sort_unstable();
+            listed.dedup();
+            if listed.is_empty() {
+                return Err(AppError::bad_request(
+                    "TMDB lists no episodes of this season.",
+                ));
+            }
+            listed
+        }
+        None => Vec::new(),
+    };
+    Ok(Target {
+        library,
+        kind,
+        tmdb_id,
+        title_id: ids.first().copied().filter(|_| ids.len() == 1),
+        title: record.title,
+        year: record.year,
+        season,
+        episodes,
+        profile,
+    })
+}
+
+impl Target {
+    /// An import for it, before it is known of which files.
+    pub(super) fn row(self) -> ImportRow {
+        let now = Utc::now();
+        ImportRow {
+            id: 0,
+            grab_act_id: None,
+            client: String::new(),
+            download_id: String::new(),
+            library_id: self.library.id,
+            library_revision: self.library.revision,
+            kind: self.kind.as_str().to_string(),
+            tmdb_id: self.tmdb_id,
+            title_id: self.title_id,
+            title: self.title,
+            year: self.year,
+            season: self.season,
+            episodes: self.episodes,
+            edition: None,
+            profile: self.profile,
+            request_id: None,
+            intent_id: None,
+            release: String::new(),
+            protocol: String::new(),
+            content_path: None,
+            size_bytes: None,
+            save_path: None,
+            state: "found".to_string(),
+            wait_class: None,
+            wait_reason: None,
+            waiting_since: None,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+            closed_at: None,
+            closed_why: None,
+            replace_problem: None,
+            matched_by: None,
+            method: None,
+            picked: None,
+            by_names: None,
+            origin: None,
+        }
+    }
+}
+
 /// Start an import of a finished download no grab names. It is examined by the pass, then waits
 /// for the owner's match.
 pub async fn start(deps: &ImportDeps, mut ask: ImportAsk, actor: &str) -> AppResult<ImportRow> {
@@ -221,93 +353,16 @@ pub async fn start(deps: &ImportDeps, mut ask: ImportAsk, actor: &str) -> AppRes
     if !download.finished {
         return Err(AppError::bad_request(UNFINISHED));
     }
-    let mut conn = deps.pool.acquire().await?;
-    let library = defined::read(&mut conn, &ask.library)
-        .await?
-        .filter(|l| !l.archived)
-        .ok_or_else(|| AppError::not_found("Library not found."))?;
-    if library.definition.choices.mode != Mode::Native {
-        return Err(AppError::bad_request(NOT_NATIVE));
-    }
-    let (kind, season) = match (library.definition.kind.as_str(), ask.season) {
-        ("movie", None) => (TitleKind::Movie, None),
-        ("show", Some(n)) if n >= 0 => (TitleKind::Show, Some(n)),
-        ("show", _) => return Err(AppError::bad_request("Choose a season.")),
-        ("movie", _) => return Err(AppError::bad_request("A movie has no season.")),
-        _ => return Err(AppError::bad_request("Choose a movie or show library.")),
-    };
-    let library = own::seen_by(&mut conn, library, kind.as_str(), ask.tmdb_id).await?;
-    let policy = deps.policy.current();
-    let profile = library
-        .definition
-        .choices
-        .profile
-        .clone()
-        .filter(|p| policy.policy.lane(p).is_some())
-        .ok_or_else(|| AppError::bad_request("The library has no quality profile."))?;
-    if !deps.metadata.tmdb.info().configured {
-        return Err(AppError::bad_request("Importing by hand needs TMDB."));
-    }
-    let ids = crate::catalog::store::titles_by_tmdb(&mut conn, kind.as_str(), ask.tmdb_id).await?;
-    drop(conn);
-    let records = deps.metadata.records(&deps.pool);
-    let record = records.title(kind, ask.tmdb_id).await?;
-    let episodes = match season {
-        Some(n) => {
-            let mut listed: Vec<i32> = records
-                .season(ask.tmdb_id, n)
-                .await?
-                .episodes
-                .iter()
-                .map(|e| e.number)
-                .collect();
-            listed.sort_unstable();
-            listed.dedup();
-            if listed.is_empty() {
-                return Err(AppError::bad_request(
-                    "TMDB lists no episodes of this season.",
-                ));
-            }
-            listed
-        }
-        None => Vec::new(),
-    };
-    let now = Utc::now();
-    let mut row = ImportRow {
-        id: 0,
-        grab_act_id: None,
-        client: ask.client,
-        download_id: ask.download_id,
-        library_id: library.id,
-        library_revision: library.revision,
-        kind: kind.as_str().to_string(),
-        tmdb_id: ask.tmdb_id,
-        title_id: ids.first().copied().filter(|_| ids.len() == 1),
-        title: record.title,
-        year: record.year,
-        season,
-        episodes,
-        edition: None,
-        profile,
-        request_id: None,
-        intent_id: None,
-        release: download.name,
-        protocol: download.protocol,
-        content_path: download.content_path,
-        size_bytes: Some(download.size_bytes),
-        save_path: download.save_path,
-        state: "found".to_string(),
-        wait_class: None,
-        wait_reason: None,
-        waiting_since: None,
-        revision: 1,
-        created_at: now,
-        updated_at: now,
-        closed_at: None,
-        closed_why: None,
-        replace_problem: None,
-        matched_by: None,
-    };
+    let target = target(deps, &ask.library, ask.tmdb_id, ask.season).await?;
+    let mut row = target.row();
+    row.client = ask.client;
+    row.download_id = ask.download_id;
+    row.release = download.name;
+    row.protocol = download.protocol;
+    row.content_path = download.content_path;
+    row.size_bytes = Some(download.size_bytes);
+    row.save_path = download.save_path;
+    row.method = ask.method.map(|m| m.as_str().to_string());
     let listed = listed_here(deps, &row).await?;
     if let Some(l) = &listed {
         row.content_path = l.content_path.clone();
@@ -336,7 +391,7 @@ pub async fn start(deps: &ImportDeps, mut ask: ImportAsk, actor: &str) -> AppRes
 }
 
 /// The next pass, now.
-async fn soon(deps: &ImportDeps) {
+pub(super) async fn soon(deps: &ImportDeps) {
     if let Err(e) = runtime::run_now(&deps.pool, JOB).await {
         tracing::warn!(error = %e, "the import pass could not be asked for a run");
     }
@@ -429,7 +484,7 @@ fn chosen(
             return Err("A file is named twice.".to_string());
         }
         if !files.iter().any(|f| f.ordinal == p.ordinal && f.readable()) {
-            return Err("Choose a video of this download.".to_string());
+            return Err("Choose a video of this import.".to_string());
         }
     }
     let mut out = files.to_vec();

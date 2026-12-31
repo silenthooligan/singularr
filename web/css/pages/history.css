@@ -13,10 +13,12 @@
 .hi-to .mq-icon { flex: none; color: var(--text-3); transform: translateY(2px); }
 /* Two lines of a long name, the whole of it in the row's details. */
 .hi-line { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
+/* What the head offers is for downloads. */
+[data-view-tab="history"] :is(.mq-head-actions, .mq-head-meta) { display: none; }
 /* On a desktop the sidebar leads here and Downloads keeps its own tabs. */
 @media (min-width: 901px) {
-  [data-view-tab="history"] :is(.mq-tabrow, .mq-head-actions, .mq-head-meta) { display: none; }
-  .mq-tabrow [data-tab="history"] { display: none; }
+  [data-view-tab="history"] .mq-tabrow { display: none; }
+  .mq-tabrow :is([data-tab="history"], [data-tab="import"]) { display: none; }
   .hi-panel .mq-table { table-layout: fixed; }
 }
 @media (max-width: 900px) {

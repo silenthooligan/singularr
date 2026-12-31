@@ -16,9 +16,9 @@ use singularr_core::decision::{
 use singularr_core::edition::EditionList;
 use singularr_core::naming::parse_library_name;
 use singularr_core::policy::{EvalContext, Lane, Policy};
-use singularr_core::release::{self, MediaKind, ParsedRelease};
+use singularr_core::release::{self, MediaKind, ParsedRelease, Source};
 use singularr_platform::placement::sampled_print;
-use singularr_platform::storage::tree::{self, Entry, EntryKind};
+use singularr_platform::storage::tree::{self, Entry, EntryKind, Link};
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -161,7 +161,7 @@ async fn listing(listings: &Listings, root: &str, below: &str) -> Option<Option<
         return Some(read);
     }
     let (r, b) = key.clone();
-    let read = blocking(move || tree::list(Path::new(&r), &b, FOLDERS))
+    let read = blocking(move || tree::held::list(Path::new(&r), &b, FOLDERS))
         .await
         .ok()?
         .ok()?
@@ -265,7 +265,7 @@ pub async fn held_files(folder: &Folder, show: bool, probes: &Probes) -> Option<
     let mut places: Vec<(String, Option<i32>)> = vec![(folder.below.clone(), None)];
     let listed = |below: String| {
         let root = folder.root.clone();
-        blocking(move || tree::list(Path::new(&root), &below, examine::ENTRIES))
+        blocking(move || tree::held::list(Path::new(&root), &below, examine::ENTRIES))
     };
     let top = listed(folder.below.clone()).await.ok()?.ok()??;
     if show {
@@ -293,15 +293,17 @@ pub async fn held_files(folder: &Folder, show: bool, probes: &Probes) -> Option<
             }
             match e.kind {
                 EntryKind::File => {}
-                // A held video that is a link or no regular file: what the library holds is not
-                // known.
+                // A link whose file is gone holds nothing: an import takes its place.
+                EntryKind::Link if e.link == Some(Link::Gone) => continue,
+                // Any other link that leads to no file, or no regular file: what the library
+                // holds is not known.
                 EntryKind::Link | EntryKind::Special => return None,
                 EntryKind::Folder => continue,
             }
             let path = join(&below, &e.relative);
             let (named, episodes) = slot_of(&e.relative);
             let (root, at) = (folder.root.clone(), path.clone());
-            let file = blocking(move || tree::open(Path::new(&root), &at))
+            let file = blocking(move || tree::held::open(Path::new(&root), &at))
                 .await
                 .ok()?
                 .ok()?;
@@ -341,7 +343,8 @@ fn held_file(h: &Held, title: &Title, editions: &EditionList) -> HeldFile {
 }
 
 /// A file's name as the decision reads it: its own, with the quality, picture, sound and group of
-/// the grab's release where it names no quality. A file that names no title is the release.
+/// the grab's release where it names no quality. A file that names no title is the release. One the
+/// owner imports is completed by what it shows ([`complete`]).
 pub fn read_name(file: &FileRow, row: &ImportRow) -> (ParsedRelease, String) {
     let own = release::parse(file.name());
     let rel = release::parse(&row.release);
@@ -352,7 +355,11 @@ pub fn read_name(file: &FileRow, row: &ImportRow) -> (ParsedRelease, String) {
         return (own, file.name().to_string());
     }
     let mut p = own;
-    p.resolution = p.resolution.or(rel.resolution);
+    let shown = file.probed().and_then(|p| p.media().resolution);
+    p.resolution = p
+        .resolution
+        .or(shown.filter(|_| row.from_folder()))
+        .or(rel.resolution);
     p.source = p.source.or(rel.source);
     p.video_codec = p.video_codec.or(rel.video_codec);
     p.bit_depth = p.bit_depth.or(rel.bit_depth);
@@ -369,7 +376,37 @@ pub fn read_name(file: &FileRow, row: &ImportRow) -> (ParsedRelease, String) {
     if p.languages.is_empty() {
         p.languages = rel.languages.clone();
     }
+    if row.by_hand() {
+        complete(&mut p, file, row);
+    }
     (p, format!("{} ({})", file.name(), row.release))
+}
+
+/// What the names of the owner's own files leave out. The picture's size is the file's own. Where
+/// it came from, the owner said, or a folder it lies in is named for it; what nothing says is
+/// television, as Radarr and Sonarr have it.
+fn complete(p: &mut ParsedRelease, file: &FileRow, row: &ImportRow) {
+    p.resolution = p
+        .resolution
+        .or_else(|| file.probed().and_then(|p| p.media().resolution));
+    p.source = p
+        .source
+        .or(match row.origin.as_deref() {
+            Some("bluray") => Some(Source::BluRay),
+            Some("dvd") => Some(Source::Dvd),
+            Some("web") => Some(Source::WebDl),
+            Some("tv") => Some(Source::Tv),
+            _ => None,
+        })
+        .or_else(|| {
+            let mut folders = file.source.rsplit('/').skip(1).take(3);
+            folders.find_map(|name| {
+                release::parse(name)
+                    .source
+                    .filter(|s| !s.is_prerelease() && *s != Source::Disc)
+            })
+        })
+        .or(Some(Source::Tv));
 }
 
 /// What the decision made of one file.
@@ -725,7 +762,7 @@ pub async fn decide_file(
             Some(h) => {
                 let (root, below) = (h.root.clone(), h.below.clone());
                 let print = blocking(move || {
-                    tree::open(Path::new(&root), &below).and_then(|f| sampled_print(&f))
+                    tree::held::open(Path::new(&root), &below).and_then(|f| sampled_print(&f))
                 })
                 .await??;
                 Some(Replaced {

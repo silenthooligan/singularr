@@ -1334,8 +1334,10 @@
     button.setAttribute('aria-expanded', String(open));
     button.parentElement.nextElementSibling.hidden = !open;
   }
+  /* Files are imported from the History's page: both are under its entry. */
+  const ofHistory = h => ['history', 'import'].includes(h.tab);
   function navRows(ws, page) {
-    const current = page === 'activity' && desktopNav?.matches && readHash().tab === 'history' ? 'history' : page;
+    const current = page === 'activity' && desktopNav?.matches && ofHistory(readHash()) ? 'history' : page;
     const child = (it, k) => {
       const link = html`<a class="mq-nav-subitem" href="${childHref(it, k)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`;
       return desktopNav?.matches && it.page === 'settings' && k.hash?.tab === 'integrations' ? integrationLinks(it, link) : link;
@@ -1380,7 +1382,7 @@
     if (here === 'activity' && desktopNav?.matches) {
       for (const id of ['activity', 'history']) {
         const a = $('.mq-nav-group[data-nav="' + id + '"] .mq-nav-item');
-        if ((id === 'history') === (h.tab === 'history')) a?.setAttribute('aria-current', 'page');
+        if ((id === 'history') === ofHistory(h)) a?.setAttribute('aria-current', 'page');
         else a?.removeAttribute('aria-current');
       }
     }

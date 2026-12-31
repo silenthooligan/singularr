@@ -2412,6 +2412,7 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         output: output_content,
         folders: 0,
         link: false,
+        method: None,
     };
     let root = &root.path;
     let act = NewAct {

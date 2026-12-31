@@ -164,7 +164,7 @@ fn movie_measurement_stays_under_the_configured_root() {
 async fn open(root: &Path, relative: &str) -> AppResult<File> {
     let root = root.to_owned();
     let relative = relative.to_owned();
-    tokio::task::spawn_blocking(move || tree::open(&root, &relative))
+    tokio::task::spawn_blocking(move || tree::held::open(&root, &relative))
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())

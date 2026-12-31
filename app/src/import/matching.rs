@@ -4,7 +4,8 @@
 //! name that names no title is read through the grab's release name. What cannot be told is
 //! left `unmatched`: it decides nothing.
 
-use super::model::{FileRow, ImportRow};
+use super::model::{FileRow, HAND, ImportRow};
+use crate::catalog::reading::names;
 use singularr_core::decision::{self, MatchedBy, Offer, Status, Wanted};
 use singularr_core::edition::{EditionList, EditionRead};
 use singularr_core::naming::parse_library_name;
@@ -79,6 +80,19 @@ fn told(
 ) -> Result<Told, String> {
     let name = file.name();
     let own = release::parse(name);
+    // The owner said which title the files of a folder are.
+    if row.from_folder() {
+        let hidden = obfuscated(&own);
+        return Ok(Told {
+            by: HAND,
+            parsed: if hidden {
+                release::parse(&row.release)
+            } else {
+                own
+            },
+            release: hidden,
+        });
+    }
     let (tmdb, imdb, tvdb) = tagged(name);
     let mut wanted = title.wanted.clone();
     wanted.episode = episode;
@@ -355,19 +369,25 @@ fn episodes(
     let scope_season = row.season.unwrap_or(0);
     let mut candidates: Vec<(usize, &'static str, i32, Vec<i32>)> = Vec::new();
     for i in videos {
-        let own = release::parse(files[i].name());
-        // A name that names no episode is read through the release, when it is the one video.
-        let read = if own.season.is_none() && own.episodes.is_empty() && single {
-            release::parse(&row.release)
+        let (season, mut numbers) = if row.from_folder() {
+            // Its folder may say the season: `Season 2/03 - Name.mkv`.
+            let named = names::episode(&files[i].source);
+            (named.season, named.numbers)
         } else {
-            own
+            let own = release::parse(files[i].name());
+            // A name that names no episode is read through the release, when it is the one video.
+            let read = if own.season.is_none() && own.episodes.is_empty() && single {
+                release::parse(&row.release)
+            } else {
+                own
+            };
+            let numbers = read.episodes.iter().map(|e| i32::from(*e)).collect();
+            (read.season.map(i32::from), numbers)
         };
-        let (Some(season), false) = (read.season, read.episodes.is_empty()) else {
+        let (Some(season), false) = (season, numbers.is_empty()) else {
             unmatch(&mut files[i], "Episode unconfirmed");
             continue;
         };
-        let season = i32::from(season);
-        let mut numbers: Vec<i32> = read.episodes.iter().map(|e| i32::from(*e)).collect();
         numbers.sort_unstable();
         numbers.dedup();
         if numbers.windows(2).any(|w| w[1] != w[0] + 1) {

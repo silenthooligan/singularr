@@ -232,8 +232,10 @@
     .map(a => (a === 'scan'
       ? MQ.actBtn(IMPORT_ACT.scan[0], { icon: IMPORT_ACT.scan[1], primary: true, needs: 'mediaServer', action: 'scan', data: 'data-import-act="scan"' })
       : html`<button type="button" class="mq-btn${a === 'match' || (a === 'retry' && imp.reason && !imp.expected && !imp.actions.includes('match')) ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`)));
-  async function reviewUpgrade(q, button, drawer) {
-    if (!actionable(q) || MQ.caller?.kind !== 'owner') return;
+  /* `apart`: the import is no download's, so the queue has no row of it. */
+  async function reviewUpgrade(q, button, drawer, apart = false) {
+    const still = () => apart || actionable(q);
+    if (!still() || MQ.caller?.kind !== 'owner') return;
     const ordinal = Number(button.dataset.reviewUpgrade);
     const url = `/imports/${encodeURIComponent(q.import.id)}/upgrade`;
     button.disabled = true;
@@ -255,7 +257,7 @@
       foot:html`<button class="mq-btn" type="button" data-close>Cancel</button><button class="mq-btn mq-btn--primary" type="button" data-replace>Replace and keep original</button>`});
     const confirm = dialog.el.querySelector('[data-replace]');
     confirm.addEventListener('click', async () => {
-      if (!actionable(q) || !button.isConnected) { dialog.close(); return; }
+      if (!still() || !button.isConnected) { dialog.close(); return; }
       sending = true;
       dialog.el.querySelectorAll('button').forEach(b => { b.disabled = true; });
       confirm.textContent = 'Verifying files…';
@@ -1111,7 +1113,7 @@
 
       /* The history has its own place in a desktop's sidebar: there the page is the history's alone. */
       function heading() {
-        const name = draw.tab === 'history' && matchMedia('(min-width: 901px)').matches ? 'History' : MQ.downloadsLabel();
+        const name = draw.tab === 'import' ? 'Import files' : draw.tab === 'history' && matchMedia('(min-width: 901px)').matches ? 'History' : MQ.downloadsLabel();
         $('[data-heading]', root).textContent = name;
         $('.mq-wrap', root).dataset.viewTab = draw.tab;
         document.title = `${name} · ${MQ.workspace?.name || 'Singularr'}`;
@@ -1130,7 +1132,7 @@
         };
         showBacklogs();
         view.hidden = backlog && !hasManagers;
-        const apart = ['storage', 'history'].includes(tab);
+        const apart = ['storage', 'history', 'import'].includes(tab);
         q.parentElement.hidden = apart;
         $('#kind', root).hidden = apart;
         if (view.hidden) {
@@ -1150,6 +1152,12 @@
           draw.tables = null; draw.pick = null; draw.kind = kind;
           view.onclick = null;
           if (!$('.hi-panel', view)) { const list = MQ.history.mount(view); refreshHistory = () => list.reload(); }
+          return;
+        }
+        if (tab === 'import') {
+          draw.tables = null; draw.pick = null; draw.kind = kind;
+          view.onclick = null;
+          if (!$('.fi', view)) MQ.folderImport.mount(view, { review: (imp, button, done) => reviewUpgrade({ import: imp }, button, { close: done }, true) });
           return;
         }
         /* A part not read yet is asked for now; while it is on its way, or when it failed, the tab says so. */
@@ -1271,6 +1279,7 @@
       tabsCtl = MQ.tabs.mount($('#tabs', root), [
         { id: 'queue', label: 'Queue', count: live ? wsc.queue ?? null : data.queue.filter(q => !done(q)).length, tone: (live ? wsc.attention : data.queue.some(q => q.attention)) ? 'bad' : '' },
         { id: 'history', label: 'History' },
+        MQ.folderImport.available() && { id: 'import', label: 'Import files' },
         { id: 'wanted', label: 'Wanted', count: live ? null : data.wanted.filter(w => !notOut(w)).length },
         moved && { id: 'compared', label: 'Compare' },
         MQ.storageCheck.available() && { id: 'storage', label: 'Storage' },

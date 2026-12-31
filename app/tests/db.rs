@@ -97,6 +97,9 @@ mod compared;
 mod comparison;
 #[path = "db_cases/connected_requests.rs"]
 mod connected_requests;
+#[cfg(target_os = "linux")]
+#[path = "db_cases/folder_import.rs"]
+mod folder_import;
 #[path = "db_cases/import_receipts_down.rs"]
 mod import_receipts_down;
 #[path = "db_cases/library_configuration.rs"]

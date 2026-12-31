@@ -72,6 +72,12 @@ def exercise(browser, base, width, theme):
         if name == "libraries/options" and hold_options:
             delayed.append(route)
             return
+        if name == "imports/methods":
+            # Downloads are on another disk than the shows; the movie folder is with neither.
+            into = parse_qs(url.query)["folder"][0]
+            linked_ok = into.startswith("/media/movies")
+            return route.fulfill(json=[dict(source="/downloads", copy=True, hardlink=linked_ok, symlink=True, move=linked_ok, problem=None),
+                                       dict(source="/ripped", copy=True, hardlink=True, symlink=True, move=True, problem=None)])
         if name == "libraries/folders":
             root = "/media/tv" if "kind=show" in url.query else "/media/movies"
             return route.fulfill(json=dict(root=root, visible=True, relative="", children=[], more=False))
@@ -119,7 +125,7 @@ def exercise(browser, base, width, theme):
     expect(page.locator('.mq-nav a[href="/settings#tab=libraries&library=tv"]')).to_have_count(1)
     row.locator('[data-folders-library]').press("Enter")
     drawer = page.locator(".mq-drawer")
-    for text in ("Catalog source", "Search", "Download", "Server confirmation", "Import", "Unknown", "Blocked"):
+    for text in ("Catalog source", "Search", "Download", "Media server", "Import", "Unknown", "Blocked"):
         expect(drawer.locator("[data-library-checks]")).to_contain_text(text)
     drawer.locator("[data-native-library]").press("Enter")
     expect(form).to_be_visible()
@@ -198,9 +204,19 @@ def exercise(browser, base, width, theme):
     imports, note = form.locator('[name="importMode"]'), form.locator("[data-import-note]")
     expect(imports).to_have_value("copy")
     copied = note.inner_text()
+    said = {copied}
+    for method in ("hardlink", "symlink", "move"):
+        imports.select_option(method)
+        said.add(note.inner_text())
+    assert len(said) == 4, said  # Each says what it means for the files.
     imports.select_option("hardlink")
-    expect(note).not_to_have_text(copied)
+    expect(note).not_to_contain_text("Not possible")
     form.locator("[data-pick]").press("Enter")
+    # What the worker cannot do into the folder chosen, and from which one.
+    expect(note).to_contain_text("Not possible from /downloads")
+    imports.select_option("symlink")
+    expect(note).not_to_contain_text("Not possible")
+    imports.select_option("hardlink")
     form.locator('[data-plex-folder]').select_option("/catalog/tv")
     page.locator("[data-save-library]").press("Enter")
     page.locator("[data-confirm-manager]").press("Enter")

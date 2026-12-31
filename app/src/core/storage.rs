@@ -67,7 +67,7 @@ pub async fn local_observations(
     let roots = &config.native_storage;
     let mut jobs = Vec::new();
     let downloads: Vec<String> = roots.downloads.iter().cloned().collect();
-    let assigned = [
+    let mut assigned = vec![
         (
             "Movies",
             Library,
@@ -82,6 +82,11 @@ pub async fn local_observations(
             "SINGULARR_NATIVE_DOWNLOAD_ROOT",
         ),
     ];
+    // Further folders are a choice: none of them says nothing.
+    if !roots.imports.is_empty() {
+        let setting = "SINGULARR_NATIVE_IMPORT_ROOT";
+        assigned.push(("Import folders", Optional, &roots.imports, setting));
+    }
     // Each mount, or one line that says none is assigned.
     let lines = assigned.iter().flat_map(|(name, purpose, paths, setting)| {
         let none = paths.is_empty().then_some(None);

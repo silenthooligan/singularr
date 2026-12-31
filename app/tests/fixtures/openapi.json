@@ -5792,6 +5792,15 @@
             }
           },
           {
+            "name": "client",
+            "in": "query",
+            "description": "What brought the files: a download client, by integration id, or `folder`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "page",
             "in": "query",
             "required": false,
@@ -5862,6 +5871,221 @@
           },
           "400": {
             "description": "The download is not finished, a manager's queue claims it, another import of it is open, its folder is not its own, or the library takes no import",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/imports/folder": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "What a folder holds to import: its folders, and the videos in it and below it, grouped by the\ntitle their names say.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "operationId": "import_folder",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "The folder, by its full path. Omit it for the folders Singularr is given.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FolderLook"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Singularr is not given this folder, or it is a library's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Import videos of a folder, whether or not a download client brought them. With `byNames` each\nfile is imported as what its name says it is; else the import waits for the match of its files.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "operationId": "import_folder_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FolderAsk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Singularr is not given a file, it is no video, it is still downloaded, another import of it is open, or the library takes no import",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/imports/methods": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Which ways to import are possible into a library's folder, from each folder Singularr is given:\na copy, a hard link, a symbolic link or a move, as the placement worker finds them.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "operationId": "import_methods",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "query",
+            "description": "A library, by its id.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "folder",
+            "in": "query",
+            "description": "Or a folder for one, by its full path.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FolderMethods"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
@@ -34838,6 +35062,267 @@
           }
         }
       },
+      "FolderAsk": {
+        "type": "object",
+        "description": "Videos of a folder to import, and what they are.",
+        "required": [
+          "files",
+          "library",
+          "tmdbId"
+        ],
+        "properties": {
+          "byNames": {
+            "type": "boolean",
+            "description": "Import each file as what its name says it is, also one the quality profile refuses, where\nthe library holds no file in its place. A file whose name leaves it open waits for the\nmatch, as every file does without this."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The videos, by their full paths."
+          },
+          "library": {
+            "type": "string",
+            "description": "A library Singularr manages."
+          },
+          "method": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportMode",
+                "description": "How the files get into the library. Omit it for the library's own way."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Origin",
+                "description": "Where the files came from, for those whose names do not say. Omit it for what their folders'\nnames say, else television, as Radarr and Sonarr have it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A show's season; none for a movie."
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FolderEntry": {
+        "type": "object",
+        "required": [
+          "name",
+          "path"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "FolderFile": {
+        "type": "object",
+        "description": "A video of a folder.",
+        "required": [
+          "path",
+          "name",
+          "size",
+          "episodes",
+          "chosen"
+        ],
+        "properties": {
+          "chosen": {
+            "type": "boolean",
+            "description": "It would be imported: the largest of its episode or edition, and nothing speaks against it."
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "The episodes its name says."
+          },
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`Still downloading`, `Import under way` or `In the library already`."
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "FolderGroup": {
+        "type": "object",
+        "description": "The videos of one movie, or of one season of a show, by their names.",
+        "required": [
+          "kind",
+          "title",
+          "folder",
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderFile"
+            }
+          },
+          "folder": {
+            "type": "string",
+            "description": "The folder its files are in, below the one shown."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why no title was found."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "title": {
+            "type": "string",
+            "description": "The title found for it, else as the names say it."
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "FolderLook": {
+        "type": "object",
+        "description": "What a folder holds to import.",
+        "required": [
+          "folders",
+          "groups",
+          "more"
+        ],
+        "properties": {
+          "above": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The folder above, where it is given too."
+          },
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderEntry"
+            }
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderGroup"
+            }
+          },
+          "more": {
+            "type": "boolean",
+            "description": "Not everything below is shown: a folder of it shows the rest."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "None: the folders Singularr is given."
+          }
+        }
+      },
+      "FolderMethods": {
+        "type": "object",
+        "description": "Which ways to import are possible from a folder Singularr is given into a library's folder.",
+        "required": [
+          "source",
+          "copy",
+          "hardlink",
+          "symlink",
+          "move"
+        ],
+        "properties": {
+          "copy": {
+            "type": "boolean"
+          },
+          "hardlink": {
+            "type": "boolean",
+            "description": "Both folders are on one mount."
+          },
+          "move": {
+            "type": "boolean",
+            "description": "The files can be taken out of it."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why nothing can be said, or none is possible."
+          },
+          "source": {
+            "type": "string",
+            "description": "The folder the files come from."
+          },
+          "symlink": {
+            "type": "boolean"
+          }
+        }
+      },
       "FolderProblem": {
         "type": "object",
         "description": "A file of the flows folder that is not in force, and why.",
@@ -37489,6 +37974,17 @@
             "type": "string",
             "description": "A library Singularr manages."
           },
+          "method": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportMode",
+                "description": "How the files get into the library. Omit it for the library's own way."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "season": {
             "type": [
               "integer",
@@ -37661,6 +38157,10 @@
             "type": "string",
             "description": "`video`, `sample`, `extra`, `subtitle`, `archive`, `disc`, `executable`, `incomplete`,\n`other`, `link`, `special`."
           },
+          "left": {
+            "type": "boolean",
+            "description": "It was moved, and its source is still where it was: it could not be removed."
+          },
           "matchedBy": {
             "type": [
               "string",
@@ -37673,7 +38173,7 @@
               "string",
               "null"
             ],
-            "description": "How the placement worker puts it there: `Copy` (a clone where the filesystem can)."
+            "description": "How the placement worker puts it there: `Copy` (a clone where the filesystem can),\n`Hard link`, `Symbolic link`, `Move` or, for a better file, `Replace`."
           },
           "name": {
             "type": "string",
@@ -37823,7 +38323,9 @@
         "type": "string",
         "enum": [
           "copy",
-          "hardlink"
+          "hardlink",
+          "symlink",
+          "move"
         ]
       },
       "ImportReceipt": {
@@ -37918,7 +38420,7 @@
           },
           "client": {
             "type": "string",
-            "description": "The download client, by integration id, and the download's id there."
+            "description": "The download client, by integration id, and the download's id there. For the files of a\nfolder: `folder` and the first file."
           },
           "closedAt": {
             "type": [
@@ -37931,7 +38433,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The download's file or folder, or the folder the files are in."
           },
           "createdAt": {
             "type": "string",
@@ -37963,6 +38466,10 @@
             "items": {
               "$ref": "#/components/schemas/ImportFileView"
             }
+          },
+          "fromFolder": {
+            "type": "boolean",
+            "description": "Files of a folder the owner chose: no download client brought them."
           },
           "id": {
             "type": "integer",
@@ -39768,7 +40275,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ImportMode",
-                "description": "How an import's file arrives: `copy`, a file of its own, or `hardlink`, one more name of the\ndownload's file. A hard link needs downloads and library under one mount and is refused\nelsewhere. Absent: a copy."
+                "description": "How an import's file arrives: `copy`, a file of its own; `hardlink`, one more name of the\nsource file; `symlink`, a link to it by its path; `move`, the source file itself. A hard\nlink needs source and library under one mount and is refused elsewhere. Absent: a copy."
               },
               {
                 "type": "null"
@@ -45267,6 +45774,16 @@
           }
         }
       },
+      "Origin": {
+        "type": "string",
+        "description": "Where the owner's files came from.",
+        "enum": [
+          "bluray",
+          "dvd",
+          "web",
+          "tv"
+        ]
+      },
       "OutcomeCounts": {
         "type": "object",
         "description": "How many entries of each outcome.",
@@ -46348,7 +46865,7 @@
                 },
                 "client": {
                   "type": "string",
-                  "description": "The download client, by integration id, and the download's id there."
+                  "description": "The download client, by integration id, and the download's id there. For the files of a\nfolder: `folder` and the first file."
                 },
                 "closedAt": {
                   "type": [
@@ -46361,7 +46878,8 @@
                   "type": [
                     "string",
                     "null"
-                  ]
+                  ],
+                  "description": "The download's file or folder, or the folder the files are in."
                 },
                 "createdAt": {
                   "type": "string",
@@ -46393,6 +46911,10 @@
                   "items": {
                     "$ref": "#/components/schemas/ImportFileView"
                   }
+                },
+                "fromFolder": {
+                  "type": "boolean",
+                  "description": "Files of a folder the owner chose: no download client brought them."
                 },
                 "id": {
                   "type": "integer",

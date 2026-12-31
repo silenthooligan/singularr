@@ -67,6 +67,7 @@ struct Known {
     edition: Option<String>,
     #[sqlx(json)]
     subtitles: Vec<SubtitleTrack>,
+    link: Option<String>,
 }
 
 /// A file as it is written.
@@ -83,6 +84,7 @@ struct Row<'a> {
     aired: Option<NaiveDate>,
     edition: Option<&'a str>,
     subtitles: &'a [SubtitleTrack],
+    link: Option<&'a str>,
     /// It is another file now: what was in it no longer says what is.
     other: bool,
 }
@@ -111,6 +113,7 @@ impl<'a> Row<'a> {
             aired,
             edition: f.edition.as_deref(),
             subtitles: &f.subtitles,
+            link: f.link.as_deref(),
             other: known.is_none_or(|k| !same(k, f)),
         }
     }
@@ -125,6 +128,7 @@ impl<'a> Row<'a> {
             && self.aired == k.air_date
             && self.edition == k.edition.as_deref()
             && self.subtitles == k.subtitles
+            && self.link == k.link.as_deref()
     }
 }
 
@@ -180,7 +184,7 @@ pub async fn apply(
     .collect();
     let known: Vec<Known> = sqlx::query_as(
         "SELECT id, path, folder, size_bytes, modified_at, inode, season, episodes, air_date,
-                edition, subtitles
+                edition, subtitles, link
          FROM library_files WHERE library_id = $1",
     )
     .bind(&library.id)
@@ -431,7 +435,7 @@ async fn write(
 ) -> Result<(), sqlx::Error> {
     const COLUMNS: &str = "id bigint, path text, folder text, size bigint, modified timestamptz,
         inode text, season int, episodes int[], aired date, edition text, subtitles jsonb,
-        other boolean";
+        link text, other boolean";
     // Two files may have changed their names with each other.
     let ids: Vec<i64> = change.iter().filter_map(|r| r.id).collect();
     sqlx::query("UPDATE library_files SET path = '/' || id WHERE id = ANY($1)")
@@ -443,7 +447,7 @@ async fn write(
             "UPDATE library_files f SET path = x.path, folder = x.folder, size_bytes = x.size,
                     modified_at = x.modified, inode = x.inode, season = x.season,
                     episodes = x.episodes, air_date = x.aired, edition = x.edition,
-                    subtitles = x.subtitles,
+                    subtitles = x.subtitles, link = x.link,
                     reader = CASE WHEN x.other THEN 0 ELSE f.reader END,
                     tried_at = CASE WHEN x.other THEN NULL ELSE f.tried_at END,
                     problem = CASE WHEN x.other THEN NULL ELSE f.problem END
@@ -456,9 +460,9 @@ async fn write(
     for some in add.chunks(ROWS) {
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO library_files (library_id, path, folder, size_bytes, modified_at, inode,
-                    season, episodes, air_date, edition, subtitles, added_at)
+                    season, episodes, air_date, edition, subtitles, link, added_at)
              SELECT $2, x.path, x.folder, x.size, x.modified, x.inode, x.season, x.episodes,
-                    x.aired, x.edition, x.subtitles,
+                    x.aired, x.edition, x.subtitles, x.link,
                     CASE WHEN $3 THEN least(x.modified, now()) ELSE now() END
              FROM jsonb_to_recordset($1) AS x({COLUMNS})"
         )))

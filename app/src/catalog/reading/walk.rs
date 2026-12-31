@@ -1,10 +1,11 @@
 //! What lies in a library's folders: every video, the folder that names its title, and the
-//! subtitle files beside it. Read without following a link, through [`tree`]; nothing is opened.
+//! subtitle files beside it. A video may be a link an import made ([`tree::held`]); no other link is
+//! followed, and nothing is opened.
 use super::names;
 use crate::import::examine::kind_of;
 use crate::import::subtitles::names as subtitles;
 use chrono::{DateTime, SubsecRound, Utc};
-use singularr_platform::storage::tree::{self, Entry, EntryKind, Walked};
+use singularr_platform::storage::tree::{self, Entry, EntryKind, Link, Walked};
 use singularr_sdk::kinds::SubtitleTrack;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -56,12 +57,15 @@ pub struct Found {
     pub subtitles: Vec<SubtitleTrack>,
     /// Written to within the last minute.
     pub fresh: bool,
+    /// The file it links to. One whose file is gone, or lies where Singularr may not look, is
+    /// known by the link: of no size, and why it cannot be read is said when it is opened.
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Walk {
     pub files: Vec<Found>,
-    /// The folders at the top that could not be read: what is known in them stays.
+    /// The folders and files at the top that could not be read: what is known in them stays.
     pub unread: Vec<String>,
 }
 
@@ -74,7 +78,7 @@ pub fn read(
     only: Option<&BTreeSet<String>>,
 ) -> Result<Walk, String> {
     let now = SystemTime::now();
-    let top = tree::list(real, "", TOP)
+    let top = tree::held::list(real, "", TOP)
         .map_err(|e| format!("{base} cannot be read: {e}"))?
         .ok_or_else(|| format!("{base} is gone"))?;
     let mut out = Walk::default();
@@ -84,9 +88,13 @@ pub fn read(
             continue;
         }
         match entry.kind {
-            EntryKind::File => loose.push(entry),
-            EntryKind::Folder => match tree::walk(real, &entry.relative, DEPTH, BELOW) {
+            EntryKind::Link if away(&entry) => out.unread.push(under(base, &entry.relative)),
+            EntryKind::File | EntryKind::Link => loose.push(entry),
+            EntryKind::Folder => match tree::held::walk(real, &entry.relative, DEPTH, BELOW) {
                 Ok(Walked::Folder { entries, .. }) => {
+                    if entries.iter().any(away) {
+                        out.unread.push(under(base, &entry.relative));
+                    }
                     out.files
                         .extend(videos(base, &entry.relative, &entries, movies, now));
                 }
@@ -96,7 +104,7 @@ pub fn read(
                     out.unread.push(under(base, &entry.relative));
                 }
             },
-            EntryKind::Link | EntryKind::Special => {}
+            EntryKind::Special => {}
         }
     }
     out.files.extend(videos(base, "", &loose, movies, now));
@@ -113,25 +121,38 @@ pub fn under(folder: &str, below: &str) -> String {
 }
 
 /// `.singularr-recovery`, and what systems and servers keep in a share.
-fn hidden(name: &str) -> bool {
+pub fn hidden(name: &str) -> bool {
     name.starts_with(['.', '@', '#', '$'])
         || name.eq_ignore_ascii_case("lost+found")
         || name.eq_ignore_ascii_case("System Volume Information")
 }
 
+/// A video whose link leads into a folder that may not be mounted: what is known of it stays.
+fn away(e: &Entry) -> bool {
+    e.link == Some(Link::Away) && video(&e.relative)
+}
+
+fn video(name: &str) -> bool {
+    match kind_of(name) {
+        "video" => true,
+        "disc" => name.to_ascii_lowercase().ends_with(".iso"),
+        _ => false,
+    }
+}
+
 /// The videos among the entries of the folder `top`; `""`: of the files beside the folders.
 fn videos(base: &str, top: &str, entries: &[Entry], movies: bool, now: SystemTime) -> Vec<Found> {
     let kept = |e: &&Entry| {
-        e.kind == EntryKind::File
-            && e.relative
-                .split('/')
-                .rev()
-                .enumerate()
-                .all(|(up, part)| !hidden(part) && (up == 0 || !skipped(part)))
+        e.relative
+            .split('/')
+            .rev()
+            .enumerate()
+            .all(|(up, part)| !hidden(part) && (up == 0 || !skipped(part)))
             && !DISC.contains(&top.to_ascii_lowercase().as_str())
     };
     let beside: Vec<&str> = entries
         .iter()
+        .filter(|e| e.kind == EntryKind::File)
         .filter(kept)
         .filter(|e| {
             e.relative
@@ -142,12 +163,9 @@ fn videos(base: &str, top: &str, entries: &[Entry], movies: bool, now: SystemTim
         .collect();
     entries
         .iter()
+        .filter(|e| e.kind == EntryKind::File || matches!(e.link, Some(Link::Gone | Link::Outside)))
         .filter(kept)
-        .filter(|e| match kind_of(&e.relative) {
-            "video" => true,
-            "disc" => e.relative.to_ascii_lowercase().ends_with(".iso"),
-            _ => false,
-        })
+        .filter(|e| video(&e.relative))
         .map(|e| {
             let relative = under(top, &e.relative);
             let modified = e.modified.unwrap_or(SystemTime::UNIX_EPOCH);
@@ -164,13 +182,15 @@ fn videos(base: &str, top: &str, entries: &[Entry], movies: bool, now: SystemTim
                 edition: names::edition(&relative),
                 subtitles: tracks(&e.relative, &beside),
                 fresh: now.duration_since(modified).is_ok_and(|age| age < SETTLED),
+                link: e.target.clone(),
                 path: under(base, &relative),
             }
         })
         .collect()
 }
 
-fn skipped(folder: &str) -> bool {
+/// A folder of what belongs to a title and is not the title, or of a disc's parts.
+pub fn skipped(folder: &str) -> bool {
     let folder = folder.to_ascii_lowercase();
     EXTRAS.contains(&folder.as_str()) || DISC.contains(&folder.as_str())
 }
@@ -208,6 +228,8 @@ mod tests {
             size: 7,
             modified: Some(SystemTime::UNIX_EPOCH),
             inode: Some((1, 42)),
+            link: None,
+            target: None,
         }
     }
 
@@ -274,7 +296,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_library_folder_is_read_once_through_without_links() {
+    fn a_library_folder_is_read_once_through() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(root.join("Orbit (2019)")).unwrap();
         std::fs::create_dir_all(root.join(".singularr-recovery/x")).unwrap();
@@ -295,5 +317,49 @@ mod tests {
         );
         std::fs::remove_dir_all(&root).unwrap();
         assert!(super::read(&root, "/library", true, None).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_video_an_import_linked_is_read_as_its_file_and_one_that_leads_nowhere_says_so() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (library, given, empty) = (root.join("l"), root.join("d"), root.join("e"));
+        for d in [&library, &given, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        tree::held::given([given.clone(), empty.clone()]);
+        std::fs::write(given.join("a.mkv"), b"film").unwrap();
+        for (name, target) in [
+            ("One (2019)", given.join("a.mkv")),
+            ("Two (2019)", given.join("b.mkv")),
+            ("Three (2019)", empty.join("c.mkv")),
+            ("Four (2019)", root.join("elsewhere.mkv")),
+        ] {
+            std::fs::create_dir_all(library.join(name)).unwrap();
+            symlink(target, library.join(name).join(format!("{name}.mkv"))).unwrap();
+            symlink("/nowhere", library.join(name).join("poster.jpg")).unwrap();
+        }
+        symlink(empty.join("c.mkv"), library.join("Five (2019).mkv")).unwrap();
+        let mut all = super::read(&library, "/m", true, None).unwrap();
+        all.files.sort_by(|a, b| a.path.cmp(&b.path));
+        let said: Vec<(&str, i64, bool)> = all
+            .files
+            .iter()
+            .map(|f| (f.folder.as_str(), f.size, f.link.is_some()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("/m/Four (2019)", 0, true),
+                ("/m/One (2019)", 4, true),
+                ("/m/Two (2019)", 0, true),
+            ]
+        );
+        assert_eq!(all.files[1].link.as_deref(), given.join("a.mkv").to_str());
+        // Their folder holds nothing at all: what is known of them stays.
+        all.unread.sort();
+        assert_eq!(all.unread, ["/m/Five (2019).mkv", "/m/Three (2019)"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
