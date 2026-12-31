@@ -1,5 +1,5 @@
 # Optional overlay for direct acquisition. See docs/acquisition-vpn.md.
-# docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml up -d
+# docker compose -f docker-compose.yml -f examples/compose.acquisition-vpn.yml up -d
 services:
   singularr:
     networks:

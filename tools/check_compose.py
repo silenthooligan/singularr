@@ -81,7 +81,7 @@ def smoke_vpn(source, folder, env):
     (folder / "instance").mkdir()
     shutil.copyfile(source / "deploy/acquisition-vpn/feeds.map.example",folder / "instance/acquisition-feeds.map")
     (folder / "isolated.yml").write_text("services:\n  acquisition-feeds:\n    network_mode: none\n    depends_on: !reset {}\n")
-    cmd=["docker","compose","-p",name,"-f","docker-compose.yml","-f","compose.acquisition-vpn.yml","-f","isolated.yml"]
+    cmd=["docker","compose","-p",name,"-f","docker-compose.yml","-f","examples/compose.acquisition-vpn.yml","-f","isolated.yml"]
     try:
         subprocess.run([*cmd,"run","--no-deps","-d","--name",name,"acquisition-feeds"],cwd=folder,env=env,check=True,stdout=subprocess.DEVNULL)
         def fetch(path):
@@ -166,7 +166,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         shutil.copyfile(source / "docker-compose.yml", folder / "docker-compose.yml")
-        shutil.copyfile(source / "compose.acquisition-vpn.yml", folder / "compose.acquisition-vpn.yml")
+        shutil.copytree(source / "examples", folder / "examples")
         (folder / ".env").write_text(
             "POSTGRES_PASSWORD=packagecheck\nMEILI_MASTER_KEY=package-check-key-12345678\n"
             "SINGULARR_REQUESTS_DB_PASSWORD=portalcheck\n"
@@ -178,7 +178,7 @@ def main():
             standard(json.loads(subprocess.check_output(
                 ["docker", "compose", "-p", project, "config", "--format", "json"], cwd=folder, env=env)), project)
         with_vpn(json.loads(subprocess.check_output(["docker", "compose", "-f", "docker-compose.yml",
-            "-f", "compose.acquisition-vpn.yml", "config", "--format", "json"], cwd=folder, env=env)))
+            "-f", "examples/compose.acquisition-vpn.yml", "config", "--format", "json"], cwd=folder, env=env)))
         if "--smoke-vpn" in sys.argv:
             smoke_vpn(source,folder,env)
     print("Default package and opt-in acquisition VPN networking verified")

@@ -8,38 +8,39 @@ change settings or behavior.
 ### Before upgrading
 
 - Back up PostgreSQL, your connection key and your files. Going back means restoring that backup.
-- Singularr Requests now runs in the main container. Take the new `docker-compose.yml`, drop `--profile requests` and start once with `docker compose up -d --remove-orphans`. ([#175](https://github.com/silenthooligan/singularr/pull/175))
+- Singularr Requests now runs in the main container. Take the new `docker-compose.yml`, drop `--profile requests` and run `docker compose up -d --remove-orphans` once. ([#175](https://github.com/silenthooligan/singularr/pull/175))
+- The optional Compose files moved to `examples/`: change your command or `COMPOSE_FILE`. ([#179](https://github.com/silenthooligan/singularr/pull/179))
 
 ### Your files and data
 
-- Everything automatic starts off. A search can run as a trial first. ([#168](https://github.com/silenthooligan/singularr/pull/168))
-- Each kind of change to library files needs its own switch of the placement worker. ([#168](https://github.com/silenthooligan/singularr/pull/168))
+- Everything automatic starts off. Search has a trial mode. ([#168](https://github.com/silenthooligan/singularr/pull/168))
+- Each kind of file change needs its own placement worker switch. ([#168](https://github.com/silenthooligan/singularr/pull/168))
 - Replaced and deleted files are kept, for good or for days you set. ([#168](https://github.com/silenthooligan/singularr/pull/168))
 - An API key with every area can now change library files and decide requests. ([#171](https://github.com/silenthooligan/singularr/pull/171))
 
 ### New
 
 - Automatic search and upgrades within daily limits ([#168](https://github.com/silenthooligan/singularr/pull/168))
-- New releases from Prowlarr or Jackett, taken as they appear ([#171](https://github.com/silenthooligan/singularr/pull/171), [#172](https://github.com/silenthooligan/singularr/pull/172))
+- New Prowlarr and Jackett releases, taken as they appear ([#171](https://github.com/silenthooligan/singularr/pull/171), [#172](https://github.com/silenthooligan/singularr/pull/172))
 - Import lists ([#172](https://github.com/silenthooligan/singularr/pull/172))
 - Move a whole library from Radarr or Sonarr, and back ([#172](https://github.com/silenthooligan/singularr/pull/172))
 - Import from any folder, by copy, hard link, symbolic link or move ([#176](https://github.com/silenthooligan/singularr/pull/176))
 - **History**: what came in, changed and left ([#176](https://github.com/silenthooligan/singularr/pull/176))
-- People who request hear by phone or by email, also in your own HTML ([#176](https://github.com/silenthooligan/singularr/pull/176), [#177](https://github.com/silenthooligan/singularr/pull/177))
+- People who request hear by phone or email, also in your own HTML ([#176](https://github.com/silenthooligan/singularr/pull/176), [#177](https://github.com/silenthooligan/singularr/pull/177))
 - Notifications on your devices, Teams, Matrix, Pushbullet and Apprise, with quiet hours and daily summaries ([#175](https://github.com/silenthooligan/singularr/pull/175), [#177](https://github.com/silenthooligan/singularr/pull/177))
 - Editions side by side, each with its own profile and upgrades ([#173](https://github.com/silenthooligan/singularr/pull/173), [#177](https://github.com/silenthooligan/singularr/pull/177))
 - HD and 4K in one library ([#172](https://github.com/silenthooligan/singularr/pull/172), [#174](https://github.com/silenthooligan/singularr/pull/174))
-- Shows that TMDB does not list ([#177](https://github.com/silenthooligan/singularr/pull/177))
-- Libraries, streams and plays of Jellyfin and Emby (Emby untested) ([#171](https://github.com/silenthooligan/singularr/pull/171), [#172](https://github.com/silenthooligan/singularr/pull/172))
+- Shows missing from TMDB ([#177](https://github.com/silenthooligan/singularr/pull/177))
+- Libraries and plays of Jellyfin and Emby (Emby untested) ([#171](https://github.com/silenthooligan/singularr/pull/171), [#172](https://github.com/silenthooligan/singularr/pull/172))
 - Subtitles from downloads, OpenSubtitles.com, or your own Whisper or AI service ([#169](https://github.com/silenthooligan/singularr/pull/169), [#170](https://github.com/silenthooligan/singularr/pull/170))
-- Processing with Tdarr, on import or by rule, with the original kept ([#172](https://github.com/silenthooligan/singularr/pull/172), [#174](https://github.com/silenthooligan/singularr/pull/174))
+- Processing with Tdarr, on import or by rule, keeping the original ([#172](https://github.com/silenthooligan/singularr/pull/172), [#174](https://github.com/silenthooligan/singularr/pull/174))
 - Rules that remove watched or unplayed titles, listed days before ([#170](https://github.com/silenthooligan/singularr/pull/170))
 - Cleanup of failed and fake torrents ([#170](https://github.com/silenthooligan/singularr/pull/170), [#171](https://github.com/silenthooligan/singularr/pull/171))
 
 ### Fixed
 
-- Sign-in to Singularr Requests failed in Chrome and Edge (error 403) ([#176](https://github.com/silenthooligan/singularr/pull/176))
-- Discover: missing networks, repeated pictures, unreadable logos in the light theme ([#178](https://github.com/silenthooligan/singularr/pull/178))
+- Sign-in to Singularr Requests failed in Chrome and Edge ([#176](https://github.com/silenthooligan/singularr/pull/176))
+- Discover: missing networks, repeated pictures, unreadable logos in light theme ([#178](https://github.com/silenthooligan/singularr/pull/178))
 
 ## 0.4.3 (beta)
 

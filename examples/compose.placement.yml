@@ -1,4 +1,4 @@
-# docker compose -f docker-compose.yml -f compose.placement.yml up -d
+# docker compose -f docker-compose.yml -f examples/compose.placement.yml up -d
 # Mount both paths using the names the manager and processing worker report.
 services:
   singularr:
