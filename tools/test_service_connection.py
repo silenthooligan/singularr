@@ -243,7 +243,7 @@ if __name__ == "__main__":
         Thread(target=files.serve_forever, daemon=True).start()
         browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
         try:
-            for width in map(int, os.getenv("WIDTHS", "390 1440 1920").split()):
+            for width in map(int, os.getenv("WIDTHS", "390,1440,1920").split(",")):
                 for theme in os.getenv("THEMES", "light dark").split():
                     check(browser, f"http://127.0.0.1:{files.server_address[1]}", width, theme)
                     print("service connections", width, theme, "ok")
