@@ -247,7 +247,7 @@
 @layer pages {
   .rl-naming { display: grid; gap: var(--s4); }
   .rl-name-panel .mq-panel-head h3 { font-size: var(--fs-md); }
-  .rl-preset { min-inline-size: 130px; block-size: 28px; font-size: var(--fs-sm); }
+  .rl-preset, .rl-colon { min-inline-size: 130px; block-size: 28px; font-size: var(--fs-sm); }
   .rl-template { font-size: var(--fs-sm); }
   .rl-tokens { display: flex; flex-wrap: wrap; gap: 6px; }
   .rl-tokens .mq-chip { block-size: 24px; padding: 0 8px; font-size: var(--fs-xs); }

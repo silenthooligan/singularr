@@ -29,6 +29,7 @@ change settings or behavior.
 - **Automations** lists everything Singularr does by itself on one page: what is on, on trial or off, what it did lately and what needs attention. A rule on request shows the call that starts it from another tool.
 - **Step runner**: one plugin for Tdarr, downloaded from **Processing → Flows**, makes the steps Tdarr's own plugins cannot, such as a bitrate cap, a choice by probe, Opus, and tracks by language. It needs no other container.
 - Singularr sends downloads to Transmission, Deluge and NZBGet, as it does to qBittorrent and SABnzbd. Download cleanup works with Transmission and Deluge too.
+- A library Singularr manages names its files as your Radarr or Sonarr does, colons included, and saves that the first time. Disconnecting the manager later changes no name. **Rules → Naming** shows each template's colon rule.
 - A library can take its imports as hard links instead of copies. A torrent that is still shared then takes its space once on every file system.
 - A download client may name its folders by other paths than Singularr. The first finished download shows where they are, with nothing to set up.
 - Finished downloads of Transmission, Deluge and NZBGet can be imported by hand

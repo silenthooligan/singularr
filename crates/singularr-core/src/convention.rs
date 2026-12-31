@@ -13,7 +13,7 @@
 //! quality with Proper or Repack, the codec, dynamic range and audio from its media info, the
 //! custom formats it names, values cleaned as it cleans them (`: ` becomes ` - `, `?` becomes `!`).
 
-use crate::profile::{Convention, NameKind};
+use crate::profile::{Colon, Convention, NameKind};
 use crate::release::{AudioCodec, HdrFormat, ParsedRelease, Quality, VideoCodec};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -218,6 +218,7 @@ pub fn defaults() -> Vec<Convention> {
             template: p.template(kind).to_string(),
             preset: Some(p.id.to_string()),
             rev: 0,
+            colon: Colon::Smart,
         })
         .collect()
 }
@@ -742,11 +743,18 @@ fn parse(template: &str) -> Vec<Part> {
         .unwrap_or_else(|| vec![Part::Text(template.to_string())])
 }
 
-/// A value as the managers write it into a name (their colon replacement "smart", and the
-/// replacement of the characters a file system refuses): `: ` becomes ` - ` and `:` `-`, `/`
-/// and `\` become `+`, `?` `!`, `*` `-`; `<`, `>`, `|` and `"` are left out.
+/// A value as the managers write it into a name with their colon replacement "smart"
+/// ([`clean_as`]).
 pub fn clean(value: &str) -> String {
-    let value = value.replace(": ", " - ").replace(':', "-");
+    clean_as(value, Colon::Smart)
+}
+
+/// A value as the managers write it into a name: its colons by `colon` (smart: `: ` becomes
+/// ` - ` and `:` `-`), and the characters a file system refuses replaced: `/` and `\` become
+/// `+`, `?` `!`, `*` `-`; `<`, `>`, `|` and `"` are left out. Runs of spaces become one, as the
+/// managers leave them.
+pub fn clean_as(value: &str, colon: Colon) -> String {
+    let value = colon.write(value);
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
@@ -761,7 +769,7 @@ pub fn clean(value: &str) -> String {
 }
 
 /// The text of some parts, and whether they held a token and all of them came out empty.
-fn render_parts(parts: &[Part], facts: &Facts) -> (String, bool) {
+fn render_parts(parts: &[Part], facts: &Facts, colon: Colon) -> (String, bool) {
     let mut out = String::new();
     let mut tokens = 0;
     let mut filled = 0;
@@ -775,7 +783,11 @@ fn render_parts(parts: &[Part], facts: &Facts) -> (String, bool) {
                 after,
             } => {
                 tokens += 1;
-                if let Some(v) = facts.get(name).map(|v| clean(&v)).filter(|v| !v.is_empty()) {
+                if let Some(v) = facts
+                    .get(name)
+                    .map(|v| clean_as(&v, colon))
+                    .filter(|v| !v.is_empty())
+                {
                     filled += 1;
                     out.push_str(before);
                     if *pad > 0 && v.chars().all(|c| c.is_ascii_digit()) {
@@ -793,7 +805,7 @@ fn render_parts(parts: &[Part], facts: &Facts) -> (String, bool) {
                 }
             }
             Part::Group(open, close, inner) => {
-                let (text, empty) = render_parts(inner, facts);
+                let (text, empty) = render_parts(inner, facts, colon);
                 if !empty {
                     out.push(*open);
                     out.push_str(&text);
@@ -805,10 +817,15 @@ fn render_parts(parts: &[Part], facts: &Facts) -> (String, bool) {
     (out, tokens > 0 && filled == 0)
 }
 
-/// The name a template gives: tokens filled in, the bracketed parts that came out empty left
-/// out, spaces and dangling dashes tidied.
+/// The name a template gives with the managers' colon replacement "smart" ([`render_as`]).
 pub fn render(template: &str, facts: &Facts) -> String {
-    let (text, _) = render_parts(&parse(template), facts);
+    render_as(template, facts, Colon::Smart)
+}
+
+/// The name a template gives: tokens filled in, a colon in a value written by `colon`, the
+/// bracketed parts that came out empty left out, spaces and dangling dashes tidied.
+pub fn render_as(template: &str, facts: &Facts, colon: Colon) -> String {
+    let (text, _) = render_parts(&parse(template), facts, colon);
     let mut out = text.split_whitespace().collect::<Vec<_>>().join(" ");
     while out.contains(" - - ") {
         out = out.replace(" - - ", " - ");
@@ -1214,6 +1231,95 @@ mod tests {
         assert_eq!(stem("Movie (2001).mkv"), "Movie (2001)");
     }
 
+    /// What Radarr itself wrote for its sample movie "The Movie: Title" under each of its colon
+    /// replacements (`/config/naming/examples` of Radarr 5, 30 December 2026), and a colon
+    /// with no space after it.
+    #[test]
+    fn a_colon_is_written_by_the_convention_s_rule_as_the_managers_write_it() {
+        let facts = Facts {
+            title: Some("The Movie: Title".to_string()),
+            year: Some(2010),
+            ..Facts::default()
+        };
+        let folder = "{Title} ({Year})";
+        for (colon, radarr) in [
+            (Colon::Delete, "The Movie Title (2010)"),
+            (Colon::Dash, "The Movie- Title (2010)"),
+            (Colon::SpaceDash, "The Movie - Title (2010)"),
+            (Colon::SpaceDashSpace, "The Movie - Title (2010)"),
+            (Colon::Smart, "The Movie - Title (2010)"),
+        ] {
+            assert_eq!(render_as(folder, &facts, colon), radarr, "{colon:?}");
+            // The clean title has no colon to write, whatever the rule.
+            assert_eq!(
+                render_as("{Clean Title}", &facts, colon),
+                "The Movie Title",
+                "{colon:?}"
+            );
+        }
+        assert_eq!(render(folder, &facts), "The Movie - Title (2010)");
+        let tight = Facts {
+            title: Some("Re:Zero".to_string()),
+            ..Facts::default()
+        };
+        for (colon, name) in [
+            (Colon::Delete, "ReZero"),
+            (Colon::Dash, "Re-Zero"),
+            (Colon::SpaceDash, "Re -Zero"),
+            (Colon::SpaceDashSpace, "Re - Zero"),
+            (Colon::Smart, "Re-Zero"),
+        ] {
+            assert_eq!(render_as("{Title}", &tight, colon), name, "{colon:?}");
+            assert!(!render_as("{Title}", &tight, colon).contains(':'));
+        }
+        // The other characters a file system refuses are written the same under every rule.
+        assert_eq!(clean_as("A/B: C?", Colon::Delete), "A+B C!");
+        assert_eq!(clean("A/B: C?"), "A+B - C!");
+    }
+
+    /// The saved model: a convention without a rule is smart and is written without one, a rule
+    /// is kept by Radarr's word for it, and a rule this version does not know reads as smart.
+    #[test]
+    fn a_convention_keeps_its_colon_rule_and_one_without_is_smart() {
+        let before = r#"{"kind":"movieFolder","template":"{Title} ({Year})","rev":3}"#;
+        let read: Convention = serde_json::from_str(before).unwrap();
+        assert_eq!(read.colon, Colon::Smart);
+        assert_eq!(serde_json::to_string(&read).unwrap(), before);
+        let kept = Convention {
+            colon: Colon::SpaceDashSpace,
+            ..read.clone()
+        };
+        let written = serde_json::to_string(&kept).unwrap();
+        assert!(written.contains(r#""colon":"spaceDashSpace""#), "{written}");
+        assert_eq!(serde_json::from_str::<Convention>(&written).unwrap(), kept);
+        let later = r#"{"kind":"movieFolder","template":"{Title}","rev":0,"colon":"emDash"}"#;
+        assert_eq!(
+            serde_json::from_str::<Convention>(later).unwrap().colon,
+            Colon::Smart
+        );
+        // The managers' own words: Radarr's names, Sonarr's numbers; Sonarr's own text has none.
+        for (said, colon) in [
+            ("delete", Colon::Delete),
+            ("0", Colon::Delete),
+            ("dash", Colon::Dash),
+            ("1", Colon::Dash),
+            ("spaceDash", Colon::SpaceDash),
+            ("2", Colon::SpaceDash),
+            ("spaceDashSpace", Colon::SpaceDashSpace),
+            ("3", Colon::SpaceDashSpace),
+            ("smart", Colon::Smart),
+            ("4", Colon::Smart),
+        ] {
+            assert_eq!(Colon::from_manager(said), Some(colon), "{said}");
+        }
+        assert_eq!(Colon::from_manager("5"), None);
+        assert_eq!(Colon::from_manager("custom"), None);
+        for colon in Colon::ALL {
+            assert_eq!(Colon::from_id(colon.id()), Some(colon));
+        }
+        assert_eq!(Colon::from_id("Smart"), None);
+    }
+
     #[test]
     fn the_conventions_in_force_fill_what_a_model_names_not() {
         let saved = vec![Convention {
@@ -1221,6 +1327,7 @@ mod tests {
             template: "S{Season:00}".to_string(),
             preset: None,
             rev: 2,
+            colon: Colon::Smart,
         }];
         let all = in_force(&saved);
         assert_eq!(all.len(), 5);

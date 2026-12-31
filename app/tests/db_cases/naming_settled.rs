@@ -12,7 +12,7 @@ use singularr::import::ImportDeps;
 use singularr::policy::conventions::{self, Side};
 use singularr::policy::saved::{self, Change};
 use singularr_core::convention;
-use singularr_core::profile::{Convention, NameKind};
+use singularr_core::profile::{Colon, Convention, NameKind};
 
 /// How the stand-in Radarr names files.
 const NAMING: &str = r#"{"renameMovies":true,"replaceIllegalCharacters":true,
@@ -22,6 +22,12 @@ const NAMING: &str = r#"{"renameMovies":true,"replaceIllegalCharacters":true,
 /// The same in Singularr's tokens.
 const FOLDER: &str = "{Title} [{Year}]";
 const NAMED: &str = "{Title} ({Year}) as-radarr {Quality}";
+
+/// How a Radarr that removes colons names files.
+const REMOVES: &str = r#"{"renameMovies":true,"replaceIllegalCharacters":true,
+  "colonReplacementFormat":"delete",
+  "standardMovieFormat":"{Movie Title} ({Release Year}) as-radarr {Quality Full}",
+  "movieFolderFormat":"{Movie Title} [{Release Year}]","id":1}"#;
 
 /// The fixture with a Radarr that is asked.
 async fn with_radarr(name: &str) -> Option<Fx> {
@@ -148,6 +154,84 @@ async fn an_import_names_as_the_manager_does_and_saves_it_the_first_time() {
     fx.db.drop_db().await;
 }
 
+/// A colon in a title is written as the side's manager writes it (#778). The conventions taken
+/// from a Radarr that removes colons remove them, also where that joins what stood around the
+/// colon, and such a name still reads back as its title.
+#[tokio::test]
+async fn a_colon_in_a_title_is_written_as_the_manager_writes_it() {
+    let Some(fx) = with_radarr("naming_colon").await else {
+        return;
+    };
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/config/naming"),
+        200,
+        REMOVES,
+    );
+    library(&fx, "films", "movie", "Films", true).await;
+    video(&fx.downloads.join(FILM).join(format!("{FILM}.mkv")));
+    let mut spaced = film("films", "COLON1");
+    spaced.title = "Fixture: Film";
+    grab(&fx, &spaced, "confirmed", true).await;
+    download(&fx, "COLON1", &fx.content(FILM), 1.0).await;
+    settle(&asking(&fx)).await;
+    let to = destination(&fx).await;
+    // Smart would write `Fixture - Film`.
+    assert!(
+        to.contains("/Films/Fixture Film [1999]/Fixture Film (1999) as-radarr "),
+        "{to}"
+    );
+    let all = held(&fx).await;
+    for kind in [NameKind::MovieFolder, NameKind::MovieFile] {
+        let c = of(&all, kind).unwrap();
+        assert_eq!(
+            (c.colon, c.preset.as_deref()),
+            (Colon::Delete, Some("from-radarr")),
+            "{kind:?}"
+        );
+    }
+
+    // A colon with no space after it: the rule joins what stood around it, as Radarr does, and
+    // the name is taken as the title's all the same.
+    let tight = "3.10.to.Fixture.2007.1080p.BluRay.x264-TWO";
+    std::fs::create_dir_all(fx.movies.join("Films2")).unwrap();
+    library(&fx, "films2", "movie", "Films2", true).await;
+    video(&fx.downloads.join(tight).join(format!("{tight}.mkv")));
+    // The second title's record, which the match reads before anything is named.
+    fx.recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/movie/4243?",
+        200,
+        r#"{"id":4243,"title":"3:10 to Fixture","release_date":"2007-09-07","runtime":null,
+            "imdb_id":"tt0004243","original_language":"en"}"#,
+    );
+    let mut joined = film("films2", "COLON2");
+    joined.tmdb = 4243;
+    joined.title = "3:10 to Fixture";
+    joined.year = 2007;
+    joined.release = tight;
+    grab(&fx, &joined, "confirmed", true).await;
+    download(&fx, "COLON2", &fx.content(tight), 1.0).await;
+    settle(&asking(&fx)).await;
+    let second: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT concat_ws(' ', i.state, i.wait_class, i.wait_reason), f.destination
+         FROM native_imports i LEFT JOIN native_import_files f ON f.import_id = i.id
+         WHERE i.library_id = 'films2'",
+    )
+    .fetch_all(fx.pool())
+    .await
+    .unwrap();
+    let to = second
+        .iter()
+        .find_map(|(_, to)| to.clone())
+        .unwrap_or_else(|| panic!("the second import is not named: {second:?}"));
+    assert!(
+        to.contains("/Films2/310 to Fixture [2007]/310 to Fixture (2007) as-radarr "),
+        "{to}"
+    );
+    fx.db.drop_db().await;
+}
+
 #[tokio::test]
 async fn a_manager_that_does_not_say_how_it_names_files_holds_the_import() {
     let Some(fx) = with_radarr("naming_waits").await else {
@@ -213,6 +297,7 @@ async fn a_saved_convention_is_never_replaced_by_a_manager_s() {
                 template: own.to_string(),
                 preset: None,
                 rev: 1,
+                colon: Colon::Smart,
             }];
             Ok(())
         },

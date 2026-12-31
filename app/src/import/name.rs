@@ -12,7 +12,7 @@ use singularr_core::convention::{self, Facts, ManagerFile};
 use singularr_core::decision::title_words;
 use singularr_core::edition::EditionList;
 use singularr_core::naming::parse_library_name;
-use singularr_core::profile::{Convention, NameKind};
+use singularr_core::profile::{Colon, Convention, NameKind};
 use singularr_core::release::ParsedRelease;
 use singularr_platform::storage::{folders, tree};
 use std::io;
@@ -69,14 +69,16 @@ pub enum Naming {
     Refused(String),
 }
 
-fn template(conventions: &[Convention], kind: NameKind) -> (String, u32) {
+/// The template of a kind of name under the conventions in force, with its revision and what
+/// it makes of a colon.
+fn template(conventions: &[Convention], kind: NameKind) -> (String, u32, Colon) {
     conventions
         .iter()
         .find(|c| c.kind == kind)
-        .map(|c| (c.template.clone(), c.rev))
+        .map(|c| (c.template.clone(), c.rev, c.colon))
         .unwrap_or_else(|| {
             let p = convention::PRESETS[0];
-            (p.template(kind).to_string(), 0)
+            (p.template(kind).to_string(), 0, Colon::Smart)
         })
 }
 
@@ -166,13 +168,24 @@ fn reads_back(
     file: &FileRow,
     parsed: &ParsedRelease,
     facts: &Facts,
+    colon: Colon,
     ctx: &Context<'_>,
 ) -> Result<(), String> {
     let add = |token: &str| format!("Naming convention needs {token}");
     let back = parse_library_name(name).to_release();
     let title = title_words(back.title.as_deref().unwrap_or(""));
     let wanted = &ctx.record.title;
-    if title != title_words(wanted) && title != title_words(&convention::clean_title(wanted)) {
+    let cleaned = convention::clean_title(wanted);
+    // The title as it stands and as the managers clean it, and each as the convention's colon
+    // rule writes it: a colon left out joins what stood around it (`3:10` is named `310`).
+    let same = [
+        title_words(wanted),
+        title_words(&cleaned),
+        title_words(&colon.write(wanted)),
+        title_words(&colon.write(&cleaned)),
+    ]
+    .contains(&title);
+    if !same {
         return Err(add("{Title}"));
     }
     let row = ctx.row;
@@ -224,14 +237,14 @@ fn written(
     } else {
         NameKind::MovieFile
     };
-    let (template, rev) = template(ctx.conventions, kind);
-    let stem = convention::render(&template, facts);
+    let (template, rev, colon) = template(ctx.conventions, kind);
+    let stem = convention::render_as(&template, facts, colon);
     let name = match file.name().rsplit_once('.') {
         Some((_, ext)) if !ext.is_empty() => format!("{stem}.{ext}"),
         _ => stem,
     };
     usable(&name)?;
-    reads_back(&name, file, parsed, facts, ctx)?;
+    reads_back(&name, file, parsed, facts, colon, ctx)?;
     Ok(Written {
         name,
         template,
@@ -318,8 +331,8 @@ pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&
                     Naming::Wait("folder_unavailable", UNAVAILABLE.to_string())
                 };
             };
-            let (folder_template, _) = template(ctx.conventions, folder_kind);
-            let name = convention::render(&folder_template, &title_facts);
+            let (folder_template, _, colon) = template(ctx.conventions, folder_kind);
+            let name = convention::render_as(&folder_template, &title_facts, colon);
             if let Err(why) = usable(&name) {
                 return Naming::Refused(why);
             }
@@ -354,8 +367,8 @@ pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&
         let name = match existing {
             Some(name) => name,
             None => {
-                let (season_template, _) = template(ctx.conventions, NameKind::SeasonFolder);
-                let name = convention::render(&season_template, &title_facts);
+                let (season_template, _, colon) = template(ctx.conventions, NameKind::SeasonFolder);
+                let name = convention::render_as(&season_template, &title_facts, colon);
                 if let Err(why) = usable(&name) {
                     return Naming::Refused(why);
                 }

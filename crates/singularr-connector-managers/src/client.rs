@@ -431,6 +431,7 @@ impl ArrClient {
                 serde_json::Value::String(s) => s,
                 other => other.to_string(),
             }),
+            replace_illegal: raw.replace_illegal_characters,
         })
     }
 

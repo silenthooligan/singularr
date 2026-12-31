@@ -1,7 +1,8 @@
 """Exercise the Naming tab's live preview: the names, a large library checked on a sample and then whole
 a part at a time, one request in flight per template, the empty library's sample titles, the reason
-under the field for each preview that cannot answer with a Retry that asks again, and a save a manager
-did not answer. Every /api/v1 call is answered from fixtures written here; nothing is saved.
+under the field for each preview that cannot answer with a Retry that asks again, a save a manager
+did not answer, and the colon rule of each template (previewed and saved with it, brought by a manager's
+preset). Every /api/v1 call is answered from fixtures written here; nothing is saved.
 SINGULARR_REVIEW_SHOTS names a folder for screenshots."""
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -39,19 +40,24 @@ def ago(**span):
     return (datetime.now(timezone.utc) - timedelta(**span)).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-# Radarr's naming, an answer read 12 minutes ago (Radarr did not answer now): its preset says so.
+# Radarr's naming, an answer read 12 minutes ago (Radarr did not answer now): its preset says so. Radarr
+# removes colons; Sonarr writes them with a text of its own, which Smart stands in for.
 RADARR_FOLDER = "{Clean Title} ({Year}) {tmdb-{TmdbId}}"
+SONARR_FOLDER = "{Title} {tvdb-{TvdbId}}"
 NAMING = {
     "editable": True, "version": 3,
-    "conventions": [{"kind": k, "label": l, "template": t, "preset": "detailed", "rev": 0}
+    "conventions": [{"kind": k, "label": l, "template": t, "preset": "detailed", "rev": 0, "colon": "smart"}
                     for k, l, t in zip(KINDS, LABELS, DETAILED)],
     "tokens": [{"token": t, "label": t, "kinds": kinds} for t, kinds in TOKENS],
     "presets": [{"id": "from-radarr", "label": "From Radarr", "templates": {"movieFolder": RADARR_FOLDER},
-                 "dropped": [], "readAt": ago(minutes=12)},
+                 "dropped": [], "colon": "delete", "colonUnmatched": False, "readAt": ago(minutes=12)},
+                {"id": "from-sonarr", "label": "From Sonarr", "templates": {"seriesFolder": SONARR_FOLDER},
+                 "dropped": [], "colon": "smart", "colonUnmatched": True},
                 {"id": "detailed", "label": "Detailed", "templates": dict(zip(KINDS, DETAILED))},
                 {"id": "plex", "label": "Plex", "templates": dict(zip(KINDS, PLEX))}],
 }
-NAMING["conventions"][0] = {**NAMING["conventions"][0], "template": RADARR_FOLDER, "preset": "from-radarr"}
+NAMING["conventions"][0] = {**NAMING["conventions"][0], "template": RADARR_FOLDER, "preset": "from-radarr",
+                            "colon": "delete"}
 REPLIES = {
     "whoami": {"kind": "owner"},
     "workspace": {"name": "Library", "libraries": [], "integrations": [], "server": {}},
@@ -78,7 +84,8 @@ def preview(kind, template, **o):
         checked = max(0, min(PASS, total - after))
         nxt, of = (after + checked if after + checked < total else None), None
     differ = [n for n in names(kind, template, 8, 1 + (after or 0)) if not n["matches"]]
-    return {"kind": kind, "template": template.strip(), "unknown": o.get("unknown", []),
+    return {"kind": kind, "template": template.strip(), "colon": o.get("colon") or "smart",
+            "unknown": o.get("unknown", []),
             "source": o.get("source", "library"), "items": o.get("items", names(kind, template)),
             "mismatches": {"count": o.get("count", 3), "checked": checked, "total": of, "next": nxt, "items": differ},
             "formats": o.get("formats")}
@@ -97,6 +104,8 @@ def problem(status, code, title, **extra):
 def check(browser, base, width, shots):
     page = browser.new_page(viewport={"width": width, "height": 1000})
     errors, asked, saves = [], [], []
+    # The colon rule each preview was asked with, and the body of each save.
+    colons, saved = [], []
     held = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     # What each panel's preview answers now: a mode, changed by the test as it goes.
@@ -107,6 +116,7 @@ def check(browser, base, width, shots):
         path = urlsplit(route.request.url).path.removeprefix("/api/v1/")
         if path.startswith("naming/") and route.request.method == "PUT":
             saves.append(path)
+            saved.append(route.request.post_data_json)
             return route.fulfill(**problem(503, "singularr.manager_unanswered", "Manager unavailable",
                                            managers=[{"id": "radarr", "name": "Radarr"}]))
         if path == "naming":
@@ -119,12 +129,13 @@ def check(browser, base, width, shots):
         body = route.request.post_data_json
         kind, template, after = body["kind"], body["template"], body.get("after")
         asked.append((kind, template, after, body.get("fresh", False)))
+        colons.append((kind, body.get("colon")))
         how = mode[kind]
         if how == "hold":
             held.append(route)
             return None
         if how == "ok":
-            return route.fulfill(json=preview(kind, template))
+            return route.fulfill(json=preview(kind, template, colon=body.get("colon")))
         if how == "unknown":
             return route.fulfill(json=preview(kind, template, unknown=["Titel"]))
         if how == "large":
@@ -192,6 +203,44 @@ def check(browser, base, width, shots):
     if shots:
         page.screenshot(path=str(shots / f"naming-{width}.png"), full_page=True)
 
+    # Each template has its colon rule, and its preview is asked with it.
+    rule = box("movieFolder").locator(".rl-colon")
+    expect(rule).to_have_value("delete")
+    expect(box("movieFolder").get_by_label("Colon in a title")).to_have_value("delete")
+    expect(box("movieFile").locator(".rl-colon")).to_have_value("smart")
+    # A season folder's name holds no title: its colon rule changes nothing and is not shown, until its
+    # template names a title.
+    expect(box("seasonFolder").get_by_label("Colon in a title")).to_be_hidden()
+    box("seasonFolder").locator(".rl-template").fill("{Title} Season {Season:00}")
+    expect(box("seasonFolder").get_by_label("Colon in a title")).to_be_visible()
+    box("seasonFolder").locator(".rl-template").fill("Season {Season:00}")
+    expect(box("seasonFolder").get_by_label("Colon in a title")).to_be_hidden()
+    expect(box("seasonFolder").locator(".rl-dirty")).to_be_hidden()
+    assert ("movieFolder", "delete") in colons and ("movieFile", "smart") in colons, colons
+    # Another rule is previewed at once, and is an unsaved change. Radarr's preset is its format with
+    # its own rule: with another one the template is the person's own.
+    rule.select_option("dash")
+    expect(box("movieFolder").locator(".rl-dirty")).to_be_visible()
+    expect(box("movieFolder").locator(".rl-preset")).to_have_value("")
+    expect(box("movieFolder").locator("[data-read]")).to_be_hidden()
+    for _ in range(50):
+        if colons[-1] == ("movieFolder", "dash"):
+            break
+        page.wait_for_timeout(100)
+    assert colons[-1] == ("movieFolder", "dash"), colons[-1]
+    if shots:
+        box("movieFolder").screenshot(path=str(shots / f"naming-colon-{width}.png"))
+    # The preset brings the manager's rule back, and nothing is left to save.
+    box("movieFolder").locator(".rl-preset").select_option("from-radarr")
+    expect(rule).to_have_value("delete")
+    expect(box("movieFolder").locator(".rl-dirty")).to_be_hidden()
+    expect(box("movieFolder").locator("[data-read]")).to_have_text("From Radarr, read 12 min ago")
+    for _ in range(50):
+        if colons[-1] == ("movieFolder", "delete"):
+            break
+        page.wait_for_timeout(100)
+    assert colons[-1] == ("movieFolder", "delete"), colons[-1]
+
     # Its Retry asks the managers again, not what the server keeps.
     warn("episodeFile").get_by_role("button", name="Retry").click()
     expect(warn("episodeFile")).to_be_hidden()
@@ -244,6 +293,26 @@ def check(browser, base, width, shots):
     expect(warn("seriesFolder")).to_be_hidden()
     expect(box("seriesFolder").locator("[data-names] .rl-name-line")).to_have_count(8)
     assert page.evaluate("document.activeElement.matches('[data-kind=seriesFolder] .rl-template')")
+    # A manager that writes colons with a text of its own: its preset says that Smart stands in.
+    box("seriesFolder").locator(".rl-preset").select_option("from-sonarr")
+    expect(box("seriesFolder").locator(".rl-template")).to_have_value(SONARR_FOLDER)
+    expect(box("seriesFolder").locator(".rl-colon")).to_have_value("smart")
+    expect(box("seriesFolder").locator("[data-read]")).to_have_text(
+        "This manager has its own colon text, so Smart is used")
+    expect(box("seriesFolder").locator("[data-names]")).to_contain_text(f"by {SONARR_FOLDER}")
+    if shots:
+        box("seriesFolder").screenshot(path=str(shots / f"naming-colon-own-text-{width}.png"))
+    # With another rule the template is the person's own, and one of Singularr's presets, which names no
+    # rule, keeps the rule chosen.
+    box("seriesFolder").locator(".rl-colon").select_option("dash")
+    expect(box("seriesFolder").locator(".rl-preset")).to_have_value("")
+    expect(box("seriesFolder").locator("[data-read]")).to_be_hidden()
+    box("seriesFolder").locator(".rl-preset").select_option("detailed")
+    expect(box("seriesFolder").locator(".rl-template")).to_have_value(DETAILED[2])
+    expect(box("seriesFolder").locator(".rl-colon")).to_have_value("dash")
+    expect(box("seriesFolder").locator(".rl-dirty")).to_be_visible()
+    box("seriesFolder").locator(".rl-colon").select_option("smart")
+    expect(box("seriesFolder").locator(".rl-dirty")).to_be_hidden()
 
     # Each answer a preview can get while the template is typed, and the line it leaves under the field.
     field = box("movieFolder").locator(".rl-template")
@@ -282,6 +351,8 @@ def check(browser, base, width, shots):
             break
         page.wait_for_timeout(100)
     assert saves == ["naming/movieFolder", "naming/movieFolder"], saves
+    # The save names the template's colon rule.
+    assert saved[-1] == {"template": "{Title} ({Year})", "preset": None, "colon": "delete"}, saved[-1]
     if shots:
         box("movieFolder").screenshot(path=str(shots / f"naming-save-{width}.png"))
 

@@ -10,6 +10,11 @@
 //! Naming is Singularr's own: it is saved whether or not a policy file pins the profiles, and a
 //! save does not change the policy in force.
 //!
+//! Each convention has a colon rule (`colon`): what a colon in a title becomes in the name, by
+//! the managers' own five rules (smart, delete, dash, spaceDash, spaceDashSpace). A manager's
+//! preset carries the manager's rule; a save or a preview that names none keeps the rule in
+//! force.
+//!
 //! Each manager is asked two questions apart, plain GETs: how it names files (`/config/naming`)
 //! and the custom formats it writes into names (`/customformat`). A caller waits `MANAGER_WAIT` for
 //! each; an answer that comes later is kept all the same (`NamingBook`, in `PageCache::naming`).
@@ -47,7 +52,7 @@ use futures::future::{BoxFuture, Shared};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use singularr_core::convention::{self, Facts, ManagerFile, PRESETS, TOKENS};
-use singularr_core::profile::{Convention, NameKind};
+use singularr_core::profile::{Colon, Convention, NameKind};
 use singularr_core::release::ParsedRelease;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -79,7 +84,20 @@ fn convention_json(c: &Convention) -> Value {
         "template": c.template,
         "preset": c.preset,
         "rev": c.rev,
+        "colon": c.colon.id(),
     })
+}
+
+/// A colon rule by its name; `None` when none is named. A name that is no rule is refused.
+fn colon_named(name: Option<&str>) -> Result<Option<Colon>, AppError> {
+    name.map(|n| {
+        Colon::from_id(n.trim()).ok_or_else(|| {
+            AppError::bad_request(
+                "A colon rule is smart, delete, dash, spaceDash or spaceDashSpace.".to_string(),
+            )
+        })
+    })
+    .transpose()
 }
 
 /// A manager's naming in Singularr's tokens: the preset it offers ("From Radarr") and the
@@ -90,6 +108,10 @@ struct FromManager {
     templates: Vec<(NameKind, String)>,
     /// The manager's tokens Singularr has none for, left out.
     dropped: Vec<String>,
+    /// What it makes of a colon in a title, and whether it says so in a way Singularr has no
+    /// rule for (a replacement text of its own): smart then stands in.
+    colon: Colon,
+    colon_unmatched: bool,
     /// When its naming was read, when that is longer ago than `MANAGER_KEEP`: it did not answer
     /// now, and its last answer is used.
     read_at: Option<DateTime<Utc>>,
@@ -275,6 +297,25 @@ where
     }
 }
 
+/// What is kept of one question, with no manager asked and none waited for.
+fn kept<'a, T>(
+    arrs: impl IntoIterator<Item = &'a Arc<dyn LibraryEngine>>,
+    ledger: fn(&NamingBook) -> &Ledger<T>,
+) -> Asked<T> {
+    Asked {
+        ledger,
+        deadline: tokio::time::Instant::now(),
+        managers: arrs
+            .into_iter()
+            .map(|arr| {
+                let engine = arr.engine();
+                (engine.id.clone(), matches!(engine.kind, TitleKind::Movie))
+            })
+            .collect(),
+        waits: Vec::new(),
+    }
+}
+
 /// One ask, to its end: its answer or its failure is kept, however late it comes.
 async fn keep_answer<T: Send + 'static>(
     state: AppState,
@@ -375,6 +416,15 @@ async fn namings(state: &AppState, fresh: bool) -> Managers {
     )
     .answers(state)
     .await;
+    managers_said(said)
+}
+
+/// The same from what is kept alone: no manager is asked and none is waited for.
+async fn namings_kept(state: &AppState) -> Managers {
+    managers_said(kept(&state.engines.arrs, namings_of).answers(state).await)
+}
+
+fn managers_said(said: Vec<Said<Option<ArrNaming>>>) -> Managers {
     let mut out: Vec<FromManager> = Vec::new();
     let mut unread: Vec<Unread> = Vec::new();
     for Said {
@@ -394,6 +444,7 @@ async fn namings(state: &AppState, fresh: bool) -> Managers {
             }
         };
         // The same reading an import names a file by (`policy::conventions`).
+        let (colon, colon_unmatched) = conventions::colon_of(&n);
         let (templates, dropped) = conventions::translated(movie, n);
         if templates.is_empty() {
             continue;
@@ -409,6 +460,8 @@ async fn namings(state: &AppState, fresh: bool) -> Managers {
             },
             templates,
             dropped,
+            colon,
+            colon_unmatched,
             read_at,
         });
     }
@@ -469,9 +522,11 @@ fn formats_said(
     )
 }
 
-/// The conventions the managers name files by: for each kind, the first manager's.
+/// The conventions the managers name files by: for each kind, the first manager's, with its
+/// colon rule. A kind no manager of a side has a format for is the default with the colon rule
+/// of the side's first manager, as an import saves it (`policy::conventions::look`).
 fn managers_first(managers: &[FromManager]) -> Vec<Convention> {
-    managers
+    let mut out: Vec<Convention> = managers
         .iter()
         .flat_map(|m| {
             m.templates.iter().map(|(kind, template)| Convention {
@@ -479,9 +534,22 @@ fn managers_first(managers: &[FromManager]) -> Vec<Convention> {
                 template: template.clone(),
                 preset: Some(m.id.clone()),
                 rev: 0,
+                colon: m.colon,
             })
         })
-        .collect()
+        .collect();
+    for d in convention::defaults() {
+        let side = managers.iter().find(|m| m.movies() == d.kind.is_movie());
+        if let Some(m) = side
+            && !out.iter().any(|c| c.kind == d.kind)
+        {
+            out.push(Convention {
+                colon: m.colon,
+                ..d
+            });
+        }
+    }
+    out
 }
 
 /// The managers' presets first, then Singularr's.
@@ -494,8 +562,14 @@ fn presets_json(managers: &[FromManager]) -> Vec<Value> {
                 .iter()
                 .map(|(k, t)| (k.key().to_string(), json!(t)))
                 .collect();
-            let mut preset =
-                json!({"id": m.id, "label": m.label, "templates": templates, "dropped": m.dropped});
+            let mut preset = json!({
+                "id": m.id,
+                "label": m.label,
+                "templates": templates,
+                "dropped": m.dropped,
+                "colon": m.colon.id(),
+                "colonUnmatched": m.colon_unmatched,
+            });
             if let Some(at) = m.read_at {
                 preset["readAt"] = json!(rfc3339(at));
             }
@@ -515,7 +589,7 @@ fn presets_json(managers: &[FromManager]) -> Vec<Value> {
 /// The naming conventions in force, the tokens a template can hold and the presets. A kind the
 /// saved model names not is named as its manager names it, else by the detailed preset.
 #[utoipa::path(get, path = "/api/v1/naming", tag = "policy",
-    responses((status = 200, description = "`{editable, version, conventions: [{kind, label, template, preset, rev}], tokens: [{token, label, kinds}], presets: [{id, label, templates, dropped, readAt}]}`. A manager's preset has `readAt` when its naming is an answer older than a minute: the manager did not answer now", body = Object),
+    responses((status = 200, description = "`{editable, version, conventions: [{kind, label, template, preset, rev, colon}], tokens: [{token, label, kinds}], presets: [{id, label, templates, dropped, colon, colonUnmatched, readAt}]}`. `colon` is what a colon in a title becomes: smart, delete, dash, spaceDash or spaceDashSpace. A manager's preset has its own `colon` (`colonUnmatched` when the manager writes a text of its own, which smart stands in for), and `readAt` when its naming is an answer older than a minute: the manager did not answer now. Singularr's presets have no `colon`: they keep the convention's", body = Object),
         (status = 401, body = ProblemDoc)))]
 async fn naming_get(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
     let latest = saved::latest(&state.pool).await.map_err(save_failed)?;
@@ -546,7 +620,7 @@ async fn naming_get(State(state): State<AppState>) -> Result<Json<Value>, AppErr
 /// The presets: the managers' own ("From Radarr", "From Sonarr", for their kinds of name, with
 /// the tokens left out), then Singularr's, each a template for every kind of name.
 #[utoipa::path(get, path = "/api/v1/naming/presets", tag = "policy",
-    responses((status = 200, description = "`{presets: [{id, label, templates: {movieFolder, movieFile, seriesFolder, seasonFolder, episodeFile}, dropped, readAt}]}`; `readAt` as in `GET /api/v1/naming`", body = Object),
+    responses((status = 200, description = "`{presets: [{id, label, templates: {movieFolder, movieFile, seriesFolder, seasonFolder, episodeFile}, dropped, colon, colonUnmatched, readAt}]}`; `colon`, `colonUnmatched` and `readAt` as in `GET /api/v1/naming`", body = Object),
         (status = 401, body = ProblemDoc)))]
 async fn naming_presets(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "presets": presets_json(&namings(&state, false).await.answered) }))
@@ -559,6 +633,10 @@ pub struct NamingPut {
     /// The preset the template was taken from, when it was.
     #[serde(default)]
     pub preset: Option<String>,
+    /// What a colon in a title becomes: smart, delete, dash, spaceDash or spaceDashSpace. Left
+    /// out: the convention's rule stays.
+    #[serde(default)]
+    pub colon: Option<String>,
 }
 
 /// A save that needs what a manager did not say: 503, naming the managers.
@@ -586,14 +664,15 @@ fn unanswered(state: &AppState, managers: &[&Unread]) -> Response {
         .into_response()
 }
 
-/// Save the template of one kind of name. A new version of the saved model; the policy in force
-/// does not change. The managers are asked afresh (at most once in `ASK_EVERY`): the kinds the
+/// Save the template of one kind of name, and its colon rule when one is named. A new version
+/// of the saved model; the policy in force does not change. The managers are asked afresh (at
+/// most once in `ASK_EVERY`): the kinds the
 /// saved model names not yet are saved as they name them. A manager that does not answer in time
 /// is taken at its last answer, however old (the page says its age); a save that needs one that
 /// has never answered is refused (503).
 #[utoipa::path(put, path = "/api/v1/naming/{kind}", tag = "policy", request_body = NamingPut,
     params(("kind" = String, Path, description = "movieFolder, movieFile, seriesFolder, seasonFolder or episodeFile")),
-    responses((status = 200, description = "The convention as saved, with `version`", body = Object), (status = 400, body = ProblemDoc),
+    responses((status = 200, description = "The convention as saved, with `version`. A manager's preset is kept as the convention's `preset` only with the manager's own colon rule", body = Object), (status = 400, description = "a template no name can be written from, or a `colon` that is no rule", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc),
         (status = 503, description = "`singularr.manager_unanswered`: a manager whose naming the save needs has never answered; `managers: [{id, name}]`", body = ProblemDoc)))]
 async fn naming_put(
@@ -605,6 +684,7 @@ async fn naming_put(
     let kind = kind_of(&kind)?;
     let template = body.template.trim().to_string();
     convention::check(&template).map_err(AppError::BadRequest)?;
+    let colon = colon_named(body.colon.as_deref())?;
     let managers = namings(&state, true).await;
     if !managers.unread.is_empty() {
         // A manager is needed for the kinds of its side the saved model names not (they are
@@ -655,9 +735,19 @@ async fn naming_put(
         |m| {
             let mut all = convention::in_force_with(&m.naming, &first);
             if let Some(c) = all.iter_mut().find(|c| c.kind == kind) {
+                let colon = colon.unwrap_or(c.colon);
+                // A manager's preset is its format with its colon rule: with another rule the
+                // convention is the person's own.
+                let preset = preset.clone().filter(|p| {
+                    convention::preset(p).is_some()
+                        || first.iter().any(|f| {
+                            f.preset.as_ref() == Some(p) && f.kind == kind && f.colon == colon
+                        })
+                });
                 c.rev += 1;
                 c.template = template.clone();
-                c.preset = preset.clone();
+                c.colon = colon;
+                c.preset = preset;
             }
             m.naming = all;
             Ok(())
@@ -698,6 +788,26 @@ pub struct NamingPreview {
     /// Ask the managers for their custom formats now, not from what is kept (Retry).
     #[serde(default)]
     pub fresh: bool,
+    /// The colon rule to write the names by: smart, delete, dash, spaceDash or spaceDashSpace.
+    /// Left out: the saved convention's rule, else the manager's as last read, else smart.
+    #[serde(default)]
+    pub colon: Option<String>,
+}
+
+/// The colon rule in force for a kind of name: the saved convention's, else its manager's as it
+/// was last read, else smart. No manager is asked for it: a preview waits for a manager only
+/// where the template needs its answer.
+async fn colon_in_force(state: &AppState, kind: NameKind) -> Result<Colon, AppError> {
+    let latest = saved::latest(&state.pool).await.map_err(save_failed)?;
+    let held = latest.as_ref().map_or(&[][..], |s| &s.model.naming[..]);
+    if let Some(c) = held.iter().find(|c| c.kind == kind) {
+        return Ok(c.colon);
+    }
+    let managers = namings_kept(state).await;
+    Ok(managers_first(&managers.answered)
+        .iter()
+        .find(|c| c.kind == kind)
+        .map_or(Colon::Smart, |c| c.colon))
 }
 
 /// How many of the library's names one preview checks against the template. A library with more
@@ -794,10 +904,10 @@ fn facts_of(f: &HeldFile, named: &BTreeSet<String>) -> Facts {
     })
 }
 
-/// The name a template gives what is known of one file. A movie file's edition is written the
-/// way the media server reads it when the template leaves it out.
-fn render_name(kind: NameKind, template: &str, facts: &Facts) -> String {
-    let mut result = convention::render(template, facts);
+/// The name a template gives what is known of one file, a colon written by `colon`. A movie
+/// file's edition is written the way the media server reads it when the template leaves it out.
+fn render_name(kind: NameKind, template: &str, colon: Colon, facts: &Facts) -> String {
+    let mut result = convention::render_as(template, facts, colon);
     if kind == NameKind::MovieFile
         && let Some(label) = facts.edition.as_deref()
     {
@@ -805,7 +915,7 @@ fn render_name(kind: NameKind, template: &str, facts: &Facts) -> String {
         if !naming.file_has_edition(&result, label) {
             let mut plain = facts.clone();
             plain.edition = None;
-            result = naming.mark_movie_stem(&convention::render(template, &plain), label);
+            result = naming.mark_movie_stem(&convention::render_as(template, &plain, colon), label);
         }
     }
     result
@@ -816,6 +926,7 @@ fn render_name(kind: NameKind, template: &str, facts: &Facts) -> String {
 fn names(
     kind: NameKind,
     template: &str,
+    colon: Colon,
     files: &[HeldFile],
     named: &BTreeSet<String>,
 ) -> Vec<Named> {
@@ -841,7 +952,7 @@ fn names(
                 segments[segments.len() - 2].to_string()
             }
         };
-        let result = render_name(kind, template, &facts_of(f, named));
+        let result = render_name(kind, template, colon, &facts_of(f, named));
         out.push(Named {
             title: f.title.clone(),
             title_id: title_id(f),
@@ -877,8 +988,8 @@ fn busy() -> Response {
 /// over a larger library, or with `after` the next part of the whole library in order. With no
 /// name of the kind, names the product's sample titles. At most `PREVIEWS` run at once.
 #[utoipa::path(post, path = "/api/v1/naming/preview", tag = "policy", request_body = NamingPreview,
-    responses((status = 200, description = "`{kind, template, unknown, source, items: [{title, titleId, current, result, matches}], mismatches: {count, checked, total, next, items}, formats}`. `source` is `library`, or `samples` when the library holds no name of the kind: the items are then the product's sample titles, with `current`, `titleId` and `matches` null. `count` of the `checked` names differ; `total` is the library's names of the kind (null for a part, with `after`); `next` is the `after` of the next part (null at the end, and for the sample). `formats`, when the template names custom formats: `{read, unread: [{id, name}], old: [{id, name, readAt}]}`: the managers that never said which formats they name, and those whose formats are an answer older than a minute (they did not answer now)", body = Object),
-        (status = 400, description = "a template over `TEMPLATE_MAX` characters", body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc),
+    responses((status = 200, description = "`{kind, template, colon, unknown, source, items: [{title, titleId, current, result, matches}], mismatches: {count, checked, total, next, items}, formats}`. `colon` is the rule the names were written by. `source` is `library`, or `samples` when the library holds no name of the kind: the items are then the product's sample titles, with `current`, `titleId` and `matches` null. `count` of the `checked` names differ; `total` is the library's names of the kind (null for a part, with `after`); `next` is the `after` of the next part (null at the end, and for the sample). `formats`, when the template names custom formats: `{read, unread: [{id, name}], old: [{id, name, readAt}]}`: the managers that never said which formats they name, and those whose formats are an answer older than a minute (they did not answer now)", body = Object),
+        (status = 400, description = "a template over `TEMPLATE_MAX` characters, or a `colon` that is no rule", body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc),
         (status = 429, description = "`singularr.busy`: as many previews as may run at once are running", body = ProblemDoc),
         (status = 503, description = "`singularr.database`: the library could not be read", body = ProblemDoc)))]
 async fn naming_preview(
@@ -893,10 +1004,15 @@ async fn naming_preview(
             convention::TEMPLATE_MAX
         )));
     }
+    let named_colon = colon_named(req.colon.as_deref())?;
     let Ok(Ok(_turn)) =
         tokio::time::timeout(PREVIEW_TURN, state.pages.naming.previews.acquire()).await
     else {
         return Ok(busy());
+    };
+    let colon = match named_colon {
+        Some(colon) => colon,
+        None => colon_in_force(&state, kind).await?,
     };
     let limit = req.limit.unwrap_or(8).clamp(1, 50);
     let movie = kind.is_movie();
@@ -923,7 +1039,7 @@ async fn naming_preview(
                     "title": s.title,
                     "titleId": null,
                     "current": null,
-                    "result": render_name(kind, &template, &s.facts),
+                    "result": render_name(kind, &template, colon, &s.facts),
                     "matches": null,
                 })
             })
@@ -931,6 +1047,7 @@ async fn naming_preview(
         return Ok(Json(json!({
             "kind": kind.key(),
             "template": template,
+            "colon": colon.id(),
             "unknown": unknown,
             "source": "samples",
             "items": items,
@@ -961,7 +1078,7 @@ async fn naming_preview(
         Some(asked) => formats_said(&state, asked.answers(&state).await),
         None => (BTreeSet::new(), Value::Null),
     };
-    let all = names(kind, &template, &pass, &named);
+    let all = names(kind, &template, colon, &pass, &named);
     let items: Vec<Value> = if req.titles.is_empty() {
         all.iter().take(limit).map(named_json).collect()
     } else {
@@ -976,7 +1093,7 @@ async fn naming_preview(
                 ..NamePick::default()
             };
             let files = catalog_store::named_files(&state.pool, of, scope, &pick).await?;
-            names(kind, &template, &files, &named)
+            names(kind, &template, colon, &files, &named)
                 .iter()
                 .map(named_json)
                 .collect()
@@ -986,6 +1103,7 @@ async fn naming_preview(
     Ok(Json(json!({
         "kind": kind.key(),
         "template": template,
+        "colon": colon.id(),
         "unknown": unknown,
         "source": "library",
         "items": items,
@@ -1079,6 +1197,7 @@ mod tests {
         let named = names(
             NameKind::MovieFile,
             detailed.template(NameKind::MovieFile),
+            Colon::Smart,
             &files,
             &BTreeSet::new(),
         );
@@ -1093,6 +1212,7 @@ mod tests {
         let folders = names(
             NameKind::MovieFolder,
             detailed.template(NameKind::MovieFolder),
+            Colon::Smart,
             &files,
             &BTreeSet::new(),
         );
@@ -1123,7 +1243,13 @@ mod tests {
             "{Title} ({Year}) - {Edition}",
             "{Title} ({Year}) {edition-{Edition}}",
         ] {
-            let named = names(NameKind::MovieFile, template, &files, &BTreeSet::new());
+            let named = names(
+                NameKind::MovieFile,
+                template,
+                Colon::Smart,
+                &files,
+                &BTreeSet::new(),
+            );
             assert_eq!(named[0].result, "Signal (2016) {edition-Unrated Extended}");
         }
     }
@@ -1144,6 +1270,7 @@ mod tests {
         let named = names(
             NameKind::SeasonFolder,
             "Season {Season:00}",
+            Colon::Smart,
             &[a, b],
             &BTreeSet::new(),
         );
@@ -1221,7 +1348,7 @@ mod tests {
         named: &BTreeSet<String>,
     ) -> Vec<(String, String)> {
         let translated = convention::from_manager(format);
-        let all = names(kind, &translated.template, files, named);
+        let all = names(kind, &translated.template, Colon::Smart, files, named);
         assert!(!all.is_empty(), "{kind:?}");
         all.into_iter()
             .filter(|n| n.current != n.result)
@@ -1252,11 +1379,12 @@ mod tests {
         // The detailed preset writes what Radarr writes (Proper, HEVC, EAC3 Atmos 5.1) and
         // differs only where Radarr's format does: the title cleaned, custom formats named.
         let detailed = PRESETS[0].template(NameKind::MovieFile);
-        let differ: Vec<String> = names(NameKind::MovieFile, detailed, &files, &named)
-            .into_iter()
-            .filter(|n| n.current != n.result)
-            .map(|n| n.title)
-            .collect();
+        let differ: Vec<String> =
+            names(NameKind::MovieFile, detailed, Colon::Smart, &files, &named)
+                .into_iter()
+                .filter(|n| n.current != n.result)
+                .map(|n| n.title)
+                .collect();
         assert_eq!(
             differ,
             [
@@ -1343,10 +1471,17 @@ mod tests {
             label: "From Radarr".to_string(),
             templates: vec![(NameKind::MovieFolder, "{Title} ({Year})".to_string())],
             dropped: Vec::new(),
+            colon: Colon::Delete,
+            colon_unmatched: false,
             read_at,
         };
         let presets = presets_json(&[manager(Some(read_at))]);
         assert_eq!(presets[0]["id"], "from-radarr");
+        // The manager's preset says what the manager makes of a colon; Singularr's presets
+        // name no rule, and keep the convention's.
+        assert_eq!(presets[0]["colon"], "delete");
+        assert_eq!(presets[0]["colonUnmatched"], false);
+        assert!(presets[1].get("colon").is_none(), "{}", presets[1]);
         assert_eq!(presets[0]["readAt"], "2026-12-07T09:30:00Z");
         let presets = presets_json(&[manager(None)]);
         assert!(presets[0].get("readAt").is_none(), "{}", presets[0]);

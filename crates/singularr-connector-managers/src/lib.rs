@@ -110,6 +110,7 @@ struct RawNaming {
     rename_episodes: Option<bool>,
     /// Radarr writes a word (`smart`), Sonarr a number (`4`).
     colon_replacement_format: Option<serde_json::Value>,
+    replace_illegal_characters: Option<bool>,
     standard_movie_format: Option<String>,
     movie_folder_format: Option<String>,
     standard_episode_format: Option<String>,

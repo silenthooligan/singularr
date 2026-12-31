@@ -219,6 +219,7 @@ async fn every_save_is_a_version_and_an_earlier_one_can_be_restored() {
                 template: "{Title} ({Year})".into(),
                 preset: None,
                 rev: 1,
+                colon: singularr_core::profile::Colon::Smart,
             }];
             Ok(())
         },
@@ -870,6 +871,146 @@ async fn naming_is_saved_with_a_version_and_previewed_on_the_library_s_files() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The colon rule (#778): what a colon in a title becomes in a name. A movie whose title has
+    // one.
+    let second: i64 = sqlx::query_scalar(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, imdb_id, title, sort_title, year)
+         VALUES ('movie:tmdb:954', 'movie', 954, 'tt0117060', 'Mission: Impossible', 'mission impossible', 1996)
+         RETURNING id",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let name =
+        "Mission - Impossible (1996) {imdb-tt0117060} [Bluray-1080p][EAC3 5.1][x264]-GRP.mkv";
+    let held = serde_json::to_value(singularr_core::naming::parse_library_name(name).to_release())
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id, relative_path,
+                             release_name, name_source, parsed, held)
+         VALUES ($1, 'test-movies', 'radarr', 2, 2, $2, $2, 'file', $3, $3)",
+    )
+    .bind(second)
+    .bind(name)
+    .bind(&held)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let short = "{Title} ({Year})";
+    let named = |colon: Option<&str>| {
+        let mut body = json!({"kind": "movieFile", "template": short, "titles": ["movie-954"]});
+        if let Some(colon) = colon {
+            body["colon"] = json!(colon);
+        }
+        body
+    };
+    // Each rule as the managers write it. A preview that names none is written by the rule in
+    // force: smart, for a convention saved without one.
+    for (colon, result, by) in [
+        (None, "Mission - Impossible (1996)", "smart"),
+        (Some("smart"), "Mission - Impossible (1996)", "smart"),
+        (Some("delete"), "Mission Impossible (1996)", "delete"),
+        (Some("dash"), "Mission- Impossible (1996)", "dash"),
+        (
+            Some("spaceDash"),
+            "Mission - Impossible (1996)",
+            "spaceDash",
+        ),
+        (
+            Some("spaceDashSpace"),
+            "Mission - Impossible (1996)",
+            "spaceDashSpace",
+        ),
+    ] {
+        let (status, preview, _) = call(
+            &app,
+            "POST",
+            "/api/v1/naming/preview",
+            &owner,
+            Some(named(colon)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(
+            preview["items"][0]["result"], result,
+            "{colon:?}: {preview}"
+        );
+        assert_eq!(preview["colon"], by, "{colon:?}");
+    }
+    let (status, problem, _) = call(
+        &app,
+        "POST",
+        "/api/v1/naming/preview",
+        &owner,
+        Some(named(Some("emDash"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+
+    // Saved with the template. One of Singularr's presets names no rule and stays the
+    // convention's preset; a save that names no rule keeps the one saved; a name that is no rule
+    // saves nothing.
+    let (status, saved, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/naming/movieFile",
+        &owner,
+        Some(json!({"template": plex, "preset": "plex", "colon": "delete"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        (
+            saved["colon"].clone(),
+            saved["preset"].clone(),
+            saved["version"].clone()
+        ),
+        (json!("delete"), json!("plex"), json!(2))
+    );
+    let (_, naming, _) = call(&app, "GET", "/api/v1/naming", &owner, None).await;
+    assert_eq!(naming["conventions"][1]["colon"], "delete", "{naming}");
+    assert_eq!(naming["conventions"][0]["colon"], "smart", "{naming}");
+    let (_, preview, _) = call(
+        &app,
+        "POST",
+        "/api/v1/naming/preview",
+        &owner,
+        Some(named(None)),
+    )
+    .await;
+    assert_eq!(
+        preview["items"][0]["result"], "Mission Impossible (1996)",
+        "{preview}"
+    );
+    assert_eq!(preview["colon"], "delete");
+    let (status, saved, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/naming/movieFile",
+        &owner,
+        Some(json!({"template": short})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        (saved["colon"].clone(), saved["version"].clone()),
+        (json!("delete"), json!(3))
+    );
+    let (status, problem, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/naming/movieFile",
+        &owner,
+        Some(json!({"template": short, "colon": "emDash"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    let (_, naming, _) = call(&app, "GET", "/api/v1/naming", &owner, None).await;
+    assert_eq!(
+        naming["version"], 3,
+        "a refused save saves nothing: {naming}"
+    );
     t.drop_db().await;
 }
 
@@ -1938,14 +2079,24 @@ fn with_radarr(
     naming: Option<std::time::Duration>,
     formats: Option<std::time::Duration>,
 ) -> (AppState, Arc<Scripted>) {
+    with_radarr_saying(
+        pool,
+        include_str!("fixtures/radarr_naming.json"),
+        naming,
+        formats,
+    )
+}
+
+/// The same with a Radarr that answers how it names files with `said`.
+fn with_radarr_saying(
+    pool: &PgPool,
+    said: &str,
+    naming: Option<std::time::Duration>,
+    formats: Option<std::time::Duration>,
+) -> (AppState, Arc<Scripted>) {
     use singularr::core::outbound::Method;
     let recorded = Recorded::new();
-    recorded.answer(
-        Method::Get,
-        "/api/v3/config/naming",
-        200,
-        include_str!("fixtures/radarr_naming.json"),
-    );
+    recorded.answer(Method::Get, "/api/v3/config/naming", 200, said);
     recorded.answer(
         Method::Get,
         "/api/v3/customformat",
@@ -2016,6 +2167,123 @@ async fn a_manager_slower_than_the_limit_is_read_when_its_answer_comes() {
     assert!(took < Duration::from_secs(1), "{took:?}");
     assert_eq!(v["formats"]["read"], true, "{v}");
     assert_eq!(v["items"][0]["result"], "Movie 1 [IMAX Enhanced]", "{v}");
+    t.drop_db().await;
+}
+
+/// A manager's naming comes with what it makes of a colon in a title (#778): the conventions taken
+/// from it write a colon its way, its preset says so, and its preset stays a convention's only
+/// with that rule.
+#[tokio::test]
+async fn a_manager_s_colon_rule_comes_with_its_naming() {
+    let Some(t) = TestDb::new("naming_colon").await else {
+        return;
+    };
+    use std::time::Duration;
+    let said = include_str!("fixtures/radarr_naming.json").replace("\"smart\"", "\"delete\"");
+    assert!(
+        said.contains("\"colonReplacementFormat\": \"delete\""),
+        "{said}"
+    );
+    let state = with_radarr_saying(&t.pool, &said, Some(Duration::ZERO), Some(Duration::ZERO)).0;
+    let app = routes::router(state);
+    let (page, _) = naming_page(&app).await;
+    // Radarr's two kinds are named its way, colons too; the shows' side has no manager.
+    for kind in 0..2 {
+        assert_eq!(page["conventions"][kind]["preset"], "from-radarr", "{page}");
+        assert_eq!(page["conventions"][kind]["colon"], "delete", "{page}");
+    }
+    assert_eq!(page["conventions"][2]["colon"], "smart", "{page}");
+    let preset = |id: &str| {
+        page["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id}: {page}"))
+    };
+    let radarr = preset("from-radarr");
+    assert_eq!(
+        (radarr["colon"].clone(), radarr["colonUnmatched"].clone()),
+        (json!("delete"), json!(false))
+    );
+    // One of Singularr's presets names no rule.
+    assert!(preset("detailed").get("colon").is_none());
+
+    // A preview that names no rule is written Radarr's way while nothing is saved.
+    sqlx::query(
+        "INSERT INTO libraries (id, name) VALUES ('test-movies', 'Movies') ON CONFLICT DO NOTHING",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let second: i64 = sqlx::query_scalar(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, imdb_id, title, sort_title, year)
+         VALUES ('movie:tmdb:954', 'movie', 954, 'tt0117060', 'Mission: Impossible', 'mission impossible', 1996)
+         RETURNING id",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let name =
+        "Mission - Impossible (1996) {imdb-tt0117060} [Bluray-1080p][EAC3 5.1][x264]-GRP.mkv";
+    let held = serde_json::to_value(singularr_core::naming::parse_library_name(name).to_release())
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id, relative_path,
+                             release_name, name_source, parsed, held)
+         VALUES ($1, 'test-movies', 'radarr', 2, 2, $2, $2, 'file', $3, $3)",
+    )
+    .bind(second)
+    .bind(name)
+    .bind(&held)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (v, _) = preview(
+        &app,
+        json!({"kind": "movieFile", "template": "{Title} ({Year})", "titles": ["movie-954"]}),
+    )
+    .await;
+    assert_eq!(v["items"][0]["result"], "Mission Impossible (1996)", "{v}");
+    assert_eq!(v["colon"], "delete", "{v}");
+
+    // Radarr's preset with another rule is the person's own convention; with Radarr's rule, or
+    // with none named, it stays Radarr's.
+    for (colon, kept, saved_colon) in [
+        (Some("smart"), Value::Null, "smart"),
+        (Some("delete"), json!("from-radarr"), "delete"),
+        (None, json!("from-radarr"), "delete"),
+    ] {
+        let mut body = json!({"template": RADARR_FOLDER, "preset": "from-radarr"});
+        if let Some(colon) = colon {
+            body["colon"] = json!(colon);
+        }
+        let (status, saved, _) = call(
+            &app,
+            "PUT",
+            "/api/v1/naming/movieFolder",
+            &[OWNER_HEADER],
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(
+            (saved["preset"].clone(), saved["colon"].clone()),
+            (kept, json!(saved_colon)),
+            "{colon:?}"
+        );
+    }
+    // The side's other kind was saved with the first save, as Radarr names it.
+    let (page, _) = naming_page(&app).await;
+    assert_eq!(
+        (
+            page["conventions"][1]["preset"].clone(),
+            page["conventions"][1]["colon"].clone()
+        ),
+        (json!("from-radarr"), json!("delete")),
+        "{page}"
+    );
     t.drop_db().await;
 }
 

@@ -9,6 +9,10 @@
 //! manager has a format for. With no manager of the side nothing is saved, and the Detailed
 //! preset names it.
 //!
+//! A manager's formats come with what it makes of a colon in a title ([`colon_of`]): each
+//! convention taken from it writes a colon the same way, so `Mission: Impossible` gets the name
+//! the manager gave it.
+//!
 //! A manager whose answer is needed and that does not give it holds the caller
 //! ([`Unsettled::Unanswered`]): no file is named by another format meanwhile.
 
@@ -17,7 +21,7 @@ use crate::catalog::model::TitleKind;
 use crate::core::journal::Journal;
 use crate::engines::{ArrNaming, LibraryEngine};
 use singularr_core::convention;
-use singularr_core::profile::{Convention, Model, NameKind};
+use singularr_core::profile::{Colon, Convention, Model, NameKind};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,6 +103,24 @@ pub fn translated(movies: bool, said: ArrNaming) -> (Vec<(NameKind, String)>, Ve
     (templates, dropped)
 }
 
+/// What a manager makes of a colon in a title, and whether it says so in a way Singularr has no
+/// rule for (a replacement text of its own, Sonarr's "custom"): the smart rule then stands in.
+/// A manager that says nothing of colons is read as smart, the way Sonarr wrote them before it
+/// had the setting. One that replaces no refused character leaves the colon out, whatever its
+/// rule.
+pub fn colon_of(said: &ArrNaming) -> (Colon, bool) {
+    if said.replace_illegal == Some(false) {
+        return (Colon::Delete, false);
+    }
+    match said.colon.as_deref() {
+        None => (Colon::Smart, false),
+        Some(word) => match Colon::from_manager(word) {
+            Some(colon) => (colon, false),
+            None => (Colon::Smart, true),
+        },
+    }
+}
+
 /// The preset a manager's naming is offered and saved as: `from-radarr` for the first manager
 /// of its side with a format, `from-<id>` for another.
 pub fn preset_id(movies: bool, first: bool, id: &str) -> String {
@@ -133,6 +155,9 @@ pub struct Look {
     pub adopt: Vec<Convention>,
     /// The manager the first of them is from: its integration id.
     pub from: Option<String>,
+    /// The side's first manager writes colons with a text of its own, which Singularr has no
+    /// rule for: the smart rule was taken in its place.
+    pub colon_unmatched: bool,
     /// The saved version this was read at; 0 with none.
     version: i64,
 }
@@ -155,6 +180,9 @@ pub async fn look(
         .collect();
     let mut adopt: Vec<Convention> = Vec::new();
     let mut from = None;
+    // The colon rule of the side's first manager that has a format, and whether it has none
+    // here.
+    let mut side_colon: Option<(Colon, bool)> = None;
     // The managers of the side that had a format so far.
     let mut named = 0;
     for arr in arrs.iter().filter(|a| side.has(a.as_ref())) {
@@ -177,12 +205,14 @@ pub async fn look(
         let Some(said) = said else {
             continue;
         };
+        let (colon, unmatched) = colon_of(&said);
         let (templates, _) = translated(side.movies(), said);
         if templates.is_empty() {
             continue;
         }
         let preset = preset_id(side.movies(), named == 0, &id);
         named += 1;
+        side_colon.get_or_insert((colon, unmatched));
         for (kind, template) in templates {
             if missing.contains(&kind) && !adopt.iter().any(|c| c.kind == kind) {
                 adopt.push(Convention {
@@ -190,21 +220,28 @@ pub async fn look(
                     template,
                     preset: Some(preset.clone()),
                     rev: 0,
+                    colon,
                 });
                 from.get_or_insert_with(|| id.clone());
             }
         }
     }
+    let (side_colon, colon_unmatched) = side_colon.unwrap_or_default();
     if !adopt.is_empty() {
-        // The side is saved whole: the default for a kind no manager has a format for.
+        // The side is saved whole: the default for a kind no manager has a format for, with the
+        // colon rule of the side's first manager.
         for d in convention::defaults() {
             if missing.contains(&d.kind) && !adopt.iter().any(|c| c.kind == d.kind) {
-                adopt.push(d);
+                adopt.push(Convention {
+                    colon: side_colon,
+                    ..d
+                });
             }
         }
     }
     Ok(Look {
         conventions: convention::in_force_with(held, &adopt),
+        colon_unmatched: colon_unmatched && !adopt.is_empty(),
         adopt,
         from,
         version,
@@ -268,6 +305,12 @@ pub async fn settle(
                     from = now.from.as_deref().unwrap_or_default(),
                     "the naming conventions of a side are saved as its manager names files"
                 );
+                if now.colon_unmatched {
+                    tracing::warn!(
+                        side = side.subject(),
+                        "the manager writes a colon with a text of its own; the smart rule was saved in its place"
+                    );
+                }
                 return Ok(convention::in_force(&saved.model.naming));
             }
             Err(e) if met_another(&e) && tries < TRIES => {}
@@ -363,6 +406,43 @@ mod tests {
             ..ArrNaming::default()
         };
         assert!(translated(true, shows_only).0.is_empty());
+    }
+
+    #[test]
+    fn a_manager_s_colon_rule_is_read_from_what_it_says() {
+        let says = |colon: Option<&str>, replace: Option<bool>| ArrNaming {
+            colon: colon.map(str::to_string),
+            replace_illegal: replace,
+            ..ArrNaming::default()
+        };
+        for (colon, replace, read) in [
+            // Radarr's words and Sonarr's numbers.
+            (Some("delete"), Some(true), (Colon::Delete, false)),
+            (Some("dash"), Some(true), (Colon::Dash, false)),
+            (Some("spaceDash"), Some(true), (Colon::SpaceDash, false)),
+            (
+                Some("spaceDashSpace"),
+                Some(true),
+                (Colon::SpaceDashSpace, false),
+            ),
+            (Some("smart"), Some(true), (Colon::Smart, false)),
+            (Some("0"), None, (Colon::Delete, false)),
+            (Some("3"), None, (Colon::SpaceDashSpace, false)),
+            (Some("4"), Some(true), (Colon::Smart, false)),
+            // Sonarr's own replacement text has no rule here: smart, and said.
+            (Some("5"), Some(true), (Colon::Smart, true)),
+            // Nothing said of colons: smart.
+            (None, None, (Colon::Smart, false)),
+            // No refused character is replaced: the colon is left out whatever the rule.
+            (Some("smart"), Some(false), (Colon::Delete, false)),
+            (Some("5"), Some(false), (Colon::Delete, false)),
+        ] {
+            assert_eq!(
+                colon_of(&says(colon, replace)),
+                read,
+                "{colon:?} {replace:?}"
+            );
+        }
     }
 
     #[test]

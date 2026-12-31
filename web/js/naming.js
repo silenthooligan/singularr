@@ -4,7 +4,9 @@
    match. Reads GET /api/v1/naming; previews with POST /api/v1/naming/preview as the person types (one
    request at a time per template; a large library is checked on a sample, or in parts on Check all);
    saves with PUT /api/v1/naming/<kind>. A preview that fails says why under its field. With no file of a
-   kind in the library, the preview names the product's sample titles. MQ.naming.draw(view, ctx) is
+   kind in the library, the preview names the product's sample titles. Each template has its colon rule
+   (what a colon in a title becomes in the name, by the managers' five rules): it is previewed and saved
+   with the template, and a manager's preset brings the manager's own. MQ.naming.draw(view, ctx) is
    called by pages/rules.js. */
 (() => {
   'use strict';
@@ -12,6 +14,11 @@
   const BLOCKS = [['Movies', ['movieFolder', 'movieFile']], ['Shows', ['seriesFolder', 'seasonFolder', 'episodeFile']]];
   /* How long a preview may take before it counts as timed out. */
   const WAIT = 20000;
+  /* What a colon in a title becomes, by the managers' own rules. */
+  const COLONS = [['smart', 'Smart'], ['delete', 'Remove'], ['dash', 'Dash'], ['spaceDash', 'Space dash'], ['spaceDashSpace', 'Space dash space']];
+  /* Whether a template writes a title or an edition, the values that hold colons: without one (a season
+     folder) the colon rule changes no name, and is neither shown nor compared. */
+  const titled = template => /Title|Edition/.test(template);
 
   /* Why a preview got no answer it can show, in a few words, with its way on (`act`) and the technical
      detail for the tooltip. `r` is MQ.send's {ok, status, data} with `late` when it ran out of time. */
@@ -37,15 +44,20 @@
 
     const panel = kind => {
       const c = byKind[kind] || { kind, label: kind, template: '' };
+      const colon = c.colon || 'smart';
+      /* A manager's preset is its format with its colon rule; Singularr's presets name no rule. */
+      const fits = p => p.templates?.[kind] === c.template && (!titled(c.template) || p.colon == null || p.colon === colon);
       return html`<section class="mq-panel rl-name-panel" data-kind="${kind}">
         <div class="mq-panel-head"><h3>${c.label}</h3>
           <select class="mq-select rl-sel rl-preset" aria-label="Preset"${raw(editable ? '' : ' disabled')}>
-            <option value="">Custom</option>${presets.filter(p => p.templates?.[kind] != null).map(p => html`<option value="${p.id}"${raw(p.templates?.[kind] === c.template ? ' selected' : '')}${raw(p.dropped?.length ? ` title="${MQ.esc(`Left out: ${p.dropped.join(' ')}`)}"` : '')}>${p.label}</option>`)}</select>
+            <option value="">Custom</option>${presets.filter(p => p.templates?.[kind] != null).map(p => html`<option value="${p.id}"${raw(fits(p) ? ' selected' : '')}${raw(p.dropped?.length ? ` title="${MQ.esc(`Left out: ${p.dropped.join(' ')}`)}"` : '')}>${p.label}</option>`)}</select>
           <span class="rl-dirty" hidden>Unsaved changes</span><span class="mq-spacer"></span>
           ${editable ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--primary" data-save-name>Save</button>` : html`<button type="button" class="mq-btn mq-btn--sm mq-btn--primary" aria-disabled="true" data-tip="Not available">Save</button>`}</div>
         <div class="mq-panel-body rl-qbody">
           <input class="mq-input mono rl-template" value="${c.template}" aria-label="${c.label} template" spellcheck="false" maxlength="1024"${raw(editable ? '' : ' readonly')}>
           <div class="rl-tokens">${tokensFor(kind).map(t => html`<button type="button" class="mq-chip mono" data-token="{${t.token}}" data-tip="${t.label}"${raw(editable ? '' : ' aria-disabled="true"')}>{${t.token}}</button>`)}</div>
+          <div class="rl-row" data-colon-row${raw(titled(c.template) ? '' : ' hidden')}><label class="rl-row-label" for="rl-colon-${kind}">Colon in a title</label>
+            <select class="mq-select rl-sel rl-colon" id="rl-colon-${kind}"${raw(editable ? '' : ' disabled')}>${COLONS.map(([id, label]) => html`<option value="${id}"${raw(id === colon ? ' selected' : '')}>${label}</option>`)}</select></div>
           <p class="rl-note" data-read hidden></p>
           <div class="rl-error rl-why" data-warn role="status" hidden></div>
           <p class="rl-note" data-note hidden>Sample titles</p>
@@ -76,7 +88,9 @@
       const list = $('[data-names]', box);
       const check = $('[data-check]', box);
       const all = $('[data-all]', box);
+      const colonSel = $('.rl-colon', box);
       const saved = input.value;
+      const savedColon = colonSel.value;
       let timer = null;
       /* One request in flight per template. A preview asked for while one is out is sent when that one is
          back, with the template as it is then; the answer to an older template is not shown. */
@@ -137,24 +151,24 @@
         if (!MQ.live) { list.innerHTML = String(html`<li class="muted">Not available</li>`); check.hidden = true; return; }
         if (busy) { queued = true; return; }
         queued = false; walks += 1;
-        const template = input.value;
-        const r = await ask({ kind, template, limit: 8, ...(fresh === true ? { fresh: true } : {}) });
-        if (queued || input.value !== template) { paint(); return; }
+        const template = input.value; const colon = colonSel.value;
+        const r = await ask({ kind, template, colon, limit: 8, ...(fresh === true ? { fresh: true } : {}) });
+        if (queued || input.value !== template || colonSel.value !== colon) { paint(); return; }
         show(r);
       };
       /* Check all: the whole library a part at a time, in order, each part after the last one read. */
       const walk = async () => {
         if (busy || !shown?.mismatches) return;
-        const template = input.value;
-        /* A template changed within the pause before its preview is previewed first. */
-        if (shown.template !== template.trim()) { paint(); return; }
+        const template = input.value; const colon = colonSel.value;
+        /* A template or a colon rule changed within the pause before its preview is previewed first. */
+        if (shown.template !== template.trim() || (shown.colon ?? colon) !== colon) { paint(); return; }
         const mine = ++walks;
         const m = { count: 0, checked: 0, total: shown.mismatches.total, items: [] };
         all.setAttribute('aria-disabled', 'true'); all.dataset.tip = 'Checking';
         let after = 0;
         while (after != null) {
-          const r = await ask({ kind, template, limit: 1, after });
-          if (mine !== walks || queued || input.value !== template) break;
+          const r = await ask({ kind, template, colon, limit: 1, after });
+          if (mine !== walks || queued || input.value !== template || colonSel.value !== colon) break;
           const part = r.ok ? r.data?.mismatches : null;
           if (!part) { why([failure(r)]); break; }
           /* A part read without a manager's custom formats would be counted on other names: the walk stops. */
@@ -167,18 +181,22 @@
           count(m);
         }
         all.removeAttribute('aria-disabled'); delete all.dataset.tip;
-        if (queued || input.value !== template) paint();
+        if (queued || input.value !== template || colonSel.value !== colon) paint();
       };
-      /* A manager's naming in use that is an older answer (the manager did not answer now) says when it was read. */
+      /* A manager's naming in use that is an older answer (the manager did not answer now) says when it was read;
+         one that writes colons with a text of its own says that Smart stands in. */
       const read = () => {
         const p = presets.find(x => x.id === $('.rl-preset', box).value);
         const line = $('[data-read]', box);
-        line.hidden = !p?.readAt;
-        line.textContent = p?.readAt ? `${p.label}, read ${fmt.rel(p.readAt)}` : '';
+        const said = [p?.readAt ? `${p.label}, read ${fmt.rel(p.readAt)}` : '', p?.colonUnmatched ? 'This manager has its own colon text, so Smart is used' : ''].filter(Boolean);
+        line.hidden = !said.length;
+        line.textContent = said.join('. ');
       };
       const changed = () => {
-        $('.rl-dirty', box).hidden = input.value === saved;
-        const p = presets.find(x => x.templates?.[kind] === input.value);
+        const names = titled(input.value);
+        $('[data-colon-row]', box).hidden = !names;
+        $('.rl-dirty', box).hidden = input.value === saved && colonSel.value === savedColon;
+        const p = presets.find(x => x.templates?.[kind] === input.value && (!names || x.colon == null || x.colon === colonSel.value));
         $('.rl-preset', box).value = p ? p.id : '';
         read();
         clearTimeout(timer); timer = setTimeout(paint, 400);
@@ -189,8 +207,13 @@
       input.addEventListener('click', () => { caret = input.selectionStart ?? input.value.length; });
       $('.rl-preset', box).addEventListener('change', e => {
         const p = presets.find(x => x.id === e.target.value); if (!p) return;
-        input.value = p.templates?.[kind] || input.value; caret = input.value.length; changed();
+        input.value = p.templates?.[kind] || input.value; caret = input.value.length;
+        /* A manager's preset brings its colon rule; with one of Singularr's the rule chosen stays. */
+        if (p.colon) colonSel.value = p.colon;
+        changed();
       });
+      /* A choice is previewed at once: nothing more is being typed. */
+      colonSel.addEventListener('change', () => { changed(); paint(); });
       box.addEventListener('click', async e => {
         const again = e.target.closest('[data-again]');
         if (again) { paint(again.dataset.again === 'fresh'); return; }
@@ -205,7 +228,7 @@
         }
         if (e.target.closest('[data-save-name]') && editable) {
           const preset = $('.rl-preset', box).value || null;
-          const r = await MQ.send('PUT', `/naming/${encodeURIComponent(kind)}`, { template: input.value, preset });
+          const r = await MQ.send('PUT', `/naming/${encodeURIComponent(kind)}`, { template: input.value, preset, colon: colonSel.value });
           if (!r.ok) {
             /* A manager whose naming the save needs did not answer: nothing was saved. */
             const managers = (r.data?.managers || []).map(m => m.name || m.id).join(', ');
