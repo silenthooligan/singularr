@@ -14,7 +14,7 @@ services:
     environment:
       FIREWALL_INPUT_PORTS: "8787,8790"
   provider-feeds:
-    build: ./deploy/provider-feeds
+    build: ./app/deploy/provider-feeds
     network_mode: service:acquisition-vpn
     depends_on:
       acquisition-vpn:

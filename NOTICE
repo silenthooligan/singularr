@@ -2,7 +2,7 @@ Singularr
 Copyright 2026 silenthooligan
 
 This product includes software developed at Singularr
-(https://github.com/silenthooligan/singularr).
+(https://github.com/silenthooligan/singularr#readme).
 
 This product bundles the following fonts, each under the SIL Open Font License, Version 1.1. The
 license text is beside each font file.
@@ -20,7 +20,7 @@ autobuild-2026-10-31-12-59), under the GNU Lesser General Public License, versio
 version 3, it builds on (COPYING.GPLv3), the notices of the libraries the build links (NOTICES.txt)
 and SOURCE.txt. SOURCE.txt names the FFmpeg and FFmpeg-Builds commits and the build's configuration.
 The corresponding source is the release ffmpeg-source-n9.0.2-39-g7adfbe40dc of this repository
-(.github/workflows/ffmpeg-source.yml makes it). third_party/ffmpeg holds the same notices.
+(.github/workflows/ffmpeg-source.yml makes it). app/third_party/ffmpeg holds the same notices.
 
 The statistics can place client addresses with the IP to City Lite database by DB-IP
 (https://db-ip.com), licensed under the Creative Commons Attribution 4.0 International License
@@ -30,11 +30,11 @@ once a month unless its download is turned off. Every view that shows a location
 The guide catalog holds the custom formats, quality profiles, size tables and naming templates of
 TRaSH Guides (https://github.com/TRaSH-Guides/Guides), licensed under the MIT License,
 Copyright (c) 2021 TRaSH. The catalog is not bundled. Singularr downloads it once a day unless its
-download is turned off. The page that shows the catalog credits TRaSH Guides. third_party/trash-guides
+download is turned off. The page that shows the catalog credits TRaSH Guides. app/third_party/trash-guides
 holds those files at one commit as test data, beside the guide's LICENSE. Its SOURCE.txt names the
 commit.
 
-The list of edition running times, rules/edition-lengths.tsv, is made from the open data of TheDiscDB
+The list of edition running times, app/rules/edition-lengths.tsv, is made from the open data of TheDiscDB
 (https://thediscdb.com, https://github.com/TheDiscDb/data), licensed under the MIT License, Copyright
-(c) 2021 Luke Foust. rules/edition-lengths.LICENSE holds the license. The first lines of the list name
+(c) 2021 Luke Foust. app/rules/edition-lengths.LICENSE holds the license. The first lines of the list name
 the commit it was made from.

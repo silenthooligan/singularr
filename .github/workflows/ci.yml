@@ -22,10 +22,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      # The Dockerfile's check stage runs tools/gate.sh: cargo fmt --check, clippy with warnings as
+      # The Dockerfile's check stage runs app/tools/gate.sh: cargo fmt --check, clippy with warnings as
       # errors, and every test, the database-backed ones against a throwaway PostgreSQL 18.
       - name: Gate
-        run: docker buildx build --target check --progress=plain --output type=cacheonly .
+        run: docker buildx build --target check --progress=plain --output type=cacheonly app
 
   image:
     name: image, start and smoke check
@@ -37,15 +37,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check movie edition import and Tdarr filenames
         run: |
-          python3 tools/test_radarr_editions.py
-          node --test tools/test_tdarr_editions.cjs
+          python3 app/tools/test_radarr_editions.py
+          node --test app/tools/test_tdarr_editions.cjs
       - name: Verify the standard Compose installation
-        run: python3 tools/check_compose.py --smoke-vpn
+        run: python3 app/tools/check_compose.py --smoke-vpn
       - name: Test the optional Native provider worker
-        run: docker build deploy/provider-feeds
+        run: docker build app/deploy/provider-feeds
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build the runtime image
-        run: docker buildx build --target runtime --progress=plain --load -t "$IMAGE" .
+        run: docker buildx build --target runtime --progress=plain --load -t "$IMAGE" app
       - name: Verify the packaged desktop site
         run: |
           docker run --rm --network none --entrypoint /bin/sh "$IMAGE" -ec '
@@ -69,19 +69,19 @@ jobs:
           echo "CLOSED_DB_START_RC=$rc"
           test "$rc" = 1
       - name: Smoke check against a throwaway PostgreSQL
-        run: SMOKE_IMAGE="$IMAGE" bash tools/smoke.sh
+        run: SMOKE_IMAGE="$IMAGE" bash app/tools/smoke.sh
       - name: Connect Plex in a fresh installation
-        run: python3 tools/test_plex_runtime.py "$IMAGE"
+        run: python3 app/tools/test_plex_runtime.py "$IMAGE"
       - name: Discover and refresh a native movie and show catalog
-        run: python3 tools/test_plex_runtime.py "$IMAGE" --catalog
+        run: python3 app/tools/test_plex_runtime.py "$IMAGE" --catalog
       - name: Enrich unopened titles through the background publisher service
-        run: python3 tools/test_plex_runtime.py "$IMAGE" --ratings
+        run: python3 app/tools/test_plex_runtime.py "$IMAGE" --ratings
       - name: Admit and revoke native Plex viewers
-        run: python3 tools/test_native_viewers.py "$IMAGE"
+        run: python3 app/tools/test_native_viewers.py "$IMAGE"
       - name: Fulfill an individual episode request
         run: |
-          python3 tools/test_episode_delivery.py "$IMAGE"
-          python3 tools/test_episode_delivery.py "$IMAGE" --specials
+          python3 app/tools/test_episode_delivery.py "$IMAGE"
+          python3 app/tools/test_episode_delivery.py "$IMAGE" --specials
 
   key-dialog:
     name: Owner setup and keys in Chromium
@@ -95,35 +95,35 @@ jobs:
           source "$RUNNER_TEMP/key-dialog/bin/activate"
           python -m pip install playwright==1.63.0
           python -m playwright install --with-deps --only-shell chromium
-          python tools/test_key_dialog.py
-          python tools/test_management_paths.py
-          WIDTHS=1280,1920 python tools/test_library_setup.py
-          WIDTHS=1280,1920 python tools/test_manager_folders.py
-          WIDTHS=1280,1920 python tools/test_profile_comparison.py
-          python tools/test_plex_connection.py
-          python tools/test_rating_marks.py
-          python tools/test_title_files.py
-          python tools/test_title_search.py
-          python tools/test_requests_first_paint.py
-          python tools/test_integrations_layout.py
-          python tools/test_guide_selection.py
-          python tools/test_naming_preview.py
-          python tools/test_native_catalog_ui.py
-          python tools/test_storage_check.py
-          python tools/test_owner_sign_in.py
-          python tools/test_episode_experience.py
-          python tools/test_viewer_access_ui.py
-          python tools/test_request_admin.py
-          WIDTHS=1280,1920 python tools/test_indexer_coverage.py
-          WIDTHS=1280,1920 python tools/test_monitoring_transfer.py
-          WIDTHS=1280,1920 python tools/test_search_schedule.py
-          WIDTHS=1280,1920 python tools/test_file_changes.py
-          WIDTHS=1280,1920 python tools/test_manual_import.py
-          WIDTHS=1280,1920 python tools/test_subtitle_search.py
-          WIDTHS=1280,1920 python tools/test_written_subtitles.py
-          WIDTHS=1280,1920 python tools/test_cleanup.py
-          WIDTHS=1280,1920 python tools/test_service_connection.py
-          WIDTHS=1280,1920 python tools/test_automations.py
+          python app/tools/test_key_dialog.py
+          python app/tools/test_management_paths.py
+          WIDTHS=1280,1920 python app/tools/test_library_setup.py
+          WIDTHS=1280,1920 python app/tools/test_manager_folders.py
+          WIDTHS=1280,1920 python app/tools/test_profile_comparison.py
+          python app/tools/test_plex_connection.py
+          python app/tools/test_rating_marks.py
+          python app/tools/test_title_files.py
+          python app/tools/test_title_search.py
+          python app/tools/test_requests_first_paint.py
+          python app/tools/test_integrations_layout.py
+          python app/tools/test_guide_selection.py
+          python app/tools/test_naming_preview.py
+          python app/tools/test_native_catalog_ui.py
+          python app/tools/test_storage_check.py
+          python app/tools/test_owner_sign_in.py
+          python app/tools/test_episode_experience.py
+          python app/tools/test_viewer_access_ui.py
+          python app/tools/test_request_admin.py
+          WIDTHS=1280,1920 python app/tools/test_indexer_coverage.py
+          WIDTHS=1280,1920 python app/tools/test_monitoring_transfer.py
+          WIDTHS=1280,1920 python app/tools/test_search_schedule.py
+          WIDTHS=1280,1920 python app/tools/test_file_changes.py
+          WIDTHS=1280,1920 python app/tools/test_manual_import.py
+          WIDTHS=1280,1920 python app/tools/test_subtitle_search.py
+          WIDTHS=1280,1920 python app/tools/test_written_subtitles.py
+          WIDTHS=1280,1920 python app/tools/test_cleanup.py
+          WIDTHS=1280,1920 python app/tools/test_service_connection.py
+          WIDTHS=1280,1920 python app/tools/test_automations.py
 
   release-scripts:
     name: release scripts
@@ -137,7 +137,7 @@ jobs:
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
       # This helper reads an owner's private Seerr files on their own machine.
       - name: The Seerr settings helper keeps private values out of its preview
-        run: python3 -m unittest discover -s tools -p test_prepare_seerr_import.py -v
+        run: python3 -m unittest discover -s app/tools -p test_prepare_seerr_import.py -v
 
   blocklists:
     name: content blocker lists
@@ -149,4 +149,4 @@ jobs:
       # for another site can block one of Singularr's addresses (EasyPrivacy blocks any address that
       # ends in /api/v1/activity). This tests every address the client asks for and every route.
       - name: No default blocker list blocks Singularr's own requests
-        run: python3 tools/blockcheck.py --lists /tmp/blocklists
+        run: python3 app/tools/blockcheck.py --lists /tmp/blocklists

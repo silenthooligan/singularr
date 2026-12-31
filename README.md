@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./brand/Compact/Singularr%20-%20dark.svg">
-    <img alt="Singularr" width="440" src="./brand/Compact/Singularr%20-%20light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/Compact/Singularr%20-%20dark.svg">
+    <img alt="Singularr" width="440" src="docs/brand/Compact/Singularr%20-%20light.svg">
   </picture>
 </p>
 
@@ -10,15 +10,13 @@
 <a href="docs/configuration.md">Configuration</a> ·
 <a href="docs/roadmap.md">Roadmap</a> ·
 <a href="https://github.com/users/silenthooligan/projects/2">Project board</a> ·
-<a href="CONTRIBUTING.md">Contributing</a> ·
+<a href=".github/CONTRIBUTING.md">Contributing</a> ·
 <a href="https://singularr.org">singularr.org</a>
 </p>
 <p align="center">
-<a href="https://github.com/silenthooligan/singularr/releases"><img src="https://img.shields.io/github/v/release/silenthooligan/singularr?include_prereleases&label=beta" alt="Latest beta"></a>
+<a href="https://github.com/silenthooligan/singularr/releases"><img src="docs/assets/badges/release.svg" alt="Latest beta"></a>
 <a href="https://github.com/silenthooligan/singularr/actions/workflows/ci.yml"><img src="https://github.com/silenthooligan/singularr/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue" alt="Apache 2.0 license"></a>
-<a href="docs/roadmap.md"><img src="https://img.shields.io/badge/status-work_in_progress-BBA4FD" alt="Work in progress"></a>
-<a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/contributions-welcome-5B3D92" alt="Contributions welcome"></a>
+<a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="Apache 2.0 license"></a>
 </p>
 
 Singularr is a self-hosted media manager for Plex, Jellyfin and Emby. Manage movies and shows, review requests, compare releases, follow downloads, find subtitles and see what is playing in one desktop workspace.
@@ -40,7 +38,7 @@ Open **Settings → Libraries**. The **Managed by** column and the label below e
 
 ## Contributing
 
-Try the [desktop setup](#check-your-first-library) or run a [disposable test](CONTRIBUTING.md). Useful contributions include a release name that scores unexpectedly, an ambiguous episode match, an inaccessible control or a reproducible client compatibility problem. Use synthetic examples and remove private details. The [project board](https://github.com/users/silenthooligan/projects/2) tracks work. Use [Discussions](https://github.com/silenthooligan/singularr/discussions) for ideas.
+Try the [desktop setup](#check-your-first-library) or run a [disposable test](.github/CONTRIBUTING.md). Useful contributions include a release name that scores unexpectedly, an ambiguous episode match, an inaccessible control or a reproducible client compatibility problem. Use synthetic examples and remove private details. The [project board](https://github.com/users/silenthooligan/projects/2) tracks work. Use [Discussions](https://github.com/silenthooligan/singularr/discussions) for ideas.
 
 ## Workspace and portal
 
@@ -218,26 +216,26 @@ Processing is optional. If you want it, open **Processing** and choose **Setup a
 - Only the owner can see player addresses in Playback. API keys cannot read them and Singularr
   Requests cannot reach them. No address is written to the log or sent anywhere to be placed.
 
-Report security problems privately as described in [SECURITY.md](SECURITY.md).
+Report security problems privately as described in [SECURITY.md](.github/SECURITY.md).
 
 ## Development
 
-CI runs formatting, clippy with warnings as errors, and every test. Database-backed tests run against a
+The code is in [app/](app): the server, its crates, the web client, the rules and the tools. CI runs formatting, clippy with warnings as errors, and every test. Database-backed tests run against a
 throwaway PostgreSQL 18.
 
 ```bash
-docker buildx build --target check --output type=cacheonly .
+docker buildx build --target check --output type=cacheonly app
 ```
 
-`python3 tools/blockcheck.py` checks that the default lists of uBlock Origin, AdGuard and Brave block
-none of the client's own requests. `bash tools/deps-audit.sh` checks every dependency against the
-RustSec advisory database and the rules in `deny.toml`: its license, its source and its version
-requirement. CI runs it every morning and on every change of the dependencies. [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
+`python3 app/tools/blockcheck.py` checks that the default lists of uBlock Origin, AdGuard and Brave block
+none of the client's own requests. `bash app/tools/deps-audit.sh` checks every dependency against the
+RustSec advisory database and the rules in `app/deny.toml`: its license, its source and its version
+requirement. CI runs it every morning and on every change of the dependencies. [CONTRIBUTING.md](.github/CONTRIBUTING.md) has the rest.
 
 ## Brand
 
 The application is **Singularr**. The viewer portal is **Singularr Requests**. Logos, icons, colors and
-type are in [brand/](brand/README.md).
+type are in [docs/brand/](docs/brand/README.md).
 
 ## License
 

@@ -48,7 +48,7 @@ services:
         && exec nginx -c /tmp/feed.conf -g 'daemon off;'
     volumes:
       - type: bind
-        source: ./deploy/acquisition-vpn/nginx.conf.template
+        source: ./app/deploy/acquisition-vpn/nginx.conf.template
         target: /etc/nginx/feed.conf.template
         read_only: true
         bind:
