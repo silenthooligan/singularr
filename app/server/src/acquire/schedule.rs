@@ -17,10 +17,10 @@ use crate::catalog::cuts::{self, Cut};
 use crate::core::config::IntegrationType;
 use crate::core::outbox;
 use chrono::{DateTime, NaiveDate, Utc};
-use singularr_core::decision::{self, Kind, Known, Reason, Wanted};
+use singularr_core::decision::{self, Candidate, HeldFile, Holding, Kind, Known, Reason, Wanted};
 use singularr_core::release;
 use sqlx::{PgConnection, PgExecutor, PgPool};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const OFF: &str = "off";
 pub const TRIAL: &str = "trial";
@@ -662,8 +662,9 @@ pub fn live_again(repeat: &str) -> String {
 pub const ASKED_FOR: &str = "(NOT upgrade OR below_quality)";
 
 /// The scopes whose turn at the live source comes next: what a trial picked, once the schedule is
-/// turned on, then what is missing before what could be better, recent ones first, and every
-/// fourth turn the one that waited longest, whichever it is. `turn` false: only a trial's picks.
+/// turned on, and what only releases without a link were collected for, then what is missing before what could be better, recent ones first, and every
+/// fourth turn the one that waited longest, whichever it is. Without a turn of any: only those
+/// promised one.
 pub async fn live_due(
     pool: &PgPool,
     schedule: &Schedule,
@@ -699,8 +700,8 @@ pub async fn live_due(
 pub enum Turn {
     /// The day's searches are used.
     None,
-    /// The last search was a moment ago: only what a trial picked, whose owner just turned the
-    /// schedule on.
+    /// The last search was a moment ago: only what was promised the next turn. A trial picked it
+    /// and its owner just turned the schedule on, or its collected releases came without a link.
     Promised,
     Any,
 }
@@ -994,13 +995,78 @@ impl Spent {
 /// The reasons of a release a schedule passes over.
 pub const TAKEN_BEFORE: &str = "taken_before";
 pub const ANOTHER_EDITION: &str = "another_edition";
+pub const SAME_RELEASE: &str = "same_release";
+
+/// A release's name without what each source writes differently: dots or spaces, brackets, case.
+fn plain_name(name: &str) -> String {
+    let name = name.trim().to_lowercase();
+    let stem = [".mkv", ".mp4", ".avi", ".nzb", ".torrent"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .unwrap_or(&name);
+    stem.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The releases a manager fetched or imported for the movie or episode while it had it. What a
+/// manager fetched for another library it gave the title to is not counted.
+async fn fetched_by_managers(
+    pool: &PgPool,
+    library: &str,
+    kind: &str,
+    tmdb: i64,
+    scope: Option<(i32, i32)>,
+) -> Result<HashSet<String>, sqlx::Error> {
+    let (season, episode) = scope.unzip();
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT h.release FROM manager_history h
+          WHERE h.kind=$2 AND h.tmdb_id=$3 AND h.release<>''
+            AND h.event IN ('grabbed','downloadFolderImported','movieFolderImported')
+            AND ($4::integer IS NULL OR (h.season=$4 AND h.episode=$5))
+            AND (EXISTS (SELECT FROM monitoring_transfers x WHERE x.manager=h.manager
+                    AND x.kind=$2 AND x.restored_at IS NULL AND $3=ANY(x.titles) AND x.target=$1)
+                 OR NOT EXISTS (SELECT FROM monitoring_transfers x WHERE x.manager=h.manager
+                    AND x.kind=$2 AND x.restored_at IS NULL AND $3=ANY(x.titles)))",
+    )
+    .bind(library)
+    .bind(kind)
+    .bind(tmdb)
+    .bind(season)
+    .bind(episode)
+    .fetch_all(pool)
+    .await?;
+    Ok(names.iter().map(|n| plain_name(n)).collect())
+}
+
+/// Whether an offer is the release a held file came from, as far as the file shows: the same group,
+/// source and resolution, and the same size within a hundredth. A repack is another release.
+fn same_release(file: &HeldFile, offer: &Candidate) -> bool {
+    let (held, c) = (&file.parsed, &offer.parsed);
+    let group = held
+        .group
+        .as_deref()
+        .zip(c.group.as_deref())
+        .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b));
+    let size = file
+        .ctx
+        .size_bytes
+        .zip(offer.offer.size)
+        .is_some_and(|(a, b)| a > 0 && a.abs_diff(b) <= a / 100);
+    group
+        && size
+        && offer.episodes.len() <= 1
+        && held.quality().is_some()
+        && held.quality() == c.quality()
+        && (held.proper || held.repack) == (c.proper || c.repack)
+}
 
 /// What a schedule passes over, though the search accepts it: a release already taken for the
 /// scope whose import was refused, failed, not needed or canceled, whose file was taken back
 /// (nobody is at the page to see it come round again), or that did not bring the episode; and for
 /// an upgrade, any release taken
-/// before, the held file's own included (its name can promise more than the file has), and one of
-/// another cut, which would be added beside the file and not replace it.
+/// before, by Singularr or by the manager that had the title, the held file's own included (its name
+/// can promise more than the file has), and one of another cut, which would be added beside the file
+/// and not replace it.
+#[allow(clippy::too_many_arguments)]
 pub async fn pass_over(
     pool: &PgPool,
     results: &mut super::native::Results,
@@ -1009,6 +1075,7 @@ pub async fn pass_over(
     tmdb: i64,
     scope: Option<(i32, i32)>,
     upgrade: bool,
+    held: &Holding,
 ) -> Result<(), sqlx::Error> {
     if results.offers.is_empty() {
         return Ok(());
@@ -1038,6 +1105,16 @@ pub async fn pass_over(
     .fetch_all(pool)
     .await?;
     let links = super::failed::links(pool, results).await?;
+    let (theirs, files) = if upgrade {
+        let files: &[HeldFile] = match held {
+            Holding::Files(files) => files,
+            _ => &[],
+        };
+        let theirs = fetched_by_managers(pool, library, kind, tmdb, scope).await?;
+        (theirs, files)
+    } else {
+        Default::default()
+    };
     let mut passed = false;
     for found in &mut results.offers {
         let link = links.get(&(
@@ -1056,10 +1133,13 @@ pub async fn pass_over(
                 .or_else(|| link.map(|(p, _)| p.as_str())),
             info_hash: link.and_then(|(_, h)| h.as_deref()),
         };
-        let before = spent.iter().any(|s| s.is(&offered));
+        let before = spent.iter().any(|s| s.is(&offered))
+            || theirs.contains(&plain_name(&found.candidate.offer.name));
         let c = &mut found.candidate;
         let (code, label) = if before {
             (TAKEN_BEFORE, "Taken before")
+        } else if files.iter().any(|f| same_release(f, c)) {
+            (SAME_RELEASE, "Already in the library")
         } else if upgrade
             && c.outcome
                 .as_ref()
@@ -1130,18 +1210,22 @@ pub async fn movie_monitored(pool: &PgPool, library: &str, tmdb: i64) -> Result<
     .await
 }
 
-/// A search's result on its scope. One held is looked at again after an hour.
+/// A search's result on its scope. One held is looked at again after an hour. Collected releases
+/// that fit and came without a link give it the next turn at the live source, which has one.
 pub async fn came(pool: &PgPool, check: i64, source: &str, came: &Came) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE native_search_checks SET checked_at=now(),source=$2,outcome=$3,reason=$4,release=$5,
-            act_id=$6,hold_until=CASE WHEN $3='held' THEN now()+interval '1 hour' END WHERE id=$1",
-    )
+            act_id=$6,hold_until=CASE WHEN $3='held' THEN now()+interval '1 hour' END,
+            promised=promised OR ($2='collected' AND $3='nothing' AND $4=$7 AND {ASKED_FOR})
+         WHERE id=$1"
+    )))
     .bind(check)
     .bind(source)
     .bind(&came.outcome)
     .bind(&came.reason)
     .bind(&came.release)
     .bind(came.act)
+    .bind(super::native::NO_LINK)
     .execute(pool)
     .await?;
     Ok(())

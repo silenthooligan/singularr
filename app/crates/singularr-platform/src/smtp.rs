@@ -171,39 +171,13 @@ pub struct Mail {
     pub stop: Option<String>,
 }
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// Decode standard padded Base64, rejecting malformed input.
 pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     use base64ct::{Base64, Encoding};
     Base64::decode_vec(text).ok()
 }
 
-/// Base64 (RFC 4648), with padding.
-pub fn base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
+pub use singularr_sdk::read::base64;
 
 /// A body as base64 in lines of 76 characters, each ended as mail ends a line.
 fn body(text: &str) -> String {
@@ -752,10 +726,15 @@ mod tests {
         let mut held = 0u32;
         let mut bits = 0;
         for c in encoded.bytes().filter(|c| !c.is_ascii_whitespace()) {
-            let Some(value) = ALPHABET.iter().position(|a| *a == c) else {
-                continue;
+            let value = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
             };
-            held = (held << 6) | value as u32;
+            held = (held << 6) | u32::from(value);
             bits += 6;
             if bits >= 8 {
                 bits -= 8;

@@ -3,7 +3,8 @@
 //!
 //! - **The link.** A search or a collection keeps each offer's link sealed in `release_links`
 //!   ([`store::keep_links`]); the act names its offer by source, indexer and identifier and holds
-//!   no link. The send opens the seal and gives the link to the client, which fetches it itself.
+//!   no link. The send opens the seal, fetches the file behind the link and hands it to the client
+//!   ([`file`]); a magnet goes as it is, and so does a link Singularr has no way to.
 //!   No link reaches an act's request, an event, an error, a log or an answer.
 //! - **The search.** A grab names an offer the search for its title, library and revision
 //!   returned ([`store::remember_search`]), while that search's verdict holds: within
@@ -32,16 +33,18 @@
 //!   fulfillment (#14) read it by `download_id`, the id of the client's row in `downloads`, which
 //!   only a read that named the download writes.
 
+mod file;
 pub mod store;
 
+use self::file::Fetched;
 use crate::core::journal::{JournalTx, NewEvent, event};
 use crate::core::model::{Area, Need};
-use crate::core::outbound::{OutboundError, SendCheck};
+use crate::core::outbound::{Outbound, OutboundError, SendCheck};
 use crate::core::outbox::{
     ACCESS, Act, CONFIRMED, ConfirmBy, Confirmation, DONE_BY_HAND, Deliver, Delivered, GRANT, Held,
     Hold, NewAct, Outbox, Plan, REFUSED, Resend, STRANDED, UNAVAILABLE, said,
 };
-use crate::engines::feeds::Sealer;
+use crate::engines::feeds::{self, Sealer};
 use crate::engines::service::EngineSet;
 use crate::engines::{AddRelease, Added, AddedDownload, AddedLookup, DownloadClient, EngineError};
 use crate::processing::sends::{NO_CLEAR_ANSWER, NO_SYNC, SYNC_IS_OFF};
@@ -71,6 +74,8 @@ pub const NOT_OFFERED: &str = "not_offered";
 pub const UNREACHABLE: &str = "unreachable";
 /// The class of a grab whose link is no longer kept: a new search keeps it again.
 pub const LINK_GONE: &str = "link_gone";
+/// The class of a grab whose link gave no file: the indexer's no, in its words' place.
+pub const NO_FILE: &str = "no_file";
 /// What a grab says of a release the client held before the send: nothing was sent, and the
 /// grab claims nothing. It waits, unconfirmed, for the owner.
 pub const ALREADY: &str = "Already in the download client";
@@ -383,7 +388,7 @@ impl Grab {
             return AddedLookup {
                 mark: Some(self.mark.clone()),
                 id,
-                hash: self.release.info_hash.clone(),
+                hash: self.release.info_hash.clone().or_else(|| read_hash(act)),
                 ..AddedLookup::default()
             };
         }
@@ -409,6 +414,12 @@ async fn lookup_of(pool: &PgPool, act: &Act, g: &Grab) -> Result<AddedLookup, sq
         Vec::new()
     };
     Ok(g.lookup(act, taken))
+}
+
+/// The info hash the send read in the torrent's own file.
+fn read_hash(act: &Act) -> Option<String> {
+    let hash = act.result.as_ref()?.get("info_hash")?.as_str()?;
+    Some(hash.to_string())
 }
 
 /// `Grab of Some.Release.2020.1080p`.
@@ -596,6 +607,40 @@ impl ClientGrabs {
             .filter(|url| ReleaseLink::accepted(url))
             .ok_or(("Link expired", LINK_GONE))
     }
+
+    /// What the link of a grab leads to, asked of the indexer by Singularr itself. A magnet is
+    /// one already.
+    async fn file(&self, act: &Act, g: &Grab, link: &str) -> Fetched {
+        let Some(out) = &self.engines.out else {
+            return Fetched::NoWay;
+        };
+        let source = g.release.source.as_str();
+        let homes = self.homes(out, source).await;
+        let torrent = g.release.protocol == "torrent";
+        file::fetch(out, (source, &homes), torrent, link, &act.id.to_string()).await
+    }
+
+    /// Where the source of a release answers: an indexer manager, or an indexer with an address
+    /// of its own. A file may come from there though it lies in the house.
+    async fn homes(&self, out: &Outbound, source: &str) -> Vec<reqwest::Url> {
+        let mut manager = source.to_string();
+        if let Some(id) = source.strip_prefix("feed-") {
+            match feeds::one(&self.pool, id)
+                .await
+                .ok()
+                .map(|f| f.answers_at())
+            {
+                Some(Ok(own)) => return vec![own],
+                Some(Err(Some(through))) => manager = through,
+                _ => return Vec::new(),
+            }
+        }
+        let listed = out.allowlist().hosts();
+        listed
+            .filter(|(_, rule)| rule.label == manager)
+            .filter_map(|(host, _)| reqwest::Url::parse(host).ok())
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -641,13 +686,28 @@ impl Deliver for ClientGrabs {
             Ok(url) => url,
             Err((words, class)) => return no(words, class),
         };
-        let release = AddRelease {
+        let mut release = AddRelease {
             url,
+            file: None,
             name: g.release.name.clone(),
             category: g.category.clone(),
             tags: g.tags.clone(),
             mark: g.mark.clone(),
             info_hash: g.release.info_hash.clone(),
+        };
+        let handed = match self.file(act, &g, &release.url).await {
+            Fetched::File { bytes, info_hash } => {
+                release.file = Some(bytes);
+                release.info_hash = info_hash.or(release.info_hash);
+                "file"
+            }
+            Fetched::Magnet { url, info_hash } => {
+                release.url = url;
+                release.info_hash = info_hash.or(release.info_hash);
+                "magnet"
+            }
+            Fetched::NoWay => "link",
+            Fetched::No(words) => return no(&words, NO_FILE),
         };
         // Right before the add goes out, the access and the asker's grant are read again; the
         // access stays locked until the answer is in.
@@ -668,6 +728,8 @@ impl Deliver for ClientGrabs {
         match added {
             Ok(Added::Taken { id }) => Delivered::Answered(json!({
                 "download": id.map(|id| id.trim().to_ascii_uppercase()),
+                "handed": handed,
+                "info_hash": release.info_hash,
             })),
             // Nothing was sent: the client holds the release already. The grab claims nothing
             // and waits for the owner.
@@ -736,6 +798,15 @@ impl Deliver for ClientGrabs {
 
     fn not_done(&self, _act: &Act) -> String {
         "Not in client".to_string()
+    }
+
+    /// A client that was given a link and shows no download had, most of the time, no way to it.
+    fn not_seen(&self, act: &Act) -> String {
+        let handed = act.result.as_ref().and_then(|r| r.get("handed"));
+        match handed.and_then(Value::as_str) {
+            Some("link") => "Not seen: the client may have no way to the indexer".to_string(),
+            _ => "Not seen".to_string(),
+        }
     }
 
     async fn changed(&self, tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Error> {

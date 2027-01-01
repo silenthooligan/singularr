@@ -144,20 +144,37 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(self.release["permissions"], {"contents": "read"})
         for name, job in self.jobs(self.release).items():
             writes = {key for key, value in (job.get("permissions") or {}).items() if value == "write"}
-            expected = {"images": {"packages", "id-token", "attestations"}, "publish": {"contents"}}.get(name, set())
+            # A caller must allow what any job of the called workflow asks for, whether it runs or not.
+            signs = {"packages", "id-token", "attestations"}
+            expected = {"images": signs, "promote": signs, "publish": {"contents"}}.get(name, set())
             self.assertEqual(writes, expected, name)
         self.assertEqual(self.jobs(self.release)["validate"]["permissions"], {"contents": "read", "packages": "read"})
         for workflow in (self.ci, self.audit):
             self.assertEqual(workflow["permissions"], {"contents": "read"})
+        # What the build job may: push an image, and sign nothing.
+        self.assertEqual(self.jobs(self.docker)["build"]["permissions"], {"contents": "read", "packages": "write"})
 
-    def test_nothing_is_pushed_before_the_plan_the_checks_and_the_audit(self):
+    def test_nothing_is_tagged_or_signed_before_the_checks_and_the_audit(self):
         jobs = self.jobs(self.release)
         self.assertEqual((needs(jobs["checks"]), needs(jobs["audit"])), ({"validate"}, {"validate"}))
-        self.assertEqual(needs(jobs["images"]), {"validate", "checks", "audit"})
-        self.assertEqual(needs(jobs["publish"]), {"validate", "checks", "audit", "images"})
+        self.assertEqual(needs(jobs["images"]), {"validate"})
+        self.assertEqual(needs(jobs["promote"]), {"validate", "checks", "audit", "images"})
+        self.assertEqual(needs(jobs["publish"]), {"validate", "checks", "audit", "images", "promote"})
+        # A failed or skipped job before it stops a job, unless the job says otherwise.
+        for name in ("images", "promote", "publish"):
+            self.assertNotIn("if", jobs[name])
         self.assertEqual(jobs["checks"]["uses"], "./.github/workflows/ci.yml")
         self.assertEqual(jobs["audit"]["uses"], "./.github/workflows/audit.yml")
-        self.assertEqual(jobs["images"]["uses"], "./.github/workflows/docker.yml")
+        for name, stage in (("images", "build"), ("promote", "promote")):
+            self.assertEqual(jobs[name]["uses"], "./.github/workflows/docker.yml")
+            self.assertEqual(jobs[name]["with"]["stage"], stage)
+        docker = self.jobs(self.docker)
+        self.assertEqual(docker["build"]["if"], "inputs.stage != 'promote'")
+        self.assertEqual(docker["promote"]["if"], "inputs.publish && inputs.stage == 'promote'")
+        # The build job pushes by digest: no tag names what it pushed.
+        push = docker["build"]["steps"][position(docker["build"]["steps"], lambda s: s.get("id") == "build")]
+        self.assertIn("push-by-digest=true", push["with"]["outputs"])
+        self.assertIn("!inputs.publish &&", push["with"]["tags"])
         self.assertIn("workflow_call", self.audit["on"])
         self.assertIn("workflow_call", self.ci["on"])
 
@@ -169,11 +186,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(runs(validate["steps"][plan], "release_gate.py plan"))
         for key in ("line", "channel", "latest", "replace", "note", "earlier", "attempt"):
             self.assertEqual(validate["outputs"][key], "${{ steps.plan.outputs.%s }}" % key)
-        given = self.jobs(self.release)["images"]["with"]
-        self.assertEqual(given["publish"], "true")
-        self.assertEqual(given["replace"], "${{ needs.validate.outputs.replace == 'true' }}")
-        self.assertEqual(given["earlier"], "${{ needs.validate.outputs.earlier }}")
-        self.assertEqual(given["attempt"], "${{ needs.validate.outputs.attempt }}")
+        for name in ("images", "promote"):
+            given = self.jobs(self.release)[name]["with"]
+            self.assertEqual(given["publish"], "true")
+            self.assertEqual(given["version"], "${{ needs.validate.outputs.version }}")
+            self.assertEqual(given["replace"], "${{ needs.validate.outputs.replace == 'true' }}")
+            self.assertEqual(given["earlier"], "${{ needs.validate.outputs.earlier }}")
+            self.assertEqual(given["attempt"], "${{ needs.validate.outputs.attempt }}")
+        promote = self.jobs(self.release)["promote"]["with"]
+        self.assertEqual(promote["promote_line"], "${{ needs.validate.outputs.line == 'true' }}")
+        self.assertEqual(promote["channel"], "${{ needs.validate.outputs.channel }}")
         inputs = self.docker["on"]["workflow_call"]["inputs"]
         self.assertEqual(inputs["replace"]["type"], "boolean")
         self.assertEqual((inputs["earlier"]["type"], inputs["attempt"]["type"]), ("string", "string"))
@@ -194,6 +216,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.check_before_push(steps[check])
         self.assertEqual(steps[check]["if"], "inputs.publish")
         self.assertIn("push=true", steps[push]["with"]["outputs"])
+
+    def test_only_main_stores_layers_and_the_others_read_them(self):
+        self.assertEqual(self.docker["on"]["push"]["branches"], ["main"])
+        steps = self.jobs(self.docker)["build"]["steps"]
+        build = steps[position(steps, lambda s: s.get("id") == "build")]["with"]
+        self.assertEqual(build["cache-from"], "type=gha,scope=${{ matrix.arch }}")
+        self.assertTrue(build["cache-to"].startswith("${{ github.ref == 'refs/heads/main' && "))
+        self.assertTrue(build["cache-to"].endswith(" || '' }}"))
+        steps = self.jobs(self.ci)["image"]["steps"]
+        image = steps[position(steps, lambda s: str(s.get("uses", "")).startswith("docker/build-push-action@"))]["with"]
+        self.assertEqual(image["cache-from"], "type=gha,scope=amd64")
+        self.assertNotIn("cache-to", image)
+        # The same layers only for the same build.
+        self.assertEqual((image["context"], image["target"]), (build["context"], build["target"]))
 
     def test_promote_checks_before_the_tags_and_signs_what_it_read_back(self):
         steps = self.jobs(self.docker)["promote"]["steps"]

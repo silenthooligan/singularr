@@ -165,7 +165,7 @@ pub(super) async fn list(
          FROM native_file_changes c JOIN acts a ON a.id=c.act_id
          LEFT JOIN acts u ON u.id=c.undo_act_id
          LEFT JOIN native_search_schedules s ON s.library_id=c.library_id
-         WHERE c.library_id=$1 AND ($2::text IS NULL OR (c.kind=$2 AND c.tmdb_id=$3))
+         WHERE c.library_id=$1 AND c.action<>'follow' AND ($2::text IS NULL OR (c.kind=$2 AND c.tmdb_id=$3))
            AND (NOT $4 OR (c.action='delete' AND c.done_at IS NOT NULL AND c.undone_at IS NULL
                 AND c.purged_at IS NULL))
          ORDER BY c.asked_at DESC,c.act_id DESC LIMIT $5 OFFSET $6"

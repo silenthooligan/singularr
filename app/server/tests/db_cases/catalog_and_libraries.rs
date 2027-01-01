@@ -1129,6 +1129,19 @@ async fn a_new_policy_scores_the_stored_copies_again() {
     assert_eq!((r.examined, r.updated, r.score_changed), (2, 0, 0));
     assert_eq!(core_store::latest_event_id(&t.pool).await.unwrap(), last);
 
+    // Asked for many times at once, one pass runs at a time and every file is assessed once.
+    let again: Arc<dyn Assess> = Arc::new(Assessor::live(
+        policy::PolicyCell::from_arc(policy.clone()),
+        Arc::new(policy::ActiveEditions::shipped()),
+        "a-third-build",
+    ));
+    let all = futures::future::join_all(
+        (0..8).map(|_| catalog_sync::reassess(&t.pool, &journal, again.clone(), None)),
+    )
+    .await;
+    let examined: Vec<usize> = all.into_iter().map(|r| r.unwrap().examined).collect();
+    assert_eq!(examined.iter().sum::<usize>(), 2, "{examined:?}");
+
     // New rules: HEVC is worth more in movies-hd.
     let text = BUILTIN.replacen(
         "\"video.hevc\" = 100, \"audio.atmos\" = 50",

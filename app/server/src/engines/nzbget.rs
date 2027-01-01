@@ -322,6 +322,7 @@ mod tests {
     fn release(url: &str, category: Option<&str>) -> AddRelease {
         AddRelease {
             url: url.to_string(),
+            file: None,
             name: "Some.Release.2020.1080p".to_string(),
             category: category.map(str::to_string),
             tags: vec!["singularr".to_string(), MARK.to_string()],
@@ -385,6 +386,15 @@ mod tests {
                 "Some  Release  2020 1080p.nzb", link, "movies", 0, false, false, "", 0,
                 "force", "drone", MARK]})
         );
+        // An NZB goes in the link's place, in base64.
+        let r = answer(json!({"result": 12}));
+        let with_file = AddRelease {
+            file: Some(b"<?xml?><nzb/>".to_vec()),
+            ..release(link, Some("movies"))
+        };
+        acting(r.clone()).add(&with_file, &Go).await.unwrap();
+        assert_eq!(bodies(&r)[0]["params"][1], "PD94bWw/PjxuemIvPg==");
+        assert!(!bodies(&r)[0].to_string().contains("L1NK"));
         for (body, expected) in [
             (
                 json!({"result": 0}),
@@ -611,8 +621,8 @@ mod tests {
             a.check_call(Method::Post, &format!("{BASE}/xmlrpc"), &body("listgroups"))
                 .is_err()
         );
-        // The add in its one form: a web address, no look for duplicates, one parameter that is
-        // a grab's mark.
+        // The add in its one form: a web address or an NZB in base64, no look for duplicates, one
+        // parameter that is a grab's mark.
         a.switch(KIND).unwrap().set_actions(["grab"]);
         let add = |url: &str, mode: &str, name: &str, value: &str| {
             let params = json!([
@@ -623,9 +633,11 @@ mod tests {
         let link = "https://a.example/1";
         let good = add(link, "force", "drone", MARK);
         assert!(a.check_call(Method::Post, &rpc, &good).is_ok());
+        let file = add("PG56Yj4=", "force", "drone", MARK);
+        assert!(a.check_call(Method::Post, &rpc, &file).is_ok());
         for bad in [
             add("/etc/passwd", "force", "drone", MARK),
-            add("PG56Yj4=", "force", "drone", MARK),
+            add("L2V0Yy9wYXNzd2Q=", "force", "drone", MARK),
             add(link, "all", "drone", MARK),
             add(link, "force", "*Unpack:Password", MARK),
             add(link, "force", "drone", "3d5c0a8be2f14c6e9b7a0d4f61e2c8a1"),

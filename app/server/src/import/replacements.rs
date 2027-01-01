@@ -14,6 +14,7 @@
 //! - **Processed files** ([`processed`]): a processing run puts its output in the place of the
 //!   library's file by an act of its own (`processing::handback`). Its original is kept, goes and
 //!   comes back like a replaced one's. It has no import, and does not count for the day's limit.
+use super::changes::follow::FOLLOW;
 use super::changes::{Slot, folder, stands};
 use super::place::{self, call, wire};
 use super::upgrade::{self, UpgradeAsk};
@@ -71,7 +72,7 @@ pub(super) async fn pass(deps: &ImportDeps) -> Result<usize, sqlx::Error> {
 
 /// Whether the worker may replace files now, and so remove or return what it replaced: those of
 /// imports, or those a processing run made.
-fn may(access: &AccessBook, processed: bool) -> bool {
+pub(super) fn may(access: &AccessBook, processed: bool) -> bool {
     let action = if processed {
         REPLACE_PROCESSED
     } else {
@@ -605,6 +606,11 @@ pub async fn bring_back(deps: &ImportDeps, act: i64, actor: &str) -> AppResult<(
     if let Some(why) = moved {
         return Err(AppError::bad_request(why));
     }
+    if folder::under_way(tx.conn(), place.of(), Some(FOLLOW)).await? {
+        return Err(AppError::bad_request(
+            "The files beside it are being renamed. Try again in a moment.",
+        ));
+    }
     let tries: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM acts WHERE action=$1 AND request->>'replacement'=$2",
     )
@@ -701,7 +707,8 @@ async fn returned(deps: &ImportDeps) -> Result<(), sqlx::Error> {
     for b in back {
         let mut tx = deps.journal.begin(&deps.pool).await?;
         let fresh = sqlx::query(
-            "UPDATE native_replacements SET undone_at=now() WHERE act_id=$1 AND undone_at IS NULL",
+            "UPDATE native_replacements SET undone_at=now(),follow_at=now()
+             WHERE act_id=$1 AND undone_at IS NULL",
         )
         .bind(b.act_id)
         .execute(tx.conn())

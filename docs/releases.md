@@ -1,10 +1,16 @@
 # Releases
 
 A tag `vX.Y.Z` starts the release workflow (`.github/workflows/release.yml`). It runs the CI and the
-dependency audit, builds and checks the image for amd64 and arm64, pushes it to
-`ghcr.io/silenthooligan/singularr`, signs it and records where it was built
-([README, Verify an image](../README.md#verify-an-image)), then publishes the GitHub release with the
-changelog's section for that version.
+dependency audit, and beside them builds and checks the image for amd64 and arm64 and pushes both to
+`ghcr.io/silenthooligan/singularr` without a tag. Once everything has passed, it tags the image, signs
+it and records where it was built ([README, Verify an image](../README.md#verify-an-image)), then
+publishes the GitHub release with the changelog's section for that version. When a check fails, no tag,
+signature or release exists.
+
+Tag a commit whose `docker` run on `main` has finished: that run keeps the compiled layers, and the
+release reads them. Without them the release compiles both images itself, which takes about 40 minutes.
+If a scan refuses a package that only an older layer still holds, delete the cache
+(`gh cache delete --all`) and run the release again.
 
 ## Release notes
 

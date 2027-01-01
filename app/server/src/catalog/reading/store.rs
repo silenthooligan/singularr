@@ -231,12 +231,12 @@ async fn look_again(
     }
 }
 
-/// Take what was read of a library's folders. `only`: the names at their top that were read.
+/// Take what was read of a library's folders. `only`: the part that was read.
 pub async fn apply(
     deps: &ReadingDeps,
     library: &Library,
     mut places: Vec<Place>,
-    only: Option<&BTreeSet<String>>,
+    only: Option<&super::Only<'_>>,
 ) -> Result<Applied, sqlx::Error> {
     let mut tx = deps.pool.begin().await?;
     sqlx::query(
@@ -274,6 +274,8 @@ pub async fn apply(
     let mut kept: Vec<String> = Vec::new();
     // The names at the top that were read, as paths.
     let mut tops: Vec<String> = Vec::new();
+    // The folders read in part on the same disk as before: a file named there that is gone left.
+    let mut same: Vec<String> = Vec::new();
     // The library's folders without a complete reading before this one: what is in them came to
     // be known, not to be there.
     let mut new_places: Vec<String> = Vec::new();
@@ -341,9 +343,13 @@ pub async fn apply(
                 outside::first(&mut tx, &library.id, folder, now, bytes).await?;
             }
         }
-        for name in only.into_iter().flatten() {
+        if read.inode.is_some() && stored.get(&place.folder) == Some(&read.inode) {
+            same.push(folder.to_string());
+        }
+        for name in only.iter().flat_map(|o| &o.tops) {
             let top = super::walk::under(folder, name);
-            // A folder that is gone waits for the next reading of all of them.
+            // A folder that is gone waits for the next reading of all of them, apart from the
+            // files named.
             if read.walk.files.iter().any(|f| within(&top, &f.path)) {
                 tops.push(top);
             }
@@ -362,7 +368,12 @@ pub async fn apply(
     let mut gone: Vec<&Known> = known
         .iter()
         .filter(|k| !paths.contains(&k.path) && !kept.iter().any(|f| within(f, &k.path)))
-        .filter(|k| only.is_none() || tops.iter().any(|t| within(t, &k.path)))
+        .filter(|k| {
+            only.is_none_or(|o| {
+                tops.iter().any(|t| within(t, &k.path))
+                    || (o.files.contains(&k.path) && same.iter().any(|f| within(f, &k.path)))
+            })
+        })
         .collect();
     let mut add: Vec<Row> = Vec::new();
     let mut change: Vec<Row> = Vec::new();

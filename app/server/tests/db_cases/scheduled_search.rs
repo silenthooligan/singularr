@@ -5,12 +5,13 @@
 
 use super::auto::{Fx, JACKETT, adds, decided, found, grabs, hook, offer, setup, setup_with};
 use super::*;
-use crate::{ActivePolicy, Area, BUILTIN, Grant, PolicySource, granted};
+use crate::{ActivePolicy, Arc, Area, BUILTIN, Grant, PolicySource, granted};
 use singularr::acquire::inbox;
 use singularr::acquire::schedule::{self, Settings};
 use singularr::catalog::cuts::Cut;
 use singularr::engines::feeds::Sources;
 use singularr::workflows::scheduled::{self, Passed};
+use singularr_sdk::indexers::IndexerOffer;
 
 const TMDB_TV: &str = "https://api.themoviedb.org/3/tv/1396?";
 const SCHEDULES: &str = "/api/v1/acquire/schedules";
@@ -519,12 +520,23 @@ async fn upgrades_are_looked_for_only_when_asked() {
         (&rows[0]["release"], &rows[0]["upgrade"]),
         (&json!(better), &json!(true))
     );
+    // The page names the file it would take the place of, and lists such searches by themselves.
+    assert_eq!(rows[0]["files"].as_array().unwrap().len(), 1, "{page}");
+    for (upgrade, listed) in [(true, 1), (false, 0)] {
+        let path = format!("{SCHEDULES}/linked/results?outcome=trial&upgrade={upgrade}");
+        let page = get_ok(&fx.app, &path).await;
+        assert_eq!(page["rows"].as_array().unwrap().len(), listed, "{page}");
+    }
     let all = get_ok(&fx.app, SCHEDULES).await;
     let linked = all["libraries"].as_array().unwrap().iter();
     let counts = &linked.clone().find(|l| l["library"] == "linked").unwrap()["counts"];
     assert_eq!(
-        (&counts["missing"], &counts["upgrades"]),
-        (&json!(0), &json!(1)),
+        (
+            &counts["missing"],
+            &counts["upgrades"],
+            &counts["replacing"]
+        ),
+        (&json!(0), &json!(1), &json!(1)),
         "{counts}"
     );
 
@@ -612,6 +624,102 @@ async fn an_import_is_upgraded_while_its_torrent_seeds() {
             .await
             .unwrap();
     assert_eq!(last, better);
+    fx.t.drop_db().await;
+}
+
+/// After a takeover the release a manager once fetched is never fetched again as an upgrade of its
+/// own file, whatever its name promises: neither by the name the manager's history has, written with
+/// dots or spaces, nor as the same group's release of the same size.
+#[tokio::test]
+async fn a_release_the_manager_fetched_is_not_fetched_again() {
+    let Some(fx) = setup("scheduled_managers_release").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    auto::linked(pool).await;
+    auto::finished_at_100(&fx);
+    movie_record(&fx.recorded, 4444, "Kept Tide");
+    monitor(pool, "linked", "movie", 4444, true).await;
+    sqlx::raw_sql(
+        "UPDATE title_engines SET tags='{}';
+         UPDATE copies SET release_name='Kept.Tide.2021.720p.WEB-DL.x264-GRP' WHERE engine_file_id=3;
+         INSERT INTO manager_history (manager, record_id, at, kind, event, title, tmdb_id, release)
+         VALUES ('radarr', 1, now() - interval '90 days', 'movie', 'grabbed', 'Kept Tide', 4444,
+                 'Kept Tide (2021) 1080p WEB-DL x264-GRP'),
+                ('radarr', 2, now() - interval '80 days', 'movie', 'grabbed', 'Another', 4343,
+                 'Kept.Tide.2021.1080p.BluRay.x264-OTHER');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let body = json!({"revision": 0, "mode": "trial", "liveSource": "none", "dailyLimit": 50,
+        "repeatHours": 72, "upgrades": true});
+    let path = format!("{SCHEDULES}/linked");
+    let (status, _, saved) = call(&fx.app, "PUT", &path, &OWNER, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let read_again = async || {
+        sqlx::raw_sql(
+            "UPDATE native_search_titles SET next_at=now();
+             UPDATE native_search_checks SET collected_due=true,hold_until=NULL",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        pass_once(&fx).await
+    };
+    let fetched = "Kept.Tide.2021.1080p.WEB-DL.x264-GRP";
+    found(&fx, vec![offer("tide-1", fetched, Some(4444), None)]).await;
+    assert_eq!(read_again().await.trial, 0);
+    assert_eq!(results(&fx, "linked").await[0].2, "Taken before");
+
+    // The history of another title says nothing of this one.
+    let other = "Kept.Tide.2021.1080p.BluRay.x264-OTHER";
+    found(
+        &fx,
+        vec![
+            offer("tide-1", fetched, Some(4444), None),
+            offer("tide-2", other, Some(4444), None),
+        ],
+    )
+    .await;
+    assert_eq!(read_again().await.trial, 1);
+
+    // No history: the file itself shows that it came from the offered release. A repack did not
+    // make it, nor did a release of another size.
+    let holds = async |size: i64| {
+        sqlx::query(
+            "UPDATE copies SET release_name='Kept.Tide.2021.1080p.WEB-DL.x264-GRP', size_bytes=$1
+              WHERE engine_file_id=3",
+        )
+        .bind(size)
+        .execute(pool)
+        .await
+        .unwrap();
+    };
+    sqlx::raw_sql("DELETE FROM manager_history")
+        .execute(pool)
+        .await
+        .unwrap();
+    let fuller = "Kept.Tide.2021.1080p.AMZN.WEB-DL.DDP5.1.Atmos.x265-GRP";
+    found(&fx, vec![offer("tide-3", fuller, Some(4444), None)]).await;
+    sqlx::raw_sql("DELETE FROM release_observations WHERE item_key<>'tide-3'")
+        .execute(pool)
+        .await
+        .unwrap();
+    holds(4_194_304 - 9_000).await;
+    assert_eq!(read_again().await.trial, 0);
+    assert_eq!(results(&fx, "linked").await[0].2, "Already in the library");
+    holds(2_000_000).await;
+    assert_eq!(read_again().await.trial, 1);
+    let repaired = "Kept.Tide.2021.REPACK.1080p.AMZN.WEB-DL.DDP5.1.Atmos.x265-GRP";
+    found(&fx, vec![offer("tide-4", repaired, Some(4444), None)]).await;
+    sqlx::raw_sql("DELETE FROM release_observations WHERE item_key<>'tide-4'")
+        .execute(pool)
+        .await
+        .unwrap();
+    holds(4_194_304 - 9_000).await;
+    assert_eq!(read_again().await.trial, 1);
+    assert_ne!(results(&fx, "linked").await[0].2, "Already in the library");
     fx.t.drop_db().await;
 }
 
@@ -1662,6 +1770,256 @@ async fn the_choice_of_prowlarrs_indexers_is_checked_and_replaced_whole() {
         .await
         .unwrap();
     assert_eq!(left, 1);
+    fx.t.drop_db().await;
+}
+
+/// An indexer's list of its newest releases, newest first, and the places it was read from. It
+/// names more releases than it hands out, as some trackers do.
+#[derive(Default)]
+struct Shelf {
+    items: std::sync::Mutex<Vec<String>>,
+    read: std::sync::Mutex<Vec<usize>>,
+    /// It gives its first page whatever is asked.
+    first_only: std::sync::atomic::AtomicBool,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl Shelf {
+    fn put(&self, from: usize, to: usize) {
+        let mut items = self.items.lock().unwrap();
+        for n in from..to {
+            items.insert(0, format!("item-{n}"));
+        }
+    }
+
+    fn read(&self) -> Vec<usize> {
+        std::mem::take(&mut self.read.lock().unwrap())
+    }
+
+    fn set(flag: &std::sync::atomic::AtomicBool, on: bool) {
+        flag.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[singularr_sdk::async_trait]
+impl singularr_sdk::indexers::IndexerSource for Shelf {
+    fn id(&self) -> &str {
+        "fixture-feed"
+    }
+
+    async fn inventory(
+        &self,
+    ) -> Result<singularr_sdk::indexers::IndexerInventory, singularr_sdk::kinds::EngineError> {
+        unreachable!("the collector lists no indexers")
+    }
+
+    async fn search(
+        &self,
+        _: &singularr_sdk::indexers::IndexerQuery,
+    ) -> Result<singularr_sdk::indexers::IndexerPage, singularr_sdk::kinds::EngineError> {
+        unreachable!("the collector searches nothing")
+    }
+
+    async fn recent(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<singularr_sdk::indexers::IndexerPage, singularr_sdk::kinds::EngineError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.read.lock().unwrap().push(offset);
+        if self.down.load(SeqCst) {
+            return Err(singularr_sdk::kinds::EngineError::Decode {
+                engine: "Fixture".into(),
+                what: "newest releases",
+                message: "down".into(),
+            });
+        }
+        let from = if self.first_only.load(SeqCst) {
+            0
+        } else {
+            offset
+        };
+        let items = self.items.lock().unwrap();
+        let offers = items.iter().skip(from).take(limit);
+        let named = |i: &String| offer(i, &format!("Some.Other.Film.{i}.1080p"), None, None);
+        Ok(singularr_sdk::indexers::IndexerPage {
+            offers: offers.map(named).collect(),
+            has_more: Some(true),
+            ..Default::default()
+        })
+    }
+}
+
+/// A feed that cannot read back to where it stopped ends the catching up, says what it may have
+/// missed and goes on from the newest: at a page with nothing on it, at its first page given
+/// again, and after a day of pages that do not come.
+#[tokio::test]
+async fn a_feed_never_stays_behind_its_newest_releases() {
+    let Some(fx) = setup("feed_catching_up").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let feed: String = sqlx::query_scalar("SELECT id::text FROM native_indexers")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let settings = inbox::CollectorSettings {
+        mode: "recent".into(),
+        account: String::new(),
+        daily_limit: 5000,
+        hourly_limit: None,
+        manual_reserve: 0,
+        interval_minutes: 30,
+        revision: 0,
+    };
+    assert!(inbox::configure(pool, &feed, settings).await.unwrap());
+    let shelf = Arc::new(Shelf::default());
+    let sources = Sources::default();
+    sources.hold(&feed, 1, shelf.clone());
+    let collector = inbox::Collector {
+        pool: pool.clone(),
+        config: fx.st.config.clone(),
+        sources,
+    };
+    let turn = || async {
+        due(pool).await;
+        collector.collect().await.unwrap();
+        let (coverage, offset, anchor, gap): (String, i32, Option<String>, bool) = sqlx::query_as(
+            "SELECT coverage,page_offset,anchor,gap_at IS NOT NULL FROM release_collectors",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (coverage, offset, anchor.unwrap_or_default(), gap)
+    };
+    let said = |coverage: &str, offset: i32, anchor: &str, gap: bool| {
+        (coverage.to_string(), offset, anchor.to_string(), gap)
+    };
+    shelf.put(0, 10);
+    assert_eq!(turn().await, said("Initial snapshot", 0, "item-9", false));
+    shelf.put(10, 12);
+    assert_eq!(turn().await, said("Overlap observed", 0, "item-11", false));
+
+    // More came than a page holds, and the release it stopped at has left the list.
+    shelf.items.lock().unwrap().clear();
+    shelf.put(100, 170);
+    assert_eq!(turn().await, said("Catching up", 50, "item-11", false));
+    assert_eq!(turn().await, said("Catching up", 70, "item-11", false));
+    assert_eq!(turn().await, said("Coverage gap", 0, "item-169", true));
+    shelf.put(170, 171);
+    assert_eq!(turn().await, said("Overlap observed", 0, "item-170", true));
+    assert_eq!(shelf.read(), [0, 0, 0, 50, 70, 0]);
+
+    // The first page again, with one more release on top of it.
+    shelf.put(200, 300);
+    assert_eq!(turn().await.1, 50);
+    Shelf::set(&shelf.first_only, true);
+    shelf.put(300, 301);
+    assert_eq!(turn().await, said("Coverage gap", 0, "item-299", true));
+    assert_eq!(turn().await, said("Overlap observed", 0, "item-300", true));
+    Shelf::set(&shelf.first_only, false);
+
+    // The page further back does not come: it is asked for again until a day has passed.
+    shelf.put(400, 500);
+    assert_eq!(turn().await.1, 50);
+    Shelf::set(&shelf.down, true);
+    assert_eq!(turn().await, said("Feed unavailable", 50, "item-300", true));
+    sqlx::query("UPDATE release_collectors SET scan_started=now()-interval '25 hours'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(turn().await, said("Feed unavailable", 0, "item-499", true));
+    // Down for longer than a day at the newest: no catching up was under way to give up.
+    sqlx::query("UPDATE release_collectors SET scan_started=now()-interval '25 hours'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(turn().await.1, 0);
+    Shelf::set(&shelf.down, false);
+    shelf.put(500, 560);
+    assert_eq!(turn().await, said("Catching up", 50, "item-499", true));
+    assert_eq!(turn().await, said("Overlap observed", 0, "item-559", true));
+
+    // It answers and has nothing new for a day: the settings say since when.
+    let state = || async { inbox::status(pool).await.unwrap().remove(0) };
+    assert!(state().await["quietSince"].is_null());
+    assert_eq!(state().await["downloads"], true);
+    sqlx::raw_sql(
+        "UPDATE release_observations SET first_seen=first_seen-interval '2 days';
+         DELETE FROM release_links",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(state().await["quietSince"].is_string());
+    assert_eq!(state().await["downloads"], false);
+    shelf.put(600, 601);
+    turn().await;
+    assert!(state().await["quietSince"].is_null());
+    fx.t.drop_db().await;
+}
+
+/// A collected release that came without a link is never the one a search takes: the next best
+/// goes. When nothing else fits, the live source, which has links, is asked without waiting for
+/// its turn, once.
+#[tokio::test]
+async fn a_release_without_a_link_gives_way() {
+    let Some(fx) = setup("scheduled_no_link").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let bare = |key: &str, name: &str, tmdb: i64| IndexerOffer {
+        link: None,
+        ..offer(key, name, Some(tmdb), None)
+    };
+    let weaker = "Fixture.Film.1999.1080p.HDTV.x265-OTHER";
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    found(
+        &fx,
+        vec![
+            bare("bare-1", WEB_DL, 603),
+            offer("rel-2", weaker, Some(603), None),
+        ],
+    )
+    .await;
+    plan(&fx, "films", "on", "prowlarr", 24).await;
+    let running = acts_runtime(&fx.st);
+    let pass = pass_once(&fx).await;
+    assert_eq!(
+        (pass.collected, pass.live, pass.taken),
+        (1, 0, 1),
+        "{pass:?}"
+    );
+    let sent: String = sqlx::query_scalar("SELECT release FROM native_grabs")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(sent, weaker);
+
+    // The turn of the live source was used a moment ago by another title.
+    let second = "Second.Film.1999.1080p.WEB-DL.x265-GRP";
+    sqlx::query("INSERT INTO native_live_searches(library_id,recent) VALUES('films',false)")
+        .execute(pool)
+        .await
+        .unwrap();
+    let asked = asked_live(&fx);
+    movie_record(&fx.recorded, 604, "Second Film");
+    monitor(pool, "films", "movie", 604, true).await;
+    found(&fx, vec![bare("bare-2", second, 604)]).await;
+    let pass = pass_once(&fx).await;
+    assert_eq!((pass.collected, pass.live), (1, 1), "{pass:?}");
+    assert!(asked_live(&fx) > asked);
+    let asked = asked_live(&fx);
+    assert_eq!(pass_once(&fx).await.live, 0);
+    // The same release seen again brings no second turn.
+    found(&fx, vec![bare("bare-3", second, 604)]).await;
+    let pass = pass_once(&fx).await;
+    assert_eq!(pass.live, 0, "{pass:?}");
+    assert_eq!(asked_live(&fx), asked);
+    let rows = results(&fx, "films").await;
+    assert!(rows.iter().any(|r| r.2 == "No download link"), "{rows:?}");
+    running.stop().await;
     fx.t.drop_db().await;
 }
 

@@ -332,7 +332,11 @@ pub async fn status(pool: &PgPool) -> AppResult<Vec<Value>> {
             'liveRemaining',w.live_left,'collectionRemaining',w.poll_left,'cooldownUntil',w.cooldown,
             'intervalMinutes',coalesce(c.interval_minutes,30),'revision',coalesce(c.revision,0),
             'used',coalesce(w.day_used,0),'lastSuccess',c.last_ok,'nextCheck',greatest(c.next_at,w.cooldown),
-            'coverage',coalesce(c.coverage,'Collection off'),'gapSince',c.gap_at)
+            'coverage',coalesce(c.coverage,'Collection off'),'gapSince',c.gap_at,
+            'quietSince',{QUIET},
+            'downloads',CASE WHEN EXISTS(SELECT FROM release_observations o
+                    WHERE o.source_id=n.id AND o.last_seen>now()-interval '1 day')
+                THEN EXISTS(SELECT FROM release_links l WHERE l.source='feed-'||n.id) END)
         FROM native_indexers n LEFT JOIN release_collectors c ON c.source_id=n.id
         LEFT JOIN windows w ON w.account_key=c.account_key
         WHERE n.connector IS NULL ORDER BY lower(n.name)");
@@ -475,6 +479,12 @@ impl Collector {
         sqlx::query("DELETE FROM release_observations WHERE last_seen<now()-interval '30 days'")
             .execute(&self.pool)
             .await?;
+        // What a gap missed would have left by now.
+        sqlx::query(
+            "UPDATE release_collectors SET gap_at=NULL WHERE gap_at<now()-interval '30 days'",
+        )
+        .execute(&self.pool)
+        .await?;
         super::grabs::store::forget_old_links(&self.pool).await?;
         Ok(done)
     }
@@ -520,9 +530,15 @@ impl Collector {
         } else {
             (86400 + budget - 1) / budget
         });
-        // A manager answers for an indexer that failed, too: with nothing.
+        let started: Option<chrono::DateTime<chrono::Utc>> = row.get("scan_started");
+        let too_long = offset > 0
+            && started.is_some_and(|at| {
+                chrono::Utc::now() - at > chrono::Duration::hours(CATCH_UP_HOURS)
+            });
+        // A manager answers for an indexer that failed, too: with nothing. Further back, nothing is
+        // the end of what it has.
         let page = match page {
-            Ok(page) if through && page.offers.is_empty() => Err("Nothing returned"),
+            Ok(page) if through && offset == 0 && page.offers.is_empty() => Err("Nothing returned"),
             Ok(page) => Ok(page),
             Err(singularr_sdk::kinds::EngineError::Outbound(OutboundError::Status {
                 status: 429,
@@ -537,7 +553,11 @@ impl Collector {
         let page = match page {
             Ok(page) => page,
             Err(state) => {
-                sqlx::query("UPDATE release_collectors SET coverage=$2,next_at=CASE WHEN mode='announce' THEN now()+interval '60 seconds' ELSE now()+make_interval(secs=>$3) END,rss_due=CASE WHEN mode='announce' THEN now()+make_interval(secs=>$3) ELSE rss_due END WHERE source_id::text=$1").bind(id).bind(state).bind(cadence as f64).execute(&mut *tx).await?;
+                sqlx::query("UPDATE release_collectors SET coverage=$2,next_at=CASE WHEN mode='announce' THEN now()+interval '60 seconds' ELSE now()+make_interval(secs=>$3) END,rss_due=CASE WHEN mode='announce' THEN now()+make_interval(secs=>$3) ELSE rss_due END,scan_started=CASE WHEN page_offset>0 THEN scan_started END WHERE source_id::text=$1").bind(id).bind(state).bind(cadence as f64).execute(&mut *tx).await?;
+                if too_long {
+                    // A page further back that never answers: on from the newest again.
+                    sqlx::query("UPDATE release_collectors SET page_offset=0,anchor=coalesce(pending_head,anchor),pending_head=NULL,gap_at=coalesce(gap_at,scan_started,now()),scan_started=NULL WHERE source_id::text=$1").bind(id).execute(&mut *tx).await?;
+                }
                 tx.commit().await?;
                 return Ok(false);
             }
@@ -567,12 +587,20 @@ impl Collector {
             .as_ref()
             .is_some_and(|key| page.offers.iter().any(|o| &o.item_key == key));
         let full = page.has_more.unwrap_or(page.offers.len() >= 50);
+        // The newest of all again, on a page further back: the indexer gives its first page whatever
+        // is asked. A page with nothing on it is the end, whatever total the indexer names.
         let repeated = offset > 0
             && head
                 .as_ref()
-                .is_some_and(|key| page.offers.first().is_some_and(|o| &o.item_key == key));
-        let recover =
-            old.is_some() && !overlap && full && !repeated && offset < 5000 && page.omitted == 0;
+                .is_some_and(|key| page.offers.iter().any(|o| &o.item_key == key));
+        let recover = old.is_some()
+            && !overlap
+            && full
+            && !repeated
+            && !page.offers.is_empty()
+            && !too_long
+            && offset < 5000
+            && page.omitted == 0;
         let gap = old.is_some() && !overlap && !recover || page.omitted > 0 || page.malformed > 0;
         for offer in &page.offers {
             record(&mut tx, id, offer).await?
@@ -619,6 +647,17 @@ impl Handler for Projection {
             .map_err(|e| Failed::from(e.to_string()))
     }
 }
+
+/// How long a feed may take to read back to where it stopped. What is older then is a gap.
+const CATCH_UP_HOURS: i64 = 24;
+
+/// Since when a feed that is read has brought nothing new (`c` its collector, `n` its source): a
+/// day at least, and NULL for one read for less than a day. Such a feed answers every time and may
+/// still be read at the wrong place, or its indexer stands still.
+pub(crate) const QUIET: &str =
+    "(SELECT CASE WHEN c.mode<>'off' AND c.last_ok>now()-interval '1 day'
+      AND max(o.first_seen)<now()-interval '1 day' THEN max(o.first_seen) END
+     FROM release_observations o WHERE o.source_id=n.id)";
 
 /// Manual direct searches also contribute evidence to local replay, including rejected releases.
 pub struct Remember {

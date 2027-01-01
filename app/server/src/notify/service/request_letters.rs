@@ -231,6 +231,16 @@ pub fn problems(kind: &str, look: &Look) -> Errors {
     ))
 }
 
+/// A stored poster's address as a letter loads it. A manager stores TMDB's original, which is thirty
+/// times the size of what the letter shows. Nothing from a host that holds no artwork.
+fn letter_size(url: &str) -> String {
+    use crate::metadata::artwork::source::{Kind, Reference};
+    Reference::recorded(Kind::Poster, url)
+        .map(|r| r.for_letter())
+        .or_else(|| singularr_connector_notifications::artwork(url).then(|| url.to_string()))
+        .unwrap_or_default()
+}
+
 impl Notifier {
     /// Give the request site the key it seals an address with. The site cannot make it.
     pub async fn publish_address_key(&self) -> AppResult<()> {
@@ -270,9 +280,7 @@ impl Notifier {
         .fetch_optional(&self.pool)
         .await
         .unwrap_or_default();
-        stored
-            .filter(|url| singularr_connector_notifications::artwork(url))
-            .unwrap_or_default()
+        stored.map(|url| letter_size(&url)).unwrap_or_default()
     }
 
     /// Hand one letter to the mail server of `channel`.
@@ -751,5 +759,17 @@ mod tests {
         let mut bad = rules("poster", None, Default::default());
         bad.letters.push("downloading".into());
         assert!(checked_rules(&bad).contains_key("letters"));
+    }
+
+    #[test]
+    fn a_letter_loads_a_poster_in_the_size_it_shows() {
+        let small = "https://image.tmdb.org/t/p/w342/abc123.jpg";
+        for stored in ["original", "w500", "w342"] {
+            let url = format!("https://image.tmdb.org/t/p/{stored}/abc123.jpg");
+            assert_eq!(letter_size(&url), small, "{stored}");
+        }
+        let other = "https://artworks.thetvdb.com/banners/posters/1.jpg";
+        assert_eq!(letter_size(other), other);
+        assert_eq!(letter_size("https://tracker.example/poster.jpg"), "");
     }
 }

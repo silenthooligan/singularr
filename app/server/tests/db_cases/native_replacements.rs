@@ -1,6 +1,7 @@
 //! A library that replaces files by itself (#649): within its day's limit, never while it asks,
 //! the originals kept for the owner's number of days, and each one brought back on request. The
 //! placement worker runs as its own process on the test's folders.
+use super::native_files::names;
 use super::native_import::{
     FILM, Fx, Grab, OWNER, SHOW, deps_of, download, feature_download, film, grab, imports,
     kinds_after, library, only, settle, told, video,
@@ -511,6 +512,86 @@ async fn an_original_comes_back_past_a_re_encoded_file() {
         let row = read(&fx, &path).await["rows"][0].clone();
         assert!(row["releasedAt"].is_string(), "{row}");
         assert_eq!(std::fs::read(old_film(&fx)).unwrap(), old);
+        fx.db.drop_db().await;
+    }
+}
+
+/// What carries a replaced file's name is kept with it: it comes back with the original, and goes
+/// with it for good. What has a name of its own stays.
+#[tokio::test]
+async fn what_stands_beside_a_replaced_file_goes_and_comes_back_with_it() {
+    for back in [true, false] {
+        let name = format!("replace_beside_{back}");
+        let Some((fx, _top, _worker)) = with_worker(&name).await else {
+            return;
+        };
+        allow_replacement(&fx, true).await;
+        let bytes = held_film(&fx, "BESIDE1").await;
+        let old = old_film(&fx);
+        let folder = old.parent().unwrap().to_path_buf();
+        let beside = [
+            "Fixture Film (1999) [WEBDL-720p]-OLD.en.srt",
+            "Fixture Film (1999) [WEBDL-720p]-OLD-poster.jpg",
+            "poster.jpg",
+        ];
+        for name in beside {
+            std::fs::write(folder.join(name), name).unwrap();
+        }
+        let before = names(&folder);
+        let rules = json!({"replaceMode": "auto", "keepDays": 7});
+        rule(&fx, "films", rules).await;
+        finish(&fx).await;
+        finish(&fx).await;
+        let (act, placement, _) = kept(&fx).await;
+        let new = placement.destination.file_name().unwrap().to_str().unwrap();
+        assert_eq!(names(&folder), [new, "poster.jpg"]);
+        // It is part of the replacement: no page lists it, and nobody takes it back by itself.
+        let listed = read(&fx, "/api/v1/acquire/libraries/films/files/changes").await;
+        assert_eq!(listed["rows"], json!([]), "{listed}");
+        assert_eq!(kinds_after(fx.pool(), "library_files_renamed").await, 0);
+        let (id, aside): (String, Value) =
+            sqlx::query_as("SELECT id,files FROM native_file_changes WHERE action='follow'")
+                .fetch_one(fx.pool())
+                .await
+                .unwrap();
+        assert_eq!(aside.as_array().unwrap().len(), 2, "{aside}");
+        let app = routes::router(fx.st.clone());
+        let alone = format!("/api/v1/acquire/file-changes/{id}/undo");
+        let (status, _, _) = call(&app, "POST", &alone, OWNER, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        if back {
+            // One more beside the new file makes way with it.
+            let other = format!("{}.de.srt", new.strip_suffix(".mkv").unwrap());
+            std::fs::write(folder.join(&other), "1").unwrap();
+            let undo = format!("/api/v1/acquire/replacements/{act}/undo");
+            let (status, _, answer) = call(&app, "POST", &undo, OWNER, None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            finish(&fx).await;
+            finish(&fx).await;
+            assert_eq!(names(&folder), before);
+            assert!(std::fs::read(&old).unwrap() == bytes);
+            for name in beside {
+                assert_eq!(std::fs::read_to_string(folder.join(name)).unwrap(), name);
+            }
+        }
+        // The kept ones go with the file they belong to.
+        let left = async || -> i64 {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM native_file_changes
+                 WHERE action='follow' AND undone_at IS NULL AND purged_at IS NULL",
+            )
+            .fetch_one(fx.pool())
+            .await
+            .unwrap()
+        };
+        import::pass(&fx.deps).await.unwrap();
+        assert_eq!(left().await, 1);
+        days_pass(&fx, 8).await;
+        import::pass(&fx.deps).await.unwrap();
+        import::pass(&fx.deps).await.unwrap();
+        assert_eq!(left().await, 0);
+        assert_eq!(names(&folder).len(), if back { before.len() } else { 2 });
         fx.db.drop_db().await;
     }
 }

@@ -446,6 +446,11 @@ pub trait Deliver: Send + Sync + 'static {
         "Not done".to_string()
     }
 
+    /// What an act its last read did not see says, when the domain knows more.
+    fn not_seen(&self, _act: &Act) -> String {
+        "Not seen".to_string()
+    }
+
     /// A change of its state, in the transaction that makes it.
     async fn changed(&self, _tx: &mut JournalTx, _act: &Act) -> Result<(), sqlx::Error> {
         Ok(())
@@ -523,11 +528,12 @@ pub fn reason(class: Option<&str>, error: Option<&str>) -> String {
         DONE_BY_HAND => "Marked done",
         CANCELLED => "Cancelled",
         UNRECORDED => "No answer recorded",
-        UNSEEN => "Not seen",
+        UNSEEN => return own().unwrap_or_else(|| "Not seen".to_string()),
         RESTORED => "Open at backup",
         "sync_off" => "Sync off",
         "not_offered" => "Not supported",
         "link_gone" => "Link expired",
+        "no_file" => return own().unwrap_or_else(|| "No download file".to_string()),
         "unreachable" => "No connection",
         "moved_on" => "Worker moved on",
         "gone" => "Node gone",
@@ -1170,6 +1176,7 @@ impl Outbox {
     /// one unknown too when no job of its own will move it. Its key holds. It needs the owner's
     /// look.
     async fn unseen(&self, act: &Act, d: Option<&Arc<dyn Deliver>>) -> Result<String, String> {
+        let words = d.map_or_else(|| "Not seen".to_string(), |d| d.not_seen(act));
         let mut tx = self.journal.begin(&self.pool).await.map_err(db)?;
         let moved = store::moved(
             tx.conn(),
@@ -1178,7 +1185,7 @@ impl Outbox {
             UNKNOWN,
             Move {
                 result: None,
-                error: Some("Not seen"),
+                error: Some(&words),
                 class: Some(UNSEEN),
                 free_key: false,
             },

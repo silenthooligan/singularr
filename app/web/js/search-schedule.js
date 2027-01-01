@@ -164,7 +164,7 @@
       return html`<tr><td><a class="mq-link" href="${at}">${name}</a><small>${r.season == null ? [r.year, r.edition].filter(Boolean).join(' · ') : fmt.ep(r.season, r.episode)}</small></td>
         <td>${r.act && MQ.delivery?.enabled() ? html`<a class="mq-link" href="${MQ.to('activity', null, { tab: 'history', delivery: r.act })}">${state}</a>` : state}
           ${r.wanted ? (r.upgrade ? html`<small>Upgrade</small>` : '') : html`<small>No longer wanted</small>`}</td>
-        <td>${r.release || r.reason || ''}${r.release && r.reason && !['taken', 'trial'].includes(r.outcome) ? html`<small>${r.reason}</small>` : ''}</td>
+        <td>${r.release || r.reason || ''}${r.release && r.reason && !['taken', 'trial'].includes(r.outcome) ? html`<small>${r.reason}</small>` : ''}${r.outcome === 'trial' && r.files?.length ? html`<small>In place of ${r.files.join(', ')}</small>` : ''}</td>
         <td>${SOURCE[r.source] || ''}<small title="${fmt.datetime(r.checkedAt)}">${fmt.rel(r.checkedAt)}</small>
           ${r.liveAgain ? html`<small>Live search from ${fmt.datetime(r.liveAgain)}</small>` : ''}</td></tr>`;
     }

@@ -71,8 +71,9 @@ struct ScheduleCounts {
     missing: i64,
     /// Those the live source was never asked for.
     waiting: i64,
-    /// What a trial would have taken.
+    /// What a trial would have taken, and how much of it in place of a file the library has.
     trial: i64,
+    replacing: i64,
     /// Releases sent in the last 7 days.
     taken: i64,
     /// Live searches in the last 24 hours.
@@ -106,6 +107,7 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
             count(*) FILTER (WHERE wanted AND upgrade) AS upgrades,
             count(*) FILTER (WHERE wanted AND live_at IS NULL AND {out} AND {asked}) AS waiting,
             count(*) FILTER (WHERE wanted AND outcome='trial') AS trial,
+            count(*) FILTER (WHERE wanted AND upgrade AND outcome='trial') AS replacing,
             count(*) FILTER (WHERE outcome='taken' AND checked_at>now()-interval '7 days') AS taken,
             (SELECT count(*) FROM native_live_searches
              WHERE library_id=$1 AND asked_at>now()-interval '24 hours') AS live,
@@ -328,6 +330,8 @@ pub(super) struct ResultsQuery {
     /// One outcome: `taken`, `trial`, `nothing`, `held`, `notSent` or `error`; or `unread`, the
     /// titles that could not be read.
     outcome: Option<String>,
+    /// Only searches for a better file than the one held (true), or for what was missing (false).
+    upgrade: Option<bool>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -354,6 +358,8 @@ struct ScheduleResult {
     wanted: bool,
     /// Held below its target: the search was for a better file.
     upgrade: bool,
+    /// The files the library has of it, for such a search: what a better one takes the place of.
+    files: Vec<String>,
     checked_at: DateTime<Utc>,
     /// `collected`, `direct`, `prowlarr` or `jackett`.
     source: Option<String>,
@@ -394,7 +400,7 @@ pub(super) async fn results(
     let from = if q.outcome.as_deref() == Some(UNREAD) {
         // Laid out as a check that has never searched.
         "(SELECT library_id,tmdb_id,NULL::integer AS season,NULL::integer AS episode,
-                 NULL::text AS edition_label,true AS wanted,false AS upgrade,read_at AS checked_at,
+                 NULL::text AS edition,NULL::text AS edition_label,true AS wanted,false AS upgrade,read_at AS checked_at,
                  NULL::text AS source,'unread'::text AS outcome,problem AS reason,
                  NULL::text AS release,NULL::bigint AS act_id,NULL::timestamptz AS live_at,
                  NULL::timestamptz AS hold_until,NULL::date AS out_on,tmdb_id AS id
@@ -404,7 +410,7 @@ pub(super) async fn results(
     };
     let mut rows: Vec<ScheduleResult> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT c.tmdb_id AS tmdb,t.title,t.year,c.season,c.episode,c.edition_label AS edition,c.wanted,c.upgrade,
-            c.checked_at,c.source,
+            coalesce(f.files,'{{}}') AS files,c.checked_at,c.source,
             c.outcome,c.reason,c.release,c.act_id AS act,c.live_at,
             CASE WHEN c.wanted AND c.outcome<>'unread' AND s.mode<>'off' AND s.live_source<>'none'
                  THEN {} END AS live_again
@@ -414,8 +420,17 @@ pub(super) async fn results(
              WHERE t.tmdb_id=c.tmdb_id
                AND t.kind=(SELECT definition->>'kind' FROM defined_libraries WHERE id=$1)
              HAVING count(*)=1) t ON true
+         LEFT JOIN LATERAL (
+             SELECT array_agg(DISTINCT regexp_replace(x.relative_path,'^.*[/\\\\]','')) AS files
+             FROM titles h JOIN copies x ON x.title_id=h.id
+             JOIN defined_plex_sections d ON d.library=x.library_id AND d.id=c.library_id
+             WHERE c.upgrade AND h.tmdb_id=c.tmdb_id AND h.kind=d.kind
+               AND (c.episode IS NULL OR (x.season_number=c.season
+                                          AND c.episode=ANY(x.episode_numbers)))
+               AND (c.edition IS NULL OR x.edition_key=c.edition
+                    OR lower(x.edition_label)=lower(c.edition_label))) f ON true
          WHERE c.library_id=$1 AND c.checked_at IS NOT NULL AND c.outcome IS NOT NULL
-           AND ($2::text IS NULL OR c.outcome=$2)
+           AND ($2::text IS NULL OR c.outcome=$2) AND ($5::boolean IS NULL OR c.upgrade=$5)
          ORDER BY c.checked_at DESC,c.id DESC LIMIT $3 OFFSET $4",
         schedule::live_again("s.repeat_hours")
     )))
@@ -423,11 +438,16 @@ pub(super) async fn results(
     .bind(&q.outcome)
     .bind(PAGE + 1)
     .bind((i64::from(page) - 1) * PAGE)
+    .bind(q.upgrade)
     .fetch_all(&s.pool)
     .await?;
     let more = rows.len() > PAGE as usize;
     rows.truncate(PAGE as usize);
     for row in &mut rows {
+        row.files = std::mem::take(&mut row.files)
+            .into_iter()
+            .map(backlog::label)
+            .collect();
         row.title = row.title.take().map(backlog::label);
         row.edition = row.edition.take().map(backlog::label);
         row.reason = row.reason.take().map(backlog::label);

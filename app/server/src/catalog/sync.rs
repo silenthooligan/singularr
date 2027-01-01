@@ -822,15 +822,24 @@ fn trait_delta(old: Option<&Value>, new: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
+/// Copies read and assessed in one step. Each row holds its whole verdict.
+const BATCH: i64 = 250;
+
 /// Assess again every copy that was stored under another stamp (another policy, or another
 /// build of the parser). A copy whose score comes out different gets a `score_changed`
 /// event; `cause` is the `policy_loaded` event when a new policy is the reason.
+///
+/// One pass runs at a time, under the policy as it is when its turn comes. Singularr's own files
+/// go first: they are what it searches by.
 pub async fn reassess(
     pool: &PgPool,
     journal: &Journal,
     assess: Arc<dyn Assess>,
     cause: Option<i64>,
 ) -> Result<ReassessReport, SyncError> {
+    let passes = assess.passes();
+    let (_turn, due) = passes.begin().await;
+    let cause = due.or(cause);
     let stamp = assess.stamp();
     let default_edition = assess.default_edition();
     let mut report = ReassessReport::default();
@@ -840,10 +849,20 @@ pub async fn reassess(
         .into_iter()
         .collect();
     let managers = Arc::new(managers);
-    let mut after = 0;
+    let (mut own, mut after) = (true, 0);
     loop {
-        let rows = store::stale_copies(pool, &stamp, after, 1000).await?;
-        let Some(last) = rows.last() else { break };
+        // Another policy since: the pass that waits for its turn begins with it.
+        if assess.stamp() != stamp {
+            break;
+        }
+        let rows = store::stale_copies(pool, &stamp, own, after, BATCH).await?;
+        let Some(last) = rows.last() else {
+            if !own {
+                break;
+            }
+            (own, after) = (false, 0);
+            continue;
+        };
         after = last.0.id;
         report.examined += rows.len();
         let (assessor, managers) = (assess.clone(), managers.clone());

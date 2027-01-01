@@ -12,7 +12,9 @@ pub mod transmission;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use singularr_sdk::http::Calls;
-use singularr_sdk::kinds::{AddedDownload, AddedLookup, ClientDownload, DownloadClient};
+use singularr_sdk::kinds::{
+    AddRelease, AddedDownload, AddedLookup, ClientDownload, DownloadClient,
+};
 use singularr_sdk::manifest::{Action, Manifest};
 use std::cmp::Reverse;
 use std::sync::Arc;
@@ -83,6 +85,19 @@ fn link_of(url: &str, magnets: bool) -> Option<String> {
         (head.eq_ignore_ascii_case(scheme) && !rest.is_empty()).then(|| format!("{scheme}{rest}"))
     })
 }
+
+/// The file of a release Singularr hands over in its link's place, as its client takes it: a
+/// torrent's bytes begin a dictionary, an NZB's its text. Anything else is none.
+fn file_of(release: &AddRelease, first: u8) -> Option<&[u8]> {
+    release
+        .file
+        .as_deref()
+        .filter(|bytes| bytes.first() == Some(&first))
+}
+
+/// A torrent file's first byte, and an NZB's.
+const TORRENT: u8 = b'd';
+const NZB: u8 = b'<';
 
 /// A torrent as its client lists it, to find the one a grab became.
 struct Held<'a> {

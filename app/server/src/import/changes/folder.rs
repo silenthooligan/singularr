@@ -57,7 +57,7 @@ fn going(from: &str, to: &str) -> Option<FolderMove> {
 
 /// Whether the worker still has something to do with a change of this title's files, or with one
 /// of the kind named.
-pub(super) async fn under_way(
+pub(in crate::import) async fn under_way(
     conn: &mut PgConnection,
     of: Of<'_>,
     action: Option<&str>,

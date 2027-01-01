@@ -213,6 +213,20 @@ impl Run {
     pub fn is_open(&self) -> bool {
         is_open(&self.state)
     }
+
+    /// Whether its run folder is the owner's to remove: a closed trial's, or one of a run that
+    /// failed, was refused or was canceled, with no act on its way and no placement half done. What
+    /// went through cleans up after itself.
+    pub fn files_can_go(&self) -> bool {
+        !self.is_open()
+            && self.files_unwanted_at.is_none()
+            && (self.trial
+                || (matches!(self.state.as_str(), FAILED | REFUSED | CANCELLED)
+                    && self.controller
+                    && self.act_id.is_none()
+                    && self.folder_removed_at.is_none()
+                    && self.failure.as_deref() != Some("place")))
+    }
 }
 
 /// The id of a run: its integration and the service's own id of the job.

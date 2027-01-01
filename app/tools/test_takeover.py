@@ -40,9 +40,11 @@ class Installation:
         self.receipts = []
         self.schedule = {}
         self.paused = {"radarr": None, "sonarr": None}
+        self.brought = {"radarr": {}, "sonarr": {}}
         self.queue = {"radarr": 2, "sonarr": 0}
         self.fail = {}
         self.reading = None
+        self.policy = "saved"
         self.titles = {"radarr": [dict(source=n, title=f"Movie {n}", tmdb=n, uniqueMatch=True, profile="HD-1080p" if n % 3 else "Ultra-HD")
                                   for n in range(1, 1201)],
                        "sonarr": [dict(source=n, title=f"Show {n}", tmdb=n, uniqueMatch=True, profile="HD-1080p") for n in range(1, 24)]}
@@ -80,7 +82,9 @@ class Installation:
             counts[t["profile"]] = counts.get(t["profile"], 0) + 1
         suggested = {"HD-1080p": "movies-hd" if movies else "shows-hd", "Ultra-HD": "movies-uhd"}
         return dict(manager=ident, name=self.service(ident)["name"], kind=ident, titles=len(self.titles[ident]),
-                    profiles=[dict(name=n, titles=c, suggested=suggested[n]) for n, c in sorted(counts.items(), key=lambda x: -x[1])],
+                    profiles=[dict(name=n, titles=c, suggested=self.brought[ident].get(n, suggested[n]), brought=n in self.brought[ident], rules=54, problem=None,
+                                   left=[dict(name="Moon phase", points=-25, reason="Unknown specification: MoonPhaseSpecification")] if n == "Ultra-HD" else [],
+                                   qualitiesLeft=["Unknown"] if n == "Ultra-HD" else []) for n, c in sorted(counts.items(), key=lambda x: -x[1])],
                     folders=[dict(path="/movies" if movies else "/tv", accessible=True)], renames=True, exclusions=12 if movies else 0,
                     indexers=[dict(name=f"Indexer {n}", on=self.paused[ident] is None) for n in (1, 2, 3)],
                     clients=[dict(name="qBittorrent", on=True)], lists=[dict(name="Popular", on=True)] if movies else [],
@@ -95,7 +99,8 @@ class Installation:
                         counts=dict(monitored=0, read=0, missing=0, upgrades=0, trial=0))
             base.update(self.schedule.get(lib["id"], {}))
             n = len(self.copied.get(lib["id"], ()))
-            base["counts"] = dict(monitored=n, read=n, missing=n // 40, upgrades=n // 6, trial=n // 50 if base["mode"] == "trial" else 0)
+            trial = n // 50 if base["mode"] == "trial" else 0
+            base["counts"] = dict(monitored=n, read=n, missing=n // 40, upgrades=n // 6, trial=trial, replacing=trial // 3)
             out.append(base)
         return {"libraries": out, "sources": ["prowlarr"], "canReplace": self.may("placement", "replace-import"), "canDelete": False}
 
@@ -140,6 +145,11 @@ class Installation:
             if ident not in self.titles:
                 return reply(404, dict(title="Not found", detail="This service is not connected."))
             if act:
+                if act == ["profiles"]:
+                    assert self.policy == "saved", "a policy file takes no profile"
+                    ids = {"HD-1080p": f"from-{ident}-p1", "Ultra-HD": f"from-{ident}-p2"}
+                    self.brought[ident].update({n: ids[n] for n in body["profiles"]})
+                    return reply(200, dict(version=2, profiles=[dict(name=n, id=ids[n], label=n, changed=True, rules=54) for n in body["profiles"]]))
                 if not self.may(ident, "pause-search"):
                     return reply(403, dict(title="Forbidden", detail="Allow this action first."))
                 self.paused[ident] = "2026-12-31T12:00:00Z" if act == ["pause"] else None
@@ -157,8 +167,8 @@ class Installation:
                 lib["titles"] = len(self.titles[lib["manager"]]) - sum(len(self.copied.get(l["id"], ())) for l in self.libraries if l["kind"] == lib["kind"])
             return reply(200, dict(libraries=self.catalog + self.libraries, total=len(self.catalog + self.libraries), canCreate=True))
         if path == "libraries/options":
-            kind = lambda *ids: dict(managers=[], nativeProfiles=list(ids))
-            return reply(200, dict(movie=kind("movies-hd", "movies-uhd"), show=kind("shows-hd"),
+            kind = lambda ident, *ids: dict(managers=[], nativeProfiles=[*ids, *self.brought[ident].values()])
+            return reply(200, dict(movie=kind("radarr", "movies-hd", "movies-uhd"), show=kind("sonarr", "shows-hd"),
                                    plexSources=[dict(name="Movies", binding=dict(source="plex", machine="m", section="1", kind="movie"),
                                                      linkedLibrary=None, locations=["/media/movies", "/media/4kmovies"])],
                                    downloadClients=[dict(id="qbittorrent", name="qBittorrent", protocol="torrent", categories=["radarr", "sonarr", "singularr-movies"])],
@@ -166,13 +176,21 @@ class Installation:
                                            dict(kind="show", purpose="library", paths=["/storage/shows"])]))
         if path == "acquire/schedules":
             return reply(200, self.plans())
+        if path.startswith("acquire/schedules/") and path.endswith("/results"):
+            assert method == "GET"
+            held = "An Older Movie ({0}) {{tmdb-{0}}} [WEBDL-720p][AAC 2.0][x264]-GRP.mkv"
+            return reply(200, dict(library=path.split("/")[2], page=1, more=False, rows=[
+                dict(tmdb=n, title=f"An Older Movie {n - 1990}", year=n, season=None, episode=None, edition=None, wanted=True, upgrade=True,
+                     files=[held.format(n)], checkedAt="2027-01-01T12:00:00Z", source="collected", outcome="trial", reason="Better quality",
+                     release=f"An.Older.Movie.{n}.1080p.BluRay.DDP5.1.x265-GRP", act=None, liveAt=None, liveAgain=None) for n in range(1991, 1998)]))
         if path.startswith("acquire/schedules/"):
             self.schedule[path.split("/")[-1]] = {**body, "revision": body["revision"] + 1}
             return reply(200, dict(ok=True))
         if path == "acquire/title-exclusions/import":
             return reply(200, dict(added=12, unmatched=[]))
         if path == "profiles":
-            return reply(200, dict(profiles=[dict(id="movies-hd", label="HD movies"), dict(id="movies-uhd", label="4K movies"), dict(id="shows-hd", label="HD shows")]))
+            own = [dict(id=i, label=n) for ident in self.brought for n, i in self.brought[ident].items()]
+            return reply(200, dict(source=dict(kind=self.policy), profiles=[dict(id="movies-hd", label="HD movies"), dict(id="movies-uhd", label="4K movies"), dict(id="shows-hd", label="HD shows"), *own]))
         if path == "setup/monitoring-transfer":
             return reply(*self.transfer(body))
         if path in ("indexers", "indexer-accounts", "release-inbox/sources"):
@@ -255,12 +273,17 @@ def whole_way(browser, base, width, theme):
     for ident, value in (("connect", "done"), ("bring", "now"), ("trial", "later"), ("switch", "later"), ("back", "later")):
         state(page, ident, value)
     bring = step(page, "bring")
-    for text in ("1,200 movies", "12 exclusions", "1 import list", "8 custom formats, 2 release profiles and 1 delay profile", "Discord"):
+    for text in ("1,200 movies", "12 exclusions", "1 import list", "custom formats and points", "1 delay profile", "Discord"):
         expect(bring).to_contain_text(text)
     # What the new library would be is worked out from what is connected: folders, the media server's own, the profiles.
-    expect(bring.locator(".tk-into > p").first).to_contain_text("Movies · /storage/movies and /storage/4kmovies · HD movies")
-    expect(page.get_by_label("Singularr profile for Ultra-HD")).to_have_value("movies-uhd")
+    # Radarr's own quality profiles come along, rules and points, unless a person chooses one of Singularr instead.
+    expect(bring.locator(".tk-into > p").first).to_contain_text("Movies · /storage/movies and /storage/4kmovies · HD-1080p, as in Radarr")
+    expect(page.get_by_label("Singularr profile for Ultra-HD")).to_have_value("+Ultra-HD")
     expect(page.get_by_label("Singularr profile for HD-1080p")).to_have_value("")
+    left = bring.locator(".tk-left")
+    left.locator("summary").click()
+    for text in ("2 things in them cannot come over", "Moon phase", "-25 points", "Unknown specification", "Singularr has no such quality"):
+        expect(left).to_contain_text(text)
     no_sideways(page)
     save(page, "takeover-1-read", width, theme)
     page.get_by_role("button", name="Copy and start the trial").click()
@@ -269,11 +292,18 @@ def whole_way(browser, base, width, theme):
     assert made["downloadCategory"] == "singularr-movies" and made["choices"]["mode"] == "native", made
     assert [d["plexFolder"] for d in made["destinations"]] == ["/media/movies", "/media/4kmovies"], made
     assert len(world.copied["own-1"]) == 1198 and world.paused["radarr"] is None
-    assert all(b["profiles"] == {"Ultra-HD": "movies-uhd"} for _, p, b in world.sent if p == "setup/monitoring-transfer")
+    assert [b for _, p, b in world.sent if p == "takeovers/radarr/profiles"] == [dict(profiles=["HD-1080p", "Ultra-HD"])]
+    assert made["choices"]["profile"] == "from-radarr-p1", made
+    assert all(b["profiles"] == {"Ultra-HD": "from-radarr-p2"} for _, p, b in world.sent if p == "setup/monitoring-transfer")
     for ident, value in (("bring", "done"), ("trial", "open"), ("switch", "now"), ("back", "open")):
         state(page, ident, value)
     expect(step(page, "bring")).to_contain_text("1,198 movies copied to Movies")
     expect(step(page, "trial")).to_contain_text("Singularr notes what it would take and sends nothing")
+    swaps = step(page, "trial").locator(".tk-swaps")
+    expect(swaps).to_contain_text("5 of the 7 files it would replace")
+    expect(swaps.locator("tbody tr")).to_have_count(5)
+    expect(swaps.locator("tbody tr").first).to_contain_text("[WEBDL-720p]")
+    expect(swaps.locator("tbody tr").first).to_contain_text("1080p.BluRay")
     expect(page.locator("[data-jobs-line]")).to_have_text("Singularr does 1 of 9 jobs here")
     switch = step(page, "switch")
     expect(switch).to_contain_text("2 movies not copied yet")
@@ -317,12 +347,15 @@ def stops_and_goes_on(browser, base, width):
     page, errors = open_page(browser, width, world)
     page.goto(base + GUIDE + "radarr")
     world.fail[("POST", "acquire/title-exclusions/import")] = (502, dict(title="Radarr", detail="Radarr did not answer."))
+    # One of its profiles becomes one of Singularr, the other comes over as it is.
+    page.get_by_label("Singularr profile for Ultra-HD").select_option("movies-uhd")
     page.get_by_role("button", name="Copy and start the trial").click()
     ends(page, "Stopped. What is ticked below is done and stays.")
     rows = page.locator(".tk-said .tk-run li")
-    expect(rows).to_have_count(4)
-    assert [rows.nth(n).get_attribute("data-state") for n in range(4)] == ["done", "failed", "waiting", "waiting"]
-    expect(rows.nth(1)).to_contain_text("Radarr did not answer.")
+    expect(rows).to_have_count(5)
+    assert [rows.nth(n).get_attribute("data-state") for n in range(5)] == ["done", "done", "failed", "waiting", "waiting"]
+    expect(rows.nth(0)).to_contain_text("54 rules and their points")
+    expect(rows.nth(2)).to_contain_text("Radarr did not answer.")
     assert len(world.libraries) == 1 and not world.copied.get("own-1")
     page.reload()
     expect(page.get_by_label("Library", exact=True)).to_have_value("own-1")
@@ -370,7 +403,7 @@ def leaves_and_returns(browser, base, width):
     page.evaluate("MQ.hash.set({view:'paths', from:null})")
     expect(page.locator("[data-jobs-summary]")).to_be_visible()
     page.evaluate("MQ.hash.set({view:'takeover', from:'radarr'})")
-    expect(page.locator(".tk-run li")).to_have_count(4)
+    expect(page.locator(".tk-run li")).to_have_count(5)
     while not held:
         page.wait_for_timeout(50)
     world(held[0])
@@ -393,6 +426,21 @@ def shows(browser, base, width):
     assert world.libraries[0]["asked"]["plexSource"] is None and world.libraries[0]["asked"]["destinations"] == [
         dict(root="/storage/shows", relative="", plexFolder=None)], world.libraries[0]
     assert not errors, errors
+    page.close()
+
+
+def from_a_file(browser, base, width):
+    """An installation that reads its quality profiles from a file takes none over and says so."""
+    world = Installation()
+    world.policy = "file"
+    page, errors = open_page(browser, width, world)
+    page.goto(base + GUIDE + "radarr")
+    expect(step(page, "bring").locator(".tk-match")).to_contain_text("reads its quality profiles from a file")
+    expect(page.get_by_label("Singularr profile for Ultra-HD")).to_have_value("movies-uhd")
+    expect(page.locator('.tk-match option[value^="+"]')).to_have_count(0)
+    page.get_by_role("button", name="Copy and start the trial").click()
+    ends(page, "Copied. Radarr was not changed, and the trial is running.")
+    assert not world.brought["radarr"] and not errors, errors
     page.close()
 
 
@@ -424,7 +472,7 @@ if __name__ == "__main__":
                 for theme in ("dark", "light"):
                     whole_way(browser, base, width, theme)
                 print(width, "takeover passed in both themes", flush=True)
-            for case in (offered, stops_and_goes_on, leaves_and_returns, shows, not_there):
+            for case in (offered, stops_and_goes_on, leaves_and_returns, shows, from_a_file, not_there):
                 case(browser, base, widths[0])
                 print(case.__name__.replace("_", " "), "passed", flush=True)
             browser.close()

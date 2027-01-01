@@ -1,6 +1,7 @@
 //! What a manager holds and still does by itself, read for the guide that takes its job over, and
 //! the one switch the guide has there: its own searching, off and back on. Names and switches
-//! only. A record's address, login and key are never read into a value.
+//! only, and the rules it judges releases by. A record's address, login and key are never read
+//! into a value.
 use super::*;
 
 /// A manager's indexers are switched together: this path, the ids and the two switches.
@@ -43,12 +44,23 @@ pub struct Outline {
     pub clients: Vec<Switched>,
     pub lists: Vec<Switched>,
     pub notices: Vec<String>,
-    pub formats: usize,
+    pub judging: Judging,
     /// Delay profiles beyond the one every manager has.
     pub delays: usize,
-    pub releases: usize,
     /// Downloads in its queue.
     pub queue: i64,
+}
+
+/// What the manager judges releases by, each record as it writes it: words and numbers, no secret.
+/// `singularr_core::guide::service` reads them.
+#[derive(Debug, Clone, Default)]
+pub struct Judging {
+    /// Custom formats.
+    pub formats: Vec<serde_json::Value>,
+    /// Quality profiles, with the points of each format.
+    pub profiles: Vec<serde_json::Value>,
+    /// Release profiles: words a release must or must not have.
+    pub releases: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -101,14 +113,22 @@ impl ArrClient {
                 .iter()
                 .map(RawItem::named)
                 .collect(),
-            formats: items("custom formats", "/customformat").await?.len(),
+            judging: self.judging().await?,
             delays: delays.saturating_sub(1),
-            releases: items("release profiles", "/releaseprofile").await?.len(),
             queue: self
                 .get::<Queue>("queue status", "/queue/status")
                 .await?
                 .total_count
                 .unwrap_or(0),
+        })
+    }
+
+    /// See [`Judging`].
+    pub async fn judging(&self) -> Result<Judging, EngineError> {
+        Ok(Judging {
+            formats: self.get("custom formats", "/customformat").await?,
+            profiles: self.get("quality profiles", "/qualityprofile").await?,
+            releases: self.get("release profiles", "/releaseprofile").await?,
         })
     }
 

@@ -1193,10 +1193,7 @@ async fn a_run_goes_from_process_to_its_hand_back_with_every_step_s_evidence() {
         plan["why"].as_str().unwrap().contains("selected libraries"),
         "{plan}"
     );
-    let mut refused_start = ask.clone();
-    refused_start["service"] = json!("tdarr");
-    let (status, refusal) =
-        call(&app, "POST", "/api/v1/processing/runs", Some(refused_start)).await;
+    let (status, refusal) = call(&app, "POST", "/api/v1/processing/runs", Some(ask.clone())).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
     assert_eq!(refusal["plan"]["why"], plan["why"], "{refusal}");
     std::fs::remove_file(&socket).unwrap();
@@ -1228,9 +1225,10 @@ async fn a_run_goes_from_process_to_its_hand_back_with_every_step_s_evidence() {
     );
     assert_eq!(plan["title"]["manager"]["movie"], json!(123));
 
-    // Process: the run is queued in the hand class.
-    let mut start = ask.clone();
-    start["service"] = json!("tdarr");
+    // Process, with the three fields the plan was asked with: the run is queued in the hand class
+    // of the worker the plan is for.
+    let start = ask.clone();
+    assert!(start.get("service").is_none());
     let (status, started) =
         call(&app, "POST", "/api/v1/processing/runs", Some(start.clone())).await;
     assert_eq!(status, StatusCode::CREATED, "{started}");
@@ -6805,6 +6803,66 @@ async fn an_output_placed_in_place_closes_placed_and_a_changed_source_refuses_th
     assert_eq!(recovered.output_path.as_deref(), Some(output.as_str()));
     assert!(recovered.folder_removed_at.is_none());
     assert_eq!(std::fs::read(&output).unwrap(), retained_bytes);
+
+    // No sweep takes that output. The owner removes it, and nobody else.
+    let source_bytes = std::fs::read(place.source()).unwrap();
+    let url = format!("/api/v1/processing/runs/{refused}");
+    let remove = format!("{url}/remove-files");
+    let grants = vec![singularr::core::model::Grant::whole(
+        singularr::core::model::Area::Processing,
+    )];
+    let key = key_with(&st, "Runs", grants).await;
+    let (status, denied) = call_as(&app, ("authorization", &key), "POST", &remove, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    // A placement half done, or an act on its way, still needs the files.
+    for (set, back, why) in [
+        (
+            "failure = 'place'",
+            "failure = NULL",
+            "did not finish placing",
+        ),
+        ("act_id = $2", "act_id = NULL", "still on its way"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE processing_runs SET {set} WHERE id = $1 AND $2::bigint IS NOT NULL"
+        )))
+        .bind(&refused)
+        .bind(placement)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        let (_, now) = call(&app, "GET", &url, None).await;
+        assert_eq!(now["controller"]["canRemoveFiles"], false, "{now}");
+        let (status, no) = call(&app, "POST", &remove, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{no}");
+        assert!(no["detail"].as_str().unwrap().contains(why), "{no}");
+        assert_eq!(std::fs::read(&output).unwrap(), retained_bytes);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE processing_runs SET {back} WHERE id = $1"
+        )))
+        .bind(&refused)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE processing_runs SET state = 'failed', failure = 'verify' WHERE id = $1")
+        .bind(&refused)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let (_, now) = call(&app, "GET", &url, None).await;
+    assert_eq!(now["controller"]["canRemoveFiles"], true, "{now}");
+    let (status, given) = call(&app, "POST", &remove, None).await;
+    assert_eq!(status, StatusCode::OK, "{given}");
+    assert!(!Path::new(&folder).exists(), "the output went with it");
+    assert_eq!(std::fs::read(place.source()).unwrap(), source_bytes);
+    let (_, after) = call(&app, "GET", &url, None).await;
+    assert_eq!(after["controller"]["canRemoveFiles"], false, "{after}");
+    assert_eq!(after["controller"]["canRetry"], false, "{after}");
+    let (status, _) = call(&app, "POST", &remove, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let again = runs::retry(&deps, None, &refused, ACTOR).await.unwrap_err();
+    assert!(again.to_string().contains("were removed"), "{again}");
     acts.stop().await;
     t.drop_db().await;
 }

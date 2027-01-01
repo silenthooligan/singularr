@@ -1,5 +1,9 @@
-//! Add selected, pinned guide definitions to Singularr's own saved policy.
-use super::{App, Kind, catalog::Catalog, item::QualityProfile, scoring::GuideMatch};
+//! Add selected, pinned guide definitions to Singularr's own saved policy, and the profiles of a
+//! connected manager the same way.
+use super::{
+    App, Kind, catalog::Catalog, item::QualityProfile, scoring::GuideMatch,
+    service::ServiceProfiles,
+};
 use crate::{
     policy::Condition,
     profile::{
@@ -20,13 +24,28 @@ pub struct Imported {
     pub points: Option<i32>,
 }
 
-fn id(app: App, key: &str) -> String {
-    let key = if key.len() <= 48 {
-        key.to_string()
-    } else {
-        super::blob::id(key.as_bytes())
-    };
-    format!("trash-{}-{key}", app.key())
+/// Where an import comes from: what its ids begin with, and the name its rules carry.
+struct Origin {
+    prefix: String,
+    name: String,
+}
+
+impl Origin {
+    fn guide(app: App) -> Self {
+        Self {
+            prefix: format!("trash-{}", app.key()),
+            name: "TRaSH Guides".into(),
+        }
+    }
+
+    fn id(&self, key: &str) -> String {
+        let key = if key.len() <= 48 {
+            key.to_string()
+        } else {
+            super::blob::id(key.as_bytes())
+        };
+        format!("{}-{key}", self.prefix)
+    }
 }
 
 fn kind(app: App) -> TitleKind {
@@ -58,6 +77,7 @@ fn attach(p: &mut Profile, key: &str, value: i32) -> bool {
 
 fn format_rule(
     model: &mut Model,
+    from: &Origin,
     catalog: &Catalog,
     app: App,
     key: &str,
@@ -67,7 +87,7 @@ fn format_rule(
         .get(Some(app), Kind::CustomFormat, key)
         .and_then(|e| e.format())
         .ok_or_else(|| format!("Custom format {key} is missing or unreadable"))?;
-    let id = id(app, key);
+    let id = from.id(key);
     let guide = GuideMatch::from_format(app, f).map_err(|e| format!("{}: {e}", f.name))?;
     let when = Condition {
         guide: Some(guide),
@@ -86,7 +106,7 @@ fn format_rule(
                 id: id.clone(),
                 name: f.name.clone(),
                 when,
-                why: format!("TRaSH Guides · {}", f.name),
+                why: format!("{} · {}", from.name, f.name),
                 category: "other".into(),
                 rev: 1,
             });
@@ -104,11 +124,12 @@ fn format_rule(
 
 fn profile_from(
     model: &mut Model,
+    from: &Origin,
     catalog: &Catalog,
     app: App,
     g: &QualityProfile,
 ) -> Result<Imported, String> {
-    let id = id(app, &g.trash_id);
+    let id = from.id(&g.trash_id);
     let mut out = Imported {
         id: id.clone(),
         name: g.name.clone(),
@@ -188,7 +209,7 @@ fn profile_from(
         } else if lang != "Any" {
             let matcher = GuideMatch::missing_language(app, lang)
                 .ok_or_else(|| format!("{} has an unknown language {lang}", g.name))?;
-            let rule_id = format!("trash-{}-requires-{}", app.key(), profile::slug(lang));
+            let rule_id = format!("{}-requires-{}", from.prefix, profile::slug(lang));
             let when = Condition {
                 guide: Some(matcher),
                 ..Default::default()
@@ -202,7 +223,7 @@ fn profile_from(
                     id: rule_id.clone(),
                     name: format!("Requires {lang}"),
                     when,
-                    why: format!("TRaSH Guides · requires {lang}"),
+                    why: format!("{} · requires {lang}", from.name),
                     category: "other".into(),
                     rev: 1,
                 }),
@@ -211,7 +232,7 @@ fn profile_from(
         }
     }
     for (_, key) in &g.formats {
-        let rule = format_rule(model, catalog, app, key, g.score_set())?;
+        let rule = format_rule(model, from, catalog, app, key, g.score_set())?;
         attach(&mut p, &rule.id, rule.points.unwrap_or(0));
     }
     model.profiles.push(p);
@@ -244,6 +265,7 @@ pub fn apply(
     {
         return Err("Choose a quality profile for this media type".into());
     }
+    let from = Origin::guide(app);
     let mut result = Vec::new();
     let mut changed_target = false;
     for key in unique {
@@ -253,10 +275,10 @@ pub fn apply(
                     .get(Some(app), item_kind, key)
                     .and_then(|e| e.profile())
                     .ok_or_else(|| format!("Unknown quality profile {key}"))?;
-                profile_from(model, catalog, app, g)?
+                profile_from(model, &from, catalog, app, g)?
             }
             Kind::CustomFormat => {
-                let mut r = format_rule(model, catalog, app, key, set)?;
+                let mut r = format_rule(model, &from, catalog, app, key, set)?;
                 if let Some(target) = target {
                     let p = model
                         .profiles
@@ -286,5 +308,83 @@ pub fn apply(
     }
     model.fill();
     profile::compile(model, "guide import").map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+fn service(manager: &str, name: &str) -> Origin {
+    Origin {
+        prefix: format!("from-{}", profile::slug(manager)),
+        name: name.to_owned(),
+    }
+}
+
+/// The id a manager's profile has here once it came over.
+pub fn taken_id(manager: &str, key: &str) -> String {
+    service(manager, "").id(key)
+}
+
+/// Take quality profiles of a connected manager over, by their names there, each with its custom
+/// formats and their exact points. A profile taken over before stays as it is now. Each stands for
+/// its original from then on (`manager_profiles`), so the manager's titles find it.
+///
+/// Mutates a candidate model, like [`apply`].
+pub fn take_over(
+    model: &mut Model,
+    held: &ServiceProfiles,
+    manager: &str,
+    manager_name: &str,
+    names: &[String],
+) -> Result<Vec<Imported>, String> {
+    let from = service(manager, manager_name);
+    let unique: BTreeSet<_> = names.iter().collect();
+    if unique.is_empty() || names.len() > 256 {
+        return Err("Choose between 1 and 256 quality profiles".into());
+    }
+    let mut result = Vec::new();
+    for name in unique {
+        let row = held
+            .profiles
+            .iter()
+            .find(|p| &p.name == name)
+            .ok_or_else(|| format!("{manager_name} has no quality profile {name}"))?;
+        if let Some(problem) = &row.problem {
+            return Err(format!("{name} cannot come over: {problem}"));
+        }
+        let g = held
+            .catalog
+            .get(Some(held.app), Kind::QualityProfile, &row.key)
+            .and_then(|e| e.profile())
+            .ok_or_else(|| format!("{name} could not be read"))?;
+        let taken: BTreeSet<String> = model
+            .profiles
+            .iter()
+            .filter(|p| p.target.kind == kind(held.app))
+            .map(|p| p.name.to_lowercase())
+            .collect();
+        let mut made = profile_from(model, &from, &held.catalog, held.app, g)?;
+        let key = format!("{manager}:{name}");
+        for p in &mut model.profiles {
+            let stands = p
+                .manager_profiles
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&key));
+            if p.id == made.id {
+                if made.changed && taken.contains(&p.name.to_lowercase()) {
+                    p.name = format!("{name} ({manager_name})");
+                }
+                if !stands {
+                    p.manager_profiles.push(key.clone());
+                    made.changed = true;
+                }
+                made.name.clone_from(&p.name);
+            } else if stands {
+                p.manager_profiles.retain(|m| !m.eq_ignore_ascii_case(&key));
+                p.rev += 1;
+            }
+        }
+        result.push(made);
+    }
+    model.fill();
+    profile::compile(model, "takeover").map_err(|e| e.to_string())?;
     Ok(result)
 }

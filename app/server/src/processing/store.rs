@@ -2008,9 +2008,10 @@ const CLEANABLE: &str = "r.controller AND NOT r.trial AND NOT (r.state = ANY($1)
          OR r.handback #>> '{import,act}' IS NOT NULL
          OR COALESCE(r.failure IN ('identity', 'import', 'verify', 'confirm', 'after'), false)))";
 
-/// A closed trial whose files the owner no longer wants. Nothing else releases a trial's folder.
+/// A closed run whose files the owner no longer wants. Nothing else releases a trial's folder, or
+/// one with the output of a run that failed after its encode.
 const UNWANTED: &str =
-    "r.controller AND r.trial AND r.files_unwanted_at IS NOT NULL AND NOT (r.state = ANY($1))";
+    "r.controller AND r.files_unwanted_at IS NOT NULL AND NOT (r.state = ANY($1))";
 
 /// Re-read eligibility under a lock held until removal and its journal update finish.
 pub async fn lock_cleanup(conn: &mut PgConnection, id: &str) -> Result<Option<Run>, sqlx::Error> {
@@ -2304,17 +2305,16 @@ pub async fn retry_trial(
     .await
 }
 
-/// The owner no longer wants the files of a closed trial: the run after, `None` when it is open,
-/// no trial, or its files were given up before.
-pub async fn give_up_trial_files(
-    conn: &mut PgConnection,
-    id: &str,
-) -> Result<Option<Run>, sqlx::Error> {
+/// The owner no longer wants the files of a closed trial, or of a run that failed, was refused or
+/// was canceled: the run after. `None` when it is open, has nothing left, was given up before, or
+/// its files are still needed: an act of it is on its way, or a placement is half done.
+pub async fn give_up_files(conn: &mut PgConnection, id: &str) -> Result<Option<Run>, sqlx::Error> {
     sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
         "WITH given AS (
              UPDATE processing_runs SET files_unwanted_at = now()
-             WHERE id = $2 AND controller AND trial AND NOT (state = ANY($1))
-               AND files_unwanted_at IS NULL
+             WHERE id = $2 AND controller AND NOT (state = ANY($1)) AND files_unwanted_at IS NULL
+               AND (trial OR (state IN ('failed', 'refused', 'cancelled') AND act_id IS NULL
+                              AND folder_removed_at IS NULL AND failure IS DISTINCT FROM 'place'))
              RETURNING *
          ) {}",
         SELECT.replace("FROM processing_runs r", "FROM given r")

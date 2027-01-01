@@ -28,7 +28,7 @@ use singularr_sdk::kinds::{
     AddRelease, Added, AddedDownload, AddedLookup, ClientDownload, DownloadClient, DownloadStatus,
     EngineError, Protocol,
 };
-use singularr_sdk::read::{count, tracker_host, unix};
+use singularr_sdk::read::{base64, count, tracker_host, unix};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -45,6 +45,7 @@ pub const GET_LABELS: &str = "label.get_labels";
 /// The methods of the acts.
 pub const ADD_URL: &str = "core.add_torrent_url";
 pub const ADD_MAGNET: &str = "core.add_torrent_magnet";
+pub const ADD_FILE: &str = "core.add_torrent_file";
 pub const ADD_LABEL: &str = "label.add";
 pub const SET_LABEL: &str = "label.set_torrent";
 pub const REMOVE_TORRENT: &str = "core.remove_torrent";
@@ -98,6 +99,13 @@ pub fn calls() -> Calls {
             .equals("/params/1", json!({}));
         calls = act(calls, GRAB, rule);
     }
+    // A torrent file by a name of its own and in base64: it begins with a dictionary's `d` and a
+    // digit.
+    let file = of(ADD_FILE)
+        .starts_with("/params/0", crate::MARK_PREFIX)
+        .starts_with("/params/1", "ZD")
+        .equals("/params/2", json!({}));
+    calls = act(calls, GRAB, file);
     calls = act(calls, GRAB, of(ADD_LABEL).texts("/params", 1));
     calls = act(calls, GRAB, of(SET_LABEL).texts("/params", 2));
     let one = of(REMOVE_TORRENT)
@@ -426,8 +434,12 @@ impl DownloadClient for Deluge {
     /// it cannot file the torrent under is a no before anything is added. The answer names the
     /// torrent. Its label follows in a call of its own.
     async fn add(&self, release: &AddRelease, check: &dyn SendCheck) -> Result<Added, EngineError> {
-        let Some(link) = crate::link_of(&release.url, true) else {
-            return Err(self.not_sent("the link is no web address and no magnet".to_string()));
+        let file = crate::file_of(release, crate::TORRENT).map(base64);
+        let link = match &file {
+            Some(_) => String::new(),
+            None => crate::link_of(&release.url, true).ok_or_else(|| {
+                self.not_sent("the link is no web address and no magnet".to_string())
+            })?,
         };
         let label = match release.category.as_deref() {
             None => None,
@@ -456,14 +468,17 @@ impl DownloadClient for Deluge {
         {
             return Ok(Added::Refused(why));
         }
-        let method = if link.starts_with("magnet:") {
-            ADD_MAGNET
-        } else {
-            ADD_URL
+        let (method, params) = match &file {
+            Some(file) => {
+                let name = format!("{}.torrent", release.mark);
+                (ADD_FILE, json!([name, file, {}]))
+            }
+            None if link.starts_with("magnet:") => (ADD_MAGNET, json!([link, {}])),
+            None => (ADD_URL, json!([link, {}])),
         };
         let added = self
             .endpoint
-            .act(GRAB, method, json!([link, {}]), Some(ADD_LIMIT), check)
+            .act(GRAB, method, params, Some(ADD_LIMIT), check)
             .await?;
         let id = match added {
             Ok(Value::String(id)) if is_hash(id.trim()) => id.trim().to_string(),

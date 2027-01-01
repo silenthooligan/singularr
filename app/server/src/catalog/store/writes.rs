@@ -77,10 +77,12 @@ pub async fn copy_keys(
     .await
 }
 
-/// Copies assessed under another stamp, oldest id first.
+/// Copies assessed under another stamp, oldest id first: those of Singularr's own reading, or
+/// the others.
 pub async fn stale_copies(
     pool: &PgPool,
     stamp: &str,
+    own: bool,
     after_id: i64,
     limit: i64,
 ) -> Result<Vec<(CopyRow, Vec<String>)>, sqlx::Error> {
@@ -100,6 +102,12 @@ pub async fn stale_copies(
           WHERE c.assessed_with <> ",
     )
     .push_bind(stamp.to_string())
+    .push(if own {
+        " AND c.engine = "
+    } else {
+        " AND c.engine <> "
+    })
+    .push_bind(SINGULARR)
     .push(" AND c.id > ")
     .push_bind(after_id)
     .push(" ORDER BY c.id LIMIT ")
@@ -307,12 +315,14 @@ pub async fn upsert_episodes(
         "INSERT INTO episodes (title_id, season_number, episode_number, name)
          SELECT $1, $2, e, $4 FROM UNNEST($3::int[]) AS x(e)
          ON CONFLICT (title_id, season_number, episode_number) DO UPDATE
-         SET name = COALESCE(EXCLUDED.name, episodes.name)",
+         SET name = EXCLUDED.name
+         WHERE episodes.name IS NULL OR EXCLUDED.name !~* $5",
     )
     .bind(title_id)
     .bind(season_number)
     .bind(episode_numbers)
     .bind(name)
+    .bind(singularr_core::convention::PLACEHOLDER_TITLE)
     .execute(conn)
     .await
     .map(|_| ())

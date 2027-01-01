@@ -246,9 +246,9 @@ def exercise(action, kind=None, identity=None, state=None):
         eventually("both discovered media server sections", observed)
         for definition in definitions():
             if definition["kind"] == "movie":
-                failure = owner("/libraries", "POST", dict(definition, downloadCategory="unlisted"), 400,
+                failure = owner("/libraries", "POST", dict(definition, downloadCategory="films,uhd"), 400,
                                 creation_key=secrets.token_hex(16))
-                assert "no category unlisted" in failure["detail"]
+                assert "without commas" in failure["detail"]
             if kind == "api":
                 owner("/libraries", "POST", definition, 201, creation_key=secrets.token_hex(16))
     elif action == "verify":
@@ -281,6 +281,10 @@ def exercise(action, kind=None, identity=None, state=None):
             check("clientMissing", "clientReadOnly")
             owner("/integrations/sabnzbd", "PATCH", {"actions": {"grab": "act"}})
             check("clientMissing", "ready")
+            # SABnzbd files a download under a category it has; qBittorrent makes one it lacks.
+            failure = owner("/libraries", "POST", dict(next(definitions()), downloadCategory="unlisted"), 400,
+                            creation_key=secrets.token_hex(16))
+            assert "no category unlisted" in failure["detail"]
         else:
             raise ValueError(kind)
     elif action == "rules":

@@ -3,8 +3,8 @@ use super::Runtime;
 use super::search::{Whole, season_now, target};
 use crate::acquire::failed;
 use crate::acquire::grabs::{
-    self, GRAB, Grab, KEPT_HOURS, LINK_GONE, LibraryRef, NEEDS_CATEGORY, NOT_OFFERED, Part,
-    ReleaseRef, TitleRef, VERDICT_MINUTES, scope_of,
+    self, GRAB, Grab, KEPT_HOURS, LINK_GONE, LibraryRef, NEEDS_CATEGORY, NO_FILE, NOT_OFFERED,
+    Part, ReleaseRef, TitleRef, VERDICT_MINUTES, scope_of,
     store::{Searched as SearchedFor, SearchedOffer},
 };
 use crate::acquire::native::{Results, Verdict};
@@ -109,6 +109,8 @@ pub(crate) fn not_taken(s: &impl Runtime, act: &Act) -> Rejection {
         }
         (_, NO_SYNC) => Rejection::new(Reason::Conflict, "Not asked", format!("{SYNC_OFF}.")),
         (_, LINK_GONE) => Rejection::new(Reason::Conflict, "Link expired", "Search again."),
+        // The act holds Singularr's own words about the indexer's answer.
+        (_, NO_FILE) => Rejection::new(Reason::Refused, "No download file", format!("{error}.")),
         (_, NOT_OFFERED) => Rejection::new(
             Reason::Unsupported,
             "Not supported",

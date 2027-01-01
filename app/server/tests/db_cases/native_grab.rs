@@ -27,6 +27,7 @@ use singularr_sdk::indexers::{
     Indexer, IndexerInventory, IndexerOffer, IndexerPage, IndexerQuery, IndexerSource, ReleaseLink,
 };
 use sqlx::PgPool;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -83,6 +84,20 @@ impl Transport for Hooked {
             hook().await;
         }
         self.recorded.send(url, req).await
+    }
+
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+        self.recorded.resolve(host, port).await
+    }
+
+    async fn send_pinned(
+        &self,
+        url: reqwest::Url,
+        req: &OutRequest,
+        limit: usize,
+        addrs: &[SocketAddr],
+    ) -> Result<OutResponse, String> {
+        self.recorded.send_pinned(url, req, limit, addrs).await
     }
 
     fn sleeps(&self) -> bool {
@@ -328,6 +343,9 @@ async fn fixture_with(name: &str, category: Option<&str>, prowlarr: bool) -> Opt
             .unwrap()
             .contains(&json!("movies"))
     }));
+    // qBittorrent makes a category it does not have; SABnzbd would file the job elsewhere.
+    let makes = |id: &str| clients.iter().find(|c| c["id"] == id).unwrap()["makes"] == true;
+    assert!(makes("qbittorrent") && !makes("sabnzbd"), "{clients:?}");
     let profile = options["movie"]["nativeProfiles"][0].clone();
     let body = |category: Option<&str>| {
         let mut body = json!({"kind": "movie", "choices": {"displayName": "Films",
@@ -355,7 +373,9 @@ async fn fixture_with(name: &str, category: Option<&str>, prowlarr: bool) -> Opt
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert!(
-        refused.to_string().contains("has no category missing"),
+        refused
+            .to_string()
+            .contains("SABnzbd has no category missing. Add it there first."),
         "{refused}"
     );
     let typed = category.map(|c| format!(" {c} "));
@@ -2502,7 +2522,62 @@ async fn a_prowlarr_search_of_the_route_keeps_the_links_its_grabs_send() {
     .await;
     running.stop().await;
     assert_eq!(status, StatusCode::OK, "{grabbed}");
+    // Singularr had no way to the link here: qBittorrent is given it as it is.
     assert_eq!(part(&fx.recorded, "urls"), prowlarr_link());
+    assert_eq!(held(pool, PASSKEY).await, 0);
+    fx.t.drop_db().await;
+}
+
+/// Singularr fetches the torrent behind a Prowlarr link itself and hands it over: qBittorrent,
+/// behind its VPN, needs no way to Prowlarr. The download is known by the hash the file holds.
+/// A link that gives no torrent ends the grab with the indexer's answer, and the client is
+/// asked nothing.
+#[tokio::test]
+async fn the_client_is_given_the_file_behind_the_link() {
+    let Some(fx) = fixture_with("native_grab_file", Some("movies"), true).await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let path = format!(
+        "/api/v1/titles/movie-603/native-releases?library={}&revision={}&source=prowlarr",
+        fx.library["id"].as_str().unwrap(),
+        fx.library["revision"]
+    );
+    let (_, _, answer) = call(&fx.app, "GET", &path, &OWNER, None).await;
+    let offer = answer["results"]["offers"][0].clone();
+    let body = json!({"library": fx.library["id"], "revision": fx.library["revision"],
+        "source": offer["connector"], "indexer": offer["indexer"], "release": offer["release"]})
+    .to_string();
+    let grab = "/api/v1/titles/movie-603/native-grab";
+    let running = acts_runtime(&fx.st);
+    fx.recorded.answer(Method::Post, ADD, 200, "Ok.");
+
+    // A web page where the torrent should be.
+    let file = "/1/download";
+    fx.recorded
+        .answer(Method::Get, file, 200, "<html>Sign in</html>");
+    let (status, _, refused) = call(&fx.app, "POST", grab, &keyed("f-1"), Some(&body)).await;
+    assert!(status.is_client_error(), "{refused}");
+    assert_eq!(refused["title"], "No download file", "{refused}");
+    assert_eq!(refused["detail"], "The indexer sent no torrent file.");
+    assert_eq!(adds(&fx.recorded), 0);
+
+    // The torrent itself.
+    let torrent = "d8:announce20:http://tracker.test/4:infod6:lengthi12e4:name9:Movie.mkv12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee";
+    fx.recorded.answer(Method::Get, file, 200, torrent);
+    let (status, _, grabbed) = call(&fx.app, "POST", grab, &keyed("f-2"), Some(&body)).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    assert_eq!(part(&fx.recorded, "torrents"), torrent);
+    assert_eq!(part(&fx.recorded, "category"), "movies");
+    let act = act_of(pool, grabbed["act"].as_i64().unwrap()).await;
+    let result = act.result.unwrap();
+    assert_eq!(result["handed"], "file", "{result}");
+    let hash = result["info_hash"].as_str().unwrap().to_lowercase();
+    assert_eq!(hash.len(), 40);
+    // It was looked for by that hash before it was added.
+    let held_already = format!("hashes={hash}");
+    assert_eq!(sent(&fx.recorded, Method::Get, &held_already), 1);
     assert_eq!(held(pool, PASSKEY).await, 0);
     fx.t.drop_db().await;
 }

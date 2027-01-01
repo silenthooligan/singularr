@@ -19,6 +19,7 @@
 //! - [`media`]: what a file is, from the media info a manager reports of it: one name per codec,
 //!   dynamic range and channel layout, and the words a search finds each name by.
 //! - [`subtitle`]: how well an offered subtitle fits a video, and where its last line stands.
+//! - [`torrent`]: what a release's file is, a torrent with its info hash or an NZB.
 #![forbid(unsafe_code)]
 
 pub mod airing;
@@ -36,6 +37,7 @@ pub mod profile;
 pub mod release;
 pub mod subtitle;
 pub mod timing;
+pub mod torrent;
 pub mod tracks;
 pub mod translation;
 pub mod units;

@@ -183,6 +183,7 @@ impl GuideTest {
                     -1 => true,
                     -2 => {
                         langs.is_empty()
+                            || langs.iter().any(|l| l == "Multi")
                             || ctx
                                 .original_language
                                 .as_ref()

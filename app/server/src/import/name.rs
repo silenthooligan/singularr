@@ -8,6 +8,7 @@ use super::decide::{self, Found};
 use super::matching::Title;
 use super::model::{FileRow, ImportRow, Named};
 use crate::catalog::defined::LibraryDestination;
+use regex::Regex;
 use singularr_core::convention::{self, Facts, ManagerFile};
 use singularr_core::decision::title_words;
 use singularr_core::edition::EditionList;
@@ -18,6 +19,7 @@ use singularr_platform::storage::{folders, tree};
 use singularr_sdk::numbers::at_tmdb;
 use std::io;
 use std::path::Path;
+use std::sync::LazyLock;
 
 pub const OCCUPIED: &str = "Name in use";
 pub const UNAVAILABLE: &str = "Library folder unavailable";
@@ -117,11 +119,7 @@ pub(super) fn usable(name: &str) -> Result<(), String> {
 fn facts_of(file: &FileRow, parsed: &ParsedRelease, ctx: &Context<'_>) -> Facts {
     let mut facts = Facts::of_release(parsed);
     if let Some(p) = file.probed() {
-        let info = p.manager_info();
-        let probed = Facts::default().with_manager(&ManagerFile {
-            media_info: Some(&info),
-            ..ManagerFile::default()
-        });
+        let probed = probed(&p);
         if facts.codec.is_none() {
             facts.codec = probed.codec;
         }
@@ -253,14 +251,44 @@ fn written(
     })
 }
 
+/// The facts of a file's own streams.
+fn probed(p: &super::model::Probed) -> Facts {
+    let info = p.manager_info();
+    Facts::default().with_manager(&ManagerFile {
+        media_info: Some(&info),
+        ..ManagerFile::default()
+    })
+}
+
+/// The episode's title as a library's file name has it: between the episode and the brackets.
+fn own_title(name: &str) -> Option<&str> {
+    static AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bS\d{1,3}E\d{1,3}(?:-?E\d{1,3})*\s+-\s+([^\[\{]+?)\s*(?:[\[\{]|$)")
+            .expect("the pattern is fixed")
+    });
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    AFTER.captures(stem)?.get(1).map(|m| m.as_str())
+}
+
 /// The name the convention gives a file the library holds already, from what its own name and its
-/// probe say of it.
+/// probe say of it. Where the two disagree on a codec, the file was converted since it was named:
+/// its streams are right. A title the episode's name has stays while no source knows one.
 pub(super) fn held(file: &FileRow, ctx: &Context<'_>) -> Result<String, String> {
     let parsed = parse_library_name(file.name()).to_release();
     if parsed.quality().is_none() {
         return Err(NO_QUALITY.to_string());
     }
-    let facts = facts_of(file, &parsed, ctx);
+    let mut facts = facts_of(file, &parsed, ctx);
+    if let Some(p) = file.probed() {
+        facts = facts.corrected_by(&probed(&p));
+    }
+    let none = |t: Option<&str>| t.is_none_or(convention::is_placeholder_title);
+    if ctx.row.show()
+        && none(facts.episode_title.as_deref())
+        && let Some(own) = own_title(file.name()).filter(|t| !none(Some(t)))
+    {
+        facts.episode_title = Some(own.to_string());
+    }
     written(file, &parsed, &facts, ctx).map(|w| w.name)
 }
 

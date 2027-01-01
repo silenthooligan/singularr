@@ -1,7 +1,8 @@
 name: release
 
-# A tag vX.Y.Z publishes Singularr X.Y.Z: the full CI and the dependency audit, both native images
-# verified, pushed, signed and attested, then the GitHub release with the changelog's section for that
+# A tag vX.Y.Z publishes Singularr X.Y.Z: the full CI and the dependency audit, and beside them both
+# native images, built, verified and pushed by digest. Once all of it has passed, the images are tagged,
+# signed and attested, then comes the GitHub release with the changelog's section for that
 # version. Until 1.0 every release is a beta. The highest stable version becomes the latest release. A
 # version with a suffix (0.2.0-rc.1, 0.2.0-beta.2) is published as a pre-release and never as the
 # latest, whatever its major version.
@@ -108,8 +109,9 @@ jobs:
     needs: validate
     uses: ./.github/workflows/audit.yml
 
+  # Beside the checks: nothing finds these images until promote tags them.
   images:
-    needs: [validate, checks, audit]
+    needs: validate
     uses: ./.github/workflows/docker.yml
     permissions:
       contents: read
@@ -118,6 +120,24 @@ jobs:
       attestations: write
     with:
       publish: true
+      stage: build
+      version: ${{ needs.validate.outputs.version }}
+      replace: ${{ needs.validate.outputs.replace == 'true' }}
+      earlier: ${{ needs.validate.outputs.earlier }}
+      attempt: ${{ needs.validate.outputs.attempt }}
+
+  # The same workflow again, whose name is in the signature, once every check has passed.
+  promote:
+    needs: [validate, checks, audit, images]
+    uses: ./.github/workflows/docker.yml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    with:
+      publish: true
+      stage: promote
       version: ${{ needs.validate.outputs.version }}
       promote_line: ${{ needs.validate.outputs.line == 'true' }}
       channel: ${{ needs.validate.outputs.channel }}
@@ -126,7 +146,7 @@ jobs:
       attempt: ${{ needs.validate.outputs.attempt }}
 
   publish:
-    needs: [validate, checks, audit, images]
+    needs: [validate, checks, audit, images, promote]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -15,7 +15,7 @@
 use futures::future::join_all;
 use serde::Serialize;
 use singularr_core::decision::{
-    self, Candidate, Choice, Holding, Kind, MatchedBy, Profile, Wanted,
+    self, Candidate, Choice, Holding, Kind, MatchedBy, Profile, Reason, Wanted,
 };
 use singularr_sdk::{
     error::OutboundError,
@@ -361,6 +361,39 @@ impl Results {
     }
 }
 
+/// The reason of a release nothing can be sent for.
+pub const NO_LINK_CODE: &str = "no_link";
+pub const NO_LINK: &str = "No download link";
+
+/// The accepted releases that came without a download link, after the saved links named each
+/// offer's protocol: an automatic search cannot send them, so the best of the others is taken.
+/// The offers are ordered again.
+pub fn without_link(results: &mut Results) {
+    let mut passed = false;
+    for found in &mut results.offers {
+        let c = &mut found.candidate;
+        if found.protocol.is_some() || !c.accepted {
+            continue;
+        }
+        c.reasons.insert(
+            0,
+            Reason {
+                kind: Kind::Source,
+                code: NO_LINK_CODE.into(),
+                label: NO_LINK.into(),
+                detail: None,
+            },
+        );
+        c.accepted = false;
+        passed = true;
+    }
+    if passed {
+        results
+            .offers
+            .sort_by(|a, b| decision::prefer(&a.candidate, &b.candidate));
+    }
+}
+
 /// The automatic choice among the candidates of one search (`singularr_core::decision::choose`):
 /// the profile now with its policy's hash, what the library holds now, the library revision
 /// searched at and now. Only the offers the automatic choice may take are candidates (an offer
@@ -417,12 +450,14 @@ pub fn decide(
         }
         Choice::Hold { reason, index } => {
             // Nothing accepted, and the best release it could have taken was set aside: it failed
-            // in its download client before (`acquire::failed`), or a schedule passes it over
-            // (`acquire::schedule::pass_over`). The hold names that release and why.
+            // in its download client before (`acquire::failed`), a schedule passes it over
+            // (`acquire::schedule::pass_over`), or it came without a link ([`without_link`]). The hold names that release and why.
             let set_aside = [
                 super::failed::CODE,
                 super::schedule::TAKEN_BEFORE,
                 super::schedule::ANOTHER_EDITION,
+                super::schedule::SAME_RELEASE,
+                NO_LINK_CODE,
             ];
             let failed = (reason.code == "none_accepted")
                 .then(|| {

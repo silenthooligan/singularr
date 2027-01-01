@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use futures::StreamExt;
 use singularr_core::airing::{day, ended};
+use singularr_core::convention::PLACEHOLDER_TITLE;
 use singularr_core::flow::languages::{common_name, terminology};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -416,16 +417,18 @@ async fn keep(
         .bind(days.iter().map(|d| d.name.clone()).collect::<Vec<_>>())
         .execute(&mut *tx)
         .await?;
-        // The pages name an episode's file by the catalog.
+        // The pages name an episode's file by the catalog. A title it knows stays while TMDB has
+        // none yet.
         sqlx::query(
             "INSERT INTO episodes (title_id, season_number, episode_number, name)
              SELECT d.title_id, d.season, d.episode, d.name FROM title_days d
              WHERE d.title_id = $1 AND d.what = 'episode' AND d.name IS NOT NULL AND $2
              ON CONFLICT (title_id, season_number, episode_number) DO UPDATE
-             SET name = EXCLUDED.name",
+             SET name = EXCLUDED.name WHERE episodes.name IS NULL OR EXCLUDED.name !~* $3",
         )
         .bind(t.id)
         .bind(t.own)
+        .bind(PLACEHOLDER_TITLE)
         .execute(&mut *tx)
         .await?;
     }

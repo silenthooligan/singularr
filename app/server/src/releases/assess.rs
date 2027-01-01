@@ -323,6 +323,10 @@ impl Assess for Assessor {
         &self.editions.list
     }
 
+    fn passes(&self) -> std::sync::Arc<crate::policy::Passes> {
+        self.policy.passes()
+    }
+
     fn lane_for(&self, engine: &str, profile: Option<&str>) -> Option<String> {
         lane_for(&self.policy.current().policy, engine, profile)
     }

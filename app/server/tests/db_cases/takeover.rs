@@ -42,10 +42,24 @@ fn radarr(recorded: &Recorded) {
         ),
         (
             "/customformat",
-            r#"[{"id":1,"name":"One"},{"id":2,"name":"Two"}]"#,
+            r#"[{"id":1,"name":"Good group","specifications":[{"name":"GOOD","implementation":"ReleaseGroupSpecification",
+                "negate":false,"required":true,"fields":[{"name":"value","label":"Regex","value":"^(GOOD)$"}]}]},
+                {"id":2,"name":"Something new","specifications":[{"name":"?","implementation":"FutureSpecification",
+                "negate":false,"required":false,"fields":[{"name":"value","value":1}]}]}]"#,
+        ),
+        (
+            "/qualityprofile",
+            r#"[{"id":4,"name":"Made by hand","upgradeAllowed":true,"cutoff":3,"minFormatScore":5,"cutoffFormatScore":90,
+                "minUpgradeFormatScore":1,"language":{"id":-2,"name":"Original"},
+                "items":[{"quality":{"id":0,"name":"Unknown"},"items":[],"allowed":true},
+                    {"quality":{"id":3,"name":"WEBDL-1080p"},"items":[],"allowed":true}],
+                "formatItems":[{"format":1,"name":"Good group","score":40},{"format":2,"name":"Something new","score":7}]}]"#,
         ),
         ("/delayprofile", r#"[{"id":1},{"id":2}]"#),
-        ("/releaseprofile", r#"[{"id":1,"name":"Never these"}]"#),
+        (
+            "/releaseprofile",
+            r#"[{"id":1,"name":"Never these","enabled":true,"required":[],"ignored":["BAD"],"indexerId":0,"tags":[]}]"#,
+        ),
         ("/queue/status", r#"{"totalCount":2}"#),
         (
             "/rootfolder",
@@ -134,8 +148,12 @@ async fn the_guide_reads_what_a_manager_holds_and_changes_nothing() {
             serde_json::json!({
                 "manager": "radarr", "name": "Radarr", "kind": "radarr",
                 "titles": 3,
-                "profiles": [{"name": "HD-1080p", "titles": 2, "suggested": "movies-hd"},
-                    {"name": "Made by hand", "titles": 1, "suggested": null}],
+                "profiles": [{"name": "HD-1080p", "titles": 2, "suggested": "movies-hd", "brought": false,
+                        "rules": 0, "left": [], "qualitiesLeft": [], "problem": null},
+                    {"name": "Made by hand", "titles": 1, "suggested": null, "brought": false,
+                        "rules": 2, "left": [{"name": "Something new", "points": 7,
+                            "reason": "Unknown specification: FutureSpecification"}],
+                        "qualitiesLeft": ["Unknown"], "problem": null}],
                 "folders": [{"path": "/movies", "accessible": true}],
                 "renames": true, "exclusions": 1,
                 "indexers": [{"name": "Indexer 1", "on": true}, {"name": "Indexer 2", "on": true},
@@ -157,6 +175,66 @@ async fn the_guide_reads_what_a_manager_holds_and_changes_nothing() {
         let (status, _, said) = call(&app, "GET", &path, OWNER, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{other}: {said}");
     }
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_managers_profile_comes_over_with_its_points_and_its_language() {
+    let Some(t) = TestDb::new("takeover_profiles").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    radarr(&recorded);
+    let st = state_on(
+        &t.pool,
+        Journal::new(),
+        &[("RADARR_API_KEY", "test-key")],
+        recorded.clone(),
+    );
+    sqlx::raw_sql(
+        "INSERT INTO engine_state(engine,kind) VALUES ('radarr','radarr') ON CONFLICT DO NOTHING;
+         INSERT INTO libraries(id,name,kind,integration) VALUES ('radarr','Movies','movie','radarr')
+           ON CONFLICT DO NOTHING;
+         INSERT INTO titles(id,ext_key,kind,title,sort_title,tmdb_id) VALUES
+           (1,'fixture-a','movie','First','a',510);
+         INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,monitored,profile) VALUES
+           ('radarr',10,1,'radarr',true,'Made by hand');",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (part, _) = granted(&st, "settings", vec![Grant::whole(Area::Settings)]).await;
+    let app = routes::router(st);
+    let path = "/api/v1/takeovers/radarr/profiles";
+    let one = Some(r#"{"profiles":["Made by hand"]}"#);
+    let refused = call(&app, "POST", path, &[("authorization", &part)], one).await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    for (body, want) in [
+        (r#"{"profiles":[]}"#, StatusCode::BAD_REQUEST),
+        (r#"{"profiles":["Nothing"]}"#, StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _, said) = call(&app, "POST", path, OWNER, Some(body)).await;
+        assert_eq!(status, want, "{said}");
+    }
+
+    let (status, _, first) = call(&app, "POST", path, OWNER, one).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(
+        first["profiles"],
+        serde_json::json!([{"name": "Made by hand", "id": "from-radarr-p4", "label": "Made by hand",
+            "changed": true, "rules": 2}])
+    );
+    let (_, _, view) = call(&app, "GET", OUTLINE, OWNER, None).await;
+    assert_eq!(view["profiles"][0]["suggested"], "from-radarr-p4");
+    assert_eq!(view["profiles"][0]["brought"], true);
+    let (status, _, made) = call(&app, "GET", "/api/v1/profiles/from-radarr-p4", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let text = made.to_string();
+    assert!(text.contains("radarr:Made by hand"), "{text}");
+    // Asked again, it stays as it is.
+    let (_, _, again) = call(&app, "POST", path, OWNER, one).await;
+    assert_eq!(again["profiles"][0]["changed"], false, "{again}");
+    assert!(changes(&recorded).is_empty());
     t.drop_db().await;
 }
 

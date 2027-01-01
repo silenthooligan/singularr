@@ -414,6 +414,41 @@ const SERVICES_EXACT: &[&str] = &[
     "NF", "MA", "MAX", "NOW", "iT", "iP", "STAN", "STZ", "CR", "SHO", "HBO", "ITV", "ATV",
 ];
 
+/// Where the flags begin that stand between an episode's number or title and the first technical
+/// word: "S05E19.Proper.1080p", "S01E10.GERMAN.DL.1080p".
+///
+/// A language is also a word of a title ("The French Queen", "Pardon My French"). It is a flag
+/// when nothing but flags follows it and it stands right behind the number, or is written in
+/// capitals in a name that is not, or a word behind it says what it is ("DUBBED").
+fn flags_before(c: &Ctx, first: usize, after: usize, to: usize) -> usize {
+    let capitals = |i: usize| c.is_upper(i) && c.text(i).chars().any(|x| x.is_ascii_uppercase());
+    let mut from = to;
+    let mut at = to;
+    let mut said = false;
+    while at > after {
+        let i = at - 1;
+        match c.lower(i) {
+            "proper" | "repack" | "rerip" | "real" | "extended" | "uncut" | "unrated" => from = i,
+            "dubbed" | "dual" | "subbed" => said = true,
+            "dl" | "ml" if c.is_upper(i) => said = true,
+            _ if language_of(c, i).is_some() => {
+                let alone = (after..i).all(|j| language_of(c, j).is_some());
+                let shouted = capitals(i)
+                    && (first..after.min(c.toks.len()))
+                        .chain(after..i)
+                        .any(|j| c.text(j).chars().any(|x| x.is_ascii_lowercase()));
+                if !(said || alone || shouted || c.lower(i) == "multi") {
+                    break;
+                }
+                from = i;
+            }
+            _ => break,
+        }
+        at = i;
+    }
+    from
+}
+
 fn language_of(c: &Ctx, i: usize) -> Option<&'static str> {
     let by_name = match c.lower(i) {
         "english" => "English",
@@ -1101,6 +1136,15 @@ fn read(c: &Ctx, o: &mut Out, i: usize) -> usize {
         o.language(c, i, language);
         return 1;
     }
+    // "GERMAN.DL", "GERMAN.DUBBED.DL": dual language, the dub beside the original.
+    if matches!(c.text(i), "DL" | "ML")
+        && i > 0
+        && (language_of(c, i - 1).is_some() || matches!(c.lower(i - 1), "dubbed" | "dual"))
+        && !o.p.languages.is_empty()
+    {
+        o.language(c, i, "Multi");
+        return 1;
+    }
     if l == "dual" && n1 == "audio" {
         o.mark(i, 2, NOISE_WORD);
         return 2;
@@ -1518,16 +1562,8 @@ pub(super) fn parse(name: &str) -> ParsedRelease {
             // What follows the marker is the episode title, up to the first strong token. Flags
             // written right before that token ("S05E19.Proper.1080p") are read.
             let after = m.at + m.len;
-            let mut from = (after..n).find(|&i| strong(&c, i)).unwrap_or(n);
-            while from > after
-                && matches!(
-                    c.lower(from - 1),
-                    "proper" | "repack" | "rerip" | "real" | "extended" | "uncut" | "unrated"
-                )
-            {
-                from -= 1;
-            }
-            from
+            let to = (after..n).find(|&i| strong(&c, i)).unwrap_or(n);
+            flags_before(&c, first, after, to)
         }
         (None, Some(y)) => y + 1,
         (None, None) => boundary,

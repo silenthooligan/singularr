@@ -46,6 +46,8 @@ class Candidate(NamedTuple):
     imdb: str | None = None
     provider_id: str | None = None
     seeders: int | None = None
+    # The torrent's info hash, or the magnet link the provider gives. None: the release can be seen, not downloaded.
+    torrent: str | None = None
 
 
 def menu(key, label, pairs):
@@ -155,8 +157,11 @@ def html_rows(adapter, data, uploader=None):
         size = row.select_one(spec.size) if spec.size else None
         if name:
             link = title if title.has_attr("href") else title.select_one("a[href]")
-            items.append(Candidate(name, byte_size(size.get_text(" ", strip=True)) if size else None,
-                                   provider_id=link.get("href") if link else None))
+            href = link.get("href") if link else None
+            magnet = row.select_one('a[href^="magnet:?"]')
+            hashed = re.search(r"/([0-9A-Fa-f]{40})(?![0-9A-Fa-f])", href or "")
+            items.append(Candidate(name, byte_size(size.get_text(" ", strip=True)) if size else None, provider_id=href,
+                                   torrent=magnet["href"] if magnet else hashed[1] if hashed else None))
     if items or (rows and uploader):
         return items
     words = soup.get_text(" ", strip=True).casefold()
@@ -174,17 +179,19 @@ def parse(adapter, data, options=None):
         if feed.tag != "rss" or feed.find("channel") is None:
             raise ValueError("Unrecognized RSS")
         return [Candidate(r.findtext("title"), byte_size(r.findtext("{*}size")),
-                          provider_id=r.findtext("guid") or r.findtext("link"), seeders=r.findtext("{*}seeders")) for r in feed.findall("./channel/item")]
+                          provider_id=r.findtext("guid") or r.findtext("link"), seeders=r.findtext("{*}seeders"),
+                          torrent=r.findtext("{*}infoHash")) for r in feed.findall("./channel/item")]
     doc = json.loads(data)
     if adapter == "knaben":
         hits = doc["hits"] if isinstance(doc, dict) else doc
         if not isinstance(hits, list):
             raise ValueError("Unrecognized hits")
-        return [Candidate(r["title"], byte_size(r.get("bytes")), provider_id=r.get("id") or r.get("hash"),seeders=r.get("seeders")) for r in hits]
+        return [Candidate(r["title"], byte_size(r.get("bytes")), provider_id=r.get("id") or r.get("hash"),seeders=r.get("seeders"),
+                          torrent=r.get("magnetUrl") or r.get("hash")) for r in hits]
     if adapter == "thepiratebay":
         if not isinstance(doc, list):
             raise ValueError("Unrecognized results")
-        return [Candidate(r["name"], byte_size(r.get("size")), r.get("imdb"), str(r["id"]),r.get("seeders")) for r in doc if str(r["id"]) != "0" and (not options.get("uploader") or str(r.get("username","")).casefold()==options["uploader"].casefold())]
+        return [Candidate(r["name"], byte_size(r.get("size")), r.get("imdb"), str(r["id"]),r.get("seeders"),r.get("info_hash")) for r in doc if str(r["id"]) != "0" and (not options.get("uploader") or str(r.get("username","")).casefold()==options["uploader"].casefold())]
     if doc.get("status") != "ok":
         raise ValueError("Movie provider unavailable")
     data = doc["data"]
@@ -194,5 +201,5 @@ def parse(adapter, data, options=None):
         for release in movie.get("torrents", []):
             parts = [movie.get("title_long") or movie["title"], release.get("quality"), release.get("type"), release.get("video_codec"), release.get("edition"), "YTS"]
             items.append(Candidate(" ".join(str(p) for p in parts if p), byte_size(release.get("size_bytes")),
-                                   movie.get("imdb_code"), release.get("hash"),release.get("seeds")))
+                                   movie.get("imdb_code"), release.get("hash"),release.get("seeds"),release.get("hash")))
     return items

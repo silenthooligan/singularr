@@ -56,14 +56,42 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual([c.name for c in found],["kept"])
         self.assertEqual(server.feed("fixture",found,5).find(".//{*}attr[@name='seeders']").get("value"),"5")
 
+    def test_a_release_carries_the_magnet_its_provider_gives_or_one_of_its_hash(self):
+        digits = "0123456789abcdef0123456789abcdef01234567"
+        own = f"magnet:?xt=urn:btih:{digits}&dn=Example&tr=udp%3A%2F%2Ftracker.example%3A80"
+        cases = {
+            "knaben": json.dumps({"hits": [{"title": "Example", "magnetUrl": own, "hash": "f" * 40}]}).encode(),
+            "thepiratebay": json.dumps([{"id": "2", "name": "Example", "info_hash": digits.upper()}]).encode(),
+            "nyaasi": f'<rss xmlns:nyaa="https://nyaa.example/xmlns"><channel><item><title>Example</title><nyaa:infoHash>{digits}</nyaa:infoHash></item></channel></rss>'.encode(),
+            "yts": json.dumps({"status": "ok", "data": {"movie_count": 1, "movies": [{"title": "Example", "torrents": [{"hash": digits}]}]}}).encode(),
+            "magnetcat": f'<article class="zsky-result-row"><a href="/hash/{digits}.html">Example</a></article>'.encode(),
+            "uindex": f'<table class="sr-table"><tr><td><a href="{own}">M</a><a href="/details.php?id=1">Example</a></td></tr></table>'.encode(),
+        }
+        for adapter, page in cases.items():
+            with self.subTest(adapter=adapter):
+                item = server.feed(adapter, providers.parse(adapter, page), 5).find("./channel/item")
+                attrs = {a.get("name"): a.get("value") for a in item.findall("{*}attr")}
+                self.assertEqual(attrs["infohash"].lower(), digits)
+                self.assertIn(digits, attrs["magneturl"].lower())
+                self.assertNotIn(" ", attrs["magneturl"])
+        self.assertEqual(server.magnet("Example", own), (own, digits))
+        made, _ = server.magnet("A & B", own.replace("Example", "A B"))
+        self.assertIn("&dn=A%20%26%20B&tr=udp%3A%2F%2F", made)
+
+    def test_what_names_no_torrent_gives_no_link(self):
+        for torrent in (None, "", "1", "0" * 40, "g" * 40, "https://feed.example/1.torrent", "magnet:?dn=Example", "magnet:?xt=urn:btmh:1220"):
+            with self.subTest(torrent=torrent):
+                item = server.feed("one", [providers.Candidate("Example", 4, torrent=torrent)], 5).find("./channel/item")
+                self.assertEqual(item.findall("{*}attr"), [])
+
     def test_document_formats(self):
-        self.assertEqual(providers.parse("knaben", b'{"hits":[{"id":"item-1","title":"Example","bytes":45}]}'), [("Example", 45, None, "item-1", None)])
+        self.assertEqual(providers.parse("knaben", b'{"hits":[{"id":"item-1","title":"Example","bytes":45}]}'), [("Example", 45, None, "item-1", None, None)])
         self.assertEqual(providers.parse("thepiratebay", b'[{"id":"0","name":"No results"}]'), [])
-        self.assertEqual(providers.parse("nyaasi", b'<rss><channel><item><guid>entry-2</guid><title>Example</title><size>1.5 GiB</size></item></channel></rss>'), [("Example", 1610612736, None, "entry-2", None)])
+        self.assertEqual(providers.parse("nyaasi", b'<rss><channel><item><guid>entry-2</guid><title>Example</title><size>1.5 GiB</size></item></channel></rss>'), [("Example", 1610612736, None, "entry-2", None, None)])
         self.assertEqual(providers.parse("yts", b'{"status":"ok","data":{"movie_count":0}}'), [])
         movie = {"title_long": "Example (2020)", "imdb_code": "tt1234567", "torrents": [{"quality": "1080p", "size_bytes": 42}]}
         found = providers.parse("yts", json.dumps({"status": "ok", "data": {"movie_count": 1, "movies": [movie]}}))
-        self.assertEqual(found, [("Example (2020) 1080p YTS", 42, "tt1234567", None, None)])
+        self.assertEqual(found, [("Example (2020) 1080p YTS", 42, "tt1234567", None, None, None)])
         with self.assertRaises(ValueError):
             providers.parse("torrentbyte", b"<html>Sign in</html>")
 

@@ -78,6 +78,7 @@ use crate::policy::conventions::{self as naming, Side, Unsettled};
 use crate::policy::saved::{self, SaveError};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use singularr_core::convention::{PLACEHOLDER_TITLE, is_placeholder_title};
 use singularr_core::decision::Wanted;
 use singularr_core::edition::EditionList;
 use singularr_core::policy::{Lane, Policy};
@@ -1292,6 +1293,24 @@ async fn verify(root: &str, below: &str, files: &[FileRow], listed: bool) -> Ver
     Verified::Same
 }
 
+/// The season's episode titles the catalog knows, without those that are none.
+async fn catalog_titles(
+    pool: &PgPool,
+    tmdb: i64,
+    season: i32,
+) -> Result<HashMap<i32, String>, sqlx::Error> {
+    let rows: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT e.episode_number,e.name FROM episodes e JOIN titles t ON t.id=e.title_id
+         WHERE t.kind='show' AND t.tmdb_id=$1 AND e.season_number=$2 AND e.name !~* $3",
+    )
+    .bind(tmdb)
+    .bind(season)
+    .bind(PLACEHOLDER_TITLE)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// What the import is for, as its record and the catalog give it: the title to match and the
 /// names' facts. A record that cannot be read holds the step.
 async fn title_of(
@@ -1331,9 +1350,24 @@ async fn title_of(
         };
         match records.season(row.tmdb_id, season).await {
             Ok(s) => {
+                // In an episode's first days TMDB often has no title yet, and the catalog does.
+                let known: HashMap<i32, String> = if s
+                    .episodes
+                    .iter()
+                    .any(|e| e.title.as_deref().is_none_or(is_placeholder_title))
+                {
+                    catalog_titles(&deps.pool, row.tmdb_id, season).await?
+                } else {
+                    HashMap::new()
+                };
                 for e in s.episodes {
                     listed.push(e.number);
-                    episode_titles.push((e.number, e.title));
+                    let title = e.title.filter(|t| !t.trim().is_empty());
+                    let title = match title {
+                        Some(t) if !is_placeholder_title(&t) => Some(t),
+                        none => known.get(&e.number).cloned().or(none),
+                    };
+                    episode_titles.push((e.number, title));
                 }
             }
             Err(AppError::Db(e)) => return Err(e),

@@ -259,11 +259,12 @@ pub async fn read_files(
     .map(Some)
 }
 
-/// The part of a library an import has read.
+/// The part of a library an import or a change of its files has read.
 struct Only<'a> {
     /// The names at the top of its folders.
     tops: BTreeSet<String>,
-    /// The files placed: nobody writes to them any more.
+    /// The files placed, renamed or taken away: nobody writes to them any more, and one that is
+    /// not there has left.
     files: &'a [String],
 }
 
@@ -303,7 +304,7 @@ async fn read(
             read,
         });
     }
-    let applied = store::apply(deps, library, places, only.map(|o| &o.tops)).await?;
+    let applied = store::apply(deps, library, places, only).await?;
     for why in &applied.errors {
         tracing::warn!(library = %library.id, why, "a library folder was not read");
     }

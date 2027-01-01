@@ -1002,12 +1002,16 @@ impl From<Vec<ClientDownload>> for ClientListing {
     }
 }
 
-/// A release given to a download client. The client fetches the link itself. The link can carry
-/// an indexer's key: `Debug` leaves it out, and no adapter puts it in an error.
+/// A release given to a download client: its file, or the link the client fetches itself. The link
+/// can carry an indexer's key: `Debug` leaves it out, and no adapter puts it in an error.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AddRelease {
     /// An `http`, `https` or `magnet` address.
     pub url: String,
+    /// The release's own file as Singularr fetched it, a torrent or an NZB: it is handed over in
+    /// the link's place, so the client needs no way to the indexer. `None`: a magnet, or a link
+    /// Singularr could not reach itself.
+    pub file: Option<Vec<u8>>,
     /// The release's name. A usenet job is named by it.
     pub name: String,
     /// The category the client files it under. `None`: the client's default.
@@ -1029,6 +1033,7 @@ impl std::fmt::Debug for AddRelease {
             .field("category", &self.category)
             .field("tags", &self.tags)
             .field("info_hash", &self.info_hash)
+            .field("file", &self.file.as_ref().map(Vec::len))
             .finish_non_exhaustive()
     }
 }
@@ -1090,6 +1095,10 @@ pub trait DownloadClient: Send + Sync {
     /// The client's own categories, by name. `None`: it does not list them.
     async fn categories(&self) -> Result<Option<Vec<String>>, EngineError> {
         Ok(None)
+    }
+    /// Whether the client makes a category it does not have when a release comes with one.
+    fn makes_categories(&self) -> bool {
+        false
     }
     /// Give the client a release to fetch: the `grab` act, sent once. `check` is asked once more
     /// right before the add goes out, after every wait: when it refuses, nothing is sent. An

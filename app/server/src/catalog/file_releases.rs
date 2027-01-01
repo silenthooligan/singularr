@@ -7,7 +7,8 @@ use crate::releases::assess::file_name;
 use sqlx::{AssertSqlSafe, PgConnection};
 use std::collections::HashMap;
 
-/// What is known of a file's release.
+/// What is known of a file's release. `scene_name` is the manager's record of it, else the release
+/// its history names ([`super::origins::keep_names`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
 pub struct Released {
     pub scene_name: Option<String>,
@@ -34,7 +35,10 @@ struct Row {
 /// The releases of the files of the titles in `$1`: from the copies `of` names, else as kept.
 fn known(of: &str) -> String {
     format!(
-        "SELECT DISTINCT ON (x.title_id, x.file) x.title_id, x.file, x.scene_name, x.original_path,
+        "SELECT DISTINCT ON (x.title_id, x.file) x.title_id, x.file,
+                coalesce(nullif(btrim(x.scene_name), ''),
+                         CASE WHEN coalesce(btrim(x.original_path), '') = '' THEN s.release_name END)
+                    AS scene_name, x.original_path,
                 x.quality, x.release_group, coalesce(x.edition, s.made_edition) AS edition,
                 s.edition_set, CASE WHEN x.edition IS NULL THEN s.made_from END AS made_from,
                 x.proper, x.repack

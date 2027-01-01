@@ -170,11 +170,11 @@ const OWN: &[&str] = &[
              WHERE l.changes @> ARRAY[c.id] LIMIT 1) END,
         c.library_id,c.kind,c.tmdb_id,c.title,NULL,NULL,NULL,'{}',NULL,NULL,NULL,NULL,NULL,NULL,NULL,
         NULL,c.bytes,NULL,c.files,jsonb_array_length(c.files),NULL
-     FROM native_file_changes c WHERE c.done_at IS NOT NULL",
+     FROM native_file_changes c WHERE c.done_at IS NOT NULL AND c.action<>'follow'",
     "SELECT 'back-'||c.id,c.undone_at,'restored','person',NULL,c.library_id,c.kind,c.tmdb_id,c.title,
         NULL,NULL,NULL,'{}',NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.action,c.bytes,NULL,c.files,
         jsonb_array_length(c.files),NULL
-     FROM native_file_changes c WHERE c.undone_at IS NOT NULL",
+     FROM native_file_changes c WHERE c.undone_at IS NOT NULL AND c.action<>'follow'",
     "SELECT 'taken-'||x.id,x.created_at,'taken','person',x.manager,x.target,x.kind,NULL,NULL,NULL,NULL,
         NULL,'{}',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,cardinality(x.titles),NULL
      FROM monitoring_transfers x",
