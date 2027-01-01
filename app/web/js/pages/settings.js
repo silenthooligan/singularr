@@ -17,7 +17,7 @@
   const KIND = { movie: 'Movies', show: 'Shows', music: 'Music', homevideo: 'Home videos', video: 'Other videos' };
   const SIGNIN = { plex: 'Plex account', proxy: 'Proxy header', key: 'API key', email: 'Email link' };
   /* The areas a key may be granted, as the API names them. */
-  const AREAS = { all: 'All', acquire: 'Acquire', processing: 'Processing', library: 'Library', settings: 'Settings', stats: 'Statistics', files: 'Library files', requests: 'Requests' };
+  const AREAS = { full: 'Full control', all: 'All', acquire: 'Acquire', processing: 'Processing', library: 'Library', settings: 'Settings', stats: 'Statistics', files: 'Library files', requests: 'Requests' };
   const humanize = k => (k == null || k === '' ? '' : fmt.cap(String(k).replace(/[._-]+/g, ' ')));
   const plural = (n, word) => `${fmt.num(n)} ${word}`;
   const ago = v => (v ? html`<span data-tip="${fmt.datetime(v)}">${fmt.rel(v)}</span>` : html`<span class="faint">Never</span>`);
@@ -1978,10 +1978,13 @@
           </div>` : ''}
         </div>`;
       };
+      /** The two choices that stand for every area. Full control also does what is else the owner's. */
+      const EVERY = ['full', 'all'];
       /** The grants as the form holds them, as `POST /api/v1/keys` takes them. */
       const grantsIn = box => {
-        if ($('[data-area-on="all"]', box)?.checked) return [{ area: 'all' }];
-        return $$('.st-grant', box).filter(r => r.dataset.area !== 'all' && $('[data-area-on]', r).checked).map(r => {
+        const every = EVERY.find(a => $(`[data-area-on="${a}"]`, box)?.checked);
+        if (every) return [{ area: every }];
+        return $$('.st-grant', box).filter(r => !EVERY.includes(r.dataset.area) && $('[data-area-on]', r).checked).map(r => {
           const area = r.dataset.area;
           if ($('[data-mode="only"]', r)?.getAttribute('aria-pressed') !== 'true') return { area };
           const actions = {};
@@ -2004,14 +2007,14 @@
         const box = $('[data-grants]', dlg.el);
         (async () => {
           const areas = (await get('key-grants.json'))?.areas || [];
-          box.innerHTML = String(html`${grantRow({ area: 'all', label: AREAS.all, detail: 'Every area', integrations: [] })}${areas.map(grantRow)}`);
+          box.innerHTML = String(html`${grantRow({ area: 'full', label: AREAS.full, detail: 'Everything you can do here, also moving libraries and connecting services. Not API keys, your sign-in or saved passwords', integrations: [] })}${grantRow({ area: 'all', label: AREAS.all, detail: 'Every area below', integrations: [] })}${areas.map(grantRow)}`);
         })();
-        /* An area on shows its choice of actions; `all` stands for every area. */
+        /* An area on shows its choice of actions; full control and `all` stand for every area. */
         box.addEventListener('change', e => {
           const on = e.target.closest('[data-area-on]'); if (!on) return;
           const row = on.closest('.st-grant');
           const more = $('.st-grant-more', row); if (more) more.hidden = !on.checked;
-          if (on.dataset.areaOn === 'all') for (const r of $$('.st-grant', box)) if (r !== row) { r.toggleAttribute('data-off', on.checked); for (const c of $$('input', r)) c.disabled = on.checked; for (const b of $$('button', r)) b.disabled = on.checked; }
+          if (EVERY.includes(on.dataset.areaOn)) for (const r of $$('.st-grant', box)) if (r !== row) { r.toggleAttribute('data-off', on.checked); for (const c of $$('input', r)) c.disabled = on.checked; for (const b of $$('button', r)) b.disabled = on.checked; }
         });
         box.addEventListener('click', e => {
           const b = e.target.closest('[data-mode]'); if (!b) return;

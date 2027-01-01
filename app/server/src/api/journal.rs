@@ -12,7 +12,7 @@ use super::state::AppState;
 use crate::catalog::store::{self as catalog_store, TitleRef};
 use crate::core::auth::Caller;
 use crate::core::error::AppError;
-use crate::core::model::Event;
+use crate::core::model::{Area, Event};
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::core::units;
@@ -1899,7 +1899,12 @@ async fn journal(
                 vec![caller.actor()]
             }
             Some(id) => vec![match keys.iter().find(|k| k.id == id) {
-                Some(k) => format!("key:{}:{}", k.id, k.name),
+                Some(k) => crate::core::auth::key_actor(
+                    k.id,
+                    &k.name,
+                    k.grants()
+                        .is_some_and(|gs| gs.iter().any(|g| g.area == Area::Full)),
+                ),
                 None => format!("key:{id}:"),
             }],
             None => stored_actors(a),

@@ -1114,7 +1114,7 @@ async fn worker_page(
         );
         match (status, busy) {
             (Ok(status), Ok(busy)) => {
-                let private = if matches!(caller, Caller::Key { .. }) {
+                let private = if !caller.full() {
                     store::recording_files(
                         &state.pool,
                         busy.iter().filter_map(|w| w.file.as_deref()).collect(),
@@ -1182,7 +1182,7 @@ async fn worker_page(
             Err(_) => unread.push("History".to_string()),
         }
     }
-    if matches!(caller, Caller::Key { .. }) {
+    if !caller.full() {
         let paths = queue
             .iter()
             .chain(view.queue.iter())

@@ -29,10 +29,14 @@ A grant covers a whole area, or only the actions you select in it.
 | Library | Folder scans, jobs and home movies |
 | Settings | Settings, integration access, profiles, naming, indexers and notifications |
 | Statistics | Who played what |
+| All | Every area above |
+| Full control | Everything you can do in Singularr, with the exceptions below |
 
 **Library files** and **Requests** are never part of a key made before they existed, unless that key has every area. A service's own access still decides: a key cannot delete a file while the placement worker may not.
 
-Some things stay with the owner whatever a key holds: API keys, the owner's account and sessions, setup, stored passwords, who may use the viewer portal, importing by hand, and confirming a replacement.
+**Full control** is for a program that sets Singularr up or runs it for you. It adds what every other key is refused: setup, adding libraries and moving them over from Radarr and Sonarr, connecting services, who may use the viewer portal, importing by hand, and confirming a replacement. Give it only to something you trust as much as yourself, and revoke the key when the work is done. No key made earlier has it, not even one with every area.
+
+Some things need you, signed in, whatever a key holds: API keys, your account and sessions, stored passwords, notifications on your devices, and resuming after a restore.
 
 ## Find what is wanted, and search for it
 

@@ -586,7 +586,7 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
         title: id,
         library: q.library,
         revision: q.revision,
-        destinations: matches!(caller, crate::core::auth::Caller::Owner { .. }).then(|| {
+        destinations: caller.full().then(|| {
             library
                 .definition
                 .destinations

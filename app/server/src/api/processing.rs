@@ -823,7 +823,7 @@ async fn page(state: &AppState, caller: &Caller) -> AppResult<ProcessingPage> {
     let reading = reading(state, &live);
     let mut open = store::open(pool).await?;
     let mut recent = store::recent_closed(pool, RECENT).await?;
-    let hide = matches!(caller, Caller::Key { .. });
+    let hide = !caller.full();
     let mut services = services(state, &live).await?;
     let private = if hide {
         let paths = services
@@ -952,7 +952,7 @@ async fn list(state: &AppState, caller: &Caller, q: &RunsQuery) -> AppResult<Run
         })?),
     };
     let filter = RunFilter {
-        hide_recordings: matches!(caller, Caller::Key { .. }),
+        hide_recordings: !caller.full(),
         flows: word(&q.flow).map(|f| flow_modes(&state.engines, service.as_deref(), &f)),
         integration: service,
         titles: match word(&q.title) {

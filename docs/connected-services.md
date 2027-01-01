@@ -21,7 +21,7 @@ Radarr, Sonarr, Seerr and Tautulli can stay connected while you move over. None 
 
 ## Connect a subtitle, speech or AI service
 
-Only the owner can do this, on the page:
+On the page, as the owner (an API key with **Full control** can do it too):
 
 1. In **Settings → Integrations** choose the service and select **Connect**.
 2. Fill in its form:

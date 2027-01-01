@@ -128,13 +128,14 @@ pub async fn events_page(pool: &PgPool, q: &EventQuery) -> Result<Page<Event>, A
     Ok(Page::new(items, paging, total))
 }
 
-/// The kinds of subject whose events a caller does not read: for a key,
+/// The kinds of subject whose events a caller does not read: for a key without full control,
 /// [`store::OWNER_ONLY_SUBJECTS`], the one list the list of events and the journal read too. The
-/// keys and the sign-in are the owner's alone, their events too.
+/// keys and the sign-in are the owner's, their events too.
 pub fn hidden_for(caller: &Caller) -> &'static [&'static str] {
-    match caller {
-        Caller::Key { .. } => store::OWNER_ONLY_SUBJECTS,
-        Caller::Owner { .. } => &[],
+    if caller.full() {
+        &[]
+    } else {
+        store::OWNER_ONLY_SUBJECTS
     }
 }
 
@@ -219,8 +220,8 @@ fn frame(e: &Event) -> SseEvent {
 
 /// The journal as it happens (Server-Sent Events). Each event carries its journal id as
 /// the SSE id, its kind as the SSE event name and the journal entry as JSON data. A client
-/// that reconnects with `Last-Event-ID` gets everything it missed first. Only the owner can
-/// read API key and owner sign-in events.
+/// that reconnects with `Last-Event-ID` gets everything it missed first. Only the owner, or a key
+/// with `full`, can read API key and owner sign-in events.
 #[utoipa::path(get, path = "/api/v1/events/stream", tag = "journal", params(StreamQuery,
         ("Last-Event-ID" = Option<i64>, Header, description = "The id of the last event the client saw")),
     responses((status = 200, description = "An event stream", content_type = "text/event-stream", body = String), (status = 401, body = ProblemDoc)))]
@@ -232,8 +233,8 @@ async fn events_stream(
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let hidden = hidden_for(&caller);
     let key_id = match &caller {
-        Caller::Owner { .. } => None,
-        Caller::Key { id, .. } => Some(*id),
+        Caller::Key { id, .. } if !caller.full() => Some(*id),
+        _ => None,
     };
     let resume = headers
         .get("last-event-id")
@@ -314,9 +315,10 @@ async fn keys_list(
 }
 
 /// Create an API key with its grants: areas (`acquire`, `processing`, `library`, `files`, `requests`, `settings`,
-/// `stats`, or `all`), each whole or narrowed to listed actions of its integrations and of
-/// Singularr itself (`GET /api/v1/keys/grants`). The key reads whatever its grants. The secret
-/// is in this answer and nowhere else.
+/// `stats`), each whole or narrowed to listed actions of its integrations and of Singularr itself
+/// (`GET /api/v1/keys/grants`); `all` for every area; or `full` for what the owner can do, except
+/// keys, the sign-in and stored passwords. The key reads whatever its grants. The secret is in
+/// this answer and nowhere else.
 #[utoipa::path(post, path = "/api/v1/keys", tag = "keys", request_body = NewApiKey,
     responses((status = 201, body = CreatedApiKey), (status = 400, description = "A name or a grant is wrong: an area, an integration or an action it does not offer", body = ProblemDoc), (status = 403, description = "A key: the keys are the owner's alone", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn keys_create(
@@ -324,7 +326,7 @@ async fn keys_create(
     State(state): State<PlatformState>,
     ApiJson(new): ApiJson<NewApiKey>,
 ) -> Result<(StatusCode, Json<CreatedApiKey>), AppError> {
-    caller.owner_only("API keys")?;
+    caller.signed_in("API keys")?;
     let grantable = state.report.grantable();
     let created = auth::create_key(&state.pool, &state.journal, &caller, &new, &grantable).await?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -349,7 +351,7 @@ async fn keys_revoke(
     State(state): State<PlatformState>,
     ApiPath(id): ApiPath<i64>,
 ) -> ApiResult<ApiKeyInfo> {
-    caller.owner_only("API keys")?;
+    caller.signed_in("API keys")?;
     Ok(Json(
         auth::revoke_key(&state.pool, &state.journal, &caller, id).await?,
     ))
@@ -692,6 +694,30 @@ mod tests {
                 .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
                 .unwrap();
             req.extensions_mut().insert(everything.clone());
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        // Full control makes and revokes no key either.
+        let full = Caller::Key {
+            id: 2,
+            name: "full".into(),
+            grants: vec![Grant::whole(Area::Full)],
+        };
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/v1/keys",
+                r#"{"name": "wider", "grants": [{"area": "full"}]}"#,
+            ),
+            ("DELETE", "/api/v1/keys/1", ""),
+        ] {
+            let mut req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut().insert(full.clone());
             let res = app.clone().oneshot(req).await.unwrap();
             assert_eq!(res.status(), StatusCode::FORBIDDEN, "{method} {path}");
         }

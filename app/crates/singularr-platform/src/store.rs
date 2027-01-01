@@ -110,8 +110,8 @@ pub async fn append_events(
 }
 
 /// The kinds of subject whose events only the owner reads: the keys' (`key_created`,
-/// `key_revoked`) and the owner's sign-in (the account and its codes, the sessions). A key reads
-/// none of them, in the list of events, the journal or the stream (`api::hidden_for`).
+/// `key_revoked`) and the owner's sign-in (the account and its codes, the sessions). A key without
+/// full control reads none of them, in the list of events, the journal or the stream (`api::hidden_for`).
 pub const OWNER_ONLY_SUBJECTS: &[&str] = &[
     "key",
     "owner_account",
@@ -125,7 +125,7 @@ pub const OWNER_ONLY_SUBJECTS: &[&str] = &[
 /// Project before filtering, counting or ordering, so a search cannot recover an audit
 /// identity that the response would hide.
 fn events_from(qb: &mut QueryBuilder<Postgres>, caller: Option<&super::auth::Caller>) {
-    let Some(caller @ super::auth::Caller::Key { id, .. }) = caller else {
+    let Some(caller @ super::auth::Caller::Key { id, .. }) = caller.filter(|c| !c.full()) else {
         qb.push(" FROM events");
         return;
     };
@@ -374,15 +374,12 @@ impl ApiKeyRow {
     }
 
     /// Its grants. `None` when they do not read as grants (an area of a later version, a hand
-    /// edit) or name `all` with actions, which no key is made with: such a key is refused every
+    /// edit) or name `all` or `full` with actions, which no key is made with: such a key is refused every
     /// route.
     pub fn grants(&self) -> Option<Vec<Grant>> {
         serde_json::from_value::<Vec<Grant>>(self.grants.clone())
             .ok()
-            .filter(|gs| {
-                !gs.iter()
-                    .any(|g| g.area == Area::All && g.actions.is_some())
-            })
+            .filter(|gs| !gs.iter().any(|g| g.area.every() && g.actions.is_some()))
     }
 
     pub fn info(&self) -> ApiKeyInfo {

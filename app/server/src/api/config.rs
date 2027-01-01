@@ -1320,7 +1320,7 @@ async fn people(
             });
         }
     }
-    // The keys are the owner's alone: listed to the owner, to no key.
+    // The keys are listed to the owner and to a key with full control, to no other.
     let keys = if caller.owner_only("API keys").is_ok() {
         auth::list_keys(&state.pool).await?
     } else {
@@ -1650,7 +1650,7 @@ fn credential_response(
     headers: &axum::http::HeaderMap,
     field: &str,
 ) -> AppResult<Response> {
-    caller.owner_only("Reading a service credential")?;
+    caller.signed_in("Reading a service credential")?;
     if !headers
         .get("sec-fetch-site")
         .is_some_and(|site| site == "same-origin")

@@ -178,7 +178,7 @@ fn changed() -> AppError {
 }
 
 pub(super) fn owner(actor: &str) -> AppResult<()> {
-    if actor.starts_with("user:") {
+    if crate::core::auth::acts_as_owner(actor) {
         return Ok(());
     }
     Err(AppError::Forbidden(

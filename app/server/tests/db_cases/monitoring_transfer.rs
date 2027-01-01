@@ -157,6 +157,60 @@ async fn preview_is_bound_to_the_source_local_choices_and_a_single_reversible_ba
     submit(&app, &body, StatusCode::CONFLICT).await;
 }
 
+/// A program moves a library over as the owner does, with a key of full control; the journal names
+/// the key. One with every area is refused (above).
+#[tokio::test]
+async fn a_key_with_full_control_moves_titles_and_brings_them_back() {
+    let Some(db) = TestDb::new("watch_key").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    transport.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/movie"),
+        200,
+        &json!([{"id":10,"tmdbId":510,"monitored":true},{"id":20,"tmdbId":511,"monitored":false}])
+            .to_string(),
+    );
+    let (key, _) = granted(
+        &state_on(&db.pool, Journal::new(), &[], Recorded::new()),
+        "Setup",
+        vec![Grant::whole(Area::Full)],
+    )
+    .await;
+    let send = async |body: &Value| {
+        let (code, _, value) = call(
+            &app,
+            "POST",
+            PATH,
+            &[("authorization", key.as_str())],
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body} {value}");
+        value
+    };
+    let mut body = json!({"target":"films","manager":"radarr","titles":[10,20]});
+    let plan = send(&body).await;
+    body["confirm"] = plan["revision"].clone();
+    body["importerPaused"] = json!(true);
+    let received = send(&body).await;
+    let mut undo = json!({"target":"films","restore":received["receipt"]});
+    undo["confirm"] = send(&undo).await["revision"].clone();
+    undo["importerPaused"] = json!(true);
+    send(&undo).await;
+    let actors: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT actor FROM events WHERE kind LIKE 'monitoring_%' ORDER BY 1",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        actors.len() == 1 && actors[0].starts_with("key:") && actors[0].ends_with("+full:Setup"),
+        "{actors:?}"
+    );
+}
+
 #[tokio::test]
 async fn episodes_require_complete_identity_and_later_changes_block_recovery() {
     let Some(db) = TestDb::new("watch_episode").await else {

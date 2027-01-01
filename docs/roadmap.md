@@ -96,7 +96,7 @@ The milestone also includes the existing processing, metadata and platform work.
 Singularr takes over each job separately. Run Singularr beside an existing setup and retire one app at
 a time.
 
-| Job | Available in 0.4.4 | Next checks |
+| Job | Available in 0.4.5 | Next checks |
 |---|---|---|
 | Catalog and playback | Libraries, episode files, sessions and play history of Plex, Jellyfin and Emby. Editions with a profile and upgrades of their own. Shows TMDB does not list | A match corrected by hand, more layouts, a real Emby server, notifications on playback |
 | Quality | Profile editor, a profile for one title, format and list weights, release comparison, automatic upgrades within a daily limit | Verify more release names against owner expectations |

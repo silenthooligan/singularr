@@ -9,6 +9,7 @@ use super::{
     title_of, verify,
 };
 use crate::catalog::cuts;
+use crate::core::auth::acts_as_owner;
 use crate::core::error::{AppError, AppResult};
 use crate::core::outbox::{Act, NewAct};
 use crate::engines::access::{PLACE, PLACEMENT, REPLACE_IMPORT};
@@ -362,7 +363,7 @@ pub async fn review(
     ask: UpgradeAsk,
     actor: &str,
 ) -> AppResult<UpgradeReview> {
-    if !actor.starts_with("user:") {
+    if !acts_as_owner(actor) {
         return Err(AppError::Forbidden(
             "Only the owner can replace an imported file.".into(),
         ));
@@ -493,7 +494,7 @@ pub(super) async fn before_send(
     intent: &Placement,
 ) -> AppResult<sqlx::Transaction<'static, sqlx::Postgres>> {
     if act.action != REPLACE_IMPORT
-        || !act.actor.starts_with("user:")
+        || !acts_as_owner(&act.actor)
         || intent.mode != Destination::Replace
         || intent.expected.is_none()
         || intent.folders != 0

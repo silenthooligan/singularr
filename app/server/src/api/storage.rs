@@ -61,7 +61,7 @@ async fn preflight(
             )
         })
     );
-    if matches!(caller, crate::core::auth::Caller::Owner { .. }) {
+    if caller.full() {
         state.engines.preflight.record(at, &workspace, &connected);
     }
     let report = storage::assess(path, query.required_bytes, workspace, connected);

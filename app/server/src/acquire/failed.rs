@@ -991,7 +991,7 @@ pub async fn retry_of(pool: &PgPool, f: &Failure, worker: &str) -> Result<Retry,
     let owner = if actor == worker {
         owner_retry
     } else {
-        actor.starts_with("user:")
+        crate::core::auth::acts_as_owner(&actor)
     };
     Ok(Retry {
         failure: f.id,

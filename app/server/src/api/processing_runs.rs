@@ -1754,7 +1754,7 @@ pub(super) async fn detail(
             crate::processing::controller_acts::RECORD_REMOVE,
         );
     let retry_access = changes
-        && (!matches!(caller, Caller::Key { .. })
+        && (caller.full()
             || !eligible
             || blocked
             || (retry_worker_grants(caller, run).is_ok()
@@ -2166,7 +2166,7 @@ pub struct RetainedView {
 async fn queue(state: &AppState, caller: &Caller) -> AppResult<QueueView> {
     let q = QueueSettings::of(&state.settings);
     let mut open = store::controller_open(&state.pool).await?;
-    if matches!(caller, Caller::Key { .. }) {
+    if !caller.full() {
         open.retain(|r| !r.recording);
     }
     let workers = match controller_worker(state, None) {
@@ -2393,7 +2393,7 @@ async fn processing_retry(
     if run.recording {
         caller.owner_only("Managing a recording run")?;
     }
-    if matches!(&caller, Caller::Key { .. }) {
+    if !caller.full() {
         retry_worker_grants(&caller, &run)?;
         let stored = store::papers(&state.pool, &id).await?.and_then(|p| p.plan);
         retry_plan_grants(&caller, stored.as_ref())?;

@@ -429,7 +429,7 @@ pub(crate) async fn check_with(
     if request.processing {
         caller.may(Need::read(Area::Processing))?;
     }
-    let owner = matches!(caller, Caller::Owner { .. });
+    let owner = caller.full();
     if request.import.is_some() && !owner {
         return Err(AppError::Forbidden(
             "Only the owner can inspect a delivery.".into(),

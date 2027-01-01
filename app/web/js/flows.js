@@ -26,7 +26,7 @@
   /** Who saved or applied: a person by address, an API key by its name (`key:<id>:<name>`), a file by its name. */
   const byWho = a => {
     const t = String(a || '');
-    const key = /^key:(?:\d+:)?(.+)$/.exec(t);
+    const key = /^key:(?:\d+(?:\+full)?:)?(.+)$/.exec(t);
     return key ? `${key[1]} (API key)` : t.replace(/^(user|file):/, '');
   };
   const clone = v => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));

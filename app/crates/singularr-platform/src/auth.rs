@@ -9,8 +9,9 @@
 //!   `SINGULARR_OWNER_EMAILS`. The owner may do everything.
 //! - A program: `Authorization: Bearer mq_<key>`. Keys are stored as a SHA-256 hash and
 //!   compared in constant time. A key reads; its grants, chosen when the owner made it, say
-//!   what more it may do ([`Caller::may`]). A key never makes, widens or revokes a key
-//!   ([`Caller::owner_only`]).
+//!   what more it may do ([`Caller::may`]). One with full control does what the owner does
+//!   ([`Caller::owner_only`]), but no key makes, widens or revokes a key, or reaches the owner's
+//!   sign-in ([`Caller::signed_in`]).
 
 use super::error::AppError;
 use super::identity::{Allowlist, IDENTITY_HEADERS};
@@ -82,23 +83,41 @@ impl Caller {
         }))
     }
 
-    /// What is the owner's alone: the keys (a key never makes, widens or revokes a key) and who
-    /// the owners are. 403 for every key, whatever its grants.
+    /// The owner, or a key the owner gave full control: it sees and does what the owner does.
+    pub fn full(&self) -> bool {
+        match self {
+            Caller::Owner { .. } => true,
+            Caller::Key { grants, .. } => grants.iter().any(|g| g.area == Area::Full),
+        }
+    }
+
+    /// What is the owner's: no area holds it, `all` neither. 403 for every key but one with full
+    /// control.
     pub fn owner_only(&self, what: &str) -> Result<(), AppError> {
+        if self.full() {
+            return Ok(());
+        }
+        Err(AppError::Forbidden(format!(
+            "{what} are the owner's alone, or a key's with full control."
+        )))
+    }
+
+    /// What no key does, full control or not, so a key that leaks can always be stopped: making,
+    /// widening and revoking keys, the owner's sign-in, reading a stored password.
+    pub fn signed_in(&self, what: &str) -> Result<(), AppError> {
         match self {
             Caller::Owner { .. } => Ok(()),
             Caller::Key { .. } => Err(AppError::Forbidden(format!(
-                "{what} are the owner's alone: a key never makes, widens or revokes a key."
+                "{what} are the signed-in owner's alone: a key never makes, widens or revokes a key."
             ))),
         }
     }
 
-    /// The journal's `actor` for something this caller did: `user:<address>`, or
-    /// `key:<id>:<name>`.
+    /// The journal's `actor` for something this caller did: `user:<address>`, or [`key_actor`].
     pub fn actor(&self) -> String {
         match self {
             Caller::Owner { email } => format!("user:{email}"),
-            Caller::Key { id, name, .. } => format!("key:{id}:{name}"),
+            Caller::Key { id, name, .. } => key_actor(*id, name, self.full()),
         }
     }
 
@@ -118,12 +137,35 @@ impl Caller {
     }
 }
 
+/// After a key's id in an actor: the key has full control. A key's grants never change, so what it
+/// did stays told from what a narrower key did, also once it is revoked.
+const FULL: &str = "+full";
+
+/// The actor of a key: `key:<id>:<name>`, `key:<id>+full:<name>` for one with full control.
+pub fn key_actor(id: i64, name: &str, full: bool) -> String {
+    format!("key:{id}{}:{name}", if full { FULL } else { "" })
+}
+
+/// Whether what this actor did counts as the owner's: the owner signed in, or a key with full
+/// control. The id comes first, so no key's name makes it one.
+pub fn acts_as_owner(actor: &str) -> bool {
+    actor.starts_with("user:")
+        || actor
+            .strip_prefix("key:")
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(id, _)| id.strip_suffix(FULL))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The key and the name an actor of [`Caller::actor`] names: `key:12:Home Assistant` is key 12,
 /// `Home Assistant`. An actor of a key made before keys carried their id (`key:<name>`) names
 /// the name alone.
 pub fn key_of_actor(actor: &str) -> Option<(Option<i64>, &str)> {
     let rest = actor.strip_prefix("key:")?;
-    match rest.split_once(':') {
+    let named = rest
+        .split_once(':')
+        .map(|(id, name)| (id.strip_suffix(FULL).unwrap_or(id), name));
+    match named {
         Some((id, name)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
             Some((id.parse().ok(), name))
         }
@@ -133,7 +175,9 @@ pub fn key_of_actor(actor: &str) -> Option<(Option<i64>, &str)> {
 
 /// Public audit identities for a delegated reader. Stored records keep their original actor.
 pub fn visible_actor<'a>(caller: &Caller, actor: &'a str) -> &'a str {
-    if let Caller::Key { id, .. } = caller {
+    if let Caller::Key { id, .. } = caller
+        && !caller.full()
+    {
         if actor.starts_with("user:") && !caller.allows(Need::read(Area::Settings)) {
             return "user:Owner";
         }
@@ -328,7 +372,7 @@ pub async fn identify(
     }
 }
 
-/// Create a key: the owner's alone. It reads, and may do what its grants cover: each grant is
+/// Create a key: the signed-in owner's alone. It reads, and may do what its grants cover: each grant is
 /// held to what `grantable` offers in its area. The secret is returned once and only its hash is
 /// stored.
 pub async fn create_key(
@@ -338,7 +382,7 @@ pub async fn create_key(
     new: &super::model::NewApiKey,
     grantable: &[GrantableArea],
 ) -> Result<super::model::CreatedApiKey, AppError> {
-    caller.owner_only("API keys")?;
+    caller.signed_in("API keys")?;
     let name = new.name.trim();
     if name.is_empty() || name.len() > 80 {
         return Err(AppError::bad_request(
@@ -373,14 +417,14 @@ pub async fn create_key(
     })
 }
 
-/// Revoke a key: the owner's alone. It stops working at once and stays listed as revoked.
+/// Revoke a key: the signed-in owner's alone. It stops working at once and stays listed as revoked.
 pub async fn revoke_key(
     pool: &PgPool,
     journal: &super::journal::Journal,
     caller: &Caller,
     id: i64,
 ) -> Result<super::model::ApiKeyInfo, AppError> {
-    caller.owner_only("API keys")?;
+    caller.signed_in("API keys")?;
     let mut tx = journal.begin(pool).await?;
     let row = store::revoke_api_key(tx.conn(), id)
         .await?
@@ -590,15 +634,36 @@ mod tests {
             grants: vec![Grant::whole(Area::All)],
         };
         assert!(everything.may(pause).is_ok());
-        // No grant makes a key the owner of the keys.
+        // Every area is not full control, and no grant makes a key the owner of the keys.
+        assert!(!everything.full());
         assert!(matches!(
-            everything.owner_only("API keys"),
+            everything.owner_only("Installation setup"),
             Err(AppError::Forbidden(_))
         ));
+        let full = Caller::Key {
+            id: 4,
+            name: "setup".into(),
+            grants: vec![Grant::whole(Area::Full)],
+        };
+        assert!(full.full() && full.may(pause).is_ok());
+        assert!(full.owner_only("Installation setup").is_ok());
+        for key in [&everything, &full] {
+            assert!(matches!(
+                key.signed_in("API keys"),
+                Err(AppError::Forbidden(_))
+            ));
+        }
+        assert_eq!(
+            visible_actor(&full, "user:owner@example.com"),
+            "user:owner@example.com"
+        );
+        assert_eq!(visible_actor(&full, "key:3:everything"), "key:3:everything");
+        assert_eq!(visible_actor(&everything, "key:4:setup"), "key:API key");
         let owner = Caller::Owner {
             email: "owner@example.com".into(),
         };
         assert!(owner.may(pause).is_ok() && owner.owner_only("API keys").is_ok());
+        assert!(owner.signed_in("API keys").is_ok() && owner.full());
         assert_eq!(owner.whoami().grants, vec![Grant::whole(Area::All)]);
         assert_eq!(owner.actor(), "user:owner@example.com");
         assert_eq!(pauser.actor(), "key:2:Home Assistant");
@@ -609,5 +674,19 @@ mod tests {
         assert_eq!(key_of_actor("key:dashboard"), Some((None, "dashboard")));
         assert_eq!(key_of_actor("key:12:a:b"), Some((Some(12), "a:b")));
         assert_eq!(key_of_actor("user:owner@example.com"), None);
+        assert_eq!(full.actor(), "key:4+full:setup");
+        assert_eq!(key_of_actor(&full.actor()), Some((Some(4), "setup")));
+        assert!(acts_as_owner(&owner.actor()) && acts_as_owner(&full.actor()));
+        for other in [
+            pauser.actor().as_str(),
+            "key:2:x+full:y",
+            "key:+full:x",
+            "key:a+full:x",
+            "key:setup+full",
+            "sync:test",
+            "policy",
+        ] {
+            assert!(!acts_as_owner(other), "{other}");
+        }
     }
 }
