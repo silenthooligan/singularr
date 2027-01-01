@@ -1638,7 +1638,8 @@ impl Notifier {
         self.dispatch_at(describe, Utc::now()).await
     }
 
-    /// [`Notifier::dispatch`] with the time the channels' quiet hours are judged at.
+    /// [`Notifier::dispatch`] at a given time: the channels' quiet hours are judged at it, and
+    /// what goes at once is due from it.
     pub async fn dispatch_at(
         &self,
         describe: &dyn Describe,
@@ -1747,7 +1748,7 @@ impl Notifier {
                     }
                 }
                 store::insert_held(&mut tx, &held).await?;
-                let added = store::insert_deliveries(&mut tx, &rows, Utc::now()).await?;
+                let added = store::insert_deliveries(&mut tx, &rows, now).await?;
                 store::advance(&mut tx, &ids, last).await?;
                 tx.commit().await?;
                 Ok(added)
