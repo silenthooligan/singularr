@@ -758,7 +758,7 @@
           {
             "name": "file",
             "in": "query",
-            "description": "One of a movie's files, by its `path`, and the edition it is to be, by key or name: the\nreview shows the file as that edition. Both, or neither.",
+            "description": "One of a movie's files, by its `path`, and the edition it is to be, by key or name: the\nreview shows the file as that edition. Or one of a show's files, and the first and the last\nof the episodes it holds.",
             "required": false,
             "schema": {
               "type": "string"
@@ -770,6 +770,24 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "firstEpisode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "lastEpisode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
             }
           }
         ],
@@ -34751,6 +34769,17 @@
           "library": {
             "type": "string"
           },
+          "likely": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EpisodeSpan",
+                "description": "The episodes the file holds going by its length, where its name says fewer."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "manager": {
             "type": [
               "string",
@@ -35081,6 +35110,25 @@
             "format": "int32"
           }
         }
+      },
+      "EpisodeSpan": {
+        "type": "object",
+        "description": "Episodes of a season in a row, from the first to the last of a file that holds them.",
+        "required": [
+          "first",
+          "last"
+        ],
+        "properties": {
+          "first": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "last": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "additionalProperties": false
       },
       "EpisodeState": {
         "type": "string",
@@ -42449,6 +42497,7 @@
           "tmdb",
           "title",
           "seasons",
+          "episodes",
           "folders",
           "files",
           "others",
@@ -42467,6 +42516,14 @@
           "canRename": {
             "type": "boolean",
             "description": "The placement worker may rename, and delete."
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "The episodes the season lists, by number. Empty for a movie, or when it could not be read."
           },
           "files": {
             "type": "array",
@@ -56337,6 +56394,17 @@
               "null"
             ],
             "description": "Of a rename: the edition the owner gives a movie's file, as the review was asked with it."
+          },
+          "episodes": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EpisodeSpan",
+                "description": "Of a rename: the episodes the owner says a show's file holds, as the review was asked with them."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "path": {
             "type": "string",

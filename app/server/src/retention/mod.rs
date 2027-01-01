@@ -30,7 +30,6 @@ use crate::plays::service::{WHOLE_AT, followed};
 use crate::workflows::Runtime;
 use chrono::{DateTime, NaiveDate, Utc};
 use singularr_sdk::kinds::MediaServer;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -299,7 +298,7 @@ async fn remove(deps: &ImportDeps, library: &Saved, of: &Leaving) -> Result<Vec<
         kind,
         of.tmdb_id,
         of.season,
-        &HashMap::new(),
+        &changes::Given::default(),
     )
     .await
     .map_err(said)?;
@@ -326,6 +325,7 @@ async fn remove(deps: &ImportDeps, library: &Saved, of: &Leaving) -> Result<Vec<
                 path: f.path,
                 review: f.review,
                 edition: None,
+                episodes: None,
             })
             .collect(),
         folder: None,

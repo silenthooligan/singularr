@@ -800,6 +800,15 @@ pub struct PlayPerson {
     pub server: Option<String>,
 }
 
+/// Episodes of a season in a row, from the first to the last of a file that holds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct EpisodeSpan {
+    pub first: i32,
+    pub last: i32,
+}
+
 /// The file of an episode in the library.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
@@ -837,6 +846,9 @@ pub struct EpisodeFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
     pub file_name: String,
+    /// The episodes the file holds going by its length, where its name says fewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub likely: Option<EpisodeSpan>,
     #[serde(default)]
     pub subs: Vec<String>,
     pub formats: Vec<String>,

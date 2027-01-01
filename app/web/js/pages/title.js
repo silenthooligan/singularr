@@ -1067,7 +1067,8 @@
 
   const previewButton = hasFiles => MQ.live && hasFiles ? html`<button type="button" class="mq-btn mq-btn--sm" data-rename-preview>Preview names</button>` : '';
   /* Renamed or deleted from here in the libraries Singularr manages: a title they hold, or held. */
-  const filesButton = t => (MQ.live && MQ.caller?.kind === 'owner' && monitors(t)
+  const changesFiles = t => MQ.live && MQ.caller?.kind === 'owner' && monitors(t);
+  const filesButton = t => (changesFiles(t)
     ? html`<button type="button" class="mq-btn mq-btn--sm" data-title-files>Rename, move or delete</button>` : '');
 
   /* The server checks neighbors across the title before we filter, so selecting
@@ -1372,6 +1373,12 @@
     };
     /* A season's or an episode's Monitored switch in the chosen Native library, with the state it reads there. */
     const monCell = (s, x, scope, label) => html`<span class="mq-mon-cell">${monitorSwitch(monLibrary().id, scope, x.monitored, label)}${monitorState(x, true)}</span>`;
+    /* A file that runs as long as several episodes, under the first of them, with the way to say so. */
+    const holdsLine = (s, e) => {
+      const l = e.file?.likely;
+      if (!l || l.first !== e.number) return '';
+      return html`<small class="mq-ep-holds">Runs as long as ${MQ.episodeSpan(s.number, l)}${changesFiles(t) ? html` <button type="button" class="mq-link" data-holds="${s.number}:${l.first}:${l.last}">Set episodes</button>` : ''}</small>`;
+    };
     const episodeRow = (s, e) => {
       const st = stateOfEp(e); const on = picked.has(keyOf(s.number, e.number));
       const me = e.placeholder ? null : monEpisode(s.number, e.number);
@@ -1379,7 +1386,7 @@
         <td class="c-check"><input type="checkbox" class="mq-check" data-ep aria-label="Select episode ${e.number}"${raw(on ? ' checked' : '')}></td>
         <td class="m-main"><span class="mq-ep"><span><b><button type="button" data-episode-open><span class="mq-episode-number">${fmt.ep(s.number, e.number)}</span> ${e.title || `Episode ${e.number}`}</button></b>
           <small>${[fmt.date(e.airDate, true), e.runtime ? `${e.runtime} min` : ''].filter(Boolean).join(' · ')}</small>
-          ${e.file?.fileName ? copyableName(e.file.fileName, html`<small class="mono mq-ep-file" title="${e.file.fileName}">${filenameText(e.file.fileName)}</small>`) : ''}${e.file && matchMedia('(min-width: 901px)').matches ? html`<small class="mq-copy-context">${[...new Set([e.file.library, sourceWord(t, e.file), e.file.scoringProfile || e.file.profile].filter(Boolean))].join(' · ')}</small>` : ''}${e.file ? subtitleLine(e.file) : ''}</span></span></td>
+          ${e.file?.fileName ? copyableName(e.file.fileName, html`<small class="mono mq-ep-file" title="${e.file.fileName}">${filenameText(e.file.fileName)}</small>`) : ''}${e.file && matchMedia('(min-width: 901px)').matches ? html`<small class="mq-copy-context">${[...new Set([e.file.library, sourceWord(t, e.file), e.file.scoringProfile || e.file.profile].filter(Boolean))].join(' · ')}</small>` : ''}${e.file ? subtitleLine(e.file) : ''}${holdsLine(s, e)}</span></span></td>
         <td class="m-side">${me ? monCell(s, me, { season: s.number, episode: e.number }, `${fmt.ep(s.number, e.number)} monitored`) : st ? MQ.stateDot(st) : ''}${procMark(t, s.number, e.number)}</td>
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
@@ -1816,8 +1823,8 @@
         if (manager && manager.id === e.currentTarget.dataset.radarrFolder) MQ.managerFolders(manager.id,'movie',Number(id.slice(6)));
       });
       $('[data-rename-preview]', root)?.addEventListener('click', () => previewNames(t));
-      const openFiles = library => MQ.titleFiles({ kind, tmdb: Number(t.id.replace(/^\D+/, '')), title: t.title, editions: mon.view?.editions,
-        libraries: monitorLibraries(), library: library || chosen || mon.library, season: show && MQ.hash.get('season') ? Number(MQ.hash.get('season')) : null });
+      const openFiles = (library, more = {}) => MQ.titleFiles({ kind, tmdb: Number(t.id.replace(/^\D+/, '')), title: t.title, editions: mon.view?.editions,
+        libraries: monitorLibraries(), library: library || chosen || mon.library, season: show && MQ.hash.get('season') ? Number(MQ.hash.get('season')) : null, ...more });
       $('[data-title-files]', root)?.addEventListener('click', () => openFiles());
       wireMonitoring(t, root);
       wireFailed(t, root);
@@ -1852,6 +1859,8 @@
         if (drops) { cutDrop(drops); return; }
         const fix = e.target.closest('[data-cut-fix]');
         if (fix) { if (fix.getAttribute('aria-disabled') !== 'true') openFiles(fix.dataset.cutFix); return; }
+        const holds = e.target.closest('[data-holds]');
+        if (holds) { const [season, first, last] = holds.dataset.holds.split(':').map(Number); openFiles(null, { season, holds: { first, last } }); return; }
         const search = e.target.closest('[data-title-search="title"]');
         if (search) { runSearch(search, t, titleScope(t)); return; }
         const all = e.target.closest('[data-castall]');

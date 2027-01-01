@@ -1,8 +1,9 @@
 //! The files of a title in a Native library: what is on disk, a rename, a deletion or a move the
 //! owner confirms, what became of each, and the removal of a subtitle Singularr wrote. The owner's alone.
 use super::*;
-use crate::import::changes::{self, ChangedFile, FileChangeAsk, GOES_AT, LibraryFiles};
+use crate::import::changes::{self, ChangedFile, FileChangeAsk, GOES_AT, Given, LibraryFiles};
 use crate::import::subtitles;
+use crate::metadata::record::EpisodeSpan;
 
 const PAGE: i64 = 25;
 
@@ -16,9 +17,12 @@ pub(super) struct FilesQuery {
     /// A show's season. Left out: the first one with a file.
     season: Option<i32>,
     /// One of a movie's files, by its `path`, and the edition it is to be, by key or name: the
-    /// review shows the file as that edition. Both, or neither.
+    /// review shows the file as that edition. Or one of a show's files, and the first and the last
+    /// of the episodes it holds.
     file: Option<String>,
     edition: Option<String>,
+    first_episode: Option<i32>,
+    last_episode: Option<i32>,
 }
 
 /// A title's files in a Native library as they are on disk now, each with the name the naming
@@ -34,12 +38,19 @@ pub(super) async fn read(
     ApiQuery(q): ApiQuery<FilesQuery>,
 ) -> AppResult<impl IntoResponse> {
     let deps = crate::api::imports::deps(&s)?;
-    let named = match (&q.file, &q.edition) {
-        (Some(file), Some(edition)) => vec![(file.as_str(), edition.as_str())],
-        (None, None) => Vec::new(),
-        _ => return Err(AppError::bad_request("Name a file and its edition.")),
-    };
-    let given = changes::given(&deps, q.kind, &named)?;
+    let mut given = Given::default();
+    match (&q.file, &q.edition, q.first_episode, q.last_episode) {
+        (Some(file), Some(edition), None, None) => given.edition(&deps, q.kind, file, edition)?,
+        (Some(file), None, Some(first), Some(last)) => {
+            given.holds(q.kind, file, EpisodeSpan { first, last })?;
+        }
+        (None, None, None, None) => {}
+        _ => {
+            return Err(AppError::bad_request(
+                "Name a file and its edition, or its first and last episode.",
+            ));
+        }
+    }
     let files = changes::read(&deps, &id, q.kind, q.tmdb, q.season, &given).await?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(files)))
 }

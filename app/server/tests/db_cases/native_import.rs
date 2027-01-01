@@ -79,6 +79,29 @@ pub(super) fn video(path: &Path) {
     std::fs::copy(template().unwrap(), path).unwrap();
 }
 
+/// A video at `path` that runs so many minutes.
+pub(super) fn long_video(path: &Path, minutes: u32) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let seconds = minutes * 60;
+    let made = std::process::Command::new(FFMPEG)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("color=size=64x64:rate=1:duration={seconds}"))
+        .args(["-c:v", "ffv1"])
+        .arg(path)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(made.success(), "ffmpeg made the long video");
+}
+
 /// A file of these bytes at `path`, its folders made.
 pub(super) fn write(path: &Path, bytes: &[u8]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

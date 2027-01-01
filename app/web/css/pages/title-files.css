@@ -23,6 +23,8 @@
   .tf-edition { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-start: 8px; min-inline-size: 0; color: var(--text-2); font-size: var(--fs-sm); }
   .tf-edition select { min-inline-size: 0; max-inline-size: 100%; }
   .tf-edition .mq-input { inline-size: 200px; }
+  .tf-edition label { display: flex; align-items: center; gap: 8px; }
+  .mq-ep small.mq-ep-holds { color: var(--warn); max-inline-size: none; white-space: normal; }
   .tf .tf-off { margin-block-start: 6px; color: var(--warn); }
   .tf-access { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
   .tf-stop { display: flex; align-items: flex-start; gap: 10px; inline-size: fit-content; }

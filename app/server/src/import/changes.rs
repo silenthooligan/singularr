@@ -10,6 +10,8 @@
 //! - **An edition given by hand**: a movie's file is named as the edition the owner says it is. The
 //!   edition is kept with the file's record ([`file_releases::set_edition`]) and outranks what the
 //!   file says of itself; the editions the library wants follow it.
+//! - **Episodes given by hand**: a show's file is named as the episodes the owner says it holds
+//!   ([`episodes`](super::episodes)). Its name says them from then on, and nothing else is kept.
 //! - **After it** ([`pass`]): Plex is asked to look, a deleted title is no longer looked for when
 //!   the owner said so, and the deleted files go once the library's days have passed.
 //! - **The way back** ([`restore`]): the same files return to their names, and what was looked for
@@ -17,6 +19,7 @@
 //! - **What follows a replacement** ([`follow`]): the files that stand beside a replaced one, and the
 //!   name of a processed one.
 use super::decide::{self, Folder, Found, blocking, join};
+use super::episodes::Season;
 use super::matching::Title;
 use super::model::{CLOSED, FileRow, ImportRow, Probed};
 use super::name::{self, Record};
@@ -44,6 +47,7 @@ use crate::engines::access::{
     AccessBook, DELETE_FILES, MOVE_FOLDERS, PLACEMENT, RENAME_FILES, UNDO_FILES,
 };
 use crate::metadata::MetadataProvider;
+use crate::metadata::record::EpisodeSpan;
 use crate::processing::protections::replacement_blocked;
 use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
@@ -98,6 +102,8 @@ pub struct LibraryFiles {
     /// The season read, and every season with a file.
     pub season: Option<i32>,
     pub seasons: Vec<i32>,
+    /// The episodes the season lists, by number. Empty for a movie, or when it could not be read.
+    pub episodes: Vec<i32>,
     /// The title's folder. None: the library has none.
     pub folder: Option<String>,
     /// The library's other folders, where the title's folder can go with everything in it.
@@ -128,6 +134,9 @@ pub struct LibraryFile {
     pub size: i64,
     pub season: Option<i32>,
     pub episodes: Vec<i32>,
+    /// The episodes it holds going by its length, where its name says fewer. Nothing follows from
+    /// it: the owner can give the file these.
+    pub likely: Option<EpisodeSpan>,
     pub edition: Option<String>,
     /// The edition's key. None for an episode.
     pub edition_key: Option<String>,
@@ -433,33 +442,52 @@ pub async fn read(
     kind: TitleKind,
     tmdb: i64,
     season: Option<i32>,
-    given: &HashMap<String, Cut>,
+    given: &Given,
 ) -> AppResult<LibraryFiles> {
     Ok(look(deps, library, kind, tmdb, season, given, None)
         .await?
         .view)
 }
 
-/// The edition a person gives one of a movie's files, by the file's path.
-pub fn given(
-    deps: &ImportDeps,
-    kind: TitleKind,
-    files: &[(&str, &str)],
-) -> AppResult<HashMap<String, Cut>> {
-    if !files.is_empty() && kind != TitleKind::Movie {
-        return Err(AppError::bad_request("An episode has no edition."));
-    }
-    files
-        .iter()
-        .map(|(path, edition)| {
-            let cut = Cut::named(&deps.editions, edition)
-                .ok_or_else(|| AppError::bad_request(cuts::UNNAMED))?;
-            Ok(((*path).to_string(), cut))
-        })
-        .collect()
+/// What the owner says files are, by path: a movie's file an edition, a show's the episodes it holds.
+#[derive(Debug, Default)]
+pub struct Given {
+    pub cuts: HashMap<String, Cut>,
+    pub episodes: HashMap<String, EpisodeSpan>,
 }
 
-/// `given`: the editions the owner says some files are. `renames`: the actor of a rename about to
+impl Given {
+    pub fn edition(
+        &mut self,
+        deps: &ImportDeps,
+        kind: TitleKind,
+        path: &str,
+        name: &str,
+    ) -> AppResult<()> {
+        if kind != TitleKind::Movie {
+            return Err(AppError::bad_request("An episode has no edition."));
+        }
+        let cut =
+            Cut::named(&deps.editions, name).ok_or_else(|| AppError::bad_request(cuts::UNNAMED))?;
+        self.cuts.insert(path.to_string(), cut);
+        Ok(())
+    }
+
+    pub fn holds(&mut self, kind: TitleKind, path: &str, span: EpisodeSpan) -> AppResult<()> {
+        if kind != TitleKind::Show {
+            return Err(AppError::bad_request("A movie has no episodes."));
+        }
+        if !span.usable() {
+            return Err(AppError::bad_request(
+                "Name the first and the last episode, at most 50 of them.",
+            ));
+        }
+        self.episodes.insert(path.to_string(), span);
+        Ok(())
+    }
+}
+
+/// `given`: the editions and the episodes the owner says some files are. `renames`: the actor of a rename about to
 /// be queued. The naming conventions of the title's side are saved before its files are named
 /// (`policy::conventions`); a review saves nothing.
 async fn look(
@@ -468,7 +496,7 @@ async fn look(
     kind: TitleKind,
     tmdb: i64,
     season: Option<i32>,
-    given: &HashMap<String, Cut>,
+    given: &Given,
     renames: Option<&str>,
 ) -> AppResult<Looked> {
     let library = {
@@ -521,6 +549,7 @@ async fn look(
             title: known.title.clone(),
             season,
             seasons: Vec::new(),
+            episodes: Vec::new(),
             folder: None,
             folders: Vec::new(),
             folder_kept: None,
@@ -641,6 +670,21 @@ async fn look(
         _ => None,
     };
     let full = |below: &str| format!("{}/{below}", folder.root);
+    let listed = match season.filter(|_| show) {
+        Some(n) => deps.metadata.records(&deps.pool).season(tmdb, n).await.ok(),
+        None => None,
+    };
+    let listed = listed.map(|s| s.episodes);
+    looked.view.episodes = listed.iter().flatten().map(|e| e.number).collect();
+    let its_season = Season::of(
+        season,
+        listed.as_deref(),
+        record.as_ref().and_then(|r| r.runtime),
+        all.iter()
+            .filter(|(_, _, its, _)| show && *its == season)
+            .map(|(at, e, _, holds)| (full(&join(&places[*at].below, &e.relative)), holds.clone())),
+        given,
+    );
     let editions = if show {
         None
     } else {
@@ -665,6 +709,14 @@ async fn look(
         f.probe = probed.and_then(|p| serde_json::to_value(p).ok());
         f.season = its;
         f.episodes = if show { episodes } else { Vec::new() };
+        let seconds = f.probed().and_then(|p| p.seconds);
+        let likely = its_season.likely(&path, &f.episodes, seconds);
+        let mut refused = None;
+        if let Some(span) = given.episodes.get(&path) {
+            refused = its_season.refuses(&path, &f.episodes, *span);
+            f.season = its.or(season);
+            f.episodes = span.numbers();
+        }
         let mut by_length = false;
         if let Some(editions) = &editions {
             let kept = editions.of(&e.relative, size);
@@ -677,7 +729,7 @@ async fn look(
                     cut = read;
                 }
             }
-            if let Some(to) = given.get(&path) {
+            if let Some(to) = given.cuts.get(&path) {
                 // As the title page shows it: the catalog may know more than the name says.
                 let from = kept
                     .and_then(|k| deps.editions.read_text(&k))
@@ -701,7 +753,9 @@ async fn look(
             f.cut_label = cut.marked.then_some(cut.label);
             f.cut = Some(cut.key);
         }
-        let proposed = if show && (its.is_none() || f.episodes.is_empty()) {
+        let proposed = if let Some(why) = refused {
+            Err(why)
+        } else if show && (f.season.is_none() || f.episodes.is_empty()) {
             Err(NO_EPISODE.to_string())
         } else if let Err(wait) = &templates {
             Err(wait.reason.clone())
@@ -758,7 +812,7 @@ async fn look(
             path,
             proposed,
             local,
-            (companions, off_by, by_length),
+            (companions, off_by, by_length, likely),
         ));
     }
     // The names a rename gives, against each other and against what is in each folder now.
@@ -792,7 +846,7 @@ async fn look(
                 .map(move |e| (at, e.relative.to_lowercase()))
         })
         .collect();
-    for ((at, f, path, _, mut local, (mut companions, off_by, by_length)), names) in
+    for ((at, f, path, _, mut local, (mut companions, off_by, by_length, likely)), names) in
         files.into_iter().zip(given)
     {
         let current: Vec<String> = std::iter::once(f.name().to_string())
@@ -850,6 +904,7 @@ async fn look(
             size: f.size_bytes.unwrap_or_default(),
             season: f.season,
             episodes: f.episodes.clone(),
+            likely,
             edition: f.cut_label.clone(),
             edition_key: f.cut.clone(),
             off_by,
@@ -1024,6 +1079,9 @@ pub struct ReviewedFile {
     /// Of a rename: the edition the owner gives a movie's file, as the review was asked with it.
     #[serde(default)]
     pub edition: Option<String>,
+    /// Of a rename: the episodes the owner says a show's file holds, as the review was asked with them.
+    #[serde(default)]
+    pub episodes: Option<EpisodeSpan>,
 }
 
 /// An edition by its key and the words it is named by.
@@ -1128,15 +1186,20 @@ pub async fn ask(
         return Err(AppError::bad_request("Choose 1 to 500 files, each once."));
     }
     let renames = (!delete).then_some(actor);
-    let named_editions: Vec<(&str, &str)> = ask
-        .files
-        .iter()
-        .filter_map(|f| Some((f.path.as_str(), f.edition.as_deref()?)))
-        .collect();
-    if delete && !named_editions.is_empty() {
-        return Err(AppError::bad_request("Only a rename gives an edition."));
+    let mut given = Given::default();
+    for f in &ask.files {
+        if delete && (f.edition.is_some() || f.episodes.is_some()) {
+            return Err(AppError::bad_request(
+                "Only a rename gives an edition or episodes.",
+            ));
+        }
+        if let Some(edition) = &f.edition {
+            given.edition(deps, kind, &f.path, edition)?;
+        }
+        if let Some(span) = f.episodes {
+            given.holds(kind, &f.path, span)?;
+        }
     }
-    let given = given(deps, kind, &named_editions)?;
     let season = ask.season;
     let looked = look(deps, library, kind, ask.tmdb, season, &given, renames).await?;
     if !(if delete {

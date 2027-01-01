@@ -254,6 +254,16 @@ In a library Singularr manages, open the title and choose **Rename, move or dele
 
 **Downloads → Wanted → Deleted files** lists every deletion a library still keeps.
 
+### A file that holds several episodes
+
+One file can hold several episodes while its name says one. Singularr then counts the others as missing and searches for them. When the file runs as long as several episodes in a row, and the following ones have no file, the show's page says so below the file: **Runs as long as S01E01-E03**.
+
+1. Choose **Set episodes** there. The dialog opens with these episodes chosen and shows the new name.
+2. To give it others, choose **Change episodes** and set the first and the last one.
+3. Confirm with **Rename 1 file**. The season then counts them all, and the search for them ends.
+
+An episode that has a file of its own cannot be given. **Undo rename** under **Changes** brings the old name back. Singularr never changes a file because of its length alone.
+
 Scripts can read `GET /api/v1/acquire/libraries/{library}/files` and send the files with their `review` to `POST /api/v1/acquire/libraries/{library}/files/changes`, with the owner's session or a key with the `files` grant. `POST /api/v1/acquire/file-changes/{id}/undo` takes a change back.
 
 ### Keep a folder for a quality profile

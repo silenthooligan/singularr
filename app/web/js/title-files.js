@@ -1,6 +1,7 @@
 /* A title's files in a library Singularr manages, on its title page: read from the disk, then renamed to the naming
    convention or deleted, the picked ones together. A subtitle or an artwork file with a video's name goes with it.
    A movie's file can be given another edition: its name then says it, and it is kept as that edition from then on.
+   A show's file can be given the episodes it holds, where its name says fewer: its length can say which.
    In a library with several folders the title's folder can move to another one, with everything in it.
    Below, what was changed, each with the way back. The owner's. Nothing moves before the button in the footer, and
    the server refuses a file that is not as it was shown. */
@@ -14,7 +15,13 @@
   const dot = ([label, tone]) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${label}</span>`;
   /* What follows the video's own name: `.en.srt`, `-poster.jpg`. */
   const ends = f => f.companions.map(c => c.name.slice(f.name.replace(/\.[^.]*$/, '').length)).join(', ');
-  const part = f => (f.season == null ? f.edition || '' : f.episodes.map(e => fmt.ep(f.season, e)).join(', '));
+  /* Episodes as a name has them: `S01E01-E03` for those in a row. */
+  const row = (season, list) => {
+    const last = list[list.length - 1];
+    return list.length > 1 && last - list[0] === list.length - 1 ? `${fmt.ep(season, list[0])}-${fmt.ep(season, last).replace(/^S\d+/, '')}` : list.map(e => fmt.ep(season, e)).join(', ');
+  };
+  MQ.episodeSpan = (season, { first, last }) => row(season, Array.from({ length: last - first + 1 }, (_, i) => first + i));
+  const part = f => (f.season == null ? f.edition || '' : row(f.season, f.episodes));
 
   /* The edition a change gave a file; the name may have said it already. */
   const given = f => (f?.corrected ? (f.corrected.to.key === f.corrected.from.key ? `${f.corrected.to.label} confirmed` : `${f.corrected.to.label} instead of ${f.corrected.from.label}`) : '');
@@ -31,10 +38,12 @@
       back: c.state === 'done' ? BACK[c.action] || '' : '' };
   };
 
-  MQ.titleFiles = ({ kind, tmdb, title, library, season = null, libraries, editions = [] }) => {
+  /** `holds`: the episodes a file of the season is opened with, as its length has them. */
+  MQ.titleFiles = ({ kind, tmdb, title, library, season = null, libraries, editions = [], holds = null }) => {
     const show = kind === 'show';
     const st = { library: libraries.some(l => l.id === library) ? library : libraries[0].id, season, action: 'rename', to: '', picked: new Set(), view: null, changes: [], stop: true, sending: false,
-      /* The edition chosen for one file: {path, value: its key or a name, was: the key before}. */ given: null, naming: null };
+      /* What is chosen for one file: {path, value: an edition's key or a name, was: the key before}, or {path, episodes: {first, last}}. */
+      given: null, naming: null };
     let reads = 0, timer = 0, closed = false;
     const dlg = MQ.dialog({
       title: `Files · ${title}`, wide: true, canClose: () => !st.sending,
@@ -50,7 +59,7 @@
     const allowed = () => (moving() ? st.view.canMove : st.action === 'rename' ? st.view.canRename : st.view.canDelete);
     const picked = () => (st.view?.files || []).filter(f => st.picked.has(f.path));
 
-    /* A rename starts with every file it would change; a deletion with none. An edition chosen for a file is that file's change alone. */
+    /* A rename starts with every file it would change; a deletion with none. What is chosen for a file is that file's change alone. */
     function pick() {
       st.picked = new Set(st.action === 'rename' ? st.view.files.filter(f => able(f) && (!st.given || st.given.path === f.path)).map(f => f.path) : []);
     }
@@ -66,13 +75,30 @@
       return html`<label class="tf-edition">Edition <select class="mq-select" data-tf-edition="${f.path}" aria-label="Edition of ${f.name}">${f.edition ? '' : option('', 'Not in the name')}${[...known].map(([k, label]) => option(k, label))}${option(NEW, 'Another edition…')}</select></label>${off}
         ${f.madeFrom ? html`<small>From its release: ${f.madeFrom}</small>` : f.byLength ? html`<small>Its length is this edition’s</small>` : ''}`;
     }
+    /* The episodes a show's file holds: what its length says, another choice, or the way back to its name's. */
+    const numbered = f => f.season ?? st.view.season;
+    function episodes(f) {
+      const season = numbered(f), listed = st.view.episodes || [];
+      const choice = (name, label, now) => html`<label>${label} <select class="mq-select" name="${name}" aria-label="${name === 'first' ? 'First' : 'Last'} episode">${listed.map(n => html`<option value="${n}"${raw(n === now ? ' selected' : '')}>${fmt.ep(season, n)}</option>`)}</select></label>`;
+      if (st.naming === f.path) {
+        const now = f.likely || { first: f.episodes[0], last: f.episodes[f.episodes.length - 1] };
+        return html`<form class="tf-edition" data-tf-holds="${f.path}">${choice('first', 'Episodes', now.first)}${choice('last', 'to', now.last)}
+          <button type="submit" class="mq-btn mq-btn--sm">Use</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-tf-unname>Cancel</button></form>`;
+      }
+      if (st.given?.path === f.path) return html`<div class="tf-edition"><button type="button" class="mq-link" data-tf-asnamed>Keep the episodes in its name</button></div>`;
+      return f.likely ? html`<div class="tf-edition"><span class="tf-off">Runs as long as ${MQ.episodeSpan(season, f.likely)}</span>
+        <button type="button" class="mq-btn mq-btn--sm" data-tf-likely="${f.path}">Use these episodes</button></div>` : '';
+    }
     function file(f) {
       const can = able(f) && allowed();
       const why = st.action === 'rename' ? (f.status === 'changed' ? '' : f.reason || '') : f.kept || '';
       const word = st.action === 'rename' ? { changed: '', unchanged: 'Unchanged', conflict: 'Conflict', skipped: 'Skipped' }[f.status] : f.kept ? 'Kept' : '';
-      const with_ = ends(f), choose = !show && st.action === 'rename' && allowed() && f.status !== 'skipped';
+      const with_ = ends(f), naming = st.action === 'rename' && allowed(), choose = !show && naming && f.status !== 'skipped';
+      /* A file nobody can read a number from gets one here too. */
+      const holds_ = show && naming && st.view.episodes?.length && numbered(f) != null && (f.status !== 'skipped' || st.given?.path === f.path || !f.episodes.length);
+      const change = holds_ && st.naming !== f.path ? html` · <button type="button" class="mq-link" data-tf-episodes="${f.path}" aria-label="Change episodes of ${f.name}">${f.episodes.length ? 'Change episodes' : 'Set episodes'}</button>` : '';
       return html`<tr${raw(able(f) ? '' : ' data-held')}><td><input type="checkbox" data-tf-pick="${f.path}" aria-label="${f.name}"${raw(st.picked.has(f.path) ? ' checked' : '')}${raw(can ? '' : ' disabled')}></td>
-        <td><small>${MQ.join([choose ? '' : part(f), fmt.size(f.size)].filter(Boolean), ' · ')}</small>${f.name}${with_ ? html`<small>With ${with_}</small>` : ''}${choose ? edition(f) : ''}</td>
+        <td><small>${MQ.join([choose ? '' : part(f), fmt.size(f.size)].filter(Boolean), ' · ')}${change}</small>${f.name}${with_ ? html`<small>With ${with_}</small>` : ''}${choose ? edition(f) : holds_ ? episodes(f) : ''}</td>
         ${st.action === 'rename' ? html`<td data-label="New name">${(f.status === 'changed' || f.status === 'conflict') && f.proposed !== f.name ? f.proposed : ''}</td>` : ''}
         <td>${word ? html`<b>${word}</b>` : ''}${why ? html`<small>${why}</small>` : ''}</td></tr>`;
     }
@@ -121,7 +147,7 @@
       }
       const files = picked(), n = files.length;
       const verb = st.action === 'rename' ? 'Rename' : 'Delete';
-      if (st.given && n === 1 && files[0].path === st.given.path && files[0].proposed === files[0].name) go.textContent = 'Set edition';
+      if (st.given?.value && n === 1 && files[0].path === st.given.path && files[0].proposed === files[0].name) go.textContent = 'Set edition';
       else go.textContent = n ? `${verb} ${MQ.plural(n, 'file')}${st.action === 'delete' ? `, ${fmt.size(files.reduce((sum, f) => sum + f.size + f.companions.reduce((s, c) => s + c.size, 0), 0))}` : ''}` : verb;
       go.disabled = !n || st.sending || !allowed();
       const all = $('[data-tf-all]', host), can = $$('[data-tf-pick]:not(:disabled)', host).length;
@@ -179,13 +205,15 @@
       if (!quiet || !st.view) host.innerHTML = '<div class="mq-loading" role="status">Loading</div>';
       const query = new URLSearchParams({ kind, tmdb });
       if (show && st.season != null) query.set('season', st.season);
-      if (st.given) { query.set('file', st.given.path); query.set('edition', st.given.value); }
+      if (st.given) query.set('file', st.given.path);
+      if (st.given?.value) query.set('edition', st.given.value);
+      if (st.given?.episodes) { query.set('firstEpisode', st.given.episodes.first); query.set('lastEpisode', st.given.episodes.last); }
       const [r, rows] = await Promise.all([MQ.send('GET', path(`?${query}`)), past().catch(() => null)]);
       if (closed || seq !== reads) return;
       host.removeAttribute('aria-busy');
       if (!r.ok && st.given) {
         /* The name says no edition, or the file is gone: as it was, with why. */
-        MQ.toast(r.data?.detail || "Couldn't set this edition", 'bad');
+        MQ.toast(r.data?.detail || (st.given.episodes ? "Couldn't use these episodes" : "Couldn't set this edition"), 'bad');
         st.given = null;
         load({ quiet: true });
         return;
@@ -197,6 +225,9 @@
       }
       st.view = r.data;
       st.season = r.data.season;
+      const long = holds && st.view.files.find(f => f.likely?.first === holds.first && f.likely.last === holds.last);
+      holds = null;
+      if (long && !st.given) { st.given = { path: long.path, episodes: long.likely }; load({ quiet: true }); return; }
       if (moving() && !movable()) st.action = 'rename';
       if (!st.view.folders?.includes(st.to)) st.to = st.view.folders?.[0] || '';
       st.changes = rows || st.changes;
@@ -207,7 +238,7 @@
       watch();
     }
     async function send() {
-      const chosen = f => (st.given?.path === f.path ? { edition: st.given.value } : {});
+      const chosen = f => (st.given?.path !== f.path ? {} : st.given.episodes ? { episodes: st.given.episodes } : { edition: st.given.value });
       const files = moving() ? [] : picked().map(f => ({ path: f.path, review: f.review, ...(st.action === 'rename' ? chosen(f) : {}) }));
       if ((!files.length && !moving()) || st.sending) return;
       const { action } = st;
@@ -240,10 +271,21 @@
         pick();
         body();
       } else if ('tfRefresh' in b.dataset) { st.given = st.naming = null; load(); }
-      else if ('tfUnname' in b.dataset) { const path = st.naming; st.naming = null; body(); focusEdition(path); }
+      else if ('tfUnname' in b.dataset) { const path = st.naming; st.naming = null; body(); (show ? focusEpisodes : focusEdition)(path); }
+      else if (b.dataset.tfEpisodes) { st.naming = b.dataset.tfEpisodes; body(); $('[data-tf-holds] select', host).focus(); }
+      else if (b.dataset.tfLikely) hold(b.dataset.tfLikely, st.view.files.find(f => f.path === b.dataset.tfLikely).likely);
+      else if ('tfAsnamed' in b.dataset) hold(st.given.path, null);
       else if (b.dataset.tfBack) back(b);
     });
     const focusEdition = path => $$('[data-tf-edition]', host).find(x => x.dataset.tfEdition === path)?.focus();
+    const focusEpisodes = path => $$('[data-tf-episodes]', host).find(x => x.dataset.tfEpisodes === path)?.focus();
+    /* The episodes a file holds, as the next review shows it; without them, as its name has it. */
+    async function hold(path, episodes) {
+      st.naming = null;
+      st.given = episodes && { path, episodes };
+      await load({ quiet: true });
+      if (!closed) focusEpisodes(path);
+    }
     async function give(path, value) {
       const f = st.view.files.find(x => x.path === path), was = st.given?.path === path ? st.given.was : f.edition ? f.editionKey : '';
       st.naming = null;
@@ -252,6 +294,13 @@
       if (!closed) focusEdition(path);
     }
     host.addEventListener('submit', e => {
+      const span = e.target.closest('[data-tf-holds]');
+      if (span) {
+        e.preventDefault();
+        const first = Number(span.elements.first.value), last = Number(span.elements.last.value);
+        hold(span.dataset.tfHolds, { first: Math.min(first, last), last: Math.max(first, last) });
+        return;
+      }
       const form = e.target.closest('[data-tf-name]');
       if (!form) return;
       e.preventDefault();
@@ -259,7 +308,7 @@
       if (name) give(form.dataset.tfName, name);
     });
     host.addEventListener('keydown', e => {
-      if (e.key !== 'Escape' || !e.target.closest('[data-tf-name]')) return;
+      if (e.key !== 'Escape' || !e.target.closest('[data-tf-name], [data-tf-holds]')) return;
       e.preventDefault(); e.stopPropagation();
       $('[data-tf-unname]', host).click();
     });
@@ -279,7 +328,7 @@
       } else if (x.matches('[data-tf-stop]')) st.stop = x.checked;
       else if (x.matches('[data-tf-to]')) st.to = x.value;
       else if (x.matches('[data-tf-library]')) { Object.assign(st, { library: x.value, season: null, changes: [], given: null, naming: null }); load(); }
-      else if (x.matches('[data-tf-season]')) { st.season = Number(x.value); load(); }
+      else if (x.matches('[data-tf-season]')) { Object.assign(st, { season: Number(x.value), given: null, naming: null }); load(); }
     });
     go.addEventListener('click', send);
     load();
