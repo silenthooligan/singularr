@@ -25,7 +25,7 @@ WIDTHS = [int(w) for w in os.environ.get("WIDTHS", "390,1440,1600").split(",")]
 NATIVE_STEPS = ["Management", "Media server", "Download client", "Indexers", "Libraries", "People", "Review"]
 CONNECTED_STEPS = ["Management", "Media server", "Managers", "Libraries", "People", "Review"]
 ROLES = ["Media server", "Download clients", "Indexers", "Catalog", "Search", "Import", "Request sources",
-         "Playback history", "Ratings", "Processing", "Subtitles", "Speech recognition", "AI", "Metadata providers"]
+         "Playback history", "Ratings", "Subtitles and cleanup", "Processing", "Subtitles", "Speech recognition", "AI", "Metadata providers"]
 
 
 def capture(page, name, width):
@@ -122,6 +122,13 @@ def attention_rows(page):
     return panel_of(page, "Needs attention").locator("tbody tr").filter(has=page.locator("td[data-k=title]"))
 
 
+def default_words(width, native):
+    """The Overview's line on who manages a new library: a sentence on a desktop, the earlier words on a phone."""
+    if width >= 901:
+        return "New libraries start with " + ("Singularr" if native else "Radarr or Sonarr")
+    return "Workspace default · " + ("Singularr" if native else "External managers")
+
+
 def services_line(page):
     """The sidebar's Services line: its dot and its words."""
     line = page.locator(".mq-server")
@@ -154,7 +161,8 @@ def setup_native(browser, base, width):
     expect(card).to_contain_text("when import is enabled")
     stack = page.locator(".su-stack")
     expect(stack.locator("[data-need='Required'] dt")).to_have_text(["Media server", "Download clients", "Indexers"])
-    expect(stack.locator("[data-need='Built in'] dt")).to_have_text(["Catalog", "Search", "Request sources", "Playback history", "Ratings"])
+    expect(stack.locator("[data-need='Built in'] dt")).to_have_text(
+        ["Catalog", "Search", "Request sources", "Playback history", "Ratings", "Subtitles and cleanup"])
     # Import is Off, as Settings says: only a manager fills it, and a manager leaves Native.
     expect(stack.locator("[data-need='Off'] dt")).to_have_text(["Import"])
     expect(stack.locator("[data-need='Optional'] dt")).to_have_text(["Processing", "Subtitles", "Speech recognition", "AI", "Metadata providers"])
@@ -416,7 +424,7 @@ def settings_native(browser, base, width):
     nav = page.get_by_role("navigation", name="Integration roles")
     expect(rows).to_have_count(len(ROLES))
     expect(main.locator("tbody tr a.mq-link")).to_have_text(ROLES)
-    expect(main.get_by_text("Workspace default · Singularr")).to_be_visible()
+    expect(main.get_by_text(default_words(width, native=True))).to_be_visible()
     for role in ("Media server", "Download clients", "Indexers"):
         expect(row(role)).to_contain_text("Required")
     expect(row("Download clients")).to_contain_text("Send access · qBittorrent" if width >= 901 else "Grabs sent to qBittorrent")
@@ -430,7 +438,7 @@ def settings_native(browser, base, width):
     expect(row("Indexers").locator("td[data-k=state]")).to_have_text("")
     expect(row("Catalog")).to_contain_text("Titles and files from the media server")
     expect(row("Search")).to_contain_text("Release search across 1 direct indexer")
-    expect(row("Request sources")).to_contain_text("Requests portal at requests.example.org")
+    expect(row("Request sources")).to_contain_text("Request site at requests.example.org")
     expect(row("Playback history")).to_contain_text("Tautulli")
     expect(row("Ratings")).to_contain_text("Scores from TMDB and the media server")
     # Singularr fills these, with a dot of its own, never the Off dot; a role it fills alone reads Built in, one an
@@ -469,8 +477,7 @@ def settings_native(browser, base, width):
     no_sideways(page)
     capture(page, "settings-native-catalog", width)
     extra.locator("[data-type=radarr]").press("Enter")
-    dialog = page.get_by_role("dialog", name="Add Radarr")
-    expect(dialog).to_contain_text("RADARR_API_KEY")
+    expect(page.get_by_role("dialog", name="Connect Radarr")).to_contain_text("Connecting it only lets Singularr read it.")
     page.keyboard.press("Escape")
 
     nav.locator("[data-role-nav=import]").press("Enter")
@@ -546,7 +553,7 @@ def settings_connected(browser, base, width):
     main, rows, row = roles_table(page)
     nav = page.get_by_role("navigation", name="Integration roles")
     expect(rows).to_have_count(len(ROLES))
-    expect(main.get_by_text("Workspace default · External managers")).to_be_visible()
+    expect(main.get_by_text(default_words(width, native=False))).to_be_visible()
     for role in ("Catalog", "Search", "Import"):
         expect(row(role)).to_contain_text("Required")
         expect(row(role)).to_contain_text("Radarr 4K")
@@ -789,7 +796,8 @@ def unavailable_inventory(browser, base, width):
     provider = next(i for i in rows if i["id"] == "tmdb")
     provider.update(state="ok", lastCheck=None)
     section.get_by_role("button", name="Retry").click()
-    expect(section).to_contain_text("Workspace default · Singularr")
+    # Desktop counts the jobs Singularr does here (Films, Series and play history from Plex); a phone names the default.
+    expect(section).to_contain_text("Singularr does 3 of 9 jobs here" if width >= 901 else "Workspace default · Singularr")
     expect(services_line(page)[1]).to_have_text("3 integrations healthy")
     page.goto(base + "/?view=home")
     panel = panel_of(page, "Integrations")
@@ -859,6 +867,13 @@ def setup_native_with_seerr(browser, base, width):
     no_sideways(page)
     capture(page, "setup-native-seerr", width)
     if width > 900:
+        # One Radarr is connected on the page, and the fixed path stays. A second one comes from the instance file,
+        # which the fixed path refuses.
+        page.goto(base + "/settings#tab=integrations&configure=radarr")
+        expect(page.get_by_role("dialog", name="Connect Radarr")).to_contain_text("Radarr goes on working as it does now.")
+        answers["integrations"]["integrations"].append(dict(seerr, id="radarr", type="radarr", typeLabel="Radarr", group="managers",
+                                                            name="Radarr", source="saved", detail="Online"))
+        page.goto("about:blank")
         page.goto(base + "/settings#tab=integrations&configure=radarr")
         dialog = page.get_by_role("dialog", name="Add Radarr")
         expect(dialog).to_contain_text("Resolve the server setting before adding Radarr")
@@ -880,7 +895,7 @@ def connected_without_manager(browser, base, width):
     page.goto(base + "/settings#tab=integrations&view=roles")
     main, rows, row = roles_table(page)
     nav = page.get_by_role("navigation", name="Integration roles")
-    expect(main.get_by_text("Workspace default · External managers")).to_be_visible()
+    expect(main.get_by_text(default_words(width, native=False))).to_be_visible()
     for role in ("Catalog", "Search", "Import"):
         expect(row(role)).to_contain_text("Required")
         expect(row(role).locator("td[data-k=state]")).to_have_text("Not configured")
@@ -913,7 +928,7 @@ def demo(browser, base, width):
     page.goto(base + "/settings#tab=integrations&view=roles")
     main = page.locator("[data-role-main]")
     expect(main.locator("tbody tr")).to_have_count(len(ROLES))
-    expect(main.get_by_text("Workspace default · External managers")).to_be_visible()
+    expect(main.get_by_text(default_words(width, native=False))).to_be_visible()
     page.get_by_role("navigation", name="Integration roles").locator("[data-role-nav=catalog]").press("Enter")
     expect(main.get_by_role("heading", name="Catalog", exact=True)).to_be_visible()
     page.goto(base + "/setup#step=path")

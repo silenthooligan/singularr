@@ -336,11 +336,11 @@ Use a fresh ID when adding a new service. The desktop configuration example fixe
 
 ### Give someone access to Requests
 
-For an independent portal, set the viewer site's `SINGULARR_TMDB_TOKEN` for search and episode selection. [Check the cutover](household-requests.md#move-requests-from-seerr) under **Requests > Migration**. In **Requests > Portal settings**, choose **Singularr · Plex shares** for automatic enrollment or **Singularr · Invited viewers** to allow individual accounts. Both stop new portal requests from going to Seerr. [Check movie and series destinations](household-requests.md#check-request-destinations) before enabling delivery. Review inherited access and existing individual approvals before confirming. Changing the policy ends current viewer sessions.
+For an independent portal, set the viewer site's `SINGULARR_TMDB_TOKEN` for search and episode selection. To move from Seerr, [follow the guide](household-requests.md#move-requests-from-seerr). In **Requests > Request site**, choose **Singularr, for everyone on your Plex server** or **Singularr, for people you allow**. Both stop new portal requests from going to Seerr. [Check movie and series destinations](household-requests.md#check-request-destinations) before enabling delivery. Review inherited access and existing individual approvals before confirming. Changing the policy ends current viewer sessions.
 
-To enroll viewers automatically, connect Plex, sync a movie or show library and confirm the server in Portal settings. Choose **Copy portal link** and share the separate HTTPS viewer site. Each viewer chooses **Sign in with Plex**. A verified server share starts a session for up to one hour. Shared viewers start with manual approval. When the owner enables [household rules](household-requests.md#apply-household-rules), those rules govern new Singularr requests from shared and invited viewers. Individual grants bypass the share check and can retain automatic approval and sessions of up to 30 days even if the share is removed. Blocks take precedence. Use **Revoke access** to block someone immediately. With automatic enrollment off, the portal shows the viewer their numeric account ID so the owner can grant access individually.
+To enroll viewers automatically, connect Plex, sync a movie or show library and confirm the server under Request site. Choose **Copy link** and share the separate HTTPS viewer site. Each viewer chooses **Sign in with Plex**. A verified server share starts a session for up to one hour. Shared viewers start with manual approval. When the owner enables [household rules](household-requests.md#apply-household-rules), those rules govern new Singularr requests from shared and invited viewers. Individual grants bypass the share check and can retain automatic approval and sessions of up to 30 days even if the share is removed. Blocks take precedence. Use **Revoke access** to block someone immediately. With automatic enrollment off, the portal shows the viewer their numeric account ID so the owner can grant access individually.
 
-**Seerr when linked** preserves the earlier behavior. While linked, **Keep access without Seerr** gives the chosen viewer an independent grant and leaves existing forwarding permissions unchanged. Follow the [household checks](household-requests.md#invite-one-plex-viewer) before retiring a service.
+Choose **Seerr** to keep requests there. While it takes them, **Keep access without Seerr** gives the chosen viewer an independent grant and leaves existing forwarding permissions unchanged. Follow the [household checks](household-requests.md#invite-one-plex-viewer) before retiring a service.
 
 The workspace owner can list access with `GET /api/v1/requests/viewers` and update one Plex account with `PUT /api/v1/requests/viewers/{plex_account_id}`. Send `{"allowed":true,"displayName":"Movie fan"}` to grant access or `{"allowed":false}` to revoke it. The display name is optional. These routes require the owner session.
 
@@ -664,6 +664,9 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 | `NZBGET_URL`, `NZBGET_USER`, `NZBGET_PASS` | NZBGet (id `nzbget`): its queue, the jobs of its history that finished in the last 7 days (at most 100) and its download rate |
 | `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`) supplies requests, accounts, discovery lists and publisher ratings. Without it the lists on Singularr Requests come from TMDB |
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
+| `BAZARR_URL`, `BAZARR_API_KEY` | Bazarr (id `bazarr`): how it fetches subtitles and what it fetched last. Read-only |
+| `MAINTAINERR_URL`, `MAINTAINERR_API_KEY` | Maintainerr (id `maintainerr`): its rules, the titles it keeps and what it removed last. Read-only. The key is needed only when Maintainerr asks for one |
+| `CLEANUPARR_URL`, `CLEANUPARR_API_KEY` | Cleanuparr (id `cleanuparr`): which downloads it clears and what it cleared last. Read-only |
 | `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | Prowlarr indexers, search capabilities, sync profiles and current availability. Open Settings → Integrations → Indexers and select the connection. |
 | `JACKETT_URL`, `JACKETT_API_KEY` | Jackett's configured indexers and what each can search. Every configured indexer is searched, on request and by schedule: Jackett has no such setting of its own. A tracker that answers with an error page counts as one without releases, because Jackett reports it so. The key is at the top of Jackett's page |
@@ -721,7 +724,8 @@ portal_url = "https://requests.example.org"
 [[integration]]
 id = "radarr-4k"             # a-z, 0-9 and -, unique; also the id of its library
 type = "radarr"              # plex, radarr, sonarr, qbittorrent, transmission,
-                             # deluge, sabnzbd, nzbget, prowlarr, tdarr, hush, seerr, tautulli
+                             # deluge, sabnzbd, nzbget, prowlarr, tdarr, hush, seerr, tautulli,
+                             # bazarr, maintainerr, cleanuparr
 name = "Radarr 4K"
 url = "http://radarr-4k:7878"
 secret = "RADARR_4K_API_KEY" # the variable with the key (default <ID>_API_KEY)

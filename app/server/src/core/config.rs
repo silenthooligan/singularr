@@ -58,6 +58,10 @@ pub enum IntegrationType {
     Seerr,
     /// Tautulli: the media server's plays, kept for years, with durations and delivery.
     Tautulli,
+    /// Bazarr, Maintainerr and Cleanuparr do one of Singularr's own jobs beside it.
+    Bazarr,
+    Maintainerr,
+    Cleanuparr,
 }
 
 impl IntegrationType {
@@ -78,6 +82,9 @@ impl IntegrationType {
         IntegrationType::Hush,
         IntegrationType::Seerr,
         IntegrationType::Tautulli,
+        IntegrationType::Bazarr,
+        IntegrationType::Maintainerr,
+        IntegrationType::Cleanuparr,
     ];
 
     /// The type's id, as the instance file and the API name it. Its manifest names it too
@@ -100,6 +107,9 @@ impl IntegrationType {
             IntegrationType::Hush => "hush",
             IntegrationType::Seerr => "seerr",
             IntegrationType::Tautulli => "tautulli",
+            IntegrationType::Bazarr => "bazarr",
+            IntegrationType::Maintainerr => "maintainerr",
+            IntegrationType::Cleanuparr => "cleanuparr",
         }
     }
 
@@ -1029,6 +1039,8 @@ pub struct Config {
     pub integrations: Vec<Integration>,
     /// The startup path, inferred from installed managers unless the operator pins it.
     pub management_path: &'static str,
+    /// The environment names it: a manager connected on the page leaves it as it is.
+    pub management_path_fixed: bool,
     /// The Radarr and Sonarr integrations, as the arr adapter takes them.
     pub arrs: Vec<ArrConfig>,
     /// The media servers, in the configuration's order: the first integration of each media
@@ -1062,9 +1074,12 @@ pub struct Config {
     pub whisper: Option<WhisperService>,
     /// A language model the owner brings, which translates subtitles.
     pub ai: Option<AiService>,
-    /// Which of the three above the owner connected on the page, by id. The others are the
-    /// environment's, or not connected.
+    /// The services the owner connected on the page, by id: one of the three above, or an
+    /// integration of that type. The others are the environment's, or not connected.
     pub saved_services: Vec<&'static str>,
+    /// The saved services that cannot be used now: a key that no longer opens, an address another
+    /// connection has. What came from them stays.
+    pub resting_services: Vec<&'static str>,
     /// What the environment lets the connections without a type of their own do.
     pub own_access: Vec<OwnAccess>,
     /// The two-letter region for release dates, ratings and where to watch
@@ -1272,6 +1287,9 @@ pub const NOT_FOR_THE_FACE: &[&str] = &[
     "SEERR_API_KEY",
     "PLEXSEERR_API_KEY",
     "TAUTULLI_API_KEY",
+    "BAZARR_API_KEY",
+    "MAINTAINERR_API_KEY",
+    "CLEANUPARR_API_KEY",
     "SINGULARR_TVDB_KEY",
     "SINGULARR_OPENSUBTITLES_API_KEY",
     "SINGULARR_OPENSUBTITLES_USER",
@@ -2362,6 +2380,7 @@ impl Config {
                 .unwrap_or_else(|| "/app/rules/editions.toml".to_string()),
             workspace,
             management_path,
+            management_path_fixed: set(env, "SINGULARR_MANAGEMENT_PATH").is_some(),
             integrations,
             arrs,
             media_servers,
@@ -2391,6 +2410,7 @@ impl Config {
             whisper,
             ai,
             saved_services: Vec::new(),
+            resting_services: Vec::new(),
             own_access,
             watch_region: watch_region(env),
             connection_key: set(env, "SINGULARR_CONNECTION_KEY"),

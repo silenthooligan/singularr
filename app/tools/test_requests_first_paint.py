@@ -1,13 +1,12 @@
 """Exercise the real inbox while secondary API reads are held open."""
 import os
 from functools import partial
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
-from test_management_paths import QuietFiles
+from test_management_paths import QuietFiles, QuietServer
 
 
 def check(browser, base, width):
@@ -90,7 +89,7 @@ def check(browser, base, width):
 
 if __name__ == "__main__":
     web = Path(__file__).resolve().parents[1] / "web"
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
+    with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))

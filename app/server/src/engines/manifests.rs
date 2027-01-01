@@ -34,6 +34,10 @@ pub const SEERR: Manifest = *singularr_connector_requests::REGISTRATION.manifest
 
 pub const TAUTULLI: Manifest = *singularr_connector_tautulli::REGISTRATION.manifest;
 
+pub const BAZARR: Manifest = *singularr_connector_upkeep::BAZARR.manifest;
+pub const MAINTAINERR: Manifest = *singularr_connector_upkeep::MAINTAINERR.manifest;
+pub const CLEANUPARR: Manifest = *singularr_connector_upkeep::CLEANUPARR.manifest;
+
 /// Every type, in the order Settings lists them: the order of `IntegrationType::ALL`.
 pub static ALL: &[&Manifest] = &[
     &PLEX,
@@ -52,6 +56,9 @@ pub static ALL: &[&Manifest] = &[
     &HUSH,
     &SEERR,
     &TAUTULLI,
+    &BAZARR,
+    &MAINTAINERR,
+    &CLEANUPARR,
 ];
 
 /// Every type's manifest, as the configuration's parsing asks for it.
@@ -61,7 +68,8 @@ pub const MANIFESTS: Manifests = Manifests(IntegrationType::manifest);
 /// call. The parsing is `core::config`'s.
 impl Config {
     /// Which sources would be kept at startup, optionally after dropping one
-    /// manager. Empty and indexer-only configurations preserve the catalog.
+    /// manager. A configuration without a source of media, downloads or requests preserves the
+    /// catalog, and so does a saved service that cannot be used now.
     pub(crate) fn catalog_keep(&self, omit: Option<&str>) -> Option<Vec<String>> {
         let remaining = self
             .integrations
@@ -69,13 +77,11 @@ impl Config {
             .filter(|i| Some(i.id.as_str()) != omit);
         remaining
             .clone()
-            .any(|i| {
-                !matches!(
-                    i.kind.manifest().kinds,
-                    [singularr_sdk::manifest::Kind::Indexer]
-                )
+            .any(|i| !matches!(i.kind.manifest().kinds, [Kind::Indexer | Kind::Upkeep]))
+            .then(|| {
+                let resting = self.resting_services.iter().map(|id| id.to_string());
+                remaining.map(|i| i.id.clone()).chain(resting).collect()
             })
-            .then(|| remaining.map(|i| i.id.clone()).collect())
     }
 
     pub fn from_env() -> Result<Config, ConfigError> {
@@ -165,6 +171,9 @@ impl IntegrationType {
             IntegrationType::Hush => &HUSH,
             IntegrationType::Seerr => &SEERR,
             IntegrationType::Tautulli => &TAUTULLI,
+            IntegrationType::Bazarr => &BAZARR,
+            IntegrationType::Maintainerr => &MAINTAINERR,
+            IntegrationType::Cleanuparr => &CLEANUPARR,
         }
     }
 }
@@ -303,6 +312,7 @@ pub(crate) mod tests {
             "nodes",
             "workers_busy",
             "plays",
+            "indexersRead",
         ];
         assert_eq!(keys.len(), before.len());
         for m in ALL {

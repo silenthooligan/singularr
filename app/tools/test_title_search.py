@@ -1,5 +1,6 @@
 """Verify title search menus in Chromium. Every request uses a local fixture."""
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -38,6 +39,16 @@ SHOW = {
 }
 
 
+# The same show once its manager gave it to a library of Singularr's own: that library decides for it.
+OWN_SHOW = {**SHOW, "id": "show-21", "library": {"state": "partial", "manager": "shows", "ownLibrary": "tv"}}
+# The workspace's libraries, for the cases that need one.
+LIBRARIES = []
+# The libraries' monitoring of a title, as the server lists them: by name, an empty library before the deciding one.
+MONITORING = {"show-21": {"title": "show-21", "titleId": 21, "profiles": [], "libraries": [
+    {"id": "other", "name": "Other shows", "monitored": False, "state": "unmonitored", "seasons": []},
+    {"id": "tv", "name": "Shows", "monitored": True, "inLibrary": True, "state": "missing", "seasons": []}]}}
+
+
 def serve(route):
     url = urlparse(route.request.url)
     if url.hostname != "singularr.test":
@@ -46,12 +57,14 @@ def serve(route):
         name = url.path.removeprefix("/api/v1/")
         # The Native libraries' monitoring of a title: none chosen here (tools/test_native_monitoring.py covers it).
         if name.startswith("titles/") and name.endswith("/monitoring"):
-            return route.fulfill(json={"title": name.split("/")[1], "titleId": None, "libraries": []})
+            return route.fulfill(json=MONITORING.get(name.split("/")[1])
+                                 or {"title": name.split("/")[1], "titleId": None, "libraries": []})
         endpoints = {
             "whoami": {"name": "Tester", "kind": "owner"},
             "workspace": {"name": "Test", "user": {"name": "Tester", "role": "owner"},
-                          "libraries": [], "integrations": INTEGRATIONS, "server": {}},
+                          "libraries": LIBRARIES, "integrations": INTEGRATIONS, "server": {}},
             "metadata/titles/movie/10": MOVIE, "metadata/titles/movie/11": MIXED_MOVIE, "metadata/titles/show/20": SHOW,
+            "metadata/titles/show/21": OWN_SHOW,
         }
         return route.fulfill(json=endpoints.get(url.path.removeprefix("/api/v1/"), {}))
     path = WEB / url.path.lstrip("/")
@@ -83,6 +96,36 @@ def check(page, parent, level, expected, *, broad=False, modes=("automatic", "in
             arguments["episodes"] = [arguments.pop("episode")]
         page.wait_for_function("calls.length === 1")
         assert page.evaluate("calls.pop()") == ["auto" if mode == "automatic" else "manual", arguments]
+
+
+def own_title(page):
+    """A title its manager gave to a library of Singularr's own shows Singularr's controls alone, in plain names;
+    a title the manager still manages keeps the manager's, with Singularr's named apart."""
+    LIBRARIES[:] = [{"id": "tv", "kind": "show", "name": "Shows", "management": "native", "nativeSearchRevision": 1}]
+    try:
+        def first_season():
+            inventory = page.locator(".mq-episode-inventory")
+            if inventory.get_attribute("open") is None:
+                inventory.locator("summary").press("Enter")
+            return page.locator('.mq-season[data-s="1"]')
+
+        navigate(page, "show-20")
+        expect(page.locator("[data-title-search=title]")).to_have_count(2)
+        expect(page.get_by_role("button", name="Search with Singularr", exact=True)).to_be_visible()
+        season = first_season()
+        expect(season.locator("[data-title-search=season]")).to_have_count(2)
+        expect(season.get_by_role("button", name="Automatic search with Singularr for Season 1", exact=True)).to_be_visible()
+        navigate(page, "show-21")
+        season = first_season()
+        expect(season.get_by_role("button", name="Automatic search for Season 1", exact=True)).to_be_visible()
+        # No control of the manager's is left, on the title, a season or an episode.
+        expect(page.locator("[data-title-search]")).to_have_count(0)
+        expect(page.get_by_role("button", name="Interactive search", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name=re.compile("with Singularr"))).to_have_count(0)
+        # The library that decides for the show stands first, whatever its name.
+        expect(page.locator("[data-monitoring] .mq-monitor-library")).to_have_text(["Shows", "Other shows"])
+    finally:
+        LIBRARIES.clear()
 
 
 def file_drawer(page, filename):
@@ -581,6 +624,7 @@ if __name__ == "__main__":
             try:
                 if width >= 901:
                     scoped_search(page)
+                    own_title(page)
                 run(page)
                 check_episode_release_decisions(page)
                 check_native_search(page)

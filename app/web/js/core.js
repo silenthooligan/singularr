@@ -916,9 +916,20 @@
     closers.push(close); anchor._menu = close; anchor.setAttribute('aria-expanded', 'true');
     return { el, close };
   };
-  MQ.toast = (text, tone = 'info') => {
+  /** action: {href, label}, for a notice that leads somewhere: it stays longer, waits while it is pointed at or
+      focused, and can be closed. */
+  MQ.toast = (text, tone = 'info', action = null) => {
     let box = $('.mq-toasts'); if (!box) { box = MQ.el('<div class="mq-toasts" role="status"></div>'); doc.body.append(box); }
-    const t = MQ.el(html`<div class="mq-toast" data-tone="${tone}"><span>${text}</span></div>`); box.append(t); setTimeout(() => t.remove(), 4200);
+    const t = MQ.el(html`<div class="mq-toast" data-tone="${tone}"><span>${text}</span>${action ? html`<div class="mq-toast-act"><a class="mq-btn mq-btn--sm mq-btn--primary" href="${action.href}">${action.label}</a>
+      <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-close>Close</button></div>` : ''}</div>`);
+    box.append(t);
+    if (!action) { setTimeout(() => t.remove(), 4200); return; }
+    let timer;
+    const go = () => { clearTimeout(timer); timer = setTimeout(() => t.remove(), 20000); }, wait = () => clearTimeout(timer);
+    t.addEventListener('pointerenter', wait); t.addEventListener('focusin', wait);
+    t.addEventListener('pointerleave', go); t.addEventListener('focusout', go);
+    t.addEventListener('click', e => { if (e.target.closest('a, [data-close]')) t.remove(); });
+    go();
   };
   /* A page left for another ends its follows, one kept by the browser to come back to included. */
   let pagesLeft = 0;
@@ -1169,16 +1180,18 @@
 
   /* ----------------------------------------------------------------------- shell */
   /* The product's map. A child is a place inside its page, kept in the address after the #. */
+  /** On a desktop the owner sets up the request site under Requests, and Settings has no section for it. */
+  MQ.requestSiteHome = () => MQ.live && MQ.face === 'workspace' && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches;
   MQ.SETTINGS = [
     ['general', 'General', 'sliders'], ['integrations', 'Integrations', 'plug'], ['indexers', 'Indexers', 'search'], ['libraries', 'Libraries', 'layers'], ['people', 'People and access', 'users'],
-    ['portal', 'Portal', 'globe'], ['notifications', 'Notifications', 'bell'], ['appearance', 'Appearance', 'sun'], ['jobs', 'Jobs and cache', 'clock'],
+    ['portal', 'Request site', 'globe'], ['notifications', 'Notifications', 'bell'], ['appearance', 'Appearance', 'sun'], ['jobs', 'Jobs and cache', 'clock'],
     ['api', 'API and webhooks', 'api'], ['system', 'System', 'disk'],
   ];
   // The sidebar is available on every page, including pages without the stack inventory.
   MQ.roleLabels = {
     server: 'Media server', downloads: 'Download clients', indexers: 'Indexers', catalog: 'Catalog',
     search: 'Search', import: 'Import', requests: 'Request sources', playback: 'Playback history',
-    ratings: 'Ratings', processing: 'Processing',
+    ratings: 'Ratings', upkeep: 'Subtitles and cleanup', processing: 'Processing',
     subtitles: 'Subtitles', speech: 'Speech recognition', ai: 'AI', metadata: 'Metadata providers',
   };
   const libPage = l => ({ movie: ['movies'], show: ['shows'], music: ['music'] }[l.kind] || ['library', { id: l.id }]);
@@ -1213,6 +1226,9 @@
     }
     return labels;
   };
+  /** Who takes new requests, by name; empty when nobody does, or the answer does not say. */
+  MQ.requestsOwner = (ws = MQ.workspace) => (ws?.requestsBy === 'singularr' ? 'Singularr'
+    : (ws?.integrations || []).find(i => i.id === ws?.requestsBy)?.name || '');
   function navTree(ws, desktop = true) {
     const c = ws.counts || {};
     const sub = (label, hash) => ({ label, hash: hash || {} });
@@ -1236,7 +1252,7 @@
       { id: 'stats', label: desktop ? 'Playback' : 'Statistics', icon: 'play', page: 'stats', children: [...(MQ.live ? [sub('Now playing'), sub('Overview', { tab: 'overview' })] : [sub('Overview')]), sub(desktop ? 'Watch history' : 'History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
     ];
     const acquisition = desktop && MQ.face === 'workspace' && MQ.permits('settings');
-    const settings = (desktop && settingsSections ? settingsSections : MQ.SETTINGS).filter(([id]) => (!acquisition || id !== 'indexers') && (!desktop || id !== 'folders'));
+    const settings = (desktop && settingsSections ? settingsSections : MQ.SETTINGS).filter(([id]) => (!acquisition || id !== 'indexers') && (!desktop || id !== 'folders') && (id !== 'portal' || !MQ.requestSiteHome()));
     return [
       { id: 'home', label: 'Home', icon: 'home', page: 'index' },
       { id: 'discover', label: 'Discover', icon: 'discover', page: 'discover', children: kinds },
@@ -1256,11 +1272,11 @@
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'cleanup', label:'Cleanup', icon:'trash', page:'library', query:{workspace:'cleanup',library:MQ.param('workspace')==='cleanup'?MQ.param('library'):null} }] : []),
       ...(desktop ? [{ id: 'history', label: 'History', icon: 'clock', page: 'activity', hash: { tab: 'history' } }, ...watching] : []),
       { group: desktop ? 'Acquire' : 'Manage' },
-      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: desktop && MQ.live && MQ.caller?.kind === 'owner' ? [
+      { id: 'requests', label: 'Requests', libraryName: 'Requests', owner: desktop && MQ.live ? MQ.requestsOwner(ws) : '', icon: 'requests', page: 'requests', count: c.requestsPending, children: desktop && MQ.live && MQ.caller?.kind === 'owner' ? [
         sub('Overview', { tab: 'overview' }), sub('Pending approval', { view: 'waiting' }), sub('All requests'),
         sub('Needs attention', { view: 'attention' }), sub('Issues', { tab: 'issues' }), ...kinds, sub('People', { tab: 'members' }),
-        sub('Policies', { tab: 'policies' }), sub('Notifications', { tab: 'notices' }),
-        sub('Portal settings', { tab: 'portal' }), sub('Migration', { tab: 'migration' }),
+        sub('Policies', { tab: 'policies' }), sub('Request site', { tab: 'portal' }),
+        ...(ws?.integrations?.some(i => i.type === 'seerr') ? [sub('From Seerr', { tab: 'migration' })] : []),
       ] : [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' })] },
       ...(acquisition ? [
         {id:'indexers', label:'Indexers', icon:'search', page:'settings', hash:{tab:'indexers'},
@@ -1315,6 +1331,7 @@
     if (role === 'managers') return 'catalog';
     if (Object.hasOwn(MQ.roleLabels, role)) return role;
     if (panel === 'movieImports') return 'config';
+    if (view === 'takeover') return 'paths';
     return ['config', 'paths', 'roles'].includes(view) ? view : 'services';
   };
   MQ.downloadsLabel = () => desktopNav?.matches ? 'Downloads' : 'Activity';
@@ -1327,7 +1344,7 @@
         <div${raw(open ? '' : ' hidden')}>${children}</div></div>`;
     };
     return branch('Integration pages', main, [
-      entry('Configuration', 'config'), entry('Who manages what', 'paths'),
+      entry('Who does what', 'paths'), entry('Configuration', 'config'),
       branch('Integration roles', entry('All roles', 'roles'),
         html`<nav aria-label="Integration roles">${Object.entries(MQ.roleLabels).map(([id, label]) =>
           html`<a class="mq-nav-nested" href="${childHref(parent, { hash: { tab: 'integrations', role: id } })}" data-role-nav="${id}" data-destination="${id}"><span>${label}</span></a>`)}</nav>`),
@@ -1366,7 +1383,7 @@
       <nav class="mq-nav" aria-label="Workspace">${navRows(ws, current)}</nav>
       <div class="mq-side-foot">
         <a class="mq-server" href="${MQ.to('settings', null, { tab: 'integrations' })}">${servicesLine(ws)}</a>
-        <div class="mq-side-tools">${portal ? html`<a class="mq-btn mq-btn--ghost mq-btn--sm" href="${portal}">${icon('external', 'mq-icon--sm')}${ws.portal?.name || 'Requests'} portal</a>` : html`<span></span>`}
+        <div class="mq-side-tools">${portal ? html`<a class="mq-btn mq-btn--ghost mq-btn--sm" href="${portal}">${icon('external', 'mq-icon--sm')}${ws.portal?.name || 'Request site'}</a>` : html`<span></span>`}
         <button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-rail-toggle aria-label="Collapse sidebar" data-tip="Collapse sidebar">${icon('panel')}</button></div>
       </div></aside>`;
   }
@@ -2064,6 +2081,24 @@
       page.before(banner);
     });
   };
+  /* A connected service that does one of Singularr's jobs: the first page after says so once, with the way to take
+     the job over. Services shows the same as a notice that stays. */
+  const TAKES_OVER = { radarr: 'movies', sonarr: 'shows', seerr: 'requests', bazarr: 'subtitles', maintainerr: 'library cleanup', cleanuparr: 'download cleanup', tautulli: 'play history' };
+  const offerTakeover = async services => {
+    if (!MQ.live || MQ.face !== 'workspace' || MQ.caller?.kind !== 'owner' || !matchMedia('(min-width: 901px)').matches) return;
+    let seen = [];
+    try { seen = JSON.parse(stored('mq:takeover:seen') || '[]'); } catch { /* unreadable: as if nothing was seen */ }
+    const fresh = (services || []).filter(i => Object.hasOwn(TAKES_OVER, i.type) && !seen.includes(i.id));
+    if (!fresh.length || MQ.hash.get('tab') === 'integrations') return;
+    const libraries = (await api('/libraries'))?.libraries;
+    if (!Array.isArray(libraries)) return;
+    const asked = fresh.some(x => x.type === 'seerr') ? (await api('/requests/cutover'))?.portal : null;
+    const small = ['bazarr', 'maintainerr', 'cleanuparr'], working = fresh.some(x => small.includes(x.type)) ? await api('/takeovers') : null;
+    store('mq:takeover:seen', JSON.stringify([...seen, ...fresh.map(i => i.id)]));
+    const i = fresh.find(x => (x.type === 'seerr' ? asked?.singularrOnly === false : x.type === 'tautulli' ? true
+      : small.includes(x.type) ? Array.isArray(working) && working.some(w => w.service === x.id && w.working) : libraries.some(l => l.management === 'connected' && l.manager === x.id)));
+    if (i) MQ.toast(html`<b>${i.name}</b> is connected. Singularr can take your ${TAKES_OVER[i.type]} over from it.`, 'info', { href: MQ.to('settings') + '#tab=integrations&view=takeover&from=' + encodeURIComponent(i.id), label: 'See how' });
+  };
   /** Starts a page. opts: id (the sidebar item), title, flush (no page padding), render(root, workspace), holdBanner
       (false: no banner while held, for the Resume page itself). */
   MQ.page = async opts => {
@@ -2133,6 +2168,7 @@
     if (MQ.live && Array.isArray(ws.libraries) && !MQ.sampled.has('workspace.json') && ws !== kept) store('mq:ws', JSON.stringify(ws));
     MQ.workspace = ws;
     MQ.setFormats(ws.formats);
+    offerTakeover(ws.integrations);
     if (ws.now && !MQ.live) MQ.now = new Date(ws.now);
     doc.title = `${opts.title} · ${ws.name || 'Singularr'}`;
     const page = MQ.el(html`<main class="mq-page${opts.flush ? ' mq-page--flush' : ''}" id="page"></main>`);

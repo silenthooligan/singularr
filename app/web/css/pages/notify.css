@@ -38,6 +38,15 @@
 
 /* What the people who request are told (js/request-mail.js): the rules beside the letter. */
 [data-nt-people] { margin-block-start: 24px; }
+/* The two halves of the page: what the owner hears, and what the people who ask hear. */
+.nt-part { display: grid; gap: 4px; }
+.nt-part + .nt-part { margin-block-start: 40px; padding-block-start: 28px; border-block-start: 1px solid var(--line); }
+.nt-part > h2 { margin: 0; font-size: 1.23rem; }
+.nt-part > p { margin: 0 0 14px; color: var(--text-2); font-size: var(--fs-md); max-inline-size: 90ch; }
+.nt-part > [data-nt-channels] { margin-block-start: 20px; }
+.nt-part > [data-nt-people] { margin-block-start: 0; }
+.nt-part > [data-nt-told] { margin-block-start: 20px; }
+.nt-part .ra { max-inline-size: none; padding-block-end: 0; margin: 0; }
 .rm-body { display: grid; grid-template-columns: minmax(300px, 5fr) minmax(0, 7fr); gap: 20px 32px; align-items: start; }
 .rm h4 { margin: 0; font-size: var(--fs-md); font-weight: 600; }
 .rm .st-err { color: var(--bad); font-size: var(--fs-sm); margin: 4px 0 0; }

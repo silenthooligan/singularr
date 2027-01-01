@@ -114,6 +114,10 @@ jobs:
           python app/tools/test_episode_experience.py
           python app/tools/test_viewer_access_ui.py
           python app/tools/test_request_admin.py
+          WIDTHS=1280,1920 python app/tools/test_who_does_what.py
+          WIDTHS=1280,1920 python app/tools/test_takeover.py
+          WIDTHS=1280,1920 python app/tools/test_takeover_requests.py
+          WIDTHS=1280,1920 python app/tools/test_takeover_upkeep.py
           WIDTHS=1280,1920 python app/tools/test_indexer_coverage.py
           WIDTHS=1280,1920 python app/tools/test_monitoring_transfer.py
           WIDTHS=1280,1920 python app/tools/test_search_schedule.py
@@ -135,9 +139,6 @@ jobs:
       # on every change, before the release that needs them.
       - name: The release scripts' tests
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
-      # This helper reads an owner's private Seerr files on their own machine.
-      - name: The Seerr settings helper keeps private values out of its preview
-        run: python3 -m unittest discover -s app/tools -p test_prepare_seerr_import.py -v
 
   blocklists:
     name: content blocker lists

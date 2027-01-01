@@ -118,7 +118,7 @@
     const off = MQ.live ? '' : MQ.off();
     const on = !!draft.server;
     host.innerHTML = String(html`<section class="mq-panel rm" aria-label="People who request">
-      <div class="mq-panel-head"><h3>People who request</h3>${MQ.stateDot(on ? 'ok' : 'declined', on ? 'Email on' : 'Email off')}<span class="mq-spacer"></span>${on ? html`<span class="mq-count">${people(view.people)}</span>` : ''}</div>
+      <div class="mq-panel-head"><h3>${MQ.requestSiteHome() ? 'Email and devices' : 'People who request'}</h3>${MQ.stateDot(on ? 'ok' : 'declined', on ? 'Email on' : 'Email off')}<span class="mq-spacer"></span>${on ? html`<span class="mq-count">${people(view.people)}</span>` : ''}</div>
       <div class="mq-panel-body rm-body">
         <div class="rm-rules">${servers()}<div data-rm-told>${told()}</div></div>
         <div class="rm-letter"><div class="rm-looks"><h4>Email</h4><span data-rm-looks></span></div>

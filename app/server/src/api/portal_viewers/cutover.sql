@@ -32,6 +32,8 @@ SELECT
  (SELECT id FROM seerr_transfers WHERE reverted_revision IS NULL) AS transfer,
  EXISTS(SELECT FROM seerr_transfers WHERE reverted_revision IS NULL AND last_revision=$2) AS can_restore_rules,
  (SELECT count(*) FROM seerr_transfer_reservations WHERE reverted_revision IS NULL AND released_revision IS NULL) AS reservations,
+ (SELECT count(*) FROM seerr_transfer_reservations WHERE reverted_revision IS NULL AND released_revision IS NULL
+     AND status<>'available') AS imported_open,
  ((SELECT count(*) FROM request_current_recipients WHERE verified_at IS NOT NULL)
      + (SELECT count(*) FROM request_current_addresses WHERE decisions OR ready)) AS verified_mail,
  ((SELECT count(*) FROM request_updates WHERE mail_state IN ('pending','uncertain','refused'))

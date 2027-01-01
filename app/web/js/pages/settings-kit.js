@@ -217,7 +217,7 @@
       draw: (f, v, id, off) => html`<span class="st-secret"><input class="mq-input mono" id="${id}" type="password" value="" autocomplete="new-password" spellcheck="false" placeholder="${f.set ? 'Set, type to replace' : f.placeholder || 'Not set'}"${dis(off)}><button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-reveal aria-label="Show value" data-tip="Show value"${dis(off)}>${icon('eye', 'mq-icon--sm')}</button></span>`,
       read: row => $('input', row).value,
       blank: () => '',
-      show: f => serviceKey(f) ? credentialControls(f) : (f.set ? html`<span class="st-set">${icon('lock', 'mq-icon--sm')}Set</span>` : html`<span class="faint">Not set</span>`),
+      show: f => serviceKey(f) ? credentialControls(f) : (f.set ? html`<span class="st-set">${icon('lock', 'mq-icon--sm')}Set</span>` : html`<span class="faint">${f.placeholder || 'Not set'}</span>`),
     },
     number: {
       draw: (f, v, id, off) => html`<span class="st-num"><input class="mq-input num" id="${id}" type="number" inputmode="decimal" value="${v ?? ''}"${raw(f.min != null ? ` min="${f.min}"` : '')}${raw(f.max != null ? ` max="${f.max}"` : '')} step="${f.step ?? 1}"${attrs(f)}${dis(off)}>${f.unit ? html`<span class="st-unit">${f.unit}</span>` : ''}</span>`,

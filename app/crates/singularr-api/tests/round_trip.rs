@@ -50,6 +50,7 @@ fn sparse() -> Workspace {
         },
         server: None,
         portal: None,
+        requests_by: None,
         sign_out: None,
         attention: vec![Attention {
             id: "radarr".into(),
@@ -122,6 +123,7 @@ fn full() -> Workspace {
         name: "Requests".into(),
         url: "https://requests.example.com".into(),
     });
+    w.requests_by = Some("seerr".into());
     w.sign_out = Some("/oauth2/sign_out".into());
     w.attention[0] = Attention {
         since: Some(at(2)),

@@ -1,5 +1,6 @@
 //! Reads for the API: titles, their lists, links, lanes, engines and seasons.
 use super::*;
+use std::collections::HashMap;
 
 pub(super) fn title_filters(
     qb: &mut QueryBuilder<Postgres>,
@@ -433,6 +434,33 @@ pub async fn title_links(
     .bind(tvdb_ids.to_vec())
     .fetch_all(pool)
     .await
+}
+
+/// Shows by catalog id, each with the episodes held and the episodes wanted, as its own page
+/// counts them: the manager's count first, then the library's own.
+pub async fn episode_counts(
+    pool: &PgPool,
+    shows: &[i64],
+) -> Result<HashMap<i64, (i32, i32)>, sqlx::Error> {
+    if shows.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i32, i32)> = sqlx::query_as(
+        "SELECT t.id,
+                COALESCE((SELECT max(te.file_count) FROM title_engines te WHERE te.title_id = t.id),
+                    (SELECT o.have FROM own_episodes o WHERE o.title_id = t.id), 0)::int,
+                COALESCE((SELECT max(te.episode_count) FROM title_engines te WHERE te.title_id = t.id),
+                    (SELECT o.episodes FROM own_episodes o WHERE o.title_id = t.id), 0)::int
+         FROM titles t
+         WHERE t.id = ANY($1) AND t.kind = 'show'",
+    )
+    .bind(shows.to_vec())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, have, episodes)| (id, (have, episodes)))
+        .collect())
 }
 
 /// A title as the pages link it: its kind and TMDB id (`movie-603`), its name and year.

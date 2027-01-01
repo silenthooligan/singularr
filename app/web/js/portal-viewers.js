@@ -1,4 +1,4 @@
-/* Owner-only access to the Requests portal. A viewer signs in with the Plex account
+/* Owner-only access to the request site. A viewer signs in with the Plex account
    identified here. A viewer set to automatic approval has their requests on a Singularr library
    approved at once; the others wait for the owner. */
 (() => {
@@ -26,37 +26,39 @@
   function policyChoices(p) {
     const mode = modeOf(p);
     const available = !!(p.server && p.machine);
+    const seerr = (MQ.workspace?.integrations || []).some(i => i.type === 'seerr');
     const button = (value, label, detail, disabled = false) => html`<button type="button"
       data-mode="${value}" aria-pressed="${mode === value}" ${MQ.raw(disabled ? 'disabled' : '')}>
       <b>${label}</b><span>${detail}</span>
-      <strong>${disabled ? 'Sync Plex first' : mode === value && (value !== 'shared' || p.active) ? 'Current' :
-        value === 'shared' && mode === value ? 'Verify server' : 'Review change'}</strong></button>`;
-    return html`<div class="rq-policy-head"><h3>Who handles new requests?</h3>
-      <span>${p.singularrOnly ? 'Singularr only' : 'Seerr when linked'}</span></div>
+      <strong>${value === 'linked' && !seerr ? 'Not connected' : disabled ? 'Connect Plex first' : mode === value && (value !== 'shared' || p.active) ? 'Current' :
+        value === 'shared' && mode === value ? 'Confirm the server' : 'Choose'}</strong></button>`;
+    return html`<div class="rq-policy-head"><h3>Who takes new requests?</h3>
+      <span>${p.singularrOnly ? 'Singularr' : seerr ? 'Seerr' : 'Nobody yet'}</span>
+      ${seerr ? html`<a class="mq-link" href="#tab=migration">${p.singularrOnly ? 'What came over from Seerr' : 'Take requests over from Seerr'}</a>` : ''}</div>
       <div class="rq-modes">
-      ${button('shared', 'Singularr · Plex shares', 'Enroll viewers who sign in with access to this Plex server. Requests start with manual review unless household rules are active.', !available)}
-      ${button('manual', 'Singularr · Invited viewers', 'Allow each Plex account yourself. Singularr handles requests without forwarding to Seerr.')}
-      ${button('linked', 'Seerr when linked', 'Include synced Seerr accounts. Existing permissions control forwarding. Other viewers use Singularr.')}
+      ${button('shared', 'Singularr, for everyone on your Plex server', 'Anyone the server is shared with signs in with Plex and asks. Seerr gets nothing new.', !available)}
+      ${button('manual', 'Singularr, for people you allow', 'Only Plex accounts you allow under People can sign in and ask. Seerr gets nothing new.')}
+      ${button('linked', 'Seerr', seerr ? 'People keep asking in Seerr, and Singularr shows those requests here. Someone you allow can also ask in Singularr.' :
+        'Add Seerr under Integrations to keep requests there.', !seerr && mode !== 'linked')}
       </div>
-      <p class="rq-access-scope">${!available ? 'Connect Plex and sync a movie or series library to enable automatic enrollment.' :
-        p.active ? 'Automatic enrollment is on for ' + serverLabel(p) + '. Sign-in checks the share every time. Shared sessions last up to one hour. Revoke access in People to block someone immediately.' :
-        p.autoEnroll ? 'Automatic enrollment is paused. Verify ' + serverLabel(p) + ' before continuing.' :
-        'Automatic enrollment is off. Review Plex shares to enable it for ' + serverLabel(p) + '.'}</p>`;
+      <p class="rq-access-scope">${!available ? 'Connect Plex and sync a movie or show library to let everyone on the server in.' :
+        p.active ? 'Plex checks the share at every sign-in, and a session lasts up to one hour. To stop someone at once, block them under People.' :
+        p.autoEnroll ? 'Nobody can sign in until you confirm the Plex server again: ' + serverLabel(p) + '.' :
+        p.singularrOnly ? 'Someone without access sees their Plex account number after signing in. Allow that number under People.' :
+        seerr ? 'New requests stay with Seerr until you choose Singularr.' : 'Choose Singularr so that people can ask.'}</p>`;
   }
 
+  /* How someone gets in, once the site has an address and Singularr takes requests. */
   function viewerSteps(url, p) {
-    return html`<section class="mq-panel rq-steps" aria-label="Plex sign-in setup">
-      ${url ? html`<div class="rq-portal-address">
-        <a class="mq-link" href="${url}" target="_blank" rel="noopener noreferrer">${MQ.icon('external')}${url}</a>
-        <button type="button" class="mq-btn mq-btn--sm" data-copy-portal>${MQ.icon('copy','mq-icon--sm')}Copy portal link</button></div>` :
-        html`<p class="rq-no-portal"><strong>Check the portal address</strong> Set <code>SINGULARR_REQUESTS_PUBLIC_URL</code> to the separate HTTPS viewer site in both services. Recreate them and verify Plex sign-in before sharing.</p>`}
+    if (!url || !p?.singularrOnly) return '';
+    return html`<section class="mq-panel rq-steps" aria-label="Bring people in">
+      <h3>Bring people in</h3>
       <ol>
-        <li><b>Share the portal</b><p>Send the Requests link to a viewer. They choose <strong>Sign in with Plex</strong> using their own account.</p></li>
-        ${p?.active ? html`<li><b>Plex verifies the share</b><p>Shared viewers enter automatically. A block always takes priority. Individual grants keep their own access.</p></li>` :
-          html`<li><b>Allow their account</b><p>If access is needed, ask for the numeric Plex account ID shown after sign-in. Verify the ID and enter it in People.</p></li>`}
-        <li><b>Try one request</b><p>Ask for one movie or episode. Check the selected library and follow delivery in My requests.</p></li>
+        <li><b>Send the link</b><p>They choose <strong>Sign in with Plex</strong> and use their own account.</p></li>
+        ${p.active ? html`<li><b>Plex confirms them</b><p>Everyone the server is shared with gets in. Someone you blocked does not.</p></li>` :
+          html`<li><b>Allow their account</b><p>They see their Plex account number after signing in. Enter it under People.</p></li>`}
+        <li><b>Try one request</b><p>Ask for one movie, then follow it under All requests.</p></li>
       </ol>
-      ${p?.singularrOnly ? '' : html`<p class="rq-access-scope">To keep an individual grant when leaving Seerr, choose <strong>Keep access without Seerr</strong> in People.</p>`}
     </section>`;
   }
 
@@ -64,12 +66,12 @@
     const desktop = matchMedia('(min-width: 901px)').matches;
     const url = MQ.viewerAddress(MQ.workspace?.portal?.url);
     const panel = MQ.el(html`<section class="rq-access" aria-labelledby="rq-access-heading">
-      <header><h2 id="rq-access-heading">Viewer access</h2><p>Choose who can sign in to Requests with Plex.</p></header>
+      <header><h2 id="rq-access-heading">Viewer access</h2><p>Who can sign in to the request site with Plex.</p></header>
       ${desktop ? html`<section class="mq-panel rq-policy" data-policy aria-label="Request routing">Checking viewer settings…</section>
-        <div data-steps>${viewerSteps(url)}</div>` : ''}
+        ${settingsOnly ? html`<div class="rq-rest" data-rest></div>` : ''}<div data-steps></div>` : ''}
       <form class="mq-panel rq-admit">
         <div><h3>${desktop ? 'Manage a Plex account' : 'Allow a viewer'}</h3><p id="rq-id-help">${desktop ? 'Enter the numeric Plex account ID to allow or block a viewer, even after sign-out. An individual grant stays active if their Plex share ends.' :
-          html`Ask the viewer to sign in${url ? html` at <a class="mq-link" href="${url}">the Requests portal</a>` : ' to the Requests portal'}. They can then send you their Plex account ID.`} </p></div>
+          html`Ask the viewer to sign in${url ? html` at <a class="mq-link" href="${url}">the request site</a>` : ' to the request site'}. They can then send you their Plex account ID.`} </p></div>
         <div class="rq-admit-fields">
           <label>Plex account ID<input class="mq-input" name="plexId" inputmode="numeric" pattern="[1-9][0-9]{0,18}" maxlength="19" required aria-describedby="rq-id-help" autocomplete="off"></label>
           <label>Display name (optional)<input class="mq-input" name="displayName" maxlength="120" autocomplete="off"></label>
@@ -78,11 +80,10 @@
         </div>
       </form>
       <div class="rq-access-message"><p role="status" tabindex="-1">Loading viewer access…</p><button type="button" class="mq-btn mq-btn--sm" data-refresh hidden>Refresh viewers</button></div>
-      <p id="rq-auto-help">${desktop ? html`<strong>Approval applies to Singularr requests.</strong> ` : ''}With automatic approval, a viewer's requests can add titles to a Singularr library, start monitoring and send downloads without your review. Request rules still apply. The portal allows 10 new requests per viewer in a rolling hour.</p>
+      <p id="rq-auto-help">${desktop ? html`<strong>Approval applies to Singularr requests.</strong> ` : ''}With automatic approval, a viewer's requests can add titles to a Singularr library, start monitoring and send downloads without your review. Request rules still apply. A viewer can send 10 new requests in a rolling hour.</p>
       <div data-directory></div></section>`);
     if (settingsOnly) {
       for (const selector of ['.rq-admit', '[data-directory]', '#rq-auto-help', 'header']) $(selector, panel).hidden = true;
-      panel.append(MQ.el(html`<a class="mq-link" href="#tab=members">Manage Plex accounts and blocks in People</a>`));
     }
     if (peopleOnly) {
       $('[data-policy]', panel).hidden = true;
@@ -90,9 +91,6 @@
       $('#rq-access-heading', panel).textContent = 'Plex accounts';
     }
     view.replaceChildren(panel);
-    panel.addEventListener('click', e => {
-      if (url && e.target.closest('[data-copy-portal]')) MQ.copy(url, 'Portal link');
-    });
     const form = $('form', panel);
     const submit = $('[type=submit]', form);
     const block = $('[data-block-id]', form);
@@ -109,8 +107,9 @@
       if (!policyHost) return;
       policy = validPolicy(p) ? p : null;
       policyHost.innerHTML = String(policy ? policyChoices(policy) :
-        html`<p>Viewer settings unavailable. Refresh viewers to check the request route.</p>`);
+        html`<p>Who takes new requests could not be read. Refresh viewers to check.</p>`);
       $('[data-steps]',panel).innerHTML = String(viewerSteps(url, policy));
+      if (settingsOnly) refresh.hidden = !!policy;
     }
     policyHost?.addEventListener('click', async e => {
       const choice = e.target.closest('[data-mode]');
@@ -120,13 +119,14 @@
       if (mode === modeOf(before) && (mode !== 'shared' || before.active)) return;
       const shared = mode === 'shared';
       const singularr = mode !== 'linked';
-      const action = shared ? 'Enable automatic enrollment' : singularr ? 'Use invited viewers' : 'Use linked accounts';
+      const action = singularr ? 'Use Singularr' : 'Use Seerr';
       const effect = singularr ?
-        'Singularr will handle new requests. Seerr will no longer grant access or receive new requests. ' +
-        (shared ? 'Plex will verify each share on ' + serverLabel(before) + ' at sign-in. Household rules apply when enabled. Otherwise you review shared requests. ' :
-          'Only individually allowed viewers will have access. ') :
-        'Synced accounts can sign in again. Seerr can receive eligible requests under existing permissions. ';
-      if (!await MQ.ask(action + '?', effect + before.inherited + ' synced Seerr accounts have no individual grant. Everyone will sign in again. Reconcile outstanding requests first. Queued Seerr submissions may fail and confirmation may pause. Check pending approvals again after switching. Active downloads continue. Verify mail recipients and allow Watchlists again. Individual grants, blocks and approval settings stay in place.', action)) return;
+        'Singularr takes new requests from now on, and its notices reach the people who ask. Seerr will no longer grant access or receive new requests. ' +
+        (shared ? 'Plex checks each person on ' + serverLabel(before) + ' when they sign in. ' : 'Only people you allow can sign in. ') +
+        (before.inherited ? MQ.plural(before.inherited, 'person', 'people') + ' had access only through Seerr. ' + (shared ? 'They get in when the Plex server is shared with them. ' : 'Allow them under People. ') : '') :
+        'New requests go to Seerr again, under its own permissions, and its accounts can sign in again. ';
+      if (!await MQ.ask(singularr ? 'Let Singularr take new requests?' : 'Let Seerr take new requests?', effect +
+        'Everyone will sign in again. What is already asked for stays where it is, and downloads go on. People confirm a separate email address and their Plex Watchlist again. Blocks, allowed people and approval rules stay.', action)) return;
       if (before !== policy || busy || !panel.isConnected) return;
       setBusy(true);
       try {
@@ -211,7 +211,7 @@
         renderPolicy(null);
         report('Could not load current viewer access. Refresh to try again.');
       } finally {
-        refresh.hidden = false;
+        if (!settingsOnly) refresh.hidden = false;
         setBusy(false);
       }
     }
@@ -260,7 +260,7 @@
       e.preventDefault();
       const id = idInput.value.trim();
       if (!validId(id)) {
-        idInput.setCustomValidity('Enter the numeric Plex account ID shown by the Requests portal.');
+        idInput.setCustomValidity('Enter the numeric Plex account ID shown by the request site.');
         idInput.reportValidity();
         return;
       }
@@ -276,7 +276,7 @@
       const keep = viewers.get(e.target.closest('[data-keep-viewer]')?.dataset.keepViewer);
       if (keep && keep.source === 'seerr' && keep.allowed && !busy) {
         if (await MQ.ask('Keep access without Seerr?',
-          keep.displayName + ' (Plex account ' + keep.plexAccountId + ') will keep portal access even after removal from Seerr. You will manage access here. Household rules apply to Singularr requests when enabled. While linked, eligible requests can still go to Seerr under its existing permissions and approval rules.',
+          keep.displayName + ' (Plex account ' + keep.plexAccountId + ') keeps access to the request site even after removal from Seerr. You will manage access here. Household rules apply to Singularr requests when enabled. While linked, eligible requests can still go to Seerr under its existing permissions and approval rules.',
           'Keep access')) await save(keep.plexAccountId, true, undefined, undefined, true);
         return;
       }

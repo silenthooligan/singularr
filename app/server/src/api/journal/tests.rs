@@ -594,6 +594,13 @@ fn every_kind() -> Vec<Event> {
             json!({"revision":3,"request":501}),
         ),
         ev(
+            "seerr_requests_moved",
+            "seerr_transfer",
+            "1",
+            "user:owner@example.org",
+            json!({"revision":4,"moved":2,"left":1}),
+        ),
+        ev(
             "request_intent_shadowed",
             "request_intent",
             "2",

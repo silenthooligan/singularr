@@ -187,6 +187,7 @@
   .st-drawer .mq-drawer-head .st-mono, .st-drawer .mq-drawer-head .mq-avatar { inline-size: 48px; block-size: 48px; border-radius: 10px; font-size: var(--fs-md); }
   .st-drawer .mq-drawer-head .mq-avatar { border-radius: 50%; }
   .st-dhead { margin-block-start: 6px; gap: 10px; font-size: var(--fs-md); }
+  .st-opens { display: inline-flex; align-items: center; gap: 4px; }
   .st-drawer .mq-drawer-body > .mq-callout { margin-block-start: 14px; }
   .st-drawer [data-result]:not(:empty) { margin-block-start: 14px; }
   .st-dgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px; }
@@ -293,6 +294,7 @@
     .sv-body { display: grid; grid-template-columns: minmax(0, 1fr); margin-top: 4px; gap: clamp(14px, 1.5vw, 26px); align-items: start; }
     .sv-body:has(.sv-inspector:not([hidden])) { grid-template-columns: minmax(0, 1fr) clamp(300px, 27vw, 402px); }
     .sv-tools { margin-bottom: 14px; gap: 14px; }
+    .sv-rows { overflow-anchor: none; }
     .sv-tools small { white-space: nowrap; }
     .sv-find { position: relative; flex: 1; min-width: 0; margin-inline-end: auto; max-width: 405px; }
     .sv-find > svg { position: absolute; inset: 50% auto auto 11px; transform: translateY(-50%); color: var(--text-2); }
@@ -373,7 +375,7 @@
     .sv-dense [data-instance] > * { padding-block: 6px; }
     .sv-dense [data-pick] :is(.st-mono, small) { display: none; }
     .sv-empty { text-align: center; display: grid; place-items: center; padding: 48px 20px; gap: 14px; }
-    .sv-inspector { position: sticky; top: calc(var(--top) + 12px); display: flex; flex-direction: column; max-height: max(310px, 100dvh - var(--top) - 190px); overflow-wrap: anywhere; background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: var(--e2); }
+    .sv-inspector { position: sticky; top: calc(var(--top) + 12px); display: flex; flex-direction: column; max-height: max(310px, 100dvh - var(--sv-above, 246px) - 12px); overflow-wrap: anywhere; background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: var(--e2); }
     .sv-inspector header, .sv-inspector footer { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
     .sv-inspector header > div { min-width: 0; flex-grow: 1; }
     .sv-inspector header .st-mono { width: 40px; height: 40px; font-size: var(--fs-base); }
@@ -392,6 +394,10 @@
     .sv-info dd { text-align: end; margin: 0; }
     .sv-info h3 { font-size: var(--fs-base); font-weight: 650; }
     .sv-roles { display: flex; flex-wrap: wrap; gap: 6px; }
+    .sv-lately { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+    .sv-lately li { display: grid; gap: 2px; overflow-wrap: anywhere; }
+    .sv-lately b { font-weight: 550; }
+    .sv-lately small { color: var(--text-2); font-size: var(--fs-sm); }
     .sv-roles a { background: var(--raised); border-radius: 6px; padding: 5px 9px; }
     .sv-info [data-result]:not(:empty) { margin: 0 16px 14px; }
   }
@@ -450,4 +456,119 @@
   .st-library-checks small { color:var(--text-2); margin-block-start:4px; }
   .st-library-checks [data-state="ready"] { color:var(--ok); }
   .st-library-checks :is([data-state="blocked"],[data-state="stale"]) { color:var(--warn); }
+}
+
+/* Who does what: one row per job. Job, who does it here, what stands beside it, where to change it. */
+@layer pages {
+  .jb { display: grid; gap: 12px; min-inline-size: 0; }
+  .jb .mq-section-head { margin: 0; }
+  .jb-sum, .jb-default { margin: 0; color: var(--text-2); line-height: 1.55; max-inline-size: 86ch; }
+  .jb-table { overflow: clip; }
+  .jb-head, .jb-row { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.5fr) minmax(0, 1.15fr) 152px; gap: 6px 18px; padding: 12px 16px; align-items: start; }
+  .jb-table--bring :is(.jb-head, .jb-row) { grid-template-columns: minmax(0, 1.25fr) minmax(0, 2.65fr) 0 152px; }
+  .jb-head { background: var(--head); color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; padding-block: 9px; }
+  .jb-row { border-block-start: 1px solid var(--line); }
+  .jb-job { display: grid; gap: 3px; }
+  .jb-job small, .jb-doer small, .jb-also small { color: var(--text-2); font-size: var(--fs-sm); line-height: 1.45; }
+  .jb-doers, .jb-also { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; min-inline-size: 0; }
+  .jb-doer, .jb-also li { display: grid; gap: 2px; min-inline-size: 0; }
+  .jb-who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-weight: 600; }
+  .jb-who a { color: inherit; text-decoration: none; border-radius: var(--r); }
+  .jb-who a:hover .mq-state { text-decoration: underline; }
+  .jb-who .mq-badge { font-weight: 500; }
+  .jb-scope { color: var(--text-2); font-weight: 400; }
+  .jb-scope::before { content: "· "; }
+  .jb-doer[data-by="nobody"] .jb-who { color: var(--text-2); font-weight: 500; }
+  .jb-doer[data-attention="1"] small, .jb-also li[data-state="down"] small { color: var(--warn); }
+  .jb-change { justify-self: end; display: flex; justify-content: flex-end; }
+  .jb-also:empty { display: block; }
+  @media (max-width: 900px) {
+    .jb-head { display: none; }
+    .jb-row, .jb-table--bring .jb-row { grid-template-columns: minmax(0, 1fr); padding: 14px; }
+    .jb-also:empty { display: none; }
+    .jb-change { justify-self: start; }
+    .jb-row:first-of-type { border-block-start: 0; }
+  }
+}
+
+/* Taking a job over: five steps, one after the other, each with its state at its number. */
+@layer pages {
+  .tk { display: grid; gap: 16px; max-inline-size: 1180px; }
+  .tk-head { display: grid; gap: 6px; justify-items: start; }
+  .tk-head h2 { margin: 0; outline: 0; }
+  .tk :is(.tk-head, .tk-body) > p { margin: 0; color: var(--text-2); line-height: 1.55; max-inline-size: 80ch; }
+  .tk-wait { color: var(--text-2); }
+  .tk-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .tk-step { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 14px; padding: 16px; align-items: start; }
+  .tk-num { display: grid; place-items: center; inline-size: 28px; block-size: 28px; border-radius: 50%; border: 1px solid var(--line-2); color: var(--text-2); font-weight: 600; font-size: var(--fs-sm); }
+  .tk-step[data-state="done"] .tk-num { color: var(--ok); border-color: currentColor; }
+  .tk-step[data-state="now"] .tk-num { background: var(--accent); border-color: var(--accent); color: var(--on-accent, var(--bg)); }
+  .tk-step[data-state="later"] { background: transparent; }
+  .tk-step[data-state="later"] h3 { color: var(--text-2); font-weight: 500; }
+  .tk-main { display: grid; gap: 4px; min-inline-size: 0; }
+  .tk-main h3 { margin: 0; line-height: 28px; font-size: var(--fs-lg, 1rem); outline-offset: 4px; }
+  .tk-short { margin: 0; color: var(--text-2); }
+  .tk-body { display: grid; gap: 18px; margin-block-start: 8px; }
+  .tk h4 { margin: 0 0 8px; font-size: var(--fs-sm); font-weight: 600; color: var(--text-2); }
+  .tk-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-block-start: 16px; }
+  .tk-foot span { color: var(--text-2); font-size: var(--fs-sm); }
+  .tk-groups { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+  .tk-groups ul, .tk-allow ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+  .tk-groups li { display: grid; gap: 2px; justify-items: start; overflow-wrap: anywhere; }
+  .tk-groups small { color: var(--text-2); font-size: var(--fs-sm); line-height: 1.45; }
+  .tk-setup { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 24px; align-items: start; }
+  .tk-into { display: grid; gap: 10px; justify-items: start; align-content: start; }
+  .tk-into > p { margin: 0; color: var(--text-2); overflow-wrap: anywhere; }
+  .tk-into details { inline-size: 100%; }
+  .tk-into summary { cursor: pointer; inline-size: fit-content; }
+  .tk-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; margin-block-start: 12px; max-inline-size: 860px; }
+  .tk-fields small { color: var(--text-2); }
+  .tk-fields .mq-field { align-content: start; }
+  .tk-rule { display: grid; gap: 12px; }
+  .tk-rule :is(h4, p) { margin: 0; }
+  .tk-five { grid-template-columns: repeat(5, minmax(0, 1fr)); margin: 0; max-inline-size: none; }
+  .tk-folders { grid-column: 1 / -1; border: 0; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .tk-folders legend { padding: 0; margin-block-end: 8px; font-size: var(--fs-sm); color: var(--text-2); }
+  .tk-folders > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; }
+  .tk-folders label { display: flex; align-items: center; gap: 8px; }
+  .tk-note { margin: 0; color: var(--warn) !important; }
+  .tk-match table { border-collapse: collapse; }
+  .tk-match :is(th, td) { text-align: start; padding: 6px 24px 6px 0; font-weight: 400; }
+  .tk-match thead th { color: var(--text-2); font-size: var(--fs-sm); }
+  .tk-match td:nth-child(2) { font-variant-numeric: tabular-nums; }
+  .tk-people tbody :is(th, td) small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
+  .tk-people tbody :is(th, td) { vertical-align: top; border-block-start: 1px solid var(--line-2); padding-block: 9px; }
+  .tk-choices { display: grid; gap: 12px; justify-items: start; }
+  .tk-who { border: 0; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .tk-who legend { padding: 0; margin-block-end: 8px; font-size: var(--fs-sm); font-weight: 600; color: var(--text-2); }
+  .tk-who .tk-option { align-items: start; }
+  .tk-who input { margin-block-start: 4px; }
+  .tk-who small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
+  .tk-counts { display: flex; flex-wrap: wrap; gap: 12px 40px; margin: 0; }
+  .tk-counts dt { color: var(--text-2); font-size: var(--fs-sm); }
+  .tk-counts dd { margin: 0; font-size: 1.35rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tk-checks, .tk-run { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .tk-checks li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+  .tk-checks .mq-icon, .tk-run .mq-icon { color: var(--text-2); flex: none; }
+  .tk-checks [data-ok="true"] .mq-icon, .tk-run [data-state="done"] .mq-icon { color: var(--ok); }
+  .tk-checks [data-ok="false"] .mq-icon { color: var(--warn); }
+  .tk-allow { padding: 12px 14px; border: 1px solid var(--line-2); border-radius: var(--r); }
+  .tk-allow ul { gap: 4px; }
+  .tk-option { display: flex; align-items: center; gap: 8px; }
+  .tk-said { padding: 14px 16px; display: grid; gap: 12px; }
+  .tk-said > p { margin: 0; display: flex; align-items: center; gap: 10px; }
+  .tk-said[data-failed="false"] > p .mq-icon { color: var(--ok); }
+  .tk-said[data-failed="true"] > p .mq-icon, .tk-run [data-state="failed"] .mq-icon { color: var(--bad); }
+  .tk-run li { display: flex; align-items: flex-start; gap: 10px; }
+  .tk-run li > div { display: grid; gap: 4px; min-inline-size: min(420px, 100%); }
+  .tk-run b { font-weight: 500; }
+  .tk-run [data-state="waiting"] b, .tk-run small { color: var(--text-2); }
+  .tk-run [data-state="failed"] small { color: var(--bad); }
+  .tk-run [data-state="running"] > .mq-icon { animation: tk-turn 1.4s linear infinite; color: var(--info); }
+  .tk-offer { display: grid; gap: 10px; margin-block: 12px; }
+  .tk-offer b { display: inline; }
+  .tk-offer > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .tk-offer span { flex: 1 1 32ch; }
+  @keyframes tk-turn { to { rotate: 1turn; } }
+  @media (prefers-reduced-motion: reduce) { .tk-run [data-state="running"] > .mq-icon { animation: none; } }
 }

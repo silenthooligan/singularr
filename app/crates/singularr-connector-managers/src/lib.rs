@@ -64,12 +64,14 @@ pub use folders::*;
 mod import_edit;
 mod import_recovery;
 mod movies;
+mod outline;
 mod releases;
 mod series;
 
 pub use acts::*;
 pub use client::*;
 pub use movies::*;
+pub use outline::*;
 pub use releases::*;
 pub use series::*;
 

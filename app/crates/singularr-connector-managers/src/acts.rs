@@ -111,6 +111,10 @@ pub const RADARR_ACTIONS: &[Action] = &[
         id: FOLDERS,
         label: "Add root folders and assign folders to missing movies",
     },
+    Action {
+        id: PAUSE_SEARCH,
+        label: "Turn its own searching off and on",
+    },
 ];
 
 /// What Singularr can do to Sonarr beyond reading it: Radarr's actions but the movie's change.
@@ -134,6 +138,10 @@ pub const SONARR_ACTIONS: &[Action] = &[
     Action {
         id: IMPORT_FILE,
         label: "Import a processed file",
+    },
+    Action {
+        id: PAUSE_SEARCH,
+        label: "Turn its own searching off and on",
     },
 ];
 
@@ -268,6 +276,16 @@ pub fn calls(kind: ArrKind) -> Calls {
         .act_with("import", Method::Post, COMMAND_PATH, import)
         .act_with(IMPORT_FILE, Method::Post, COMMAND_PATH, import_file)
         .act_with(IMPORT_FILE, Method::Post, COMMAND_PATH, rescan)
+        .act_with(
+            PAUSE_SEARCH,
+            Method::Put,
+            INDEXERS_PATH,
+            BodyRule::new()
+                .only("", &["ids", "enableRss", "enableAutomaticSearch"])
+                .ids("/ids", INDEXERS_MAX)
+                .flag("/enableRss")
+                .flag("/enableAutomaticSearch"),
+        )
         .act_query(
             "remove",
             Method::Delete,

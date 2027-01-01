@@ -1056,6 +1056,7 @@
   .mq-folder-label .mq-icon { color: var(--text-3); }
   .mq-folder code { flex: 1; min-inline-size: 0; font-size: var(--fs-sm); overflow-wrap: anywhere; color: var(--text); }
   .mq-folder--alone { margin-block-start: var(--s4); }
+  .mq-folder--alone + .mq-kv { margin-block-start: var(--s4); }
   @container files (max-width: 1040px) { .mq-facts-row { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
   @container files (max-width: 620px) {
     .mq-facts-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1489,6 +1490,7 @@
 
   .mq-toasts { position: fixed; z-index: 100; inset-inline-end: 20px; inset-block-end: 20px; display: grid; gap: 8px; }
   .mq-toast { display: block; line-height: 1.5; max-inline-size: 420px; padding: 10px 14px; background: var(--raised); border: 1px solid var(--line-2); border-inline-start: 3px solid var(--tone, var(--accent)); border-radius: var(--r-lg); box-shadow: var(--shadow); font-size: var(--fs-md); animation: mq-slide 0.16s ease-out; }
+  .mq-toast-act { display: flex; gap: 8px; margin-block-start: 10px; }
   .mq-tip { position: fixed; z-index: 95; max-inline-size: 320px; padding: 6px 9px; background: var(--tip); border: 1px solid var(--line-2); border-radius: var(--r); color: var(--text); font-size: var(--fs-sm); line-height: 1.4; pointer-events: none; }
 }
 

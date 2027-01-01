@@ -788,7 +788,7 @@ pub struct PeoplePanel {
 
 /// Every permission a role can hold, as data a later version gives roles by hand.
 pub const PERMISSIONS: &[(&str, &str, &str)] = &[
-    ("portal.open", "Portal access", "Portal"),
+    ("portal.open", "Request site access", "Request site"),
     ("requests.create", "Request titles", "Requests"),
     ("requests.uhd", "Request 4K", "Requests"),
     ("requests.all", "View all requests", "Requests"),

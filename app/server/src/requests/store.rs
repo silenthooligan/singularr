@@ -401,6 +401,13 @@ pub async fn pending_count(pool: &PgPool) -> Result<i64, sqlx::Error> {
         .await
 }
 
+/// Whether new requests are Singularr's alone: the switch of the request site.
+pub async fn taken_here(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT singularr_only FROM request_portal_policy")
+        .fetch_one(pool)
+        .await
+}
+
 // The sync's writes ---------------------------------------------------------------------------
 
 /// Every stored request of one site.

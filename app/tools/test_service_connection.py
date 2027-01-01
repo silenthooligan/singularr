@@ -1,7 +1,8 @@
 """The services an installation brings, connected on the page: OpenSubtitles.com, a Whisper service and an AI
 service. What each adds is said where it is missing, a wrong field is named beside it, a saved secret is never
-sent back or kept in the page, and disconnecting asks once more. Phone and desktop widths (`WIDTHS`), light and
-dark (`THEMES`); with `SHOTS_DIR` set, a picture of each."""
+sent back or kept in the page, and disconnecting asks once more. A service that does one of Singularr's own jobs
+is connected the same way, goes on working, and leads to its takeover. Phone and desktop widths (`WIDTHS`), light
+and dark (`THEMES`); with `SHOTS_DIR` set, a picture of each."""
 import os
 import re
 from functools import partial
@@ -22,6 +23,9 @@ SERVICES = [
      ("make-subtitles", "Make subtitles from the sound")),
     ("ai", "ai", "AI", "AI service", "Models", ("translate-subtitles", "Translate subtitles")),
 ]
+# The services that do one of Singularr's jobs: the group each is listed in, and whether its key may be left out.
+MANAGING = {"radarr": ("managers", False), "sonarr": ("managers", False), "seerr": ("requests", False), "tautulli": ("playback", False),
+            "bazarr": ("upkeep", False), "maintainerr": ("upkeep", True), "cleanuparr": ("upkeep", False)}
 SECRETS = ("the-password", "the-own-key")
 
 
@@ -215,6 +219,8 @@ def check(browser, base, width, theme):
     server.saved["ai"].update(source="none", connected=False, editable=True)
     server.refresh()
 
+    takes_over(page, server, base, visit, shot, unseen)
+
     # Home counts what is off apart from what needs attention.
     visit(base + "/?view=home")
     if width > 900:
@@ -235,6 +241,77 @@ def check(browser, base, width, theme):
     expect(page.locator("[data-service-connect]")).to_have_count(0)
     assert not errors, errors
     page.close()
+
+
+def takes_over(page, server, base, visit, shot, unseen):
+    """Connecting a service that does one of Singularr's jobs: what the form says, and where it leads."""
+    dialog = page.locator(".mq-dialog")
+    save = dialog.locator("[data-save]")
+    listed = server.answers["integrations"]["integrations"]
+    before = list(listed)
+    listed[:] = [r for r in listed if r["type"] not in MANAGING]
+    for key in MANAGING:
+        server.saved[key] = dict(server.saved["ai"], id=key, source="none", connected=False, editable=True, revision=0,
+                                 address=None, user=None, model=None, keySet=False, passwordSet=False)
+    types = {t["type"]: t for t in server.answers["integrations"]["types"]}
+    for key, (group, optional) in MANAGING.items():
+        assert types[key]["group"] == group, (key, types[key]["group"])
+        visit(base + f"/settings#tab=integrations&configure={key}")
+        name = types[key]["label"]
+        expect(dialog.get_by_role("heading", name=f"Connect {name}")).to_be_visible()
+        expect(dialog).to_contain_text(f"{name} goes on working as it does now.")
+        expect(dialog).to_contain_text(re.compile("Singularr can take the .+ over from it later, with a way back"))
+        save.click()
+        expect(dialog.locator('[data-field="address"] .se-why')).to_have_text("Enter an address.")
+        expect(dialog.locator('[data-field="key"] .se-why')).to_have_text("" if optional else "Enter its API key.")
+    assert not [s for s in server.sent if s[1] in MANAGING]
+
+    # Maintainerr works without a key. Connected, it is named as still working, with the way to its takeover.
+    visit(base + "/settings#tab=integrations&configure=maintainerr")
+    shot("maintainerr-connect")
+    dialog.get_by_label("Address").fill("http://maintainerr:6246")
+    service(server, types["maintainerr"])
+    save.click()
+    expect(dialog).to_have_count(0)
+    assert server.sent[-1] == ("PUT", "maintainerr", {"revision": 0, "address": "http://maintainerr:6246"})
+    toast = page.locator(".mq-toast").last
+    expect(toast).to_contain_text("Maintainerr is connected and goes on working.")
+    expect(toast.get_by_role("link", name="See how")).to_have_attribute("href", re.compile("takeover"))
+    drawer = page.locator('[data-integration="maintainerr"]')
+    expect(drawer).to_be_visible()
+    # Its address is a name only the server knows: no link that leads nowhere. Another one opens in a tab of its own.
+    expect(drawer.locator(".st-opens")).to_have_count(0)
+    shot("maintainerr-connected")
+    drawer.locator("[data-service-connect]").click()
+    dialog.locator("[data-close]").last.click()
+    server.answers["integrations/maintainerr"]["address"] = "http://10.0.0.61:6246"
+    visit(base + "/settings#tab=integrations&open=maintainerr")
+    opens = drawer.get_by_role("link", name="Open Maintainerr")
+    expect(opens).to_have_attribute("href", "http://10.0.0.61:6246/")
+    expect(opens).to_have_attribute("rel", re.compile("noopener"))
+    shot("maintainerr-opens")
+    drawer.locator("[data-service-connect]").click()
+    drop = dialog.locator("[data-disconnect]")
+    drop.click()
+    expect(dialog.locator("[data-says]")).to_contain_text("Maintainerr itself is not changed.")
+    drop.click()
+    expect(dialog).to_have_count(0)
+    assert server.sent[-1] == ("DELETE", "maintainerr", {"revision": 1})
+    unseen()
+    for key in MANAGING:
+        del server.saved[key]
+    listed[:] = before
+    server.refresh()
+
+
+def service(server, kind):
+    """The row the server lists once the service is connected."""
+    key = kind["type"]
+    row = dict(server.row("ai"), id=key, type=key, typeLabel=kind["label"], group=kind["group"], name=kind["label"], state="ok",
+               detail="Connected", source="saved", editable=True, configured=True, address="http://maintainerr:6246",
+               reads=kind["reads"], writes=[], actions=[])
+    server.answers["integrations"]["integrations"].append(row)
+    server.answers[f"integrations/{key}"] = dict(row, settings=[], log=[])
 
 
 if __name__ == "__main__":

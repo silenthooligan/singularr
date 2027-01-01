@@ -1,9 +1,10 @@
-//! Preview is read-only. Apply, release and rollback use the same journal
-//! transaction and revision guard as ordinary policy edits.
+//! Preview is read-only. Apply, release, rollback and the move of open requests use the same
+//! journal transaction and revision guard as ordinary policy edits.
 use super::approvals::{self, ApprovalChange, ApprovalSettings};
 use crate::core::journal::{Journal, JournalTx, event};
 use crate::requests::{
     migration::{self, Accounts, Membership, SeerrExport, SeerrPlan},
+    native,
     policy::{RequestDecision, RequestPolicy, RequestScenario},
 };
 use chrono::{DateTime, Utc};
@@ -38,6 +39,25 @@ pub struct TransferGuard {
     pub revision: i64,
     pub confirm: bool,
 }
+/// Giving requests back to Seerr.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransferBack {
+    pub revision: i64,
+    pub confirm: bool,
+    /// Leave the rules as they are now, edits made since the transfer included. Without it the
+    /// rules from before the transfer come back, and a later edit refuses it.
+    #[serde(default)]
+    pub keep_rules: bool,
+}
+/// How a transfer ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// For good: the rules and the requests that moved stay.
+    Keep,
+    /// Seerr takes its requests back.
+    Back { keep_rules: bool },
+}
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Comparison {
@@ -61,7 +81,21 @@ pub struct TransferPreview {
     /// Seerr request numbers still outstanding and missing a safe local match.
     pub unmatched_in_flight: Vec<i64>,
     pub in_flight: i64,
+    /// Of those, the ones that can go on as Singularr's own once it takes new requests: a
+    /// Singularr library follows what was asked for. The others stay history.
+    pub can_go_on: i64,
     pub active: Option<i64>,
+}
+
+/// What became of the requests Seerr had not filled.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenRequestsMoved {
+    pub transfer: TransferReceipt,
+    /// Now Singularr's own: it fills them and tells the people who asked.
+    pub moved: i64,
+    /// History only. Nothing holds them any more, so they can be asked for again.
+    pub left: i64,
 }
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -95,6 +129,12 @@ pub struct ImportedRequest {
     pub requested_at: DateTime<Utc>,
     pub status: String,
     pub released_revision: Option<i64>,
+    /// The title and its year as the catalog or Seerr names it, in the receipt.
+    #[sqlx(default)]
+    pub title: Option<String>,
+    /// Who asked, by the name Seerr has for them, in the receipt.
+    #[sqlx(default)]
+    pub person: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -233,10 +273,7 @@ async fn build(conn: &mut PgConnection, input: &SeerrPreviewInput) -> Result<Bui
            AND (r.kind='movie' OR (cardinality(r.seasons)>0 AND 0<=ALL(r.seasons)))
          ORDER BY r.seerr_id")
          .bind(&ids).fetch_all(&mut *conn).await?;
-    let in_flight = history
-        .iter()
-        .filter(|h| matches!(h.status.as_str(), "pending" | "approved" | "processing"))
-        .count() as i64;
+    let in_flight = history.iter().filter(|h| unfilled(h)).count() as i64;
     let copied: Vec<_> = history.iter().map(|h| h.request_id).collect();
     let skipped = sqlx::query_as::<_, (i64, String, serde_json::Value)>(
         "SELECT seerr_id,status,jsonb_build_array(requested_by_id,kind,tmdb_id,tvdb_id,
@@ -275,6 +312,7 @@ async fn build(conn: &mut PgConnection, input: &SeerrPreviewInput) -> Result<Bui
         unmatched_history,
         unmatched_in_flight,
         in_flight,
+        can_go_on: 0,
         active,
         samples,
         preview_hash: String::new(),
@@ -287,6 +325,10 @@ async fn build(conn: &mut PgConnection, input: &SeerrPreviewInput) -> Result<Bui
         &history,
         &skipped,
     ))?;
+    // Told, not bound: what is followed changes while a person reads, and the move looks again.
+    let open: Vec<&ImportedRequest> = history.iter().filter(|h| unfilled(h)).collect();
+    let followed = followed(conn, &open).await?;
+    preview.can_go_on = open.iter().filter(|h| followed.scope(h).is_some()).count() as i64;
     Ok(Built { preview, history })
 }
 
@@ -307,9 +349,25 @@ pub async fn receipt(pool: &PgPool, id: i64) -> Result<Option<TransferReceipt>> 
         .await?)
 }
 pub async fn history(pool: &PgPool, id: i64, after: i64) -> Result<Vec<ImportedRequest>> {
-    Ok(sqlx::query_as("SELECT request_id,seerr_user_id,plex_account_id::text AS plex_account_id,kind,tmdb_id,is_4k,seasons,
-       requested_at,status,released_revision FROM seerr_transfer_history WHERE transfer_id=$1 AND request_id>$2 ORDER BY request_id LIMIT 100")
-      .bind(id).bind(after).fetch_all(pool).await?)
+    Ok(sqlx::query_as(
+        "SELECT h.request_id,h.seerr_user_id,h.plex_account_id::text AS plex_account_id,h.kind,h.tmdb_id,
+            h.is_4k,h.seasons,h.requested_at,h.status,h.released_revision,
+            n.title||coalesce(' ('||n.year||')','') AS title,
+            (SELECT u.display_name FROM seerr_users u
+             WHERE u.site='plex' AND u.seerr_user_id=h.seerr_user_id) AS person
+         FROM seerr_transfer_history h
+         LEFT JOIN LATERAL (
+            SELECT title,year FROM (
+                SELECT title,year,1 AS place FROM titles WHERE kind=h.kind AND tmdb_id=h.tmdb_id
+                UNION ALL
+                SELECT title,year,2 FROM request_media WHERE kind=h.kind AND tmdb_id=h.tmdb_id
+            ) named WHERE title IS NOT NULL ORDER BY place LIMIT 1) n ON true
+         WHERE h.transfer_id=$1 AND h.request_id>$2 ORDER BY h.request_id LIMIT 100",
+    )
+    .bind(id)
+    .bind(after)
+    .fetch_all(pool)
+    .await?)
 }
 
 pub async fn apply(
@@ -390,6 +448,224 @@ pub async fn apply(
     Ok(receipt)
 }
 
+fn unfilled(h: &ImportedRequest) -> bool {
+    matches!(h.status.as_str(), "pending" | "approved" | "processing")
+}
+
+/// One choice of a library's monitoring: season, episode, whether it is wanted.
+type ChoiceRow = (Option<i32>, Option<i32>, bool);
+
+/// What the Singularr libraries follow of some titles: by kind and TMDB id, each library's choices.
+struct Followed(BTreeMap<(String, i64), BTreeMap<String, Vec<ChoiceRow>>>);
+
+impl Followed {
+    /// The library that wants what was asked for, and the seasons it wants of it. A 4K request
+    /// has none: it needs a 4K destination chosen for it.
+    fn scope(&self, h: &ImportedRequest) -> Option<(&str, Vec<i32>)> {
+        if h.is_4k {
+            return None;
+        }
+        let libraries = self.0.get(&(h.kind.clone(), h.tmdb_id))?;
+        libraries.iter().find_map(|(library, rows)| {
+            if h.kind == "movie" {
+                return native::covered(rows, None, None).then(|| (library.as_str(), Vec::new()));
+            }
+            let seasons: Vec<i32> = h
+                .seasons
+                .iter()
+                .copied()
+                .filter(|s| native::covered(rows, Some(*s), None))
+                .collect();
+            (!seasons.is_empty()).then_some((library.as_str(), seasons))
+        })
+    }
+}
+
+async fn followed(conn: &mut PgConnection, open: &[&ImportedRequest]) -> Result<Followed> {
+    let (kinds, ids): (Vec<String>, Vec<i64>) =
+        open.iter().map(|h| (h.kind.clone(), h.tmdb_id)).unzip();
+    type Row = (String, i64, String, Option<i32>, Option<i32>, bool);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT m.kind, m.tmdb_id, m.library_id, m.season, m.episode, m.monitored
+         FROM native_monitoring m JOIN defined_libraries d ON d.id = m.library_id
+         WHERE NOT d.archived AND d.definition -> 'choices' ->> 'mode' = 'native'
+           AND (m.kind, m.tmdb_id) IN (SELECT * FROM unnest($1::text[], $2::bigint[]))",
+    )
+    .bind(&kinds)
+    .bind(&ids)
+    .fetch_all(conn)
+    .await?;
+    let mut by_title = BTreeMap::new();
+    for (kind, tmdb, library, season, episode, monitored) in rows {
+        by_title
+            .entry((kind, tmdb))
+            .or_insert_with(BTreeMap::new)
+            .entry(library)
+            .or_insert_with(Vec::new)
+            .push((season, episode, monitored));
+    }
+    Ok(Followed(by_title))
+}
+
+/// Make the requests Seerr had not filled Singularr's own, for the people who asked, once it
+/// takes new requests. Only what a Singularr library already follows goes on: nothing is added,
+/// searched or downloaded here, and nobody is told. The rest stays history, and none of them
+/// keeps a title or a season from being asked for again. Repeating it moves nothing twice.
+pub async fn go_on(
+    pool: &PgPool,
+    journal: &Journal,
+    actor: &str,
+    id: i64,
+    guard: &TransferGuard,
+) -> Result<OpenRequestsMoved> {
+    let mut tx = journal.begin(pool).await?;
+    super::bound_lock_waits(tx.conn(), std::time::Duration::from_secs(3)).await?;
+    let own: bool =
+        sqlx::query_scalar("SELECT singularr_only FROM request_portal_policy FOR SHARE")
+            .fetch_one(tx.conn())
+            .await?;
+    if !own {
+        return Err(Conflict("Let Singularr take new requests first."));
+    }
+    checked(&mut tx, id, guard, false).await?;
+    let open: Vec<ImportedRequest> = sqlx::query_as(
+        "SELECT request_id,seerr_user_id,plex_account_id::text AS plex_account_id,kind,tmdb_id,is_4k,
+            seasons,requested_at,status,released_revision FROM seerr_transfer_history
+         WHERE transfer_id=$1 AND released_revision IS NULL AND status IN ('pending','approved','processing')
+         ORDER BY requested_at, request_id FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_all(tx.conn())
+    .await?;
+    if open.is_empty() {
+        return Err(Conflict("No open request is left to move."));
+    }
+    // A later ask is judged without these: each either became a request of its own or is free.
+    let revision = advance(&mut tx, actor, guard.revision, guard.revision).await?;
+    let wanted = followed(tx.conn(), &open.iter().collect::<Vec<_>>()).await?;
+    sqlx::query("SELECT set_config('singularr.seerr_transfer','open',true)")
+        .execute(tx.conn())
+        .await?;
+    let mut moved = 0;
+    for h in &open {
+        let intent = match wanted.scope(h) {
+            Some((library, seasons)) => own_request(&mut tx, actor, h, library, &seasons).await?,
+            None => None,
+        };
+        moved += i64::from(intent.is_some());
+        sqlx::query(
+            "UPDATE seerr_transfer_history SET released_revision=$3, intent_id=$4
+             WHERE transfer_id=$1 AND request_id=$2",
+        )
+        .bind(id)
+        .bind(h.request_id)
+        .bind(revision)
+        .bind(intent)
+        .execute(tx.conn())
+        .await?;
+    }
+    sqlx::query("SELECT set_config('singularr.seerr_transfer','',true)")
+        .execute(tx.conn())
+        .await?;
+    let transfer = reach(&mut tx, id, revision).await?;
+    let left = open.len() as i64 - moved;
+    tx.append_one(event(
+        "seerr_requests_moved",
+        "seerr_transfer",
+        id,
+        actor,
+        json!({"revision":revision,"moved":moved,"left":left}),
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(OpenRequestsMoved {
+        transfer,
+        moved,
+        left,
+    })
+}
+
+/// One open request as Singularr's own, approved, dated when it was asked. It belongs to the access
+/// the person has now: their own, or the one everyone on the Plex server gets at sign-in. None when
+/// they have neither, or already asked Singularr for it.
+async fn own_request(
+    tx: &mut JournalTx,
+    actor: &str,
+    h: &ImportedRequest,
+    library: &str,
+    seasons: &[i32],
+) -> Result<Option<i64>> {
+    let outcome = json!({"stage":"transfer","sent":false,"owner":false,"would_send":null,
+        "seerr_request":h.request_id,
+        "gate":{"result":"approve","asked":h.seasons,"approved":seasons,"declined":[]}});
+    let access: Option<(i64, i64, String)> = sqlx::query_as(
+        "SELECT g.plex_account_id, g.generation, g.display_name
+           FROM request_viewer_grants g WHERE g.plex_account_id = $1::bigint AND g.allowed
+         UNION ALL
+         (SELECT u.plex_id, -p.revision, u.display_name
+            FROM seerr_users u JOIN request_portal_policy p ON p.plex_machine IS NOT NULL
+           WHERE u.site = 'plex' AND u.plex_id = $1::bigint
+             AND NOT EXISTS (SELECT FROM request_viewer_grants g WHERE g.plex_account_id = u.plex_id)
+           ORDER BY u.seerr_user_id LIMIT 1)",
+    )
+    .bind(&h.plex_account_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some((account, generation, name)) = access else {
+        return Ok(None);
+    };
+    let made: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO request_intents(plex_account_id, viewer_generation, portal_revision, display_name,
+                kind, tmdb_id, seasons, title, year, state, created_at, processed_at, outcome)
+         SELECT $1, $2, p.revision, $3, $4, $5, $6, t.title, t.year, 'shadow', $7, now(), $8
+         FROM request_portal_policy p
+         LEFT JOIN LATERAL (SELECT title, year FROM titles WHERE kind = $4 AND tmdb_id = $5 LIMIT 1) t ON true
+         WHERE NOT EXISTS (
+             SELECT FROM request_intents i LEFT JOIN native_requests n ON n.intent_id = i.id
+              WHERE i.plex_account_id = $1 AND i.kind = $4 AND i.tmdb_id = $5 AND NOT i.is_4k
+                AND i.seerr_user_id IS NULL AND i.state IN ('new','shadow') AND NOT i.owner_declined
+                AND n.state IS DISTINCT FROM 'declined' AND ($4 = 'movie' OR i.seasons && $6))
+         RETURNING id",
+    )
+    .bind(account)
+    .bind(generation)
+    .bind(name)
+    .bind(&h.kind)
+    .bind(h.tmdb_id)
+    .bind(seasons)
+    .bind(h.requested_at)
+    .bind(outcome)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(intent) = made else {
+        return Ok(None);
+    };
+    // No search is asked for: the library's own schedule looks for what it follows.
+    sqlx::query(
+        "INSERT INTO native_requests(intent_id,library_id,seasons,state,decided_by)
+         VALUES($1,$2,$3,'approved',$4)",
+    )
+    .bind(intent)
+    .bind(library)
+    .bind(seasons)
+    .bind(actor)
+    .execute(tx.conn())
+    .await?;
+    Ok(Some(intent))
+}
+
+/// The transfer follows a revision made for it, so its own changes never count as a later edit.
+async fn reach(tx: &mut JournalTx, id: i64, revision: i64) -> Result<TransferReceipt> {
+    Ok(sqlx::query_as(
+        "UPDATE seerr_transfers SET last_revision=CASE WHEN last_revision=$2::bigint-1 THEN $2
+            ELSE last_revision END WHERE id=$1 RETURNING *",
+    )
+    .bind(id)
+    .bind(revision)
+    .fetch_one(tx.conn())
+    .await?)
+}
+
 async fn checked(
     tx: &mut JournalTx,
     id: i64,
@@ -428,15 +704,16 @@ async fn advance(tx: &mut JournalTx, actor: &str, current: i64, copy: i64) -> Re
     .revision)
 }
 
-/// Close the reservation interval. Retirement keeps the current policy after manual edits.
+/// Close the reservation interval: for good, or because Seerr takes its requests back.
 pub async fn close(
     pool: &PgPool,
     journal: &Journal,
     actor: &str,
     id: i64,
     guard: &TransferGuard,
-    keep_policy: bool,
+    ending: Ending,
 ) -> Result<TransferReceipt> {
+    let keep_policy = ending != Ending::Back { keep_rules: false };
     let mut tx = journal.begin(pool).await?;
     let old = checked(&mut tx, id, guard, !keep_policy).await?;
     let source = if keep_policy {
@@ -447,8 +724,23 @@ pub async fn close(
     let revision = advance(&mut tx, actor, guard.revision, source).await?;
     let receipt=sqlx::query_as("UPDATE seerr_transfers SET reverted_revision=$2,reverted_at=clock_timestamp(),kept_policy=$3 WHERE id=$1 RETURNING *")
         .bind(id).bind(revision).bind(keep_policy).fetch_one(tx.conn()).await?;
+    if ending != Ending::Keep {
+        // Seerr still has its own copy of the ones that are not filled yet. Nobody is told.
+        sqlx::query(
+            "WITH back AS (
+                UPDATE native_requests n SET state='declined', library_id=NULL, search_asked_at=NULL,
+                    reason='This request went back to where it was first made.', changed_at=now()
+                FROM seerr_transfer_history h
+                WHERE h.transfer_id=$1 AND h.intent_id=n.intent_id AND n.state IN ('approved','failed')
+                RETURNING n.intent_id)
+             UPDATE request_intents i SET owner_declined=true FROM back WHERE i.id=back.intent_id",
+        )
+        .bind(id)
+        .execute(tx.conn())
+        .await?;
+    }
     tx.append_one(event(
-        if keep_policy {
+        if ending == Ending::Keep {
             "seerr_transfer_retired"
         } else {
             "seerr_transfer_reverted"
@@ -479,12 +771,7 @@ pub async fn release(
         .bind(id).bind(request).bind(revision).execute(tx.conn()).await?.rows_affected()!=1{
         return Err(Conflict("This reservation no longer needs release."))
     }
-    let receipt =
-        sqlx::query_as("UPDATE seerr_transfers SET last_revision=CASE WHEN last_revision=$2::bigint-1 THEN $2 ELSE last_revision END WHERE id=$1 RETURNING *")
-            .bind(id)
-            .bind(revision)
-            .fetch_one(tx.conn())
-            .await?;
+    let receipt = reach(&mut tx, id, revision).await?;
     tx.append_one(event(
         "seerr_reservation_released",
         "seerr_transfer",

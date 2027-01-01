@@ -44,6 +44,7 @@ fn release(key: &str, name: &str) -> singularr_sdk::indexers::IndexerOffer {
 }
 
 async fn plan(fx: &Fx, source: &str) {
+    super::scheduled_search::folders_read(&fx.t.pool, "series").await;
     sqlx::query(
         "INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
          VALUES('series','show',1396,true,'user:owner@example.com')",

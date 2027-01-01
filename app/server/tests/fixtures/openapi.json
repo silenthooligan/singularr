@@ -19050,6 +19050,65 @@
         }
       }
     },
+    "/api/v1/requests/migrations/seerr/source": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "What the connected Seerr works by: what a new account may do, what each account may do and\nhow many requests it holds. Read from it now and never saved; the preview takes `export`.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
+        "operationId": "source",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SeerrSource"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Seerr is connected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Seerr does not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/migrations/seerr/{id}": {
       "get": {
         "tags": [
@@ -19272,6 +19331,85 @@
         }
       }
     },
+    "/api/v1/requests/migrations/seerr/{id}/open": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Make the requests Seerr had not filled Singularr's own, for the people who asked, once it takes\nnew requests. Only what a Singularr library follows goes on. Nothing is added or downloaded.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
+        "operationId": "go_on",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferGuard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenRequestsMoved"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/migrations/seerr/{id}/retire": {
       "post": {
         "tags": [
@@ -19356,7 +19494,7 @@
         "tags": [
           "requests"
         ],
-        "summary": "Restore the previous policy in a new revision. Conflicts if a later policy edit would be lost.",
+        "summary": "Give the requests back to Seerr: the ones that moved and are not filled yet are Seerr's again, and\nthe rules from before the transfer come back in a new revision. That conflicts if a later policy\nedit would be lost; `keepRules` leaves the rules as they are now.",
         "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
         "operationId": "rollback",
         "parameters": [
@@ -19375,7 +19513,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/TransferGuard"
+                "$ref": "#/components/schemas/TransferBack"
               }
             }
           },
@@ -21030,7 +21168,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`opensubtitles`, `whisper` or `ai`",
+            "description": "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`",
             "required": true,
             "schema": {
               "type": "string"
@@ -21087,7 +21225,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`opensubtitles`, `whisper` or `ai`",
+            "description": "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`",
             "required": true,
             "schema": {
               "type": "string"
@@ -21193,7 +21331,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`opensubtitles`, `whisper` or `ai`",
+            "description": "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`",
             "required": true,
             "schema": {
               "type": "string"
@@ -23934,6 +24072,342 @@
             }
           },
           "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/takeovers": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Which connected Bazarr, Maintainerr and Cleanuparr do their job by themselves, asked of each now.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "operationId": "working",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TakeoverWorking"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/takeovers/{id}": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "What a connected Radarr or Sonarr holds and still does by itself. It is read, not changed.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "operationId": "outline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service's integration id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverOutline"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The service does not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/takeovers/{id}/pause": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Turn off the service's own searching: new releases and automatic searches, on every indexer.\nWhat it is downloading it finishes. What was on is kept for the way back.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "operationId": "pause",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service's integration id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverOutline"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The service does not answer, or still searches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/takeovers/{id}/plan": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "How a connected Bazarr, Maintainerr, Cleanuparr or Tautulli is set, and what it did lately. It is\nread, not changed.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "operationId": "plan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service's integration id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverPlan"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The service does not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/takeovers/{id}/resume": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Turn on again what the pause turned off, on each indexer the service still has.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "operationId": "resume",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service's integration id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverOutline"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The service does not answer",
             "content": {
               "application/json": {
                 "schema": {
@@ -31310,6 +31784,7 @@
           "localOpen",
           "canRestoreRules",
           "reservations",
+          "importedOpen",
           "verifiedMail",
           "mailAttention",
           "openIssues",
@@ -31332,6 +31807,11 @@
           "canRestoreRules": {
             "type": "boolean",
             "description": "A later edit prevents restoring the previous rules through the receipt."
+          },
+          "importedOpen": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Of those, the requests Seerr had not filled and Singularr has not taken over yet."
           },
           "individual": {
             "type": "integer",
@@ -33062,6 +33542,68 @@
             "type": "integer",
             "format": "int64",
             "description": "Downloads no arr claims, whether or not that could be settled yet."
+          }
+        }
+      },
+      "DownloadJob": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "working",
+          "detail",
+          "shared"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "How it is set, in words."
+          },
+          "id": {
+            "type": "string",
+            "description": "`stalled`, `failed` or `finished` for the jobs Singularr does too, else the service's own."
+          },
+          "name": {
+            "type": "string"
+          },
+          "shared": {
+            "type": "boolean",
+            "description": "Singularr does the same."
+          },
+          "working": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DownloadPlan": {
+        "type": "object",
+        "description": "How a service clears the downloads.",
+        "required": [
+          "jobs"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DownloadJob"
+            }
+          },
+          "seedHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many hours a finished torrent is shared before it is removed.",
+            "minimum": 0
+          },
+          "seedRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "How many times its size a finished torrent is shared before it is removed."
           }
         }
       },
@@ -38943,6 +39485,13 @@
           "kind": {
             "type": "string"
           },
+          "person": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who asked, by the name Seerr has for them, in the receipt."
+          },
           "plexAccountId": {
             "type": "string"
           },
@@ -38974,6 +39523,13 @@
           },
           "status": {
             "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The title and its year as the catalog or Seerr names it, in the receipt."
           },
           "tmdbId": {
             "type": "integer",
@@ -40178,6 +40734,26 @@
           }
         }
       },
+      "KeptThere": {
+        "type": "object",
+        "description": "A title a service never removes, by the numbers it knows it under.",
+        "properties": {
+          "serverItem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The media server's own number of it."
+          },
+          "tmdb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
       "KeptView": {
         "type": "object",
         "description": "The outputs failed, refused and canceled runs keep: how many runs and their bytes. None of\nthem is released by a timer.",
@@ -41083,6 +41659,13 @@
               "$ref": "#/components/schemas/NativeHolding"
             },
             "description": "Plex inventory observations by library and edition."
+          },
+          "ownLibrary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The library of Singularr's own that decides for the title (its id): it holds a choice\nfor it, and each manager that still lists the title gave its titles to that library.\nSingularr manages the title there: the manager is read for comparison, and the\nmonitoring and the profile given here are that library's."
           },
           "path": {
             "type": [
@@ -46324,6 +46907,30 @@
           },
           "state": {
             "type": "string"
+          }
+        }
+      },
+      "OpenRequestsMoved": {
+        "type": "object",
+        "description": "What became of the requests Seerr had not filled.",
+        "required": [
+          "transfer",
+          "moved",
+          "left"
+        ],
+        "properties": {
+          "left": {
+            "type": "integer",
+            "format": "int64",
+            "description": "History only. Nothing holds them any more, so they can be asked for again."
+          },
+          "moved": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Now Singularr's own: it fills them and tells the people who asked."
+          },
+          "transfer": {
+            "$ref": "#/components/schemas/TransferReceipt"
           }
         }
       },
@@ -53018,6 +53625,121 @@
         },
         "additionalProperties": false
       },
+      "RemovalPlan": {
+        "type": "object",
+        "description": "By which rules a service removes titles.",
+        "required": [
+          "rules",
+          "kept"
+        ],
+        "properties": {
+          "kept": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KeptThere"
+            },
+            "description": "Titles it never removes."
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RemovalRule"
+            }
+          }
+        }
+      },
+      "RemovalReason": {
+        "type": "string",
+        "description": "Why a rule removes a title, as far as Singularr has the same reason.",
+        "enum": [
+          "watched",
+          "unplayed"
+        ]
+      },
+      "RemovalRule": {
+        "type": "object",
+        "required": [
+          "name",
+          "active",
+          "kind",
+          "conditions",
+          "action",
+          "removes",
+          "requested",
+          "waitDays",
+          "leftOut",
+          "waiting"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "What happens to a title it finds, in words."
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "conditions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What has to be true, in words."
+          },
+          "idleDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How long nobody has to have played it.",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/UpkeepKind"
+          },
+          "leftOut": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Conditions Singularr has nothing like. The reason covers the others."
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RemovalReason",
+                "description": "None: Singularr has no such reason, and the rule stays where it is."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "removes": {
+            "type": "boolean",
+            "description": "It removes files. False: it only watches or tags."
+          },
+          "requested": {
+            "type": "boolean",
+            "description": "It takes only titles somebody requested."
+          },
+          "waitDays": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How long it waits between finding a title and removing it.",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Titles it found and has not removed yet.",
+            "minimum": 0
+          }
+        }
+      },
       "RemovalStep": {
         "type": "object",
         "description": "One document of a flow being removed, and where its removal stands.",
@@ -56555,7 +57277,7 @@
               "string",
               "null"
             ],
-            "description": "A Whisper or an AI service: the address the server reaches it at."
+            "description": "The address the server reaches the service at. OpenSubtitles.com has none."
           },
           "key": {
             "type": [
@@ -57885,6 +58607,10 @@
           "users"
         ],
         "properties": {
+          "approveAdmins": {
+            "type": "boolean",
+            "description": "Approve what Seerr's administrators ask for at once, as Seerr does, 4K included. Without\nit their requests wait for the owner. Either way they get no right over Singularr."
+          },
           "bridge": {
             "oneOf": [
               {
@@ -57997,6 +58723,24 @@
         },
         "additionalProperties": false
       },
+      "SeerrPerson": {
+        "type": "object",
+        "description": "Someone with an account on the connected Seerr, by the name it shows.",
+        "required": [
+          "user",
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "user": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seerr's own number, as in the export."
+          }
+        }
+      },
       "SeerrPlan": {
         "type": "object",
         "required": [
@@ -58074,6 +58818,48 @@
           }
         },
         "additionalProperties": false
+      },
+      "SeerrRequests": {
+        "type": "object",
+        "description": "The requests Singularr has read from it.",
+        "required": [
+          "total",
+          "open"
+        ],
+        "properties": {
+          "open": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Not filled yet: waiting, approved or on their way."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "SeerrSource": {
+        "type": "object",
+        "description": "What a connected Seerr works by, ready for a preview.",
+        "required": [
+          "export",
+          "people",
+          "requests"
+        ],
+        "properties": {
+          "export": {
+            "$ref": "#/components/schemas/SeerrExport"
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SeerrPerson"
+            }
+          },
+          "requests": {
+            "$ref": "#/components/schemas/SeerrRequests"
+          }
+        }
       },
       "SendAnswer": {
         "type": "object",
@@ -58483,7 +59269,7 @@
               "string",
               "null"
             ],
-            "description": "Where a Whisper or an AI service is. Credentials in an address of the environment are\nwithheld."
+            "description": "Where the service is. Credentials in an address of the environment are withheld."
           },
           "connected": {
             "type": "boolean",
@@ -58495,7 +59281,7 @@
           },
           "id": {
             "type": "string",
-            "description": "`opensubtitles`, `whisper` or `ai`."
+            "description": "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`,\n`maintainerr` or `cleanuparr`."
           },
           "keySet": {
             "type": "boolean"
@@ -60639,6 +61425,68 @@
           }
         }
       },
+      "SubtitlePlan": {
+        "type": "object",
+        "description": "How a service fetches subtitles.",
+        "required": [
+          "scopes",
+          "embedded",
+          "sources"
+        ],
+        "properties": {
+          "embedded": {
+            "type": "string",
+            "description": "Which subtitles inside a file count: `any`, `text` or `none`."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleScope"
+            },
+            "description": "One for movies and one for shows, as far as the service looks after them."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Where it looks, by name."
+          },
+          "upgradeDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "For how many days a better subtitle replaces one it fetched. None: it never does.",
+            "minimum": 0
+          }
+        }
+      },
+      "SubtitleProfile": {
+        "type": "object",
+        "required": [
+          "name",
+          "titles",
+          "wants"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "titles": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "wants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleWish"
+            }
+          }
+        }
+      },
       "SubtitleResult": {
         "type": "object",
         "description": "One wanted subtitle of a video, and what its last search came to.",
@@ -60942,6 +61790,51 @@
           }
         }
       },
+      "SubtitleScope": {
+        "type": "object",
+        "required": [
+          "kind",
+          "working",
+          "least",
+          "missing",
+          "profiles",
+          "without"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/UpkeepKind"
+          },
+          "least": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The least score a subtitle needs, in percent.",
+            "minimum": 0
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Files that miss a subtitle, by its own count.",
+            "minimum": 0
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleProfile"
+            },
+            "description": "The lists of languages its titles use, the one with the most titles first."
+          },
+          "without": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Titles it does not look after.",
+            "minimum": 0
+          },
+          "working": {
+            "type": "boolean",
+            "description": "It looks for them by itself."
+          }
+        }
+      },
       "SubtitleSearch": {
         "type": "object",
         "required": [
@@ -61163,6 +62056,23 @@
           }
         }
       },
+      "SubtitleWish": {
+        "type": "object",
+        "required": [
+          "language",
+          "form"
+        ],
+        "properties": {
+          "form": {
+            "type": "string",
+            "description": "`full`, `sdh` or `forced`."
+          },
+          "language": {
+            "type": "string",
+            "description": "The language as the service writes it: `en`, `pt-BR`."
+          }
+        }
+      },
       "Summary": {
         "type": "object",
         "description": "The counts the sidebar shows, in one small answer.",
@@ -61365,6 +62275,335 @@
           },
           "tag": {
             "type": "string"
+          }
+        }
+      },
+      "TakeoverFolder": {
+        "type": "object",
+        "description": "A root folder as the service sees it.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "accessible": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "TakeoverItem": {
+        "type": "object",
+        "description": "Something the service has, by name, and whether it is switched on there.",
+        "required": [
+          "name",
+          "on"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          }
+        }
+      },
+      "TakeoverKept": {
+        "type": "object",
+        "description": "A title of the catalog that the service never removes.",
+        "required": [
+          "kind",
+          "tmdbId",
+          "title"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "TakeoverOutline": {
+        "type": "object",
+        "description": "What a connected Radarr or Sonarr holds, its titles as last read and the rest read from it now.",
+        "required": [
+          "manager",
+          "name",
+          "kind",
+          "titles",
+          "profiles",
+          "folders",
+          "renames",
+          "exclusions",
+          "indexers",
+          "clients",
+          "lists",
+          "notices",
+          "formats",
+          "delays",
+          "releases",
+          "queue",
+          "searches",
+          "mayPause"
+        ],
+        "properties": {
+          "clients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverItem"
+            }
+          },
+          "delays": {
+            "type": "integer",
+            "description": "Delay profiles beside the one every manager has.",
+            "minimum": 0
+          },
+          "exclusions": {
+            "type": "integer",
+            "description": "Titles its lists never add.",
+            "minimum": 0
+          },
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverFolder"
+            }
+          },
+          "formats": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverItem"
+            },
+            "description": "Its indexers, and whether it asks each by itself."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`radarr` or `sonarr`."
+          },
+          "lists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverItem"
+            }
+          },
+          "manager": {
+            "type": "string"
+          },
+          "mayPause": {
+            "type": "boolean",
+            "description": "Whether Singularr may turn it off and on."
+          },
+          "name": {
+            "type": "string"
+          },
+          "notices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pausedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When Singularr turned its searching off. Absent: it did not."
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverProfile"
+            },
+            "description": "The profiles its titles have, the most used first."
+          },
+          "queue": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Downloads in its queue now."
+          },
+          "releases": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "renames": {
+            "type": "boolean",
+            "description": "Whether it renames the files it imports."
+          },
+          "searches": {
+            "type": "boolean",
+            "description": "Whether it still searches by itself."
+          },
+          "titles": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its movies or shows."
+          }
+        }
+      },
+      "TakeoverPlan": {
+        "type": "object",
+        "description": "How a connected Bazarr, Maintainerr, Cleanuparr or Tautulli is set, and what it did lately, read\nfrom it now.",
+        "required": [
+          "service",
+          "name",
+          "kind",
+          "plan",
+          "kept",
+          "keptUnknown"
+        ],
+        "properties": {
+          "kept": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverKept"
+            },
+            "description": "The titles it never removes that the catalog holds."
+          },
+          "keptUnknown": {
+            "type": "integer",
+            "description": "How many of them the catalog does not hold.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "`bazarr`, `maintainerr`, `cleanuparr` or `tautulli`."
+          },
+          "lately": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/UpkeepAct"
+            },
+            "description": "What it did last, newest first. Absent: it did not say."
+          },
+          "name": {
+            "type": "string"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/UpkeepPlan"
+          },
+          "plays": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TakeoverPlays",
+                "description": "Tautulli alone."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "service": {
+            "type": "string"
+          }
+        }
+      },
+      "TakeoverPlays": {
+        "type": "object",
+        "description": "How much of Tautulli's history is copied. The copies stay when it is disconnected.",
+        "required": [
+          "there",
+          "here"
+        ],
+        "properties": {
+          "here": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Those of them that are here."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The oldest play copied from it."
+          },
+          "there": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The plays Tautulli holds now."
+          },
+          "wholeAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When its whole history was last read to the end. Absent: not yet."
+          }
+        }
+      },
+      "TakeoverProfile": {
+        "type": "object",
+        "description": "One of the service's quality profiles, with the titles Singularr last read under it.",
+        "required": [
+          "name",
+          "titles"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "suggested": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The quality profile of Singularr that stands for it. Absent: none does."
+          },
+          "titles": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "TakeoverWorking": {
+        "type": "object",
+        "description": "A connected service that does one of Singularr's jobs, and whether it does.",
+        "required": [
+          "service",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`bazarr`, `maintainerr` or `cleanuparr`."
+          },
+          "service": {
+            "type": "string"
+          },
+          "working": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "It does its job by itself now. Absent: it does not answer."
           }
         }
       },
@@ -63994,6 +65233,10 @@
           "target"
         ],
         "properties": {
+          "beside": {
+            "type": "boolean",
+            "description": "Instead of `importerPaused`: the manager keeps working while its choices are copied or taken\nback. Accepted only while the library's automatic search is off or on trial, so one of the\ntwo downloads."
+          },
           "confirm": {
             "type": [
               "string",
@@ -64046,6 +65289,28 @@
         },
         "additionalProperties": false
       },
+      "TransferBack": {
+        "type": "object",
+        "description": "Giving requests back to Seerr.",
+        "required": [
+          "revision",
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "keepRules": {
+            "type": "boolean",
+            "description": "Leave the rules as they are now, edits made since the transfer included. Without it the\nrules from before the transfer come back, and a later edit refuses it."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "TransferGuard": {
         "type": "object",
         "required": [
@@ -64076,7 +65341,8 @@
           "history",
           "unmatchedHistory",
           "unmatchedInFlight",
-          "inFlight"
+          "inFlight",
+          "canGoOn"
         ],
         "properties": {
           "active": {
@@ -64085,6 +65351,11 @@
               "null"
             ],
             "format": "int64"
+          },
+          "canGoOn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Of those, the ones that can go on as Singularr's own once it takes new requests: a\nSingularr library follows what was asked for. The others stay history."
           },
           "currentlyEnabled": {
             "type": "boolean"
@@ -64545,6 +65816,92 @@
           }
         },
         "additionalProperties": false
+      },
+      "UpkeepAct": {
+        "type": "object",
+        "description": "One thing a service did.",
+        "required": [
+          "title",
+          "what",
+          "trial"
+        ],
+        "properties": {
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "title": {
+            "type": "string"
+          },
+          "trial": {
+            "type": "boolean",
+            "description": "It only said what it would do."
+          },
+          "what": {
+            "type": "string"
+          },
+          "when": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The service's own words for when it was, where it gives no time zone."
+          }
+        }
+      },
+      "UpkeepKind": {
+        "type": "string",
+        "description": "Movies, or shows with their seasons and episodes.",
+        "enum": [
+          "movie",
+          "show"
+        ]
+      },
+      "UpkeepPlan": {
+        "type": "object",
+        "description": "What a service is set to do. One of the three parts is given: the one for its job.",
+        "required": [
+          "working"
+        ],
+        "properties": {
+          "downloads": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DownloadPlan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "removals": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RemovalPlan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subtitles": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SubtitlePlan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "working": {
+            "type": "boolean",
+            "description": "It does its job by itself now. False: it only answers what it is asked."
+          }
+        }
       },
       "VariantView": {
         "type": "object",
@@ -65752,6 +67109,13 @@
               "$ref": "#/components/schemas/Profile"
             },
             "description": "The policy's profiles."
+          },
+          "requestsBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who takes new requests: `singularr`, or the id of the connected Seerr. Absent when neither\ndoes."
           },
           "server": {
             "oneOf": [

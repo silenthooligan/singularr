@@ -59,6 +59,8 @@ pub(super) struct CutoverImpact {
     /// A later edit prevents restoring the previous rules through the receipt.
     can_restore_rules: bool,
     reservations: i64,
+    /// Of those, the requests Seerr had not filled and Singularr has not taken over yet.
+    imported_open: i64,
     verified_mail: i64,
     mail_attention: i64,
     open_issues: i64,

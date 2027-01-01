@@ -40,8 +40,27 @@ fn show_record(fx: &Fx) {
         .answer(Method::Get, TMDB_TV, 200, &show.to_string());
 }
 
+/// The folders of a library without a media server were read once, and hold nothing.
+pub(super) async fn folders_read(pool: &PgPool, library: &str) {
+    sqlx::query(
+        "INSERT INTO libraries (id, name, kind, integration, section_key)
+         SELECT id, id, definition->>'kind', 'singularr', id FROM defined_libraries
+         WHERE id=$1 AND coalesce(definition->'plexSource','null'::jsonb)='null'::jsonb
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(library)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 /// Save a library's schedule as the owner's page does, over the revision it is at.
 async fn plan(fx: &Fx, library: &str, mode: &str, source: &str, limit: i32) -> Value {
+    folders_read(&fx.st.pool, library).await;
+    saved_plan(fx, library, mode, source, limit).await
+}
+
+async fn saved_plan(fx: &Fx, library: &str, mode: &str, source: &str, limit: i32) -> Value {
     let now = get_ok(&fx.app, SCHEDULES).await;
     let row = now["libraries"]
         .as_array()
@@ -177,6 +196,35 @@ async fn nothing_is_searched_until_the_owner_turns_it_on() {
     assert_eq!(pass_once(&fx).await.taken, 1);
     running.stop().await;
     assert_eq!(grabs(pool).await, 1);
+    fx.t.drop_db().await;
+}
+
+/// A new library whose folders were not read yet would miss everything that lies there: nothing of it
+/// is searched or tried, and its schedule says why, until they were.
+#[tokio::test]
+async fn a_library_is_searched_only_once_its_folders_were_read() {
+    let Some(fx) = setup("scheduled_unread_library").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    for mode in ["trial", "on"] {
+        saved_plan(&fx, "films", mode, "prowlarr", 50).await;
+        assert_eq!(pass_once(&fx).await, Passed::default(), "{mode}");
+        let all = get_ok(&fx.app, SCHEDULES).await;
+        let mut libraries = all["libraries"].as_array().unwrap().iter();
+        let films = libraries.find(|l| l["library"] == "films").unwrap();
+        assert_eq!(films["problem"], scheduled::UNREAD_LIBRARY, "{films}");
+    }
+    assert!(results(&fx, "films").await.is_empty());
+    assert_eq!((grabs(pool).await, asked_live(&fx)), (0, 0));
+
+    folders_read(pool, "films").await;
+    let running = acts_runtime(&fx.st);
+    assert_eq!(pass_once(&fx).await.taken, 1);
+    running.stop().await;
     fx.t.drop_db().await;
 }
 

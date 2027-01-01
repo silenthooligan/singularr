@@ -1206,6 +1206,38 @@ pub struct SiteUser {
     pub user_type: Option<i32>,
 }
 
+/// A rolling limit of a request site: at most `limit` in `days` days. Zero: no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiteQuota {
+    pub limit: u32,
+    pub days: u16,
+}
+
+/// What one account of a request site may do, in numbers alone: no name and no address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteMember {
+    pub seerr_user_id: i64,
+    pub plex_id: Option<i64>,
+    /// The site's own permission flags.
+    pub permissions: u32,
+    pub movie_limit: Option<u32>,
+    pub movie_days: Option<u16>,
+    pub tv_limit: Option<u32>,
+    pub tv_days: Option<u16>,
+    /// The account is told of its requests, or follows a watchlist, on the site.
+    pub notifications: bool,
+    pub watchlist: bool,
+}
+
+/// The rules a request site works by: what a new account gets and what each account has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteHousehold {
+    pub default_permissions: u32,
+    pub movies: SiteQuota,
+    pub shows: SiteQuota,
+    pub members: Vec<SiteMember>,
+}
+
 /// One page of a site's accounts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteUserPage {
@@ -2023,6 +2055,14 @@ pub trait RequestSite: Send + Sync {
     async fn requests(&self, take: u32, skip: u32) -> Result<SiteRequestPage, EngineError>;
     /// One page of the site's accounts, oldest first.
     async fn users(&self, take: u32, skip: u32) -> Result<SiteUserPage, EngineError>;
+    /// The rules of the site and of every account, for taking its job over. All or nothing: an
+    /// account that could not be read fails the read, so nobody is left out unseen.
+    async fn household(&self) -> Result<SiteHousehold, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "This site cannot say what its accounts may do.".into(),
+        })
+    }
     /// `None` when the site does not know the title.
     async fn media(&self, kind: TitleKind, tmdb_id: i64) -> Result<Option<SiteMedia>, EngineError>;
     async fn discover(&self, list: DiscoverList, page: u32) -> Result<DiscoverPage, EngineError>;

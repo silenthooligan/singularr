@@ -1227,3 +1227,48 @@ async fn ratings_batches_share_capacity_and_keep_missing_scores_distinct_from_ze
     assert!(paused);
     t.drop_db().await;
 }
+
+/// A card has a show's episodes held and wanted, as the show's own page counts them (#834): one of
+/// three held is `partial` on every card, in the search too, not `available`.
+#[tokio::test]
+async fn a_card_counts_the_episodes_of_a_show() {
+    let Some(t) = TestDb::new("card_episodes").await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO libraries (id, name) VALUES ('sonarr', 'Shows') ON CONFLICT DO NOTHING",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let mut shows = Vec::new();
+    for (tmdb, files) in [(990_001_i64, 1), (990_002, 3)] {
+        let title: i64 = sqlx::query_scalar(
+            "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year, original_language)
+             VALUES ('show:' || $1, 'show', $1, 'Series ' || $1, 'series', 2020, 'English') RETURNING id",
+        )
+        .bind(tmdb)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, path,
+                                        file_count, episode_count, total_episode_count)
+             VALUES ('sonarr', $1, $2, 'sonarr', '/shows/' || $1, $3, 3, 3)",
+        )
+        .bind(tmdb)
+        .bind(title)
+        .bind(files)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+        shows.push(title);
+    }
+    // `labels::card_state` makes the word of these: `partial` for the first, `available` for the other.
+    let counts = singularr::catalog::store::episode_counts(&t.pool, &shows)
+        .await
+        .unwrap();
+    assert_eq!(counts[&shows[0]], (1, 3));
+    assert_eq!(counts[&shows[1]], (3, 3));
+    t.drop_db().await;
+}

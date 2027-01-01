@@ -118,8 +118,6 @@ const SIDEBARS: &[Choice] = &[
     choice("rail", "Icons only"),
 ];
 
-const PORTAL_QUALITY: &[Choice] = &[choice("HD", "HD")];
-
 /// How long plays are kept, in days.
 const PLAYS_KEPT: &[Choice] = &[
     choice("forever", "Forever"),
@@ -128,8 +126,6 @@ const PLAYS_KEPT: &[Choice] = &[
     choice("730", "2 years"),
     choice("1825", "5 years"),
 ];
-
-const PORTAL_SIGN_IN: &[Choice] = &[choice("plex", "Plex")];
 
 /// A queue root's columns: the id its libraries are named by, the folder runs wait in for
 /// Tdarr, and Tdarr's cache on the same volume.
@@ -808,20 +804,20 @@ pub static SECTIONS: &[Section] = &[
     },
     Section {
         id: "portal",
-        label: "Portal",
-        summary: "Request portal name, address and requests",
+        label: "Request site",
+        summary: "Name and address of the site people ask on",
         panels: &[],
         groups: &[
             Group {
                 id: "portal",
-                label: "Portal",
+                label: "Name and address",
                 help: "",
                 fields: &[
                     Field::new(
                         "portal.name",
-                        "Portal name",
+                        "Name",
                         Kind::Text,
-                        "Shown to requesters",
+                        "Shown to the people who ask",
                     )
                     .by_default(Fallback::Text("Singularr Requests"))
                     .env(&["SINGULARR_PORTAL_NAME"])
@@ -830,35 +826,14 @@ pub static SECTIONS: &[Section] = &[
                     .saves(),
                     Field::new(
                         "portal.url",
-                        "Portal address",
+                        "Address",
                         Kind::Url { relative: false },
-                        "Public address, linked from the workspace",
+                        "Where people open it: a separate https address",
                     )
                     .env(&["SINGULARR_REQUESTS_PUBLIC_URL"])
                     .file("workspace.portal_url")
                     .read(|c| opt(&c.workspace.portal_url))
                     .saves(),
-                ],
-            },
-            Group {
-                id: "requests",
-                label: "Portal requests",
-                help: "",
-                fields: &[
-                    Field::new(
-                        "portal.quality",
-                        "Quality",
-                        Kind::Select(PORTAL_QUALITY),
-                        "4K is requested from the workspace",
-                    )
-                    .by_default(Fallback::Text("HD")),
-                    Field::new(
-                        "portal.signIn",
-                        "Sign-in",
-                        Kind::Select(PORTAL_SIGN_IN),
-                        "Plex accounts the media server is shared with",
-                    )
-                    .by_default(Fallback::Text("plex")),
                 ],
             },
         ],

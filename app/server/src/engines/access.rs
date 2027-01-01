@@ -369,12 +369,20 @@ mod tests {
                 "import-edit",
                 "delete-file",
                 "mark-failed",
-                "manage-folders"
+                "manage-folders",
+                "pause-search"
             ]
         );
         assert_eq!(
             ids(IntegrationType::Sonarr),
-            ["search", "grab", "import", "remove", "import-file"]
+            [
+                "search",
+                "grab",
+                "import",
+                "remove",
+                "import-file",
+                "pause-search"
+            ]
         );
         assert_eq!(ids(IntegrationType::Seerr), ["request"]);
         // The two download clients that add a release.

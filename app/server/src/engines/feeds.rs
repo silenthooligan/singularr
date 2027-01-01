@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use singularr_platform::credentials::CredentialKey;
+use singularr_platform::integrations::EngineStateRow;
 use singularr_sdk::error::OutboundError;
 use singularr_sdk::indexers::{
     IndexerInventory, IndexerPage, IndexerPreferences, IndexerQuery, IndexerSource,
@@ -443,6 +444,32 @@ impl IndexerSource for Through {
             message: "Searched through its indexer manager".into(),
         })
     }
+}
+
+/// What the reads through each connected indexer manager say of it, as the state row a pass would
+/// leave (#834). A manager has no pass of its own: it is reached whenever one of its indexers is read.
+///
+/// - Up while one of its indexers was read within three of its intervals, and 90 minutes at least.
+/// - `indexersRead` counts those. An indexer that is off in the manager is none of them, and does not
+///   take the manager down.
+/// - No row for a manager none of whose indexers was ever read: nothing is known of it yet.
+pub async fn manager_states(pool: &PgPool) -> Result<Vec<EngineStateRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.engine, 'indexers' AS kind, NULL::text AS library_id, r.lately > 0 AS ok,
+                NULL::text AS version, r.newest AS last_sync_at, r.newest AS last_ok_at,
+                CASE WHEN r.lately = 0 THEN 'no indexer was read through it lately' END AS last_error,
+                NULL::int AS latency_ms, '{}'::int[] AS latency_history,
+                jsonb_build_object('indexersRead', r.lately) AS counts, 0 AS failures
+         FROM (SELECT n.connector AS engine, max(c.last_ok) AS newest,
+                      count(*) FILTER (WHERE c.last_ok > now()
+                          - make_interval(mins => greatest(3 * c.interval_minutes, 90))) AS lately
+               FROM native_indexers n JOIN release_collectors c ON c.source_id = n.id
+               WHERE n.connector IS NOT NULL AND c.mode <> 'off' AND c.last_ok IS NOT NULL
+               GROUP BY n.connector) r
+         ORDER BY r.engine",
+    )
+    .fetch_all(pool)
+    .await
 }
 
 /// The indexers of one manager whose newest releases are collected, and how often.

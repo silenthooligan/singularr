@@ -853,6 +853,15 @@
     async render(root) {
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({ title: 'Requests' })}<p role="status">Loading requests…</p></div>`);
       const admin = MQ.live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches && MQ.requestAdmin;
+      /* Places that moved: what people are told lives in Settings, and who may sign in under People. */
+      const moved = () => {
+        if (!admin) return false;
+        if (MQ.hash.get('tab') === 'viewers') MQ.hash.set({ tab: 'members' });
+        if (MQ.hash.get('tab') !== 'notices') return false;
+        location.replace(MQ.to('settings', null, { tab: 'notifications' }));
+        return true;
+      };
+      if (moved()) return;
       currentWindow = windowParams().toString();
       const initial = new URLSearchParams(currentWindow);
       const focus = MQ.hash.get('id', '');
@@ -884,6 +893,7 @@
       const summary = () => [
         overall('attention') ? MQ.plural(overall('attention'), 'request') + ' needing attention' : '',
         MQ.plural(overall('waiting'), 'pending request'), fmt.num(overall('moving')) + ' in progress',
+        MQ.requestsOwner() && MQ.workspace.requestsBy !== 'singularr' ? `New requests go to ${MQ.requestsOwner()}` : '',
       ].filter(Boolean).join(' · ');
       let tabs = null;
       updateTotals = () => {
@@ -917,7 +927,7 @@
 
       let tab = null;
       const sections = [{ id: 'requests', label: 'Requests', count: total() }, { id: 'people', label: 'People', count: directoryKnown ? people.length : null }];
-      if (MQ.live && MQ.caller?.kind === 'owner') sections.push({ id: 'viewers', label: 'Viewer access' });
+      if (MQ.live && MQ.caller?.kind === 'owner' && !admin) sections.push({ id: 'viewers', label: 'Viewer access' });
       if (admin) {
         sections[1].label = 'People and history';
         sections.push(...admin.sections);
@@ -958,6 +968,7 @@
         for (const area of admin.sections) $(`[data-tab="${area.id}"]`, tabs.nav).hidden = true;
       }
       addEventListener('mq:hash', () => {
+        if (moved()) return;
         if (tab === 'requests') {
           $('[data-intake-pages]', root).hidden = kindNow() === 'movie';
           if (document.activeElement !== q) q.value = MQ.hash.get('q', '');

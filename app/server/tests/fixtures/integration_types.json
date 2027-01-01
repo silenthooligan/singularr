@@ -19,6 +19,12 @@
       "native": false
     },
     {
+      "description": "Services that fetch subtitles or clean up instead of Singularr",
+      "id": "upkeep",
+      "label": "Subtitles and cleanup",
+      "native": false
+    },
+    {
       "description": "Torrent and Usenet clients",
       "id": "downloads",
       "label": "Download clients",
@@ -256,7 +262,8 @@
         "Edit movies from import rules (also requires movie editing)",
         "Recycle a movie file from import rules",
         "Mark a movie grab as failed from import rules",
-        "Add root folders and assign folders to missing movies"
+        "Add root folders and assign folders to missing movies",
+        "Turn its own searching off and on"
       ]
     },
     {
@@ -305,7 +312,8 @@
         "Grab a release",
         "Import a refused download",
         "Remove a download",
-        "Import a processed file"
+        "Import a processed file",
+        "Turn its own searching off and on"
       ]
     },
     {
@@ -756,6 +764,7 @@
       "reads": [
         "Requests and status",
         "Requester display names",
+        "Account permissions and limits",
         "Title lookups",
         "Discover lists",
         "Publisher ratings"
@@ -805,6 +814,104 @@
       ],
       "selectsConnected": false,
       "type": "tautulli",
+      "writes": []
+    },
+    {
+      "available": true,
+      "description": "Subtitles for the libraries of Radarr and Sonarr",
+      "fields": [
+        {
+          "help": "As reached from the server",
+          "key": "address",
+          "label": "Address",
+          "part": "connection",
+          "placeholder": "http://bazarr:6767",
+          "type": "url"
+        },
+        {
+          "help": "In Bazarr: Settings, General, Security",
+          "key": "apiKey",
+          "label": "API key",
+          "part": "connection",
+          "placeholder": null,
+          "type": "secret"
+        }
+      ],
+      "group": "upkeep",
+      "label": "Bazarr",
+      "max": 1,
+      "reads": [
+        "Languages and scores",
+        "Subtitles still missing",
+        "Subtitles it fetched lately"
+      ],
+      "selectsConnected": false,
+      "type": "bazarr",
+      "writes": []
+    },
+    {
+      "available": true,
+      "description": "Rules that remove watched and unplayed titles",
+      "fields": [
+        {
+          "help": "As reached from the server",
+          "key": "address",
+          "label": "Address",
+          "part": "connection",
+          "placeholder": "http://maintainerr:6246",
+          "type": "url"
+        },
+        {
+          "help": "Only when Maintainerr asks for one",
+          "key": "apiKey",
+          "label": "API key",
+          "part": "connection",
+          "placeholder": null,
+          "type": "secret"
+        }
+      ],
+      "group": "upkeep",
+      "label": "Maintainerr",
+      "max": 1,
+      "reads": [
+        "Rules and what they found",
+        "Titles it never removes",
+        "What it added and removed lately"
+      ],
+      "selectsConnected": false,
+      "type": "maintainerr",
+      "writes": []
+    },
+    {
+      "available": true,
+      "description": "Rules that clear failed, stalled and finished downloads",
+      "fields": [
+        {
+          "help": "As reached from the server",
+          "key": "address",
+          "label": "Address",
+          "part": "connection",
+          "placeholder": "http://cleanuparr:11011",
+          "type": "url"
+        },
+        {
+          "help": "In Cleanuparr: Settings, Account",
+          "key": "apiKey",
+          "label": "API key",
+          "part": "connection",
+          "placeholder": null,
+          "type": "secret"
+        }
+      ],
+      "group": "upkeep",
+      "label": "Cleanuparr",
+      "max": 1,
+      "reads": [
+        "Cleanup rules",
+        "What it cleared lately"
+      ],
+      "selectsConnected": false,
+      "type": "cleanuparr",
       "writes": []
     },
     {

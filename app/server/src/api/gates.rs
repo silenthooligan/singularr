@@ -865,6 +865,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/requests/recipients"),
     ("post", "/requests/recipients/{account}/invite"),
     ("delete", "/requests/recipients/{id}"),
+    ("get", "/requests/migrations/seerr/source"),
     ("post", "/requests/migrations/seerr/preview"),
     ("post", "/requests/migrations/seerr/apply"),
     ("get", "/requests/migrations/seerr/{id}"),
@@ -873,6 +874,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
         "post",
         "/requests/migrations/seerr/{id}/history/{request}/release",
     ),
+    ("post", "/requests/migrations/seerr/{id}/open"),
     ("post", "/requests/migrations/seerr/{id}/rollback"),
     ("post", "/requests/migrations/seerr/{id}/retire"),
     ("get", "/requests/cutover"),
@@ -886,6 +888,11 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/requests/removals"),
     ("post", "/manager-folders/{id}/browse"),
     ("post", "/manager-folders/{id}/save"),
+    ("get", "/takeovers"),
+    ("get", "/takeovers/{id}"),
+    ("get", "/takeovers/{id}/plan"),
+    ("post", "/takeovers/{id}/pause"),
+    ("post", "/takeovers/{id}/resume"),
     ("get", "/manager-connections/{id}"),
     ("put", "/manager-connections/{id}"),
     ("get", "/service-connections/{id}"),
@@ -1269,6 +1276,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Request and account removals"
         } else if path.starts_with("/manager-folders/") {
             "Manager folders"
+        } else if path.starts_with("/takeovers") {
+            "Takeovers"
         } else if path == "/manager-connections/{id}" {
             "Manager connection credentials"
         } else if path == "/service-connections/{id}" {
@@ -1381,6 +1390,10 @@ fn owner_line(method: &str, path: &str) -> String {
     }
     if path.starts_with("/manager-folders/") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit.".to_string();
+    }
+    if path.starts_with("/takeovers") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone. Pause and resume require the service's pause-search action."
+            .to_string();
     }
     if path == "/manager-connections/{id}" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner alone can maintain a workspace manager credential."

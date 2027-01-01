@@ -30,6 +30,10 @@ pub struct Workspace {
     /// The request portal, when its public address is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portal: Option<Portal>,
+    /// Who takes new requests: `singularr`, or the id of the connected Seerr. Absent when neither
+    /// does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_by: Option<String>,
     /// Where Sign out leads (`SINGULARR_SIGN_OUT_URL`); absent when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_out: Option<String>,

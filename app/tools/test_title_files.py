@@ -2,14 +2,13 @@
 import os
 import re
 from functools import partial
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from test_management_paths import QuietFiles
+from test_management_paths import QuietFiles, QuietServer
 
 
 def check_file_alignment(table):
@@ -457,7 +456,7 @@ def check_person_credits(browser, base, width):
 
 if __name__ == "__main__":
     web = Path(__file__).resolve().parents[1] / "web"
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
+    with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             with sync_playwright() as pw:

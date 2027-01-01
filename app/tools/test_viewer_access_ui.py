@@ -1,14 +1,13 @@
 """Exercise viewer admission through the owner Requests page on phone and desktop."""
 import os
 from functools import partial
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from test_management_paths import QuietFiles
+from test_management_paths import QuietFiles, QuietServer
 
 
 def check(browser, base, width):
@@ -25,7 +24,13 @@ def check(browser, base, width):
     stale = True
     connected = {"plexAccountId": "41", "displayName": "River", "source": "seerr", "allowed": True}
     records["41"] = connected
-    replies = {"whoami": {"kind": "owner", "name": "Owner"}, "workspace": {"mode": "observe", "libraries": [], "integrations": []},
+    replies = {"whoami": {"kind": "owner", "name": "Owner"}, "workspace": {"mode": "observe", "libraries": [],
+                   "integrations": [{"id": "seerr", "name": "Seerr", "type": "seerr", "state": "ok"}]},
+               "requests/policies": {"revision": 1, "enabled": False, "policy": {"defaults": {}, "groups": [], "viewers": []}},
+               "requests/watchlists": [],
+               "settings": {"sections": [{"id": "portal", "label": "Request site", "groups": [{"id": "portal", "label": "Name and address", "help": "", "fields": [
+                   {"key": "portal.name", "label": "Name", "type": "text", "value": "Singularr Requests", "source": "default",
+                    "editable": True, "help": "", "scope": "instance"}]}]}]},
                "requests": {"requests": [], "people": []}, "people": {"people": []},
                "requests/intents": {"items": [], "page": 1, "total": 0, "per_page": 100}}
 
@@ -72,12 +77,16 @@ def check(browser, base, width):
 
     page.route("**/api/v1/**", api)
     page.goto(base + "/requests")
-    page.get_by_role("tab", name="Viewer access").press("Enter")
-    expect(page.get_by_text("River", exact=True)).to_be_visible()
-    if width >= 901:
-        guide = page.get_by_role("region", name="Plex sign-in setup")
-        expect(guide).to_contain_text("SINGULARR_REQUESTS_PUBLIC_URL")
-        copy = page.get_by_role("button", name="Copy portal link")
+    wide = width >= 901
+    if wide:
+        # On a desktop the site and the people each have their one page.
+        expect(page.get_by_role("tab", name="Viewer access")).to_have_count(0)
+        page.goto(base + "/requests#tab=portal")
+        routing = page.get_by_role("region", name="Request routing")
+        expect(routing.locator('[data-mode="linked"]')).to_contain_text("Current")
+        closed = page.get_by_text("Nobody can open the request site yet", exact=True)
+        expect(closed).to_be_visible()
+        copy = page.get_by_role("button", name="Copy link")
         expect(copy).to_have_count(0)
         address = "https://requests.example.test/"
         for bad in [base, address + "?token=fixture", address + "#fragment", address + "admin",
@@ -86,16 +95,25 @@ def check(browser, base, width):
                     "https://localhost:8091/", "https://127.0.0.1/", "javascript:alert(1)"]:
             replies["workspace"]["portal"] = {"url": bad}
             page.reload()
-            expect(guide).to_be_visible()
+            expect(closed).to_be_visible()
             expect(copy).to_have_count(0)
-            expect(guide.locator("a")).to_have_count(0)
+            expect(page.locator("[data-site] a")).to_have_count(0)
         replies["workspace"]["portal"] = {"url": address}
         page.reload()
-        expect(guide.get_by_role("link")).to_have_attribute("href", address)
-        expect(guide.locator("ol li")).to_have_count(3)
+        expect(page.locator("[data-site]").get_by_role("link", name="Open")).to_have_attribute("href", address)
+        expect(closed).to_have_count(0)
+        guide = page.get_by_role("region", name="Bring people in")
+        # Nobody is brought in while Seerr takes the requests.
+        expect(guide).to_have_count(0)
         page.evaluate("MQ.copy = value => window.copiedPortal = value")
         copy.press("Enter")
         assert page.evaluate("window.copiedPortal") == address and not writes
+        # An old link to the page that held both leads to the people.
+        page.goto(base + "/requests#tab=viewers")
+        page.wait_for_url("**/requests#tab=members")
+    else:
+        page.get_by_role("tab", name="Viewer access").press("Enter")
+    expect(page.get_by_text("River", exact=True)).to_be_visible()
     page.get_by_label("Plex account ID", exact=True).fill(account)
     page.get_by_label("Display name (optional)", exact=True).fill("Morgan")
     allow = page.get_by_role("button", name="Allow viewer", exact=True)
@@ -120,7 +138,7 @@ def check(browser, base, width):
     expect(row.get_by_role("button", name="Allow access")).to_be_visible()
     assert writes[-1] == ("PUT", account, False)
     # A refreshed deep link must return to viewer access and preserve the decision.
-    page.goto(base + "/requests#tab=viewers")
+    page.reload()
     expect(row.get_by_role("button", name="Allow access")).to_be_visible()
     row.get_by_role("button", name="Allow access").press("Enter")
     expect(revoke).to_be_visible()
@@ -156,27 +174,34 @@ def check(browser, base, width):
         expect(river).to_contain_text("Manual")
         expect(keep).to_have_count(0)
         expect(page.get_by_text("Seerr forwarding is unchanged.", exact=False)).to_be_visible()
-        routing = page.get_by_role("region", name="Request routing")
+        page.goto(base + "/requests#tab=portal")
         shared = routing.locator('[data-mode="shared"]')
         expect(routing.locator('[data-mode="linked"]')).to_have_attribute("aria-pressed", "true")
         shared.press("Enter")
         expect(prompt).to_contain_text("Everyone will sign in again")
         expect(prompt).to_contain_text("Plex machine example-machine")
         expect(prompt).to_contain_text("Seerr will no longer grant access")
+        expect(prompt).to_contain_text("its notices reach the people who ask")
         page.keyboard.press("Escape")
         expect(prompt).to_have_count(0)
         assert not changes
         shared.press("Enter")
-        prompt.get_by_role("button", name="Enable automatic enrollment").press("Enter")
-        expect(routing).to_contain_text("Viewer settings unavailable")
+        prompt.get_by_role("button", name="Use Singularr").press("Enter")
+        expect(routing).to_contain_text("Who takes new requests could not be read")
         page.get_by_role("button", name="Refresh viewers").press("Enter")
         shared.press("Enter")
-        prompt.get_by_role("button", name="Enable automatic enrollment").press("Enter")
-        expect(routing).to_contain_text("Automatic enrollment is on")
+        prompt.get_by_role("button", name="Use Singularr").press("Enter")
+        expect(routing).to_contain_text("Plex checks the share at every sign-in")
         expect(shared).to_have_attribute("aria-pressed", "true")
-        expect(guide).to_contain_text("Plex verifies the share")
+        expect(shared).to_contain_text("Current")
+        expect(guide.locator("ol li")).to_have_count(3)
+        expect(guide).to_contain_text("Plex confirms them")
         assert changes == [dict(revision=1, connectionRevision=8, singularrOnly=True,
                                 autoEnroll=True, machine="example-machine")] * 2
+        if directory:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(Path(directory) / f"request-site-{width}.png"), full_page=True)
+        page.goto(base + "/requests#tab=members")
         shared_row = page.get_by_role("row").filter(has_text="Pat")
         expect(shared_row).to_contain_text("Plex share")
         expect(shared_row.locator("[data-auto]")).to_have_count(0)
@@ -184,14 +209,17 @@ def check(browser, base, width):
         if directory:
             page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=str(Path(directory) / f"plex-enrollment-{width}.png"), full_page=True)
+        page.goto(base + "/requests#tab=portal")
         routing.locator('[data-mode="manual"]').press("Enter")
-        prompt.get_by_role("button", name="Use invited viewers").press("Enter")
-        expect(routing).to_contain_text("Automatic enrollment is off")
-        expect(shared_row).to_have_count(0)
+        prompt.get_by_role("button", name="Use Singularr").press("Enter")
+        expect(routing).to_contain_text("Allow that number under People")
         assert changes[-1]["singularrOnly"] and not changes[-1]["autoEnroll"]
         policy.update(machine=None)
-        page.get_by_role("button", name="Refresh viewers").press("Enter")
+        page.get_by_role("button", name="Refresh", exact=True).press("Enter")
         expect(shared).to_be_disabled()
+        page.goto(base + "/requests#tab=members")
+        expect(page.get_by_text("River", exact=True)).to_be_visible()
+        expect(shared_row).to_have_count(0)
         page.get_by_label("Plex account ID", exact=True).fill("42")
         page.get_by_role("button", name="Block by ID").press("Enter")
         expect(prompt).to_contain_text("Block Plex account 42?")
@@ -206,7 +234,7 @@ def check(browser, base, width):
 
 if __name__ == "__main__":
     web = Path(__file__).resolve().parents[1] / "web"
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
+    with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             with sync_playwright() as pw:

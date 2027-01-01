@@ -570,6 +570,12 @@ pub struct LibraryFacts {
     pub native_holdings: Vec<crate::catalog::model::NativeHolding>,
     /// The configured manager used when searching the whole title.
     pub manager: Option<String>,
+    /// The library of Singularr's own that decides for the title (its id): it holds a choice
+    /// for it, and each manager that still lists the title gave its titles to that library.
+    /// Singularr manages the title there: the manager is read for comparison, and the
+    /// monitoring and the profile given here are that library's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_library: Option<String>,
     /// A native Plex observation without tracked file details is `inPlex`.
     pub state: String,
     /// The managers' monitoring; for a title no manager holds, the Native libraries' choice

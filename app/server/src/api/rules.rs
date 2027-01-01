@@ -15,7 +15,9 @@ use crate::core::config::{Config, IntegrationType};
 use crate::core::error::AppError;
 use crate::core::schema::ProblemDoc;
 use crate::policy::{ActivePolicy, PolicySource};
+use crate::requests::policy::FourKReach;
 use crate::requests::rules as request_rules;
+use crate::requests::store::approvals;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -174,6 +176,8 @@ pub struct RulesInput<'a> {
     pub env: BTreeMap<&'static str, String>,
     pub lane_titles: BTreeMap<String, i64>,
     pub protection_titles: BTreeMap<String, i64>,
+    /// Who may ask for 4K, by the request policies.
+    pub four_k: FourKReach,
 }
 
 /// The kind of title a manager's profile is for: the integration's type.
@@ -288,7 +292,7 @@ pub fn rules_view(input: &RulesInput<'_>) -> RulesView {
             id: "season-gate".to_string(),
             label: "Season limit".to_string(),
             description: format!(
-                "At most {} of one show per member; movies and 4K not limited",
+                "Requests in Seerr: at most {} of one show per member; movies and 4K not limited",
                 if r.max_seasons == 1 {
                     "1 season".to_string()
                 } else {
@@ -322,16 +326,21 @@ pub fn rules_view(input: &RulesInput<'_>) -> RulesView {
             setting: Some("people.requestOwners".to_string()),
         },
         RequestRuleView {
-            id: "hd-only".to_string(),
-            label: "Portal quality".to_string(),
-            description: "HD only; 4K is requested from the workspace".to_string(),
-            enabled: true,
+            id: "four-k".to_string(),
+            label: "4K requests".to_string(),
+            description: match input.four_k {
+                FourKReach::Everyone => "Everyone may ask for 4K",
+                FourKReach::Some => "Only people the request policies allow may ask for 4K",
+                FourKReach::Nobody => "Nobody may ask for 4K yet",
+            }
+            .to_string(),
+            enabled: input.four_k != FourKReach::Nobody,
             value: None,
             unit: None,
             period: None,
             source: "default".to_string(),
             env: None,
-            setting: Some("portal.quality".to_string()),
+            setting: None,
         },
     ];
     let retention = vec![
@@ -411,6 +420,7 @@ async fn rules(State(state): State<AppState>) -> Result<Json<RulesView>, AppErro
         }
     }
     let active = state.policy.current();
+    let requests = approvals::settings(&state.pool).await?;
     let input = RulesInput {
         policy: &active,
         editions: &editions.list,
@@ -425,6 +435,11 @@ async fn rules(State(state): State<AppState>) -> Result<Json<RulesView>, AppErro
             .await?
             .into_iter()
             .collect(),
+        four_k: if requests.enabled {
+            requests.policy.four_k()
+        } else {
+            FourKReach::Nobody
+        },
     };
     Ok(Json(rules_view(&input)))
 }
@@ -463,6 +478,7 @@ mod tests {
             env: BTreeMap::new(),
             lane_titles: BTreeMap::from([("movies-hd".to_string(), 12)]),
             protection_titles: BTreeMap::from([("open-matte".to_string(), 3)]),
+            four_k: FourKReach::Some,
         })
     }
 
@@ -544,6 +560,8 @@ mod tests {
         assert!(!gate.enabled);
         assert_eq!(gate.value, Some(serde_json::json!(3)));
         assert!(gate.description.contains("3 seasons"));
+        let uhd = v.request_rules.iter().find(|r| r.id == "four-k").unwrap();
+        assert!(uhd.enabled && uhd.description.contains("request policies allow"));
         assert!(
             v.retention
                 .iter()

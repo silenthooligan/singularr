@@ -2,7 +2,7 @@
 //!
 //! Read endpoints with the key in `X-Api-Key`: `/status`, `/request/count`,
 //! `/request?take=&skip=&sort=added&filter=all`, `/user?take=&skip=&sort=created`,
-//! `/movie/{tmdbId}`, `/tv/{tmdbId}`, `/discover/trending`, `/discover/movies`,
+//! `/settings/main` (default permissions and quotas alone), `/movie/{tmdbId}`, `/tv/{tmdbId}`, `/discover/trending`, `/discover/movies`,
 //! `/discover/tv` and `/discover/movies/upcoming`.
 //!
 //! A submission uses POST /request and a separate GET /request/{id} for verification.
@@ -28,9 +28,9 @@ use serde::de::DeserializeOwned;
 use singularr_sdk::async_trait;
 use singularr_sdk::http::{Calls, HttpProfile, OutResponse, SendCheck};
 use singularr_sdk::kinds::{
-    DiscoverEntry, DiscoverPage, EngineError, EngineInfo, RequestSite, SiteMedia, SiteReceipt,
-    SiteRequest, SiteRequestCount, SiteRequestPage, SiteRequestView, SiteSubmission, SiteUser,
-    SiteUserPage,
+    DiscoverEntry, DiscoverPage, EngineError, EngineInfo, RequestSite, SiteHousehold, SiteMedia,
+    SiteMember, SiteQuota, SiteReceipt, SiteRequest, SiteRequestCount, SiteRequestPage,
+    SiteRequestView, SiteSubmission, SiteUser, SiteUserPage,
 };
 use singularr_sdk::manifest::{CountWords, Group, Kind, Manifest, Maturity, PassSpec, SecretSpec};
 use singularr_sdk::model::{DiscoverList, RatingSource, TitleKind};
@@ -50,6 +50,7 @@ pub const MANIFEST: Manifest = Manifest {
     reads: &[
         "Requests and status",
         "Requester display names",
+        "Account permissions and limits",
         "Title lookups",
         "Discover lists",
         "Publisher ratings",
@@ -290,6 +291,94 @@ struct RawUser {
     #[serde(default, deserialize_with = "lenient")]
     user_type: Option<i32>,
 }
+
+/// `/settings/main`: the two fields that say what a new account may do. The answer holds the
+/// site's own key too; nothing here has a field for it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMain {
+    default_permissions: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    default_quotas: RawQuotas,
+}
+
+#[derive(Default, Deserialize)]
+struct RawQuotas {
+    #[serde(default, deserialize_with = "null_as_default")]
+    movie: RawQuota,
+    #[serde(default, deserialize_with = "null_as_default")]
+    tv: RawQuota,
+}
+
+/// Seerr leaves both out where no limit is set.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawQuota {
+    quota_limit: Option<u32>,
+    quota_days: Option<u16>,
+}
+
+impl From<RawQuota> for SiteQuota {
+    fn from(raw: RawQuota) -> SiteQuota {
+        SiteQuota {
+            limit: raw.quota_limit.unwrap_or(0),
+            days: raw.quota_days.unwrap_or(0),
+        }
+    }
+}
+
+/// An account with what it may do. Every field of a rule has to have its own shape: a limit
+/// that cannot be read is never taken for none.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMember {
+    id: i64,
+    #[serde(default, deserialize_with = "number_or_text")]
+    plex_id: Option<i64>,
+    permissions: u32,
+    movie_quota_limit: Option<u32>,
+    movie_quota_days: Option<u16>,
+    tv_quota_limit: Option<u32>,
+    tv_quota_days: Option<u16>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    settings: RawPreferences,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPreferences {
+    #[serde(default)]
+    notification_types: serde_json::Value,
+    #[serde(default, deserialize_with = "lenient")]
+    watchlist_sync_movies: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    watchlist_sync_tv: Option<bool>,
+}
+
+impl RawMember {
+    fn member(self) -> Option<SiteMember> {
+        let told = match &self.settings.notification_types {
+            serde_json::Value::Object(kinds) => kinds.values().any(|v| v.as_i64() != Some(0)),
+            _ => false,
+        };
+        (self.id > 0).then_some(SiteMember {
+            seerr_user_id: self.id,
+            plex_id: self.plex_id.filter(|n| *n > 0),
+            permissions: self.permissions,
+            movie_limit: self.movie_quota_limit,
+            movie_days: self.movie_quota_days,
+            tv_limit: self.tv_quota_limit,
+            tv_days: self.tv_quota_days,
+            notifications: told,
+            watchlist: self.settings.watchlist_sync_movies == Some(true)
+                || self.settings.watchlist_sync_tv == Some(true),
+        })
+    }
+}
+
+/// The accounts asked for at a time, and the most a household may have.
+const MEMBERS_PAGE: u32 = 100;
+const MEMBERS_MAX: u32 = 10_000;
 
 /// A number Seerr may send as a number or as text (the Plex id has been both).
 fn number_or_text<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
@@ -784,6 +873,58 @@ impl RequestSite for Seerr {
             unreadable: listed - users.len(),
             total,
             users,
+        })
+    }
+
+    async fn household(&self) -> Result<SiteHousehold, EngineError> {
+        let unread = |message: &str| EngineError::Decode {
+            engine: self.id.clone(),
+            what: "accounts",
+            message: message.to_string(),
+        };
+        let main: RawMain = self.get("settings", "/settings/main").await?;
+        let mut members: Vec<SiteMember> = Vec::new();
+        loop {
+            let skip = members.len() as u32;
+            let page: RawRequestPage = self
+                .get(
+                    "accounts",
+                    &format!("/user?take={MEMBERS_PAGE}&skip={skip}&sort=created"),
+                )
+                .await?;
+            let total = page
+                .page_info
+                .and_then(|p| p.results)
+                .ok_or_else(|| unread("the list has no total"))?;
+            if total > i64::from(MEMBERS_MAX) {
+                return Err(unread("the list is too long"));
+            }
+            let listed = page.results.len();
+            for value in page.results {
+                let member = serde_json::from_value::<RawMember>(value)
+                    .ok()
+                    .and_then(RawMember::member)
+                    .ok_or_else(|| unread("an account could not be read"))?;
+                if members
+                    .iter()
+                    .any(|m| m.seerr_user_id == member.seerr_user_id)
+                {
+                    return Err(unread("the list changed while it was read"));
+                }
+                members.push(member);
+            }
+            if members.len() as i64 >= total {
+                break;
+            }
+            if listed == 0 {
+                return Err(unread("the list ended early"));
+            }
+        }
+        Ok(SiteHousehold {
+            default_permissions: main.default_permissions,
+            movies: main.default_quotas.movie.into(),
+            shows: main.default_quotas.tv.into(),
+            members,
         })
     }
 
