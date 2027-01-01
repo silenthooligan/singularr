@@ -269,11 +269,12 @@
     return text.toLowerCase();
   }
 
-  /* The key that set a channel's destination (`key:<id>:<name>`), or null when the owner did. Singularr sends to a
+  /* The key that set a channel's destination (`key:<id>:<name>`), or null when the owner did, or a key with full
+     control (`key:<id>+full:<name>`). Singularr sends to a
      key's destination only at a public address until the owner saves it. */
   function setByKey(channel) {
     const by = String(channel?.destinationBy || 'user:');
-    if (by.startsWith('user:')) return null;
+    if (by.startsWith('user:') || /^key:\d+\+full:/.test(by)) return null;
     const rest = by.replace(/^key:/, '');
     const name = /^\d+:/.test(rest) ? rest.slice(rest.indexOf(':') + 1) : rest;
     return name.trim();

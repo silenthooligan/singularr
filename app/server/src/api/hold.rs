@@ -109,7 +109,7 @@ async fn hold_resume(
     Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<ResumeBody>,
 ) -> AppResult<Response> {
-    caller.owner_only("The hold after a restore and its resume")?;
+    caller.signed_in("The hold after a restore and its resume")?;
     let done = hold::resume(
         &state.pool,
         &state.journal,

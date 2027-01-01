@@ -1375,7 +1375,7 @@ async fn every_route_that_is_not_a_plain_read_holds_its_gate() {
     let Some(t) = TestDb::new("key_gates").await else {
         return;
     };
-    use singularr::api::gates::{CHANGES, Does, GATES, OWNER_ONLY};
+    use singularr::api::gates::{CHANGES, Does, GATES, OWNER_ONLY, signed_in_only};
     let journal = Journal::new();
     let st = state(&t.pool, journal.clone());
     let app = routes::router(st.clone());
@@ -1466,7 +1466,7 @@ async fn every_route_that_is_not_a_plain_read_holds_its_gate() {
         walked += 1;
     }
     assert_eq!(walked, GATES.len());
-    for (method, path) in OWNER_ONLY {
+    for named @ (method, path) in OWNER_ONLY {
         let path = filled(&format!("/api/v1{path}"));
         let method = method.to_ascii_uppercase();
         // A key of its own for each route: the owner's `DELETE /api/v1/keys/1` below revokes the
@@ -1485,6 +1485,21 @@ async fn every_route_that_is_not_a_plain_read_holds_its_gate() {
         assert!(
             refused_by_gate(status, &problem),
             "{method} {path}: {problem}"
+        );
+        // Full control passes where the owner does, except where only a signed-in owner may.
+        let (full, _) = granted(&st, "full", vec![Grant::whole(Area::Full)]).await;
+        let (status, _, problem) = call(
+            &app,
+            &method,
+            &path,
+            &[("authorization", full.as_str())],
+            body,
+        )
+        .await;
+        assert_eq!(
+            refused_by_gate(status, &problem),
+            signed_in_only(named.0, named.1),
+            "{method} {path}: {status} {problem}"
         );
         let (status, _, problem) = call(&app, &method, &path, &owner, body).await;
         assert!(

@@ -365,9 +365,10 @@ pub(crate) async fn take(
     } else {
         tie.episodes.clone()
     };
-    // A key grabs only a release its search accepted; the owner another one only on purpose.
+    // A key grabs only a release its search accepted; the owner, or a key with full control,
+    // another one only on purpose.
     if tie.verdict != Verdict::Accepted.as_str() {
-        if matches!(caller, Caller::Key { .. }) {
+        if !caller.full() {
             return Ok(Taken::Refused(Rejection::new(
                 Reason::Forbidden,
                 "Not accepted",

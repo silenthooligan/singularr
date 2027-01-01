@@ -919,6 +919,17 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/hold/resume"),
 ];
 
+/// The routes of [`OWNER_ONLY`] that no key passes, full control or not ([`Caller::signed_in`]): a
+/// key never makes or revokes a key, reaches the owner's sign-in, reads a stored password, turns
+/// notices on for a browser or ends the hold after a restore, which refuses every key.
+pub fn signed_in_only(method: &str, path: &str) -> bool {
+    match path {
+        "/keys" | "/keys/{id}" | "/hold/resume" => method != "get",
+        "/settings/credential" | "/signout" => true,
+        _ => path.starts_with("/account") || path.starts_with("/notifications/devices"),
+    }
+}
+
 /// The steps that start the owner's session (`singularr_platform::signin`): before any caller,
 /// so outside the read check and this one. Each takes a secret, is throttled and carries the
 /// CSRF cookie's value.
@@ -1166,6 +1177,22 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         return Ok(());
     }
     if OWNER_ONLY.contains(&(method, path)) {
+        if signed_in_only(method, path) {
+            return if path.starts_with("/notifications/devices") {
+                device_owner(caller)
+            } else {
+                caller.signed_in(match path {
+                    "/settings/credential" => "Reading a service credential",
+                    "/hold/resume" => "The hold after a restore and its resume",
+                    p if p == "/signout" || p.starts_with("/account") => "The owner's account",
+                    _ => "API keys",
+                })
+            };
+        }
+        // Full control: what the owner does, a key with it does too.
+        if caller.full() {
+            return Ok(());
+        }
         if matches!(
             path,
             "/processing/rules/movie-observations" | "/processing/rules/movie-review"
@@ -1221,9 +1248,6 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if path == "/notifications/deliveries/{id}/replay" {
             return replay_owner(caller);
         }
-        if path.starts_with("/notifications/devices") {
-            return device_owner(caller);
-        }
         if path == "/requests/cutover" {
             return caller.owner_only("Request cutover");
         }
@@ -1243,8 +1267,6 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Viewer portal access"
         } else if path == "/requests/removals" {
             "Request and account removals"
-        } else if path == "/settings/credential" {
-            "Reading a service credential"
         } else if path.starts_with("/manager-folders/") {
             "Manager folders"
         } else if path == "/manager-connections/{id}" {
@@ -1262,8 +1284,6 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 | "/setup/monitoring-transfer"
         ) {
             "Installation setup"
-        } else if path == "/signout" || path.starts_with("/account") {
-            "The owner's account"
         } else if path.starts_with("/hold") {
             "The hold after a restore and its resume"
         } else {
@@ -1298,9 +1318,21 @@ pub async fn gate(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// The grant a route needs, in a line of its OpenAPI description.
+/// The grant a route needs, in a line of its OpenAPI description. Where it names the owner, a key
+/// with full control counts as the owner, except for what only a signed-in owner does.
 pub fn grant_line(method: &str, path: &str) -> String {
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    let line = owner_line(method, path);
+    let owners = OWNER_ONLY.contains(&(method, path))
+        || line.to_lowercase().contains("only the owner")
+        || line.contains("only to the owner");
+    if owners && !signed_in_only(method, path) {
+        return format!("{line} A key with `full` counts as the owner.");
+    }
+    line
+}
+
+fn owner_line(method: &str, path: &str) -> String {
     if path == "/health" {
         return "**Grant:** none; no sign-in.".to_string();
     }
@@ -1416,6 +1448,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     ) && OWNER_ONLY.contains(&(method, path))
     {
         return "**Grant:** the owner's alone. The owner controls installation setup.".to_string();
+    }
+    if method == "get" && path.starts_with("/keys") {
+        return "**Grant:** the owner's alone.".to_string();
     }
     if path.starts_with("/hold") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. While held, every key is refused (409).".to_string();
@@ -1538,7 +1573,7 @@ pub fn annotate(doc: &mut utoipa::openapi::OpenApi) {
 }
 
 pub(super) fn device_owner(caller: &Caller) -> Result<(), AppError> {
-    caller.owner_only("Devices").map_err(|_| {
+    caller.signed_in("Devices").map_err(|_| {
         AppError::Forbidden("Only the owner can turn notifications on for a device.".to_string())
     })
 }
@@ -1668,10 +1703,35 @@ mod tests {
                 g.path
             );
         }
+        let full = key(vec![Grant::whole(Area::Full)]);
+        for g in GATES {
+            assert!(decide(&full, g.method, Some(g.path)).is_ok(), "{}", g.path);
+        }
         for (method, path) in OWNER_ONLY {
             assert!(decide(&owner, method, Some(path)).is_ok());
             assert!(decide(&everything, method, Some(path)).is_err(), "{path}");
+            assert_eq!(
+                decide(&full, method, Some(path)).is_ok(),
+                !signed_in_only(method, path),
+                "{method} {path}"
+            );
         }
+        assert!(decide(&full, "post", Some("/setup/monitoring-transfer")).is_ok());
+        for (method, path) in [
+            ("post", "/keys"),
+            ("delete", "/keys/{id}"),
+            ("put", "/account/password"),
+            ("get", "/account/sessions"),
+            ("delete", "/account/second-factor"),
+            ("post", "/settings/credential"),
+            ("post", "/notifications/devices"),
+            ("post", "/hold/resume"),
+            ("post", "/signout"),
+        ] {
+            assert!(decide(&full, method, Some(path)).is_err(), "{path}");
+        }
+        assert!(decide(&full, "post", Some("/no-such-route")).is_err());
+        assert!(decide(&full, "post", None).is_err());
         for (method, path) in PLAIN {
             assert!(decide(&reader, method, Some(path)).is_ok(), "{path}");
         }
@@ -1707,6 +1767,11 @@ mod tests {
         assert!(grant_line("get", "/api/v1/titles").contains("every key"));
         assert!(grant_line("get", "/api/v1/health").contains("no sign-in"));
         assert!(grant_line("post", "/api/v1/keys").contains("owner's alone"));
+        assert!(!grant_line("post", "/api/v1/keys").contains("`full`"));
+        assert!(!grant_line("put", "/api/v1/account/password").contains("`full`"));
+        assert!(!grant_line("get", "/api/v1/titles").contains("`full`"));
+        assert!(grant_line("post", "/api/v1/setup/monitoring-transfer").contains("`full`"));
+        assert!(grant_line("get", "/api/v1/keys").contains("`full`"));
         assert!(grant_line("get", "/api/v1/stats/plays").contains("`stats`"));
         assert!(grant_line("get", "/api/v1/server/sessions").contains("`stats`"));
         assert!(

@@ -29,7 +29,7 @@ def check(browser):
     section = {"id": "api", "label": "API keys", "panels": ["keys"]}
     replies = {
         "whoami": {"owner": True}, "workspace": {"libraries": [], "name": "Test"},
-        "settings": {"sections": [section]}, "keys/grants": {"areas": []},
+        "settings": {"sections": [section]}, "keys/grants": {"areas": [{"area": "settings", "label": "Settings", "detail": "The settings", "integrations": []}]},
         "keys": {"items": []},
     }
     posts = []
@@ -64,6 +64,12 @@ def check(browser):
             dialog = page.get_by_role("dialog")
             field = dialog.get_by_label("Name", exact=True)
             create = dialog.get_by_role("button", name="Create key")
+            # Full control and All stand for every area: one on, the others wait.
+            full = dialog.get_by_role("checkbox", name="Full control")
+            every = dialog.get_by_role("checkbox", name="All Every area below")
+            full.check()
+            expect(every).to_be_disabled()
+            expect(dialog.get_by_role("checkbox", name="Settings")).to_be_disabled()
             field.fill("First name")
             create.click()
             expect(dialog.get_by_role("alert")).to_have_text("Choose another name")
@@ -89,7 +95,7 @@ def check(browser):
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("Working key", exact=True)).to_be_visible()
             expect(opener).to_be_focused()
-            assert posts == [{"name": name, "grants": []} for name in ("First name", "Working key")]
+            assert posts == [{"name": name, "grants": [{"area": "full"}]} for name in ("First name", "Working key")]
             assert fake not in page.locator("body").inner_text()
             assert not page.evaluate("JSON.stringify(localStorage).includes('fixture-once')")
             for name in ("Missing receipt", "Lost connection"):

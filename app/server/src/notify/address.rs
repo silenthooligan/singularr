@@ -18,7 +18,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-/// Who set a destination: the owner signed in, or a key.
+/// Who set a destination: the owner (or a key with full control), or another key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Owner,
@@ -26,10 +26,10 @@ pub enum Scope {
 }
 
 impl Scope {
-    /// The scope of an actor as the journal names it: `user:<email>` is the owner signed in,
-    /// anything else (`key:<id>:<name>`) is held to a key's.
+    /// The scope of an actor as the journal names it: the owner signed in and a key with full
+    /// control are the owner's, anything else (`key:<id>:<name>`) is held to a key's.
     pub fn of(actor: &str) -> Scope {
-        if actor.starts_with("user:") {
+        if crate::core::auth::acts_as_owner(actor) {
             Scope::Owner
         } else {
             Scope::Key

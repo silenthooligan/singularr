@@ -125,7 +125,8 @@ impl Default for Locale {
 }
 
 /// What saving one of the installation's values needs, by its field: a grant (Singularr's
-/// `settings`, unless the configuration names another change for the field), or the owner alone.
+/// `settings`, unless the configuration names another change for the field), or the owner (and a
+/// key with full control).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldNeed {
     Grant(Need<'static>),
@@ -137,7 +138,7 @@ impl FieldNeed {
     pub fn allows(self, caller: &Caller) -> bool {
         match self {
             FieldNeed::Grant(need) => caller.allows(need),
-            FieldNeed::Owner => matches!(caller, Caller::Owner { .. }),
+            FieldNeed::Owner => caller.full(),
         }
     }
 

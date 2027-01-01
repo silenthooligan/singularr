@@ -170,6 +170,7 @@ fn the_workspace_s_own_listening_address_is_refused() {
 #[test]
 fn an_actor_s_scope_and_the_refusals_words() {
     assert_eq!(Scope::of("user:owner@example.com"), Scope::Owner);
+    assert_eq!(Scope::of("key:7+full:setup"), Scope::Owner);
     assert_eq!(Scope::of("key:7:notifier"), Scope::Key);
     assert_eq!(Scope::of("sync:test"), Scope::Key);
     assert_eq!(Refusal::Never.words(), "Address not allowed");

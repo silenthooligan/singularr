@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.4.4"
+    "version": "0.4.5"
   },
   "paths": {
     "/api/v1/account": {
@@ -583,7 +583,7 @@
           "acquire"
         ],
         "summary": "Replay a Native choice with frozen offers and files. Owner only. Never searches or sends.",
-        "description": "**Grant:** only the owner may replay a Native decision.",
+        "description": "**Grant:** only the owner may replay a Native decision. A key with `full` counts as the owner.",
         "operationId": "replay_decision",
         "parameters": [
           {
@@ -2955,7 +2955,7 @@
           "acquire"
         ],
         "summary": "One row per delivery attempt. The command and client observations are\nseparate from worker receipts and media server confirmation.",
-        "description": "**Grant:** only the owner may read delivery history.",
+        "description": "**Grant:** only the owner may read delivery history. A key with `full` counts as the owner.",
         "operationId": "deliveries",
         "parameters": [
           {
@@ -3557,7 +3557,7 @@
           "acts"
         ],
         "summary": "One act as it stands: what was asked, of which integration, its state, what the service\nanswered and what a read found.",
-        "description": "**Grant:** the act's area: `acquire` for a manager's search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial or recording act.",
+        "description": "**Grant:** the act's area: `acquire` for a manager's search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial or recording act. A key with `full` counts as the owner.",
         "operationId": "acts_one",
         "parameters": [
           {
@@ -3617,7 +3617,7 @@
           "acts"
         ],
         "summary": "Cancel a pending act before a worker takes it. Nothing is sent.",
-        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial or recording act.",
+        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial or recording act. A key with `full` counts as the owner.",
         "operationId": "acts_cancel",
         "parameters": [
           {
@@ -3687,7 +3687,7 @@
           "acts"
         ],
         "summary": "Settle an unknown act as done: the owner's word that the service took it. It is confirmed by\nhand (class `done_by_hand`) and its key is free. What a confirmation records is recorded: a\nrule's claim is sent, a grab is journaled.",
-        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial or recording act.",
+        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial or recording act. A key with `full` counts as the owner.",
         "operationId": "acts_done",
         "parameters": [
           {
@@ -3757,7 +3757,7 @@
           "acts"
         ],
         "summary": "Settle an unknown act as not sent: the owner's word that the service did not take it. It\nfails. Its file is free for the rules and for a new send.",
-        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial or recording act.",
+        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial or recording act. A key with `full` counts as the owner.",
         "operationId": "acts_not_sent",
         "parameters": [
           {
@@ -4710,7 +4710,7 @@
         "tags": [
           "journal"
         ],
-        "summary": "The journal as it happens (Server-Sent Events). Each event carries its journal id as\nthe SSE id, its kind as the SSE event name and the journal entry as JSON data. A client\nthat reconnects with `Last-Event-ID` gets everything it missed first. Only the owner can\nread API key and owner sign-in events.",
+        "summary": "The journal as it happens (Server-Sent Events). Each event carries its journal id as\nthe SSE id, its kind as the SSE event name and the journal entry as JSON data. A client\nthat reconnects with `Last-Event-ID` gets everything it missed first. Only the owner, or a key\nwith `full`, can read API key and owner sign-in events.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "events_stream",
         "parameters": [
@@ -5104,7 +5104,7 @@
           "system"
         ],
         "summary": "The hold after a restore: whether one is open, the backup it names, and what waits for the\nowner's resume. While held nothing is sent outward and every API key is refused.",
-        "description": "**Grant:** the owner's alone. While held, every key is refused (409).",
+        "description": "**Grant:** the owner's alone. While held, every key is refused (409). A key with `full` counts as the owner.",
         "operationId": "hold_view",
         "responses": {
           "200": {
@@ -5621,7 +5621,7 @@
           "home_movies"
         ],
         "summary": "Read the current file's media tracks for the owner, without changing the recording.",
-        "description": "**Grant:** the owner's alone. Only the owner may read recording media details.",
+        "description": "**Grant:** the owner's alone. Only the owner may read recording media details. A key with `full` counts as the owner.",
         "operationId": "video_facts",
         "parameters": [
           {
@@ -5699,7 +5699,7 @@
           "home_movies"
         ],
         "summary": "Start one owner-approved recording. The saved flow supplies the worker and destination.",
-        "description": "**Grant:** only the owner may process a recording.",
+        "description": "**Grant:** only the owner may process a recording. A key with `full` counts as the owner.",
         "operationId": "process_recording",
         "parameters": [
           {
@@ -5864,7 +5864,7 @@
           "acquire"
         ],
         "summary": "Import a finished download no grab names: the library, the title and, for a show, the season.\nThe download is examined, then the import waits for the match of its files. Nothing is placed\nbefore that match is confirmed.",
-        "description": "**Grant:** the owner's alone. Only the owner can import by hand.",
+        "description": "**Grant:** the owner's alone. Only the owner can import by hand. A key with `full` counts as the owner.",
         "operationId": "import_start",
         "requestBody": {
           "content": {
@@ -5932,7 +5932,7 @@
           "acquire"
         ],
         "summary": "What a folder holds to import: its folders, and the videos in it and below it, grouped by the\ntitle their names say.",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key. A key with `full` counts as the owner.",
         "operationId": "import_folder",
         "parameters": [
           {
@@ -5999,7 +5999,7 @@
           "acquire"
         ],
         "summary": "Import videos of a folder, whether or not a download client brought them. With `byNames` each\nfile is imported as what its name says it is; else the import waits for the match of its files.",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key. A key with `full` counts as the owner.",
         "operationId": "import_folder_start",
         "requestBody": {
           "content": {
@@ -6067,7 +6067,7 @@
           "acquire"
         ],
         "summary": "Which ways to import are possible into a library's folder, from each folder Singularr is given:\na copy, a hard link, a symbolic link or a move, as the placement worker finds them.",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key. A key with `full` counts as the owner.",
         "operationId": "import_methods",
         "parameters": [
           {
@@ -6348,7 +6348,7 @@
           "acquire"
         ],
         "summary": "What the files of an import can be matched to: the season's episodes or the editions, and\neach video with what its name says it is.",
-        "description": "**Grant:** the owner's alone. Only the owner can import by hand.",
+        "description": "**Grant:** the owner's alone. Only the owner can import by hand. A key with `full` counts as the owner.",
         "operationId": "import_match_choices",
         "parameters": [
           {
@@ -6415,7 +6415,7 @@
           "acquire"
         ],
         "summary": "Match the files of an import by hand. The first call previews each file's decision and its\nnew name. Send the unchanged preview back in confirm to import the files.",
-        "description": "**Grant:** the owner's alone. Only the owner can import by hand.",
+        "description": "**Grant:** the owner's alone. Only the owner can import by hand. A key with `full` counts as the owner.",
         "operationId": "import_match",
         "parameters": [
           {
@@ -6646,7 +6646,7 @@
           "acquire"
         ],
         "summary": "Review one held Native upgrade. Send its unchanged review back in confirm to\nrequest placement. An ordinary Retry cannot authorize a replacement.",
-        "description": "**Grant:** the owner's alone. Confirmation needs both placement actions, place and replace-import.",
+        "description": "**Grant:** the owner's alone. Confirmation needs both placement actions, place and replace-import. A key with `full` counts as the owner.",
         "operationId": "import_upgrade",
         "parameters": [
           {
@@ -7253,7 +7253,7 @@
         "tags": [
           "settings"
         ],
-        "description": "**Grant:** the owner's alone. The owner manages Plex connection credentials.",
+        "description": "**Grant:** the owner's alone. The owner manages Plex connection credentials. A key with `full` counts as the owner.",
         "operationId": "get_connection",
         "responses": {
           "200": {
@@ -7289,7 +7289,7 @@
         "tags": [
           "settings"
         ],
-        "description": "**Grant:** the owner's alone. The owner manages Plex connection credentials.",
+        "description": "**Grant:** the owner's alone. The owner manages Plex connection credentials. A key with `full` counts as the owner.",
         "operationId": "save_connection",
         "requestBody": {
           "content": {
@@ -7373,7 +7373,7 @@
         "tags": [
           "settings"
         ],
-        "description": "**Grant:** the owner's alone. The owner manages Plex connection credentials.",
+        "description": "**Grant:** the owner's alone. The owner manages Plex connection credentials. A key with `full` counts as the owner.",
         "operationId": "disconnect",
         "requestBody": {
           "content": {
@@ -8076,7 +8076,7 @@
           "journal"
         ],
         "summary": "Measure the currently mounted file for a recorded movie import preview.",
-        "description": "**Grant:** the owner's alone. Only the owner may measure a movie file.",
+        "description": "**Grant:** the owner's alone. Only the owner may measure a movie file. A key with `full` counts as the owner.",
         "operationId": "movie_duration",
         "parameters": [
           {
@@ -8145,7 +8145,7 @@
           "journal"
         ],
         "summary": "Check one catalog entry against its manager's most recent history.\nThe history can relate a grab to an import but cannot identify today's bytes.",
-        "description": "**Grant:** the owner's alone. Only the owner may check movie import history.",
+        "description": "**Grant:** the owner's alone. Only the owner may check movie import history. A key with `full` counts as the owner.",
         "operationId": "movie_history",
         "parameters": [
           {
@@ -8214,7 +8214,7 @@
           "journal"
         ],
         "summary": "Read only whether the preview's movie manager reports a recycle bin location.\nThis check does not test storage access or change a rule.",
-        "description": "**Grant:** the owner's alone. Only the owner may check the movie recycle bin.",
+        "description": "**Grant:** the owner's alone. Only the owner may check the movie recycle bin. A key with `full` counts as the owner.",
         "operationId": "movie_recycle_bin",
         "parameters": [
           {
@@ -8283,7 +8283,7 @@
           "keys"
         ],
         "summary": "API keys with their grants and last use, newest first. Secrets are never listed.",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** the owner's alone. A key with `full` counts as the owner.",
         "operationId": "keys_list",
         "responses": {
           "200": {
@@ -8320,7 +8320,7 @@
         "tags": [
           "keys"
         ],
-        "summary": "Create an API key with its grants: areas (`acquire`, `processing`, `library`, `files`, `requests`, `settings`,\n`stats`, or `all`), each whole or narrowed to listed actions of its integrations and of\nSingularr itself (`GET /api/v1/keys/grants`). The key reads whatever its grants. The secret\nis in this answer and nowhere else.",
+        "summary": "Create an API key with its grants: areas (`acquire`, `processing`, `library`, `files`, `requests`, `settings`,\n`stats`), each whole or narrowed to listed actions of its integrations and of Singularr itself\n(`GET /api/v1/keys/grants`); `all` for every area; or `full` for what the owner can do, except\nkeys, the sign-in and stored passwords. The key reads whatever its grants. The secret is in\nthis answer and nowhere else.",
         "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
         "operationId": "keys_create",
         "requestBody": {
@@ -8381,7 +8381,7 @@
           "keys"
         ],
         "summary": "What a key can be granted: every area, with what a grant of it can be narrowed to (Singularr's\nown changes and the actions of each configured integration in the area).",
-        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "description": "**Grant:** the owner's alone. A key with `full` counts as the owner.",
         "operationId": "keys_grants",
         "responses": {
           "200": {
@@ -10273,7 +10273,7 @@
         "tags": [
           "settings"
         ],
-        "description": "**Grant:** the owner alone can maintain a workspace manager credential.",
+        "description": "**Grant:** the owner alone can maintain a workspace manager credential. A key with `full` counts as the owner.",
         "operationId": "read",
         "parameters": [
           {
@@ -10319,7 +10319,7 @@
         "tags": [
           "settings"
         ],
-        "description": "**Grant:** the owner alone can maintain a workspace manager credential.",
+        "description": "**Grant:** the owner alone can maintain a workspace manager credential. A key with `full` counts as the owner.",
         "operationId": "save",
         "parameters": [
           {
@@ -10404,7 +10404,7 @@
         "tags": [
           "settings"
         ],
-        "description": "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit.",
+        "description": "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit. A key with `full` counts as the owner.",
         "operationId": "browse",
         "parameters": [
           {
@@ -10462,7 +10462,7 @@
         "tags": [
           "settings"
         ],
-        "description": "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit.",
+        "description": "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit. A key with `full` counts as the owner.",
         "operationId": "save",
         "parameters": [
           {
@@ -10949,7 +10949,7 @@
           "metadata"
         ],
         "summary": "Read the current poster or backdrop selected by the owner's title record.",
-        "description": "**Grant:** the owner's alone. Only the owner may read this title image.",
+        "description": "**Grant:** the owner's alone. Only the owner may read this title image. A key with `full` counts as the owner.",
         "operationId": "get_image",
         "parameters": [
           {
@@ -12235,7 +12235,7 @@
           "notifications"
         ],
         "summary": "Queue one additional attempt for a completed signed webhook. Use the replay\nconfirmation from the delivery log. A stale or repeated confirmation cannot send twice.",
-        "description": "**Grant:** the owner's alone. Replay preserves the signed delivery ID.",
+        "description": "**Grant:** the owner's alone. Replay preserves the signed delivery ID. A key with `full` counts as the owner.",
         "operationId": "replay",
         "parameters": [
           {
@@ -12961,7 +12961,7 @@
           "processing"
         ],
         "summary": "Processing on one page: each service and how it is, what the workers are on now, the runs\nin numbers, the flows with what they saved and how long they take, every open run and the\nruns that closed last. A service that does not answer is `bad` with why; the runs are\nanswered from what is stored either way.",
-        "description": "**Grant:** recording runs are visible only to the owner.",
+        "description": "**Grant:** recording runs are visible only to the owner. A key with `full` counts as the owner.",
         "operationId": "processing_page",
         "responses": {
           "200": {
@@ -14286,7 +14286,7 @@
           "processing"
         ],
         "summary": "The queue by class: each class's limit and pause, its runs in Tdarr and the ones that wait.",
-        "description": "**Grant:** recording runs are visible only to the owner.",
+        "description": "**Grant:** recording runs are visible only to the owner. A key with `full` counts as the owner.",
         "operationId": "processing_queue",
         "responses": {
           "200": {
@@ -14458,7 +14458,7 @@
           "processing"
         ],
         "summary": "Successful automatic reads and previews for each current movie import\ncheck and source. A quiet read counts only as a read. Owner only.",
-        "description": "**Grant:** the owner's alone. Only the owner can review movie import checks.",
+        "description": "**Grant:** the owner's alone. Only the owner can review movie import checks. A key with `full` counts as the owner.",
         "operationId": "movie_observations",
         "responses": {
           "200": {
@@ -14500,7 +14500,7 @@
           "processing"
         ],
         "summary": "Review all movie import checks, including missing settings, schedules\nand inventories. Reads the local database only. Owner only.",
-        "description": "**Grant:** the owner's alone. Only the owner can review movie import checks.",
+        "description": "**Grant:** the owner's alone. Only the owner can review movie import checks. A key with `full` counts as the owner.",
         "operationId": "movie_review",
         "responses": {
           "200": {
@@ -14990,7 +14990,7 @@
           "processing"
         ],
         "summary": "The runs, newest first, filtered and paged. `total` counts every run that matches.",
-        "description": "**Grant:** recording runs are visible only to the owner.",
+        "description": "**Grant:** recording runs are visible only to the owner. A key with `full` counts as the owner.",
         "operationId": "processing_runs",
         "parameters": [
           {
@@ -15094,7 +15094,7 @@
           "processing"
         ],
         "summary": "Send one file of a title to a flow. The title and file name must identify a single\nlibrary file. Ambiguous matches return 400.",
-        "description": "A bridge with write access sends an outbox act once per Idempotency-Key or request hash\nin a five minute window. A controller start checks for an open run on the source and\nreturns the queued run and plan. It does not use the bridge idempotency key.\nAn owner can request a trial with an explicit worker and `\"trial\": true`. An eligible\nconversion keeps the trial output in the run folder. The library stays unchanged.\n\n**Grant:** `processing`, or `processing` narrowed to the integration's `send`. A run of the processing controller's worker: `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may start a trial.",
+        "description": "A bridge with write access sends an outbox act once per Idempotency-Key or request hash\nin a five minute window. A controller start checks for an open run on the source and\nreturns the queued run and plan. It does not use the bridge idempotency key.\nAn owner can request a trial with an explicit worker and `\"trial\": true`. An eligible\nconversion keeps the trial output in the run folder. The library stays unchanged.\n\n**Grant:** `processing`, or `processing` narrowed to the integration's `send`. A run of the processing controller's worker: `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may start a trial. A key with `full` counts as the owner.",
         "operationId": "processing_send",
         "parameters": [
           {
@@ -15227,7 +15227,7 @@
           "processing"
         ],
         "summary": "One run, with the job exactly as its service gave it (`raw`).",
-        "description": "**Grant:** only the owner may read trial or recording details. Every key may read other runs.",
+        "description": "**Grant:** only the owner may read trial or recording details. Every key may read other runs. A key with `full` counts as the owner.",
         "operationId": "processing_run",
         "parameters": [
           {
@@ -15287,7 +15287,7 @@
           "processing"
         ],
         "summary": "Cancel an open run, a run handing back included. An act of the run on its way settles first,\nand the run closes canceled then. A worker on it: Tdarr's `cancel` act, and the run closes\ncanceled once the worker left it. Else canceled and closed now.",
-        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run. A key with `full` counts as the owner.",
         "operationId": "processing_cancel",
         "parameters": [
           {
@@ -15367,7 +15367,7 @@
           "processing"
         ],
         "summary": "Remove the files of a closed trial: its run folder with the output, and the worker's record of\nthe queued file. The run stays, with what was measured. The library's file is never touched.",
-        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run. A key with `full` counts as the owner.",
         "operationId": "processing_remove_files",
         "parameters": [
           {
@@ -15437,7 +15437,7 @@
           "processing"
         ],
         "summary": "One report the worker keeps of a job it ran on a run's file, with its text, as the run's\n`reports` lists it. Asked of the worker now.",
-        "description": "**Grant:** only the owner may read recording reports.",
+        "description": "**Grant:** only the owner may read recording reports. A key with `full` counts as the owner.",
         "operationId": "processing_report",
         "parameters": [
           {
@@ -15515,7 +15515,7 @@
           "processing"
         ],
         "summary": "A retry checks the title's current protection even when the earlier run predates it.\nA trial can only retry a failed verification, using the retained output.\nFor a normal worker failure the run is queued again in its class, and once the queue admits it Tdarr's\nrecord of its file is removed and the run handed over again (the toolkit skips the steps done).",
-        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run. A key with `full` counts as the owner.",
         "operationId": "processing_retry",
         "parameters": [
           {
@@ -17743,7 +17743,7 @@
           "requests"
         ],
         "summary": "Preview a move to Singularr or a return to linked accounts. Read current\nlocal evidence. No traffic, sign-in or queued work changes. A real viewer\nmust still test sign-in and delivery on the intended installation.",
-        "description": "**Grant:** the owner alone may review request cutover readiness.",
+        "description": "**Grant:** the owner alone may review request cutover readiness. A key with `full` counts as the owner.",
         "operationId": "preview_cutover",
         "responses": {
           "200": {
@@ -18678,7 +18678,7 @@
           "requests"
         ],
         "summary": "The rules, and what they can be made of: the email channels, the kinds of update, the looks\nand the fields of a template.",
-        "description": "**Grant:** the owner alone may manage request mail.",
+        "description": "**Grant:** the owner alone may manage request mail. A key with `full` counts as the owner.",
         "operationId": "read",
         "responses": {
           "200": {
@@ -18715,7 +18715,7 @@
           "requests"
         ],
         "summary": "Save the rules. They hold for the updates from now on.",
-        "description": "**Grant:** the owner alone may manage request mail.",
+        "description": "**Grant:** the owner alone may manage request mail. A key with `full` counts as the owner.",
         "operationId": "save",
         "requestBody": {
           "content": {
@@ -18784,7 +18784,7 @@
           "requests"
         ],
         "summary": "The letter as it would be sent, with a title of this library. Nothing is sent.",
-        "description": "**Grant:** the owner alone may manage request mail.",
+        "description": "**Grant:** the owner alone may manage request mail. A key with `full` counts as the owner.",
         "operationId": "preview",
         "requestBody": {
           "content": {
@@ -18843,7 +18843,7 @@
           "requests"
         ],
         "summary": "Send the letter once, to the recipients of the email channel. No person who requests gets it.",
-        "description": "**Grant:** the owner alone may manage request mail.",
+        "description": "**Grant:** the owner alone may manage request mail. A key with `full` counts as the owner.",
         "operationId": "test",
         "requestBody": {
           "content": {
@@ -18931,7 +18931,7 @@
           "requests"
         ],
         "summary": "Apply the exact preview once, keeping existing work with the previous manager.\nRepeat the same confirmed request to recover its receipt.",
-        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
         "operationId": "apply",
         "requestBody": {
           "content": {
@@ -18998,7 +18998,7 @@
           "requests"
         ],
         "summary": "Compare a version 1 offline export with the current rules and the last synced Plex site.\nReturns a revision-bound preview and all decisions requiring explicit review.",
-        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
         "operationId": "preview",
         "requestBody": {
           "content": {
@@ -19056,7 +19056,7 @@
           "requests"
         ],
         "summary": "Read the saved mapping, provenance and revision used for rollback.",
-        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
         "operationId": "receipt",
         "parameters": [
           {
@@ -19116,7 +19116,7 @@
           "requests"
         ],
         "summary": "Up to 100 historical records, with the original request and user numbers. These are never resubmitted.",
-        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
         "operationId": "history",
         "parameters": [
           {
@@ -19189,7 +19189,7 @@
           "requests"
         ],
         "summary": "Release one historical reservation after confirming the prior work finished or was retired.\nFuture decisions use the revised snapshot. This never cancels a job or deletes a file.",
-        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
         "operationId": "release",
         "parameters": [
           {
@@ -19278,7 +19278,7 @@
           "requests"
         ],
         "summary": "Stop reserving imported work for future requests while preserving the current policy.",
-        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
         "operationId": "retire",
         "parameters": [
           {
@@ -19357,7 +19357,7 @@
           "requests"
         ],
         "summary": "Restore the previous policy in a new revision. Conflicts if a later policy edit would be lost.",
-        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer. A key with `full` counts as the owner.",
         "operationId": "rollback",
         "parameters": [
           {
@@ -19657,7 +19657,7 @@
           "requests"
         ],
         "summary": "Inspect verification and subscription status. Addresses and codes stay private.",
-        "description": "**Grant:** the owner alone may manage request mail.",
+        "description": "**Grant:** the owner alone may manage request mail. A key with `full` counts as the owner.",
         "operationId": "recipients",
         "responses": {
           "200": {
@@ -19699,7 +19699,7 @@
           "requests"
         ],
         "summary": "Send one verification code to a dedicated saved email channel. The signed-in\nrecipient must confirm the code in the portal and select which updates to receive.",
-        "description": "**Grant:** the owner alone may manage request mail.",
+        "description": "**Grant:** the owner alone may manage request mail. A key with `full` counts as the owner.",
         "operationId": "invite",
         "parameters": [
           {
@@ -19778,7 +19778,7 @@
           "requests"
         ],
         "summary": "Remove this invitation or verified recipient and cancel any outstanding email.",
-        "description": "**Grant:** the owner alone may manage request mail.",
+        "description": "**Grant:** the owner alone may manage request mail. A key with `full` counts as the owner.",
         "operationId": "remove",
         "parameters": [
           {
@@ -19829,7 +19829,7 @@
           "requests"
         ],
         "summary": "Apply now the removals the bell's item names: the requests and the accounts the request\nsite's last complete reads no longer listed, while the listing was far shorter than what is\nstored or held an entry it could not read. Each hold named is applied only if it still holds\nas many rows since the same times (holding began, the rows held were first lacked together);\nelse nothing changes (409). A hold the item does not name stays. A removed account's portal\nsessions end with it. A sync that is writing these rows, or a portal sign-in of an account\nremoved, makes it wait two seconds at most (then 409).",
-        "description": "**Grant:** the owner's alone. A removed account's portal sessions end with it.",
+        "description": "**Grant:** the owner's alone. A removed account's portal sessions end with it. A key with `full` counts as the owner.",
         "operationId": "apply_removals",
         "requestBody": {
           "content": {
@@ -20126,7 +20126,7 @@
           "requests"
         ],
         "summary": "Preview the exact subject and plain text without attempting delivery.",
-        "description": "**Grant:** the owner alone may manage request mail.",
+        "description": "**Grant:** the owner alone may manage request mail. A key with `full` counts as the owner.",
         "operationId": "preview",
         "parameters": [
           {
@@ -20186,7 +20186,7 @@
           "requests"
         ],
         "summary": "Requeue a definitively refused message if it is still current. The request itself never runs again.",
-        "description": "**Grant:** the owner alone may manage request mail.",
+        "description": "**Grant:** the owner alone may manage request mail. A key with `full` counts as the owner.",
         "operationId": "replay",
         "parameters": [
           {
@@ -20265,7 +20265,7 @@
           "requests"
         ],
         "summary": "List the people admitted to the viewer portal and those whose access the owner revoked.",
-        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal.",
+        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal. A key with `full` counts as the owner.",
         "operationId": "viewers",
         "responses": {
           "200": {
@@ -20307,7 +20307,7 @@
           "requests"
         ],
         "summary": "Review who can sign in and where new requests go.",
-        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal.",
+        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal. A key with `full` counts as the owner.",
         "operationId": "policy",
         "responses": {
           "200": {
@@ -20344,7 +20344,7 @@
           "requests"
         ],
         "summary": "Change portal admission and routing. Existing sessions must sign in again.",
-        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal.",
+        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal. A key with `full` counts as the owner.",
         "operationId": "save_policy",
         "requestBody": {
           "content": {
@@ -20411,7 +20411,7 @@
           "requests"
         ],
         "summary": "Allow or revoke viewer access for one verified Plex account. Revocation ends its active portal sessions.",
-        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal.",
+        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal. A key with `full` counts as the owner.",
         "operationId": "update",
         "parameters": [
           {
@@ -20489,7 +20489,7 @@
           "requests"
         ],
         "summary": "List owner permissions and refresh health. The viewer's titles and token stay private.",
-        "description": "**Grant:** the owner alone may manage Watchlist permissions.",
+        "description": "**Grant:** the owner alone may manage Watchlist permissions. A key with `full` counts as the owner.",
         "operationId": "subscriptions",
         "responses": {
           "200": {
@@ -20531,7 +20531,7 @@
           "requests"
         ],
         "summary": "Allow a viewer to opt in. Changing a permission clears existing consent and past matches.",
-        "description": "**Grant:** the owner alone may manage Watchlist permissions.",
+        "description": "**Grant:** the owner alone may manage Watchlist permissions. A key with `full` counts as the owner.",
         "operationId": "permission",
         "parameters": [
           {
@@ -21024,7 +21024,7 @@
           "settings"
         ],
         "summary": "One service, as it is connected",
-        "description": "**Grant:** the owner alone can connect a service or disconnect it.",
+        "description": "**Grant:** the owner alone can connect a service or disconnect it. A key with `full` counts as the owner.",
         "operationId": "read",
         "parameters": [
           {
@@ -21081,7 +21081,7 @@
           "settings"
         ],
         "summary": "Connect a service, or change how it is connected. It is tried first",
-        "description": "**Grant:** the owner alone can connect a service or disconnect it.",
+        "description": "**Grant:** the owner alone can connect a service or disconnect it. A key with `full` counts as the owner.",
         "operationId": "save",
         "parameters": [
           {
@@ -21187,7 +21187,7 @@
           "settings"
         ],
         "summary": "Disconnect a service. Its key and password are removed",
-        "description": "**Grant:** the owner alone can connect a service or disconnect it.",
+        "description": "**Grant:** the owner alone can connect a service or disconnect it. A key with `full` counts as the owner.",
         "operationId": "disconnect",
         "parameters": [
           {
@@ -21430,7 +21430,7 @@
           "settings"
         ],
         "summary": "Read the installation's current setup step.",
-        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup. A key with `full` counts as the owner.",
         "operationId": "read_setup",
         "responses": {
           "200": {
@@ -21467,7 +21467,7 @@
           "settings"
         ],
         "summary": "Advance or revisit setup. A stale change returns the current state. Replaying a change\nthat already reached its destination succeeds.",
-        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup. A key with `full` counts as the owner.",
         "operationId": "change_setup",
         "requestBody": {
           "content": {
@@ -21545,7 +21545,7 @@
           "settings"
         ],
         "summary": "Compare a single manager library with an optional server section. Owner session only.",
-        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup. A key with `full` counts as the owner.",
         "operationId": "compare",
         "parameters": [
           {
@@ -21673,7 +21673,7 @@
         "tags": [
           "settings"
         ],
-        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup. A key with `full` counts as the owner.",
         "operationId": "impact",
         "responses": {
           "200": {
@@ -21712,7 +21712,7 @@
           "settings"
         ],
         "summary": "The owner's Connected catalog preview. Reading the preview starts no jobs.",
-        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup. A key with `full` counts as the owner.",
         "operationId": "managers",
         "responses": {
           "200": {
@@ -21754,7 +21754,7 @@
           "settings"
         ],
         "summary": "List sources, preview a batch, or confirm the exact reviewed changes. Only\nsaved local monitoring changes. No action is sent to a manager or downloader.",
-        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup. A key with `full` counts as the owner.",
         "operationId": "run",
         "requestBody": {
           "content": {
@@ -27354,6 +27354,7 @@
         "description": "A part of what Singularr does that a key may be granted: everything the owner does in it. A\nkey reads whatever its grants; a grant adds the changes and the acts of its area.",
         "enum": [
           "all",
+          "full",
           "acquire",
           "processing",
           "library",

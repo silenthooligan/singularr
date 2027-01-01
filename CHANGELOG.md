@@ -3,6 +3,12 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## 0.4.5 (beta)
+
+- An API key can have **Full control**: everything the owner can do, including setup, adding libraries, moving them over from Radarr and Sonarr, connecting services, and importing by hand. ([#181](https://github.com/silenthooligan/singularr/pull/181))
+- Choose it when you create a key. Keys you already have stay as they are, including those with every area. ([#181](https://github.com/silenthooligan/singularr/pull/181))
+- API keys, your sign-in, saved passwords, notifications on your devices and resuming after a restore still need you, signed in. ([#181](https://github.com/silenthooligan/singularr/pull/181))
+
 ## 0.4.4 (beta)
 
 ### Before upgrading

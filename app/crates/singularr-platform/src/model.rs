@@ -97,6 +97,10 @@ impl Paging {
 pub enum Area {
     /// Every area, now and later. It is never narrowed.
     All,
+    /// Full control: every area, and what is else the owner's: moving libraries over, connecting
+    /// services, the request site's viewers and mail, importing by hand, confirming a replacement.
+    /// It is never narrowed, and never part of `all`: a key made with `all` keeps what it had.
+    Full,
     /// Searches, grabs, imports and removals through the managers.
     Acquire,
     /// Sends, the worker's actions, the processing controller's flows and runs, the queue, the
@@ -117,7 +121,7 @@ pub enum Area {
 }
 
 impl Area {
-    /// The areas a route needs: every one but `all`.
+    /// The areas a route needs: every one but `all` and `full`.
     pub const EACH: [Area; 7] = [
         Area::Acquire,
         Area::Processing,
@@ -131,6 +135,7 @@ impl Area {
     pub fn as_str(self) -> &'static str {
         match self {
             Area::All => "all",
+            Area::Full => "full",
             Area::Acquire => "acquire",
             Area::Processing => "processing",
             Area::Library => "library",
@@ -142,9 +147,15 @@ impl Area {
     }
 
     pub fn parse(s: &str) -> Option<Area> {
-        std::iter::once(Area::All)
+        [Area::All, Area::Full]
+            .into_iter()
             .chain(Area::EACH)
             .find(|a| a.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// Whether it stands for every area, and so takes no list of actions.
+    pub fn every(self) -> bool {
+        matches!(self, Area::All | Area::Full)
     }
 }
 
@@ -193,7 +204,7 @@ impl Grant {
 
     /// Whether this grant covers a need.
     pub fn covers(&self, need: &Need) -> bool {
-        if self.area == Area::All {
+        if self.area.every() {
             return true;
         }
         if self.area != need.area {
@@ -213,12 +224,14 @@ pub fn covers(grants: &[Grant], need: &Need) -> bool {
     grants.iter().any(|g| g.covers(need))
 }
 
-/// Grants as they are stored: each area once, in the order of [`Area`]; `all` alone when it is
-/// there; a whole area over a narrowed one; the actions of one area merged, each list sorted and
+/// Grants as they are stored: each area once, in the order of [`Area`]; `full` alone when it is
+/// there, else `all` alone; a whole area over a narrowed one; the actions of one area merged, each list sorted and
 /// without repeats; an integration with no action left out.
 pub fn normalized(grants: Vec<Grant>) -> Vec<Grant> {
-    if grants.iter().any(|g| g.area == Area::All) {
-        return vec![Grant::whole(Area::All)];
+    for whole in [Area::Full, Area::All] {
+        if grants.iter().any(|g| g.area == whole) {
+            return vec![Grant::whole(whole)];
+        }
     }
     let mut by_area: BTreeMap<Area, Option<BTreeMap<String, Vec<String>>>> = BTreeMap::new();
     for Grant { area, actions } in grants {
@@ -341,8 +354,11 @@ pub fn check_grants(grants: &[Grant], grantable: &[GrantableArea]) -> Result<(),
         let Some(actions) = &g.actions else {
             continue;
         };
-        if g.area == Area::All {
-            return Err("`all` is every area and takes no `actions`.".to_string());
+        if g.area.every() {
+            return Err(format!(
+                "`{}` is every area and takes no `actions`.",
+                g.area.as_str()
+            ));
         }
         let area = grantable.iter().find(|a| a.area == g.area);
         for (id, listed) in actions {
@@ -546,6 +562,9 @@ mod tests {
     fn areas_read_back() {
         assert_eq!(Area::parse(" Processing "), Some(Area::Processing));
         assert_eq!(Area::parse("all"), Some(Area::All));
+        assert_eq!(Area::parse("Full"), Some(Area::Full));
+        assert_eq!(serde_json::to_string(&Area::Full).unwrap(), "\"full\"");
+        assert!(!Area::EACH.contains(&Area::Full));
         assert_eq!(Area::parse("admin"), None);
         assert_eq!(serde_json::to_string(&Area::Stats).unwrap(), "\"stats\"");
     }
@@ -572,7 +591,7 @@ mod tests {
         assert!(
             [pause, limits, flows, grab, SAVE_SETTINGS]
                 .iter()
-                .all(|n| all.covers(n))
+                .all(|n| all.covers(n) && Grant::whole(Area::Full).covers(n))
         );
         assert!(covers(
             &[narrowed.clone(), Grant::whole(Area::Acquire)],
@@ -601,6 +620,14 @@ mod tests {
         assert_eq!(
             normalized(vec![Grant::whole(Area::Stats), Grant::whole(Area::All)]),
             vec![Grant::whole(Area::All)]
+        );
+        assert_eq!(
+            normalized(vec![
+                Grant::whole(Area::All),
+                Grant::whole(Area::Full),
+                Grant::whole(Area::Stats)
+            ]),
+            vec![Grant::whole(Area::Full)]
         );
         // The wire form: `actions` only when the grant is narrowed.
         assert_eq!(
@@ -640,6 +667,7 @@ mod tests {
             Grant::only(Area::Processing, &[("radarr", &["grab"])]),
             Grant::only(Area::Acquire, &[("tdarr", &["pause"])]),
             Grant::only(Area::All, &[]),
+            Grant::only(Area::Full, &[]),
         ] {
             assert!(
                 check_grants(std::slice::from_ref(&bad), &offered).is_err(),
