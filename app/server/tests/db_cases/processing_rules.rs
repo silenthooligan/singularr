@@ -13,12 +13,12 @@ async fn the_processing_and_intents_passes_run_as_jobs() {
         return;
     };
     let recorded = Recorded::new();
-    record_processing(&recorded, "hush_health_live.json");
+    record_processing(&recorded, "bridge_health_live.json");
     let st = state_on(
         &t.pool,
         Journal::new(),
         &[
-            ("HUSH_URL", HUSH),
+            ("BRIDGE_URL", BRIDGE),
             ("TDARR_URL", TDARR),
             ("SINGULARR_SYNC_JITTER_SECS", "0"),
         ],
@@ -47,7 +47,7 @@ async fn the_processing_and_intents_passes_run_as_jobs() {
         }
     };
     for key in [
-        "hush:processing",
+        "bridge:processing",
         "tdarr:processing",
         "singularr:processing-rules",
         "singularr:intents",
@@ -55,12 +55,12 @@ async fn the_processing_and_intents_passes_run_as_jobs() {
         run(key).await;
     }
     assert!(pass_rows(&t.pool).await.contains(&(
-        "hush".to_string(),
+        "bridge".to_string(),
         "processing".to_string(),
         true
     )));
     assert!(
-        claims::marked_at(&t.pool, "hush", "ledger.whole_at")
+        claims::marked_at(&t.pool, "bridge", "ledger.whole_at")
             .await
             .unwrap()
             .is_some()
@@ -78,7 +78,7 @@ async fn the_processing_and_intents_passes_run_as_jobs() {
         "the whole read still stands: the pass read the newest jobs"
     );
     // The pass looked for stuck runs: the bridge's old staged runs, each journaled once.
-    let looked = claims::marked_at(&t.pool, "hush", "stuck.at")
+    let looked = claims::marked_at(&t.pool, "bridge", "stuck.at")
         .await
         .unwrap()
         .expect("the pass looked for stuck runs");
@@ -96,9 +96,9 @@ async fn the_processing_and_intents_passes_run_as_jobs() {
     let journaled = stuck().await;
     assert!(journaled > 0);
     // Within 300 s the next pass does not look again.
-    run("hush:processing").await;
+    run("bridge:processing").await;
     assert_eq!(
-        claims::marked_at(&t.pool, "hush", "stuck.at")
+        claims::marked_at(&t.pool, "bridge", "stuck.at")
             .await
             .unwrap(),
         Some(looked)
@@ -134,7 +134,7 @@ async fn the_processing_and_intents_passes_run_as_jobs() {
     assert_eq!(
         listed,
         vec![
-            ("hush:processing".to_string(), 60),
+            ("bridge:processing".to_string(), 60),
             ("singularr:processing-rules".to_string(), 60),
             ("tdarr:processing".to_string(), 60),
         ]
@@ -158,7 +158,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
     use singularr::processing::rules::{NewLog, RuleBody, RuleConditions};
     use singularr::processing::sends::{self, RuleSend};
     let journal = Journal::new();
-    let st = state_with(&t.pool, journal.clone(), &[("HUSH_URL", HUSH)]);
+    let st = state_with(&t.pool, journal.clone(), &[("BRIDGE_URL", BRIDGE)]);
     let mut conn = t.pool.acquire().await.unwrap();
     let rule = processing_store::insert_rule(
         &mut conn,
@@ -171,7 +171,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
                 file: serde_json::from_value(serde_json::json!({"audio_codec": ["Opus"]})).unwrap(),
                 ..RuleConditions::default()
             },
-            service: "hush".to_string(),
+            service: "bridge".to_string(),
             flow: "audio".to_string(),
         },
         "user:owner@example.com",
@@ -189,7 +189,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
         title_id: None,
         copy_id: Some(1),
         path: path.clone(),
-        service: "hush".to_string(),
+        service: "bridge".to_string(),
         flow: "audio".to_string(),
         outcome: "sending",
         detail: None,
@@ -216,7 +216,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
                 rule: rule.id,
                 copy: 1,
                 claim,
-                service: "hush",
+                service: "bridge",
                 title: &title,
                 path: &path,
                 flow: "audio",
@@ -299,7 +299,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
                 "INSERT INTO processing_runs
                      (id, integration, job_id, flow, trigger_text, state, created_at,
                       source_path, raw)
-                 VALUES ('hush:' || $1, 'hush', $1, $2, $3, 'staged',
+                 VALUES ('bridge:' || $1, 'bridge', $1, $2, $3, 'staged',
                          now() - make_interval(secs => $4), $5, '{}')",
             )
             .bind(id)
@@ -315,12 +315,12 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
     for (id, flow, trigger, ago) in [
         ("j-before", "audio", "api:singularr", 600.0),
         ("j-other-flow", "hevc", "api:singularr", 60.0),
-        ("j-tag", "audio", "tag:hush-audio", 60.0),
+        ("j-tag", "audio", "tag:bridge-audio", 60.0),
         ("j-late", "audio", "api:singularr", -172_800.0),
     ] {
         run(id, flow, trigger, ago).await;
         assert_eq!(
-            sends::confirm_by_runs(&outbox, &t.pool, "hush")
+            sends::confirm_by_runs(&outbox, &t.pool, "bridge")
                 .await
                 .unwrap(),
             0,
@@ -336,7 +336,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
     // A run of the claim's flow that Singularr's send started, 30 s after the act: the act's.
     run("j-after", "audio", "api:singularr", 150.0).await;
     assert_eq!(
-        sends::confirm_by_runs(&outbox, &t.pool, "hush")
+        sends::confirm_by_runs(&outbox, &t.pool, "bridge")
             .await
             .unwrap(),
         1
@@ -346,7 +346,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
         (&row["outcome"], &row["run"], &row["attention"]),
         (
             &serde_json::json!("sent"),
-            &serde_json::json!("hush:j-after"),
+            &serde_json::json!("bridge:j-after"),
             &serde_json::json!(false)
         ),
         "{row}"
@@ -357,7 +357,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
         .unwrap();
     assert_eq!(
         (confirmed.state.as_str(), sends::confirmed_run(&confirmed)),
-        ("confirmed", Some("hush:j-after"))
+        ("confirmed", Some("bridge:j-after"))
     );
     // The confirmed send is journaled in the rule's name.
     let by_rule = core_store::find_events(
@@ -371,7 +371,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
     .await
     .unwrap();
     assert_eq!(by_rule.len(), 1);
-    assert_eq!(by_rule[0].body["run"], "hush:j-after");
+    assert_eq!(by_rule[0].body["run"], "bridge:j-after");
     t.drop_db().await;
 }
 
@@ -393,32 +393,32 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
     use singularr::processing::sends::{self, RuleSend};
     let journal = Journal::new();
     let recorded = Recorded::new();
-    record_processing(&recorded, "hush_health_live.json");
-    let stage = format!("{HUSH}/stage");
+    record_processing(&recorded, "bridge_health_live.json");
+    let stage = format!("{BRIDGE}/stage");
     recorded.answer(
         Method::Post,
         &stage,
         201,
-        &fixture("hush_stage_staged.json"),
+        &fixture("bridge_stage_staged.json"),
     );
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?ids=20261123T160500Z-0a1b2c3d"),
+        &format!("{BRIDGE}/jobs?ids=20261123T160500Z-0a1b2c3d"),
         200,
-        &fixture("hush_jobs_by_id.json"),
+        &fixture("bridge_jobs_by_id.json"),
     );
     let out = outbound(recorded.clone());
-    let st = state_over(&t.pool, journal.clone(), &[("HUSH_URL", HUSH)], &out);
+    let st = state_over(&t.pool, journal.clone(), &[("BRIDGE_URL", BRIDGE)], &out);
     let policy = ActivePolicy::builtin().policy;
     ledger_catalog(&t.pool, &journal, &recorded).await;
-    let bridge = st.engines.processor("hush").unwrap().clone();
+    let bridge = st.engines.processor("bridge").unwrap().clone();
     processing::pass(&t.pool, &bridge, processing::Read::Whole)
         .await
         .unwrap();
     let owner = "user:owner@example.com";
     st.engines
         .access
-        .set(&t.pool, &journal, owner, "hush", Access::Act)
+        .set(&t.pool, &journal, owner, "bridge", Access::Act)
         .await
         .unwrap();
     let acts = acts_runtime(&st);
@@ -432,7 +432,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
             file: serde_json::from_value(json!({"audio_codec": ["Eac3"], "atmos": true})).unwrap(),
             ..RuleConditions::default()
         },
-        service: "hush".to_string(),
+        service: "bridge".to_string(),
         flow: "audio".to_string(),
     };
     let mut conn = t.pool.acquire().await.unwrap();
@@ -520,7 +520,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
     sqlx::query(
         "INSERT INTO processing_runs
              (id, integration, job_id, flow, trigger_text, state, created_at, source_path, raw)
-         VALUES ('hush:j-after', 'hush', 'j-after', 'audio', 'api:singularr', 'staged', now(),
+         VALUES ('bridge:j-after', 'bridge', 'j-after', 'audio', 'api:singularr', 'staged', now(),
                  $1, '{}')",
     )
     .bind(&kingdom_path)
@@ -531,7 +531,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
         .await
         .unwrap();
     assert_eq!(
-        sends::confirm_by_runs(&outbox, &t.pool, "hush")
+        sends::confirm_by_runs(&outbox, &t.pool, "bridge")
             .await
             .unwrap(),
         1
@@ -543,9 +543,9 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
             settled.run_id.as_deref(),
             settled.detail.as_deref()
         ),
-        ("sent", Some("hush:j-after"), None)
+        ("sent", Some("bridge:j-after"), None)
     );
-    sqlx::query("DELETE FROM processing_runs WHERE id = 'hush:j-after'")
+    sqlx::query("DELETE FROM processing_runs WHERE id = 'bridge:j-after'")
         .execute(&t.pool)
         .await
         .unwrap();
@@ -583,7 +583,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
     );
     let (status, _, sent) = send_click(&app, &by_hand).await;
     assert_eq!(status, StatusCode::CREATED, "{sent}");
-    assert_eq!(sent["run"]["id"], "hush:20261123T160500Z-0a1b2c3d");
+    assert_eq!(sent["run"]["id"], "bridge:20261123T160500Z-0a1b2c3d");
     assert_eq!(staged_calls(&recorded), 4);
 
     // A refusal in the bridge's own words frees the file: the next run sends it.
@@ -592,7 +592,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
         Method::Post,
         &stage,
         422,
-        r#"{"staged": false, "reason": "refused", "detail": "hushq: busy"}"#,
+        r#"{"staged": false, "reason": "refused", "detail": "bridgeq: busy"}"#,
         &[],
     );
     let ran = run().await;
@@ -600,13 +600,13 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
     let refused = newest(asked.id).await;
     assert_eq!(
         (refused.outcome.as_str(), refused.detail.as_deref()),
-        ("refused", Some("hushq: busy"))
+        ("refused", Some("bridgeq: busy"))
     );
     assert_eq!(run().await.sent, 1);
     let resent = newest(asked.id).await;
     assert_eq!(
         (resent.outcome.as_str(), resent.run_id.as_deref()),
-        ("sent", Some("hush:20261123T160500Z-0a1b2c3d"))
+        ("sent", Some("bridge:20261123T160500Z-0a1b2c3d"))
     );
     assert_eq!(staged_calls(&recorded), 6);
 
@@ -666,7 +666,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
         title_id: None,
         copy_id: Some(kingdom),
         path: kingdom_path.clone(),
-        service: "hush".to_string(),
+        service: "bridge".to_string(),
         flow: "audio".to_string(),
         outcome: "sending",
         detail: None,
@@ -690,7 +690,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
                 rule: on_import.id,
                 copy: kingdom,
                 claim,
-                service: "hush",
+                service: "bridge",
                 title: &title,
                 path: &kingdom_path,
                 flow: "audio",
@@ -798,7 +798,7 @@ async fn import_rules_use_the_committed_version_and_fence_every_cursor_change() 
             enabled: true,
             when: "import".into(),
             at_once: None,
-            service: "hush".into(),
+            service: "bridge".into(),
             flow: "audio".into(),
             conditions: RuleConditions {
                 file: serde_json::from_value(json!({"audio_codec":["Eac3"],"atmos":true})).unwrap(),
@@ -903,7 +903,7 @@ async fn the_rules_never_send_one_file_twice_across_a_restart() {
                     .unwrap(),
                 ..RuleConditions::default()
             },
-            service: "hush".to_string(),
+            service: "bridge".to_string(),
             flow: "audio".to_string(),
         },
         "user:owner@example.com",
@@ -970,7 +970,7 @@ async fn the_rules_never_send_one_file_twice_across_a_restart() {
         log.iter()
             .map(|e| (e.outcome.as_str(), e.run_id.as_deref()))
             .collect::<Vec<_>>(),
-        vec![("sent", Some("hush:20261123T160500Z-0a1b2c3d"))]
+        vec![("sent", Some("bridge:20261123T160500Z-0a1b2c3d"))]
     );
     // Another start finds a job of the settled act: it sends nothing.
     let settled = log[0].act_id.unwrap();
@@ -993,7 +993,7 @@ async fn the_rules_never_send_one_file_twice_across_a_restart() {
         .enqueue(
             &mut tx,
             sends::by_hand(
-                "hush",
+                "bridge",
                 &damsel,
                 &format!("{DAMSEL_FOLDER}/{DAMSEL_FILE}"),
                 "audio",
@@ -1066,7 +1066,7 @@ async fn claimed_send(
                 file: serde_json::from_value(json!({"audio_codec": ["Opus"]})).unwrap(),
                 ..RuleConditions::default()
             },
-            service: "hush".to_string(),
+            service: "bridge".to_string(),
             flow: "audio".to_string(),
         },
         "user:owner@example.com",
@@ -1083,7 +1083,7 @@ async fn claimed_send(
         title_id: Some(damsel.id),
         copy_id: Some(7),
         path: path.to_string(),
-        service: "hush".to_string(),
+        service: "bridge".to_string(),
         flow: "audio".to_string(),
         outcome: "sending",
         detail: None,
@@ -1103,7 +1103,7 @@ async fn claimed_send(
                 rule: rule.id,
                 copy: 7,
                 claim,
-                service: "hush",
+                service: "bridge",
                 title: &damsel,
                 path,
                 flow: "audio",
@@ -1138,7 +1138,7 @@ async fn a_send_pending_when_the_sync_is_turned_off_fails_and_frees_its_file() {
     let off = state_over(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH), ("SINGULARR_SYNC_ENABLED", "false")],
+        &[("BRIDGE_URL", BRIDGE), ("SINGULARR_SYNC_ENABLED", "false")],
         &outbound(recorded.clone()),
     );
     assert!(!off.config.sync.enabled);
@@ -1208,7 +1208,7 @@ async fn a_read_that_sees_a_run_of_another_flow_or_trigger_leaves_the_send_uncon
     let path = format!("{DAMSEL_FOLDER}/{DAMSEL_FILE}");
     recorded.fail_once(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         "connection reset by peer",
     );
     let damsel = json!({"title": "movie-763215", "file": DAMSEL_FILE, "flow": "audio"}).to_string();
@@ -1220,7 +1220,7 @@ async fn a_read_that_sees_a_run_of_another_flow_or_trigger_leaves_the_send_uncon
         sqlx::query(
             "INSERT INTO processing_runs
                  (id, integration, job_id, flow, trigger_text, state, created_at, source_path, raw)
-             VALUES ($1, 'hush', $1, $2, $3, 'staged', now(), $4, '{}')",
+             VALUES ($1, 'bridge', $1, $2, $3, 'staged', now(), $4, '{}')",
         )
         .bind(id.to_string())
         .bind(flow.to_string())
@@ -1228,15 +1228,17 @@ async fn a_read_that_sees_a_run_of_another_flow_or_trigger_leaves_the_send_uncon
         .bind(path.clone())
         .execute(&t.pool)
     };
-    run("hush:j-hevc", "hevc", "api:singularr").await.unwrap();
-    run("hush:j-tag", "audio", "tag:hush-audio").await.unwrap();
+    run("bridge:j-hevc", "hevc", "api:singularr").await.unwrap();
+    run("bridge:j-tag", "audio", "tag:bridge-audio")
+        .await
+        .unwrap();
     let outbox = st.outbox();
     assert_eq!(
         outbox.confirm(act, 1, 2).await.unwrap(),
         "Not seen yet: read 2 of 6"
     );
     assert_eq!(
-        sends::confirm_by_runs(&outbox, &t.pool, "hush")
+        sends::confirm_by_runs(&outbox, &t.pool, "bridge")
             .await
             .unwrap(),
         0
@@ -1252,9 +1254,9 @@ async fn a_read_that_sees_a_run_of_another_flow_or_trigger_leaves_the_send_uncon
     };
     assert_eq!(state(act).await.state, "unknown");
     // The run of its own flow and trigger confirms it.
-    run("hush:j-own", "audio", "api:singularr").await.unwrap();
+    run("bridge:j-own", "audio", "api:singularr").await.unwrap();
     assert_eq!(
-        sends::confirm_by_runs(&outbox, &t.pool, "hush")
+        sends::confirm_by_runs(&outbox, &t.pool, "bridge")
             .await
             .unwrap(),
         1
@@ -1262,7 +1264,7 @@ async fn a_read_that_sees_a_run_of_another_flow_or_trigger_leaves_the_send_uncon
     let confirmed = state(act).await;
     assert_eq!(
         (confirmed.state.as_str(), sends::confirmed_run(&confirmed)),
-        ("confirmed", Some("hush:j-own"))
+        ("confirmed", Some("bridge:j-own"))
     );
     t.drop_db().await;
 }
@@ -1290,7 +1292,7 @@ async fn a_send_by_hand_while_the_rule_s_act_is_sent_is_an_act_of_its_own() {
     // The owner sends the file to the flow by hand: the bridge has it in a run.
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         409,
         &json!({"staged": false, "reason": "already_staged", "job": "20261123T160500Z-0a1b2c3d"})
             .to_string(),
@@ -1334,7 +1336,7 @@ async fn a_send_by_hand_while_the_rule_s_act_is_sent_is_an_act_of_its_own() {
     let claim = log().await;
     assert_eq!(
         (claim.outcome.as_str(), claim.run_id.as_deref()),
-        ("sent", Some("hush:20261123T160500Z-0a1b2c3d"))
+        ("sent", Some("bridge:20261123T160500Z-0a1b2c3d"))
     );
     t.drop_db().await;
 }
@@ -1356,17 +1358,17 @@ async fn the_act_keys_migration_frees_the_sent_sends_and_names_each_act_s_kind()
         sqlx::query_scalar::<_, i64>(
             "INSERT INTO acts (integration, action, idempotency_key, open_key, request_hash,
                                request, actor, state)
-             VALUES ('hush', 'send', $1, $2, 'h', '{}', 'rule:1', $3) RETURNING id",
+             VALUES ('bridge', 'send', $1, $2, 'h', '{}', 'rule:1', $3) RETURNING id",
         )
         .bind(key)
         .bind(open)
         .bind(state)
         .fetch_one(&t.pool)
     };
-    let sent = send("rule:1:7:1", "send:hush:/a.mkv:audio", "sent")
+    let sent = send("rule:1:7:1", "send:bridge:/a.mkv:audio", "sent")
         .await
         .unwrap();
-    let waiting = send("rule:1:7:2", "send:hush:/b.mkv:audio", "pending")
+    let waiting = send("rule:1:7:2", "send:bridge:/b.mkv:audio", "pending")
         .await
         .unwrap();
     db::migrate(&t.pool).await.expect("0030 applies");
@@ -1387,7 +1389,7 @@ async fn the_act_keys_migration_frees_the_sent_sends_and_names_each_act_s_kind()
     assert_eq!(
         row(waiting).await,
         (
-            Some("send:hush:/b.mkv:audio".to_string()),
+            Some("send:bridge:/b.mkv:audio".to_string()),
             "bridge".to_string()
         )
     );
@@ -1415,7 +1417,7 @@ async fn the_act_keys_migration_frees_the_sent_sends_and_names_each_act_s_kind()
         .map(|c| c.to_string());
     assert_eq!(code.as_deref(), Some("23505"), "{second:?}");
     // The key the sent send gave up is free.
-    act("api:o:s-1", "send:hush:/a.mkv:audio", "pending")
+    act("api:o:s-1", "send:bridge:/a.mkv:audio", "pending")
         .await
         .unwrap();
     t.drop_db().await;
@@ -1436,20 +1438,20 @@ async fn processing_rules_watch_imports_and_send_once() {
     use singularr::processing::rules::{self, RuleBody, RuleConditions};
     let journal = Journal::new();
     let recorded = Recorded::new();
-    record_processing(&recorded, "hush_health_live.json");
+    record_processing(&recorded, "bridge_health_live.json");
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         201,
-        &fixture("hush_stage_staged.json"),
+        &fixture("bridge_stage_staged.json"),
     );
     let out = outbound(recorded.clone());
-    let services = [("HUSH_URL", HUSH), ("TDARR_URL", TDARR)];
+    let services = [("BRIDGE_URL", BRIDGE), ("TDARR_URL", TDARR)];
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?ids=20261123T160500Z-0a1b2c3d"),
+        &format!("{BRIDGE}/jobs?ids=20261123T160500Z-0a1b2c3d"),
         200,
-        &fixture("hush_jobs_by_id.json"),
+        &fixture("bridge_jobs_by_id.json"),
     );
     let st = state_over(&t.pool, journal.clone(), &services, &out);
     let policy = ActivePolicy::builtin().policy;
@@ -1468,7 +1470,7 @@ async fn processing_rules_watch_imports_and_send_once() {
                 file: serde_json::from_value(file).unwrap(),
                 ..RuleConditions::default()
             },
-            service: "hush".to_string(),
+            service: "bridge".to_string(),
             flow: flow.to_string(),
         };
     let owner = "user:owner@example.com";
@@ -1523,7 +1525,7 @@ async fn processing_rules_watch_imports_and_send_once() {
     // The imports: the catalog of the ledger's titles, read from their managers; then the
     // ledger, so the files processing made are known.
     ledger_catalog(&t.pool, &journal, &recorded).await;
-    let bridge = st.engines.processor("hush").unwrap().clone();
+    let bridge = st.engines.processor("bridge").unwrap().clone();
     processing::pass(&t.pool, &bridge, processing::Read::Whole)
         .await
         .unwrap();
@@ -1566,7 +1568,7 @@ async fn processing_rules_watch_imports_and_send_once() {
     // Write access, and the same file imported again: the on rule sends it, as itself.
     st.engines
         .access
-        .set(&t.pool, &journal, owner, "hush", Access::Act)
+        .set(&t.pool, &journal, owner, "bridge", Access::Act)
         .await
         .unwrap();
     let kingdom: i64 = sqlx::query_scalar("SELECT id FROM copies WHERE relative_path = $1")
@@ -1611,7 +1613,7 @@ async fn processing_rules_watch_imports_and_send_once() {
     let staged = recorded
         .calls_sent()
         .into_iter()
-        .rfind(|c| c.method == Method::Post && c.url.starts_with(HUSH))
+        .rfind(|c| c.method == Method::Post && c.url.starts_with(BRIDGE))
         .unwrap();
     assert!(
         matches!(&staged.body, Sent::Json(body) if body.contains(KINGDOM_FILE)),
@@ -1647,7 +1649,7 @@ async fn processing_rules_watch_imports_and_send_once() {
         ("skipped", Some("Sent before"))
     );
     // A title its owner protects in its manager is never sent, whatever else holds.
-    sqlx::query("UPDATE title_engines SET tags = '{hush-keep}' WHERE path = $1")
+    sqlx::query("UPDATE title_engines SET tags = '{bridge-keep}' WHERE path = $1")
         .bind(KINGDOM_FOLDER)
         .execute(&t.pool)
         .await
@@ -1657,7 +1659,7 @@ async fn processing_rules_watch_imports_and_send_once() {
     let newest = &log(atmos.id).await[0];
     assert_eq!(
         (newest.outcome.as_str(), newest.detail.as_deref()),
-        ("skipped", Some("Protected by tag hush-keep"))
+        ("skipped", Some("Protected by tag bridge-keep"))
     );
     assert_eq!(staged_calls(&recorded), 1);
     let sent_once: i64 =
@@ -1802,14 +1804,14 @@ async fn manual_rule_counts_sends_after_protected_files() {
     let st = state_on(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH), ("SINGULARR_SYNC_ENABLED", "true")],
+        &[("BRIDGE_URL", BRIDGE), ("SINGULARR_SYNC_ENABLED", "true")],
         recorded.clone(),
     );
     ledger_catalog(&t.pool, &journal, &recorded).await;
     let actor = "user:owner@example.com";
     st.engines
         .access
-        .set(&t.pool, &journal, actor, "hush", Access::Act)
+        .set(&t.pool, &journal, actor, "bridge", Access::Act)
         .await
         .unwrap();
     protections::set(&t.pool, &journal, "movie", 1495, None, actor)
@@ -1844,7 +1846,7 @@ async fn manual_rule_counts_sends_after_protected_files() {
             when: "request".to_string(),
             at_once: None,
             conditions: Default::default(),
-            service: "hush".to_string(),
+            service: "bridge".to_string(),
             flow: "audio".to_string(),
         },
         "key:editor",
@@ -1930,7 +1932,7 @@ async fn a_library_rule_keeps_to_its_limit_and_goes_on_by_itself() {
     let st = state_on(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH), ("SINGULARR_SYNC_ENABLED", "true")],
+        &[("BRIDGE_URL", BRIDGE), ("SINGULARR_SYNC_ENABLED", "true")],
         recorded.clone(),
     );
     ledger_catalog(&t.pool, &journal, &recorded).await;
@@ -1940,7 +1942,7 @@ async fn a_library_rule_keeps_to_its_limit_and_goes_on_by_itself() {
         async move {
             st.engines
                 .access
-                .set(&pool, &journal, actor, "hush", access)
+                .set(&pool, &journal, actor, "bridge", access)
                 .await
                 .unwrap();
         }
@@ -1972,7 +1974,7 @@ async fn a_library_rule_keeps_to_its_limit_and_goes_on_by_itself() {
     let owner = [("x-auth-request-email", "owner@example.com")];
     let body = |when: &str, at_once: serde_json::Value| {
         json!({"name": "Whole library", "enabled": false, "when": when, "atOnce": at_once,
-               "conditions": {"file": {"video_codec": ["H264"]}}, "service": "hush", "flow": "audio"})
+               "conditions": {"file": {"video_codec": ["H264"]}}, "service": "bridge", "flow": "audio"})
     };
     let post = |b: serde_json::Value| {
         let app = app.clone();
@@ -2014,7 +2016,7 @@ async fn a_library_rule_keeps_to_its_limit_and_goes_on_by_itself() {
             when: rules::ON_LIBRARY.to_string(),
             at_once: Some(2),
             conditions: Default::default(),
-            service: "hush".to_string(),
+            service: "bridge".to_string(),
             flow: "audio".to_string(),
         },
         actor,
@@ -2172,15 +2174,15 @@ async fn demand_wait_case(change: &'static str) {
     use singularr::core::outbound::Access;
     let journal = Journal::new();
     let recorded = Recorded::new();
-    record_processing(&recorded, "hush_health_live.json");
+    record_processing(&recorded, "bridge_health_live.json");
     let st = state_on(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH), ("SINGULARR_SYNC_ENABLED", "true")],
+        &[("BRIDGE_URL", BRIDGE), ("SINGULARR_SYNC_ENABLED", "true")],
         recorded.clone(),
     );
     ledger_catalog(&t.pool, &journal, &recorded).await;
-    let bridge = st.engines.processor("hush").unwrap().clone();
+    let bridge = st.engines.processor("bridge").unwrap().clone();
     processing::pass(&t.pool, &bridge, processing::Read::Whole)
         .await
         .unwrap();
@@ -2190,7 +2192,7 @@ async fn demand_wait_case(change: &'static str) {
             &t.pool,
             &journal,
             "user:owner@example.com",
-            "hush",
+            "bridge",
             Access::Act,
         )
         .await
@@ -2214,7 +2216,7 @@ async fn demand_wait_case(change: &'static str) {
     let (status, _, empty) = preview(2, true).await;
     assert_eq!(status, StatusCode::OK, "{empty}");
     assert_eq!(empty["count"], 0);
-    let mut draft = json!({"name":"In demand","enabled":false,"when":"request","service":"hush","flow":"audio",
+    let mut draft = json!({"name":"In demand","enabled":false,"when":"request","service":"bridge","flow":"audio",
         "conditions":{"minDemand":0,"file":{"atmos":true}}});
     assert_eq!(
         call(&app, "POST", rules, &owner, Some(&draft.to_string()))

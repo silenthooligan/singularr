@@ -2,7 +2,7 @@ use super::*;
 use crate::core::config::{ProcessorConfig, ProcessorKind};
 use crate::core::outbound::recorded::Recorded;
 use crate::core::outbound::{Allowlist, Method, Outbound};
-use crate::engines::hush;
+use crate::engines::bridge;
 use crate::engines::{ProcessorFile, ProcessorWorker, WorkerFile, WorkerSetup};
 use serde_json::Value;
 use std::sync::Mutex;
@@ -22,25 +22,25 @@ fn fixture(name: &str) -> String {
 
 /// The jobs of the recorded ledger, newest first.
 fn ledger() -> Vec<ProcessorRun> {
-    let answer: Value = serde_json::from_str(&fixture("hush_history.json")).unwrap();
+    let answer: Value = serde_json::from_str(&fixture("bridge_history.json")).unwrap();
     answer["jobs"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(hush::run)
+        .filter_map(bridge::run)
         .collect()
 }
 
 /// The bridge as a processing service, over a transport that may reach it.
 fn bridge(recorded: Arc<Recorded>) -> Arc<dyn Processor> {
     let config = ProcessorConfig {
-        id: "hush".to_string(),
-        kind: ProcessorKind::Hush,
+        id: "bridge".to_string(),
+        kind: ProcessorKind::Bridge,
         url: Some(BRIDGE.to_string()),
         api_key: None,
     };
     let mut allow = Allowlist::default();
-    allow.allow_engine("hush", BRIDGE, &[]).unwrap();
+    allow.allow_engine("bridge", BRIDGE, &[]).unwrap();
     crate::engines::processors::connect(&config, &Outbound::with_transport(allow, recorded))
         .unwrap()
 }
@@ -103,7 +103,7 @@ async fn the_whole_list_is_read_first_and_then_only_when_the_last_whole_read_is_
     // The bridge answers its state and fails its list of jobs, so every pass here ends
     // before it reaches the database. What each pass asked for is on record.
     let recorded = Recorded::new();
-    recorded.answer(Method::Get, "/health", 200, &fixture("hush_health.json"));
+    recorded.answer(Method::Get, "/health", 200, &fixture("bridge_health.json"));
     recorded.answer(Method::Get, "/history.json", 503, "");
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://x@127.0.0.1:1/x")
@@ -168,7 +168,7 @@ fn stored(jobs: &[ProcessorRun]) -> Vec<Run> {
     let (folders, named) = (folders(), Named::default());
     let seen = at("2026-11-23T16:00:00Z");
     jobs.iter()
-        .map(|j| Run::listed("hush", j, link(j, &folders, &named), seen))
+        .map(|j| Run::listed("bridge", j, link(j, &folders, &named), seen))
         .collect()
 }
 
@@ -444,21 +444,21 @@ fn the_ledger_s_runs_read_in_the_product_s_words() {
     );
     // An imported run: what it saved and how long it took.
     let first = &records[0];
-    assert_eq!(first.id, "hush:20261123T145500Z-57ec91da");
+    assert_eq!(first.id, "bridge:20261123T145500Z-57ec91da");
     assert_eq!(
         (
             first.service.as_str(),
             first.flow.as_str(),
             first.flow_label.as_str()
         ),
-        ("hush", "hevc", "Convert to HEVC")
+        ("bridge", "hevc", "Convert to HEVC")
     );
     assert_eq!(
         first.trigger,
         RunTrigger {
             kind: "rule".to_string(),
             label: "Import rule".to_string(),
-            raw: "hush_rules".to_string()
+            raw: "bridge_rules".to_string()
         }
     );
     assert_eq!(first.at, at("2026-11-23T14:55:00Z"));
@@ -519,9 +519,9 @@ fn the_ledger_s_runs_read_in_the_product_s_words() {
     assert_eq!(words[4], ("Rebuild audio", "rule", "Import rule"));
     assert_eq!(
         words[5],
-        ("Downscale to 1080p", "tag", "Tag hush-downscale")
+        ("Downscale to 1080p", "tag", "Tag bridge-downscale")
     );
-    assert_eq!(words[6], ("Rebuild audio", "tag", "Tag hush-audio"));
+    assert_eq!(words[6], ("Rebuild audio", "tag", "Tag bridge-audio"));
     assert_eq!(words[7], ("Convert to HEVC", "backlog", "Backlog"));
     // What each import saved and took; the others saved nothing.
     let saved: Vec<Option<i64>> = records.iter().map(|r| r.saved).collect();
@@ -581,15 +581,15 @@ fn the_ledger_s_runs_read_in_the_product_s_words() {
             .unwrap()
             .starts_with("the arr now holds")
     );
-    // A run of a service that is not configured any more keeps its own words.
+    // A run of a service that is gone shows its flow in words and names no service.
     let mut orphan = runs[0].clone();
     orphan.integration = "gone".to_string();
     let record = reading.record(&orphan);
     assert_eq!(
         (record.flow_label.as_str(), record.trigger.kind.as_str()),
-        ("hevc", "other")
+        ("HEVC", "other")
     );
-    assert_eq!(record.trigger.label, "hush_rules");
+    assert_eq!(record.trigger.label, "An earlier service");
 }
 
 #[test]
@@ -630,7 +630,7 @@ fn a_worker_on_a_run_s_queue_path_makes_it_working_and_never_stuck() {
     assert_eq!(open.len(), 2);
     assert_eq!(
         run_of(&same_place[0], &open, &[]).map(|r| r.id.as_str()),
-        Some("hush:20261111T214740Z-e90af04d")
+        Some("bridge:20261111T214740Z-e90af04d")
     );
     assert_eq!(run_of(&workers[0], &open, &[]), None);
     let closed = Reading {
@@ -664,7 +664,7 @@ fn modes_that_share_a_label_are_one_flow() {
     let engines = engines();
     let (integrations, modes, flows) = flow_groups(&engines);
     assert_eq!(integrations.len(), 11);
-    assert!(integrations.iter().all(|i| i == "hush"));
+    assert!(integrations.iter().all(|i| i == "bridge"));
     let group = |mode: &str| {
         modes
             .iter()
@@ -683,7 +683,7 @@ fn modes_that_share_a_label_are_one_flow() {
         vec!["audio", "uhd-audio"]
     );
     assert_eq!(
-        flow_modes(&engines, Some("hush"), "encode"),
+        flow_modes(&engines, Some("bridge"), "encode"),
         vec!["encode", "uhd"]
     );
     assert_eq!(flow_modes(&engines, None, "uhd-audio"), vec!["uhd-audio"]);
@@ -704,8 +704,8 @@ fn modes_that_share_a_label_are_one_flow() {
         &engines,
         vec![
             stat("gone", "x", 1),
-            stat("hush", "audio", 2),
-            stat("hush", "unrecorded", 3),
+            stat("bridge", "audio", 2),
+            stat("bridge", "unrecorded", 3),
         ],
     );
     let ids: Vec<(&str, &str)> = all
@@ -715,17 +715,17 @@ fn modes_that_share_a_label_are_one_flow() {
     assert_eq!(
         ids,
         vec![
-            ("hush", "hevc"),
-            ("hush", "av1"),
-            ("hush", "encode"),
-            ("hush", "audio"),
-            ("hush", "downscale"),
-            ("hush", "shrink"),
-            ("hush", "dual-encode"),
-            ("hush", "dual-audio"),
-            ("hush", "strip"),
+            ("bridge", "hevc"),
+            ("bridge", "av1"),
+            ("bridge", "encode"),
+            ("bridge", "audio"),
+            ("bridge", "downscale"),
+            ("bridge", "shrink"),
+            ("bridge", "dual-encode"),
+            ("bridge", "dual-audio"),
+            ("bridge", "strip"),
             ("gone", "x"),
-            ("hush", "unrecorded"),
+            ("bridge", "unrecorded"),
         ]
     );
     assert_eq!(all[3].stat.as_ref().map(|s| s.runs), Some(2));
@@ -771,8 +771,8 @@ fn a_job_no_title_holds_stays_unlinked() {
         raw: Value::Null,
     };
     assert_eq!(link(&job, &folders(), &Named::default()), Link::default());
-    let run = Run::listed("hush", &job, Link::default(), at("2026-11-23T10:00:05Z"));
-    assert_eq!(run.id, "hush:j9", "a run keeps its service in its id");
+    let run = Run::listed("bridge", &job, Link::default(), at("2026-11-23T10:00:05Z"));
+    assert_eq!(run.id, "bridge:j9", "a run keeps its service in its id");
     assert_eq!(
         (run.source_path.as_deref(), run.source_size, run.title_id),
         (Some("/nowhere/file.mkv"), None, None)

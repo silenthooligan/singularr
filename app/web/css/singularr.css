@@ -1805,8 +1805,8 @@
   /* Panel: the first step up from the page. */
   :is(.mq-panel, .mq-kind, .mq-stats, .mq-filterpanel, .mq-folder, .mq-ask, .mq-file, .mq-collection, .mq-proc-wflows,
     .mq-more, .mq-list--framed, .mq-callout, .mq-native-decision, .mq-release-held, .mq-proc-files, .mq-proc-flows,
-    .mq-asset-record.media-facts, .cal-week, .cal-month, .ep-stage, .pp-lib, .pr-card, .pr-node, .pr-parity,
-    .fl-tablewrap, .fl-compare, .rq-box, .rq-rules, .rl-list, .rl-ranked, .st-role-nav, .st-scope, .st-dfacts, .st-map,
+    .mq-asset-record.media-facts, .cal-week, .cal-month, .ep-stage, .pp-lib, .pr-card, .pr-node, .pr-diff,
+    .fl-tablewrap, .rq-box, .rq-rules, .rl-list, .rl-ranked, .st-role-nav, .st-scope, .st-dfacts, .st-map,
     .su-steps, .su-path-card, .su-status, .su-typegroup, .su-roles, .su-summary, .pt-limits, .pt-rqs, .cp-show, .cp-tablewrap) { box-shadow: var(--e1); }
   .mq-tablewrap:not(.mq-tablewrap--bare):not(:is(.mq-panel, .mq-kind, .mq-file, .mq-drawer, .mq-dialog, .mq-list--framed) .mq-tablewrap) { box-shadow: var(--e1); }
   :is(.mq-panel, .mq-kind, .mq-file, .mq-drawer, .mq-dialog) :is(.mq-panel, .mq-file, .mq-stats, .mq-callout) { box-shadow: inset 0 1px 0 var(--hl); }

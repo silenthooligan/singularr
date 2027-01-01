@@ -22,7 +22,7 @@ use singularr_core::Policy;
 pub use singularr_platform::api::administration::{
     CacheView, JobDeadline, JobView, JobsPanel, Started,
 };
-use singularr_sdk::manifest::{Group, Manifest};
+use singularr_sdk::manifest::{Group, Manifest, Maturity};
 use std::collections::BTreeMap;
 
 // Integrations -----------------------------------------------------------------------------------
@@ -102,9 +102,14 @@ fn type_field(
     }
 }
 
-/// Every type this version knows, with the metadata providers, as data.
+/// Every type a page offers, with the metadata providers, as data. A retired type is left out.
 pub fn kinds() -> Vec<IntegrationKind> {
-    kinds_in(crate::engines::manifests::ALL)
+    let offered: Vec<&Manifest> = crate::engines::manifests::ALL
+        .iter()
+        .copied()
+        .filter(|m| m.maturity != Maturity::Retired)
+        .collect();
+    kinds_in(&offered)
 }
 
 /// These types, each as its manifest states it, then the metadata providers.

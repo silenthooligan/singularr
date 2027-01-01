@@ -242,7 +242,7 @@ async fn two_posts_with_one_key_send_once() {
     let (status, _, second) = call(&app, "POST", runs, &keyed("k-1"), Some(&damsel)).await;
     assert_eq!(status, StatusCode::CREATED, "{second}");
     assert_eq!(second["act"], first["act"]);
-    assert_eq!(second["run"]["id"], "hush:20261123T160500Z-0a1b2c3d");
+    assert_eq!(second["run"]["id"], "bridge:20261123T160500Z-0a1b2c3d");
     assert_eq!(staged_calls(&recorded), 1, "one send");
     // The key with another request.
     let strip = json!({"title": "movie-763215", "file": DAMSEL_FILE, "flow": "strip"}).to_string();
@@ -265,7 +265,7 @@ async fn two_posts_with_one_key_send_once() {
         ),
         (
             &json!("confirmed"),
-            &json!("hush"),
+            &json!("bridge"),
             &json!("send"),
             &json!("user:owner@example.com"),
             &json!(1)
@@ -280,7 +280,7 @@ async fn two_posts_with_one_key_send_once() {
     );
     assert_eq!(
         act["result"]["confirmed"]["run"],
-        "hush:20261123T160500Z-0a1b2c3d"
+        "bridge:20261123T160500Z-0a1b2c3d"
     );
     // A double click without a key: one act, one send.
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
@@ -341,7 +341,7 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
     let st = sending_bridge(&t, &journal, &recorded).await;
     let acts = acts_runtime(&st);
     let app = routes::router(st.clone());
-    let stage = format!("{HUSH}/stage");
+    let stage = format!("{BRIDGE}/stage");
     let damsel_path = format!("{DAMSEL_FOLDER}/{DAMSEL_FILE}");
     let damsel = json!({"title": "movie-763215", "file": DAMSEL_FILE, "flow": "audio"}).to_string();
     // The answer is lost: no clear answer.
@@ -370,7 +370,7 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
     sqlx::query(
         "INSERT INTO processing_runs
              (id, integration, job_id, flow, trigger_text, state, created_at, source_path, raw)
-         VALUES ('hush:j-lost', 'hush', 'j-lost', 'audio', 'api:singularr', 'staged', now(),
+         VALUES ('bridge:j-lost', 'bridge', 'j-lost', 'audio', 'api:singularr', 'staged', now(),
                  $1, '{}')",
     )
     .bind(&damsel_path)
@@ -393,10 +393,10 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
             &confirmed["state"],
             &confirmed["result"]["confirmed"]["run"]
         ),
-        (&json!("confirmed"), &json!("hush:j-lost"))
+        (&json!("confirmed"), &json!("bridge:j-lost"))
     );
     let journaled = get_ok(&app, "/api/v1/journal?kind=processing.sent").await;
-    assert_eq!(journaled["events"][0]["body"]["run"], "hush:j-lost");
+    assert_eq!(journaled["events"][0]["body"]["run"], "bridge:j-lost");
     assert_eq!(staged_calls(&recorded), 1);
     // The send again under its key, its run open now: that act, nothing sent again.
     let (status, _, replay) = call(
@@ -436,7 +436,7 @@ async fn an_unconfirmed_send_ends_confirmed_by_its_read_or_failed_by_the_owner()
         Method::Post,
         &stage,
         201,
-        &fixture("hush_stage_staged.json"),
+        &fixture("bridge_stage_staged.json"),
         &[],
     );
     let (status, _, sent) = send_click(&app, &kingdom).await;
@@ -474,7 +474,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
         .enqueue(
             &mut tx,
             sends::by_hand(
-                "hush",
+                "bridge",
                 &damsel,
                 &damsel_path,
                 "audio",
@@ -493,7 +493,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
             &t.pool,
             &journal,
             "user:owner@example.com",
-            "hush",
+            "bridge",
             Access::Read,
         )
         .await
@@ -521,7 +521,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
             &t.pool,
             &journal,
             "user:owner@example.com",
-            "hush",
+            "bridge",
             Access::Act,
         )
         .await
@@ -538,7 +538,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
                 file: serde_json::from_value(json!({"audio_codec": ["Opus"]})).unwrap(),
                 ..RuleConditions::default()
             },
-            service: "hush".to_string(),
+            service: "bridge".to_string(),
             flow: "audio".to_string(),
         },
         "user:owner@example.com",
@@ -555,7 +555,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
         title_id: Some(damsel.id),
         copy_id: Some(7),
         path: damsel_path.clone(),
-        service: "hush".to_string(),
+        service: "bridge".to_string(),
         flow: "audio".to_string(),
         outcome: "sending",
         detail: None,
@@ -574,7 +574,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
                 rule: rule.id,
                 copy: 7,
                 claim,
-                service: "hush",
+                service: "bridge",
                 title: &damsel,
                 path: &damsel_path,
                 flow: "audio",
@@ -638,7 +638,7 @@ async fn the_outbox_migration_turns_a_sending_claim_into_an_unconfirmed_act() {
     .unwrap();
     let rule: i64 = sqlx::query_scalar(
         "INSERT INTO processing_rules (name, enabled, run_on, service, flow, created_by, updated_by)
-         VALUES ('Opus audio', true, 'import', 'hush', 'audio', 'user:o', 'user:o') RETURNING id",
+         VALUES ('Opus audio', true, 'import', 'bridge', 'audio', 'user:o', 'user:o') RETURNING id",
     )
     .fetch_one(&t.pool)
     .await
@@ -648,7 +648,7 @@ async fn the_outbox_migration_turns_a_sending_claim_into_an_unconfirmed_act() {
             "INSERT INTO processing_rule_log
                  (rule_id, rule_version, at, event_id, title_id, copy_id, path, service, flow,
                   outcome, detail, job_id)
-             VALUES ($1, 1, '2026-11-24T10:00:00Z', 41, $2, 7, $3, 'hush', 'audio', $4,
+             VALUES ($1, 1, '2026-11-24T10:00:00Z', 41, $2, 7, $3, 'bridge', 'audio', $4,
                      CASE WHEN $4 = 'sending' THEN 'No clear answer' END, 12)
              RETURNING id",
         )
@@ -695,7 +695,7 @@ async fn the_outbox_migration_turns_a_sending_claim_into_an_unconfirmed_act() {
             act.error_class.as_deref(),
         ),
         (
-            "hush",
+            "bridge",
             "send",
             "unknown",
             1,
@@ -706,7 +706,7 @@ async fn the_outbox_migration_turns_a_sending_claim_into_an_unconfirmed_act() {
     assert_eq!(act.idempotency_key, format!("rule:{rule}:7:{claim}"));
     assert_eq!(
         act.open_key.as_deref(),
-        Some("send:hush:/movies/Damsel (2024)/Damsel.mkv:audio")
+        Some("send:bridge:/movies/Damsel (2024)/Damsel.mkv:audio")
     );
     assert_eq!(
         (act.actor, act.caused_by),
@@ -740,7 +740,7 @@ async fn the_outbox_migration_turns_a_sending_claim_into_an_unconfirmed_act() {
     let second = sqlx::query(
         "INSERT INTO acts (integration, kind, action, idempotency_key, open_key, request_hash,
                            request, actor)
-         VALUES ('hush', 'bridge', 'send', 'api:x:k', $1, 'h', '{}', 'user:o')",
+         VALUES ('bridge', 'bridge', 'send', 'api:x:k', $1, 'h', '{}', 'user:o')",
     )
     .bind(act.open_key.as_deref())
     .execute(&t.pool)
@@ -926,7 +926,14 @@ async fn an_unclear_change_is_checked_then_marked_done_by_the_owner() {
         "connection reset by peer",
     );
     deliver_acts(&st).await;
-    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    tdarr_as(
+        &recorded,
+        4,
+        false,
+        "d99SYzi",
+        true,
+        "bridge_tv_hevc_1080_v1",
+    );
     let unknown = singularr::core::outbox::act(&t.pool, id)
         .await
         .unwrap()

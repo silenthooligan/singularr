@@ -1,9 +1,12 @@
-//! The guide that takes a job over from the service that did it: what Radarr or Sonarr holds and
-//! still does by itself, and its own searching turned off, and on again on the way back. Reading
-//! changes nothing. A pause keeps what was on before it is sent, so a lost answer loses nothing.
+//! The guide that takes a job over from the service that did it: what Radarr or Sonarr holds, how
+//! Bazarr, Maintainerr and Cleanuparr are set and what they did lately, and how much of Tautulli's
+//! history is copied. Reading changes nothing.
 //!
-//! Bazarr, Maintainerr and Cleanuparr are only read: how each is set, and what it did lately. Of
-//! Tautulli, how much of its history is copied.
+//! One change is made in the service, once the owner allows it: its own work is turned off, and on
+//! again on the way back. A pause keeps what was on before it is sent, so a lost answer loses
+//! nothing.
+mod scores;
+
 use super::{routes::ApiPath, state::AppState};
 use crate::core::{
     auth::Caller,
@@ -18,16 +21,18 @@ use crate::lifecycle::claims;
 use crate::plays::service::WHOLE_AT;
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::State,
     http::header,
     response::IntoResponse,
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use singularr_core::guide::{self, App, import, service::ServiceProfiles};
-use singularr_sdk::kinds::PlayHistory;
-use singularr_sdk::upkeep::{UpkeepAct, UpkeepPlan};
+use singularr_sdk::error::OutboundError;
+use singularr_sdk::kinds::{EngineError, PlayHistory};
+use singularr_sdk::upkeep::{Pausable, UpkeepAct, UpkeepPlan, Work};
 use sqlx::types::Json as DbJson;
 use utoipa::{OpenApi, ToSchema};
 
@@ -64,6 +69,8 @@ struct TakeoverProfile {
     suggested: Option<String>,
     /// That one came from the service, with its rules.
     brought: bool,
+    /// That one has the qualities, limits, rules and points this one has in the service now.
+    exact: bool,
     /// Its custom formats with points and the words it refuses or needs, as far as Singularr has
     /// the like.
     rules: usize,
@@ -110,9 +117,37 @@ struct TakeoverOutline {
     may_pause: bool,
 }
 
+/// What Singularr turned off in a service, as it was set.
+#[derive(Deserialize, Serialize)]
+struct Kept {
+    id: String,
+    name: String,
+    set: serde_json::Value,
+}
+
+impl Kept {
+    fn of(w: &Work) -> Kept {
+        Kept {
+            id: w.id.clone(),
+            name: w.name.clone(),
+            set: w.set.clone(),
+        }
+    }
+
+    fn work(self) -> Work {
+        Work {
+            id: self.id,
+            name: self.name,
+            on: false,
+            also: None,
+            set: self.set,
+        }
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Pause {
-    indexers: DbJson<Vec<IndexerSwitch>>,
+    kept: DbJson<Vec<Kept>>,
     paused_at: DateTime<Utc>,
 }
 
@@ -146,7 +181,7 @@ fn shown(i: &Integration, name: String) -> String {
 
 async fn paused(s: &AppState, id: &str) -> AppResult<Option<Pause>> {
     Ok(
-        sqlx::query_as("SELECT indexers, paused_at FROM service_pauses WHERE integration=$1")
+        sqlx::query_as("SELECT kept, paused_at FROM service_pauses WHERE integration=$1")
             .bind(id)
             .fetch_optional(&s.pool)
             .await?,
@@ -199,7 +234,9 @@ async fn read(s: &AppState, id: &str) -> AppResult<TakeoverOutline> {
     .await?;
     let titles = used.iter().map(|(_, n)| n).sum();
     let (formats, releases) = (judging.formats.len(), judging.releases.len());
-    let mut theirs = theirs(i, &judging).profiles;
+    let held = theirs(i, &judging);
+    let same = scores::exact(s, id, &held).await?;
+    let mut theirs = held.profiles;
     let policy = s.policy.current();
     let profiles = used
         .into_iter()
@@ -211,8 +248,10 @@ async fn read(s: &AppState, id: &str) -> AppResult<TakeoverOutline> {
                 .position(|p| p.name == name)
                 .map(|at| theirs.swap_remove(at))
                 .unwrap_or_default();
+            let exact = same.contains(&name);
             Some(TakeoverProfile {
-                brought: suggested == Some(import::taken_id(id, &row.key)),
+                brought: exact || suggested == Some(import::taken_id(id, &row.key)),
+                exact,
                 suggested,
                 rules: row.rules,
                 left: row
@@ -458,17 +497,120 @@ async fn outline(
     Ok(answer(read(&s, &id).await?))
 }
 
+/// A part of a service's own work.
+#[derive(Serialize, ToSchema)]
+struct TakeoverPart {
+    /// Names it to `pause`.
+    id: String,
+    name: String,
+    on: bool,
+    /// What else stops or is lost when it is turned off.
+    also: Option<String>,
+}
+
+/// What a service does by itself, and what of it Singularr turned off.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct TakeoverWork {
+    service: String,
+    /// The action Singularr needs to turn it off and on.
+    action: &'static str,
+    /// The owner allows that.
+    may_pause: bool,
+    /// An indexer it searches, a rule, a source, a cleaner, a person who may ask.
+    parts: Vec<TakeoverPart>,
+    /// When Singularr last turned some of it off. Absent: nothing is off by Singularr.
+    paused_at: Option<DateTime<Utc>>,
+    /// What Singularr turned off and has not turned on again, by name.
+    kept: Vec<String>,
+}
+
+/// Which parts of its work to turn off. Without a body: every one that is on.
+#[derive(Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct TakeoverPause {
+    parts: Option<Vec<String>>,
+}
+
+/// The services whose own work Singularr can turn off.
+fn pausable<'a>(s: &'a AppState, id: &str) -> AppResult<(&'a Integration, &'a dyn Pausable)> {
+    let found: Option<&dyn Pausable> = if let Some(client) = s.engines.folder_clients.get(id) {
+        Some(client)
+    } else if let Some(upkeep) = s.engines.upkeep(id) {
+        Some(&**upkeep)
+    } else {
+        let site = s.engines.request_sites.iter().find(|r| r.id() == id);
+        site.and_then(|r| r.pausable())
+    };
+    s.config
+        .integration(id)
+        .zip(found)
+        .ok_or_else(|| AppError::not_found("Connect this service first."))
+}
+
+async fn own_work(s: &AppState, id: &str) -> AppResult<TakeoverWork> {
+    let (i, service) = pausable(s, id)?;
+    let parts = service.work().await.map_err(|_| unread(&i.name))?;
+    // What was refused, or turned on there since, is not off.
+    let kept = paused(s, id).await?.and_then(|k| {
+        let off: Vec<Kept> = k.kept.0;
+        let off: Vec<String> = off
+            .into_iter()
+            .filter(|w| !parts.iter().any(|p| p.on && p.id == w.id))
+            .map(|w| shown(i, w.name))
+            .collect();
+        (!off.is_empty()).then_some((k.paused_at, off))
+    });
+    Ok(TakeoverWork {
+        service: id.to_owned(),
+        action: service.action(),
+        may_pause: i.workspace_key.is_none() && s.engines.access.allows(id, service.action()),
+        parts: parts
+            .into_iter()
+            .map(|w| TakeoverPart {
+                id: w.id,
+                name: shown(i, w.name),
+                on: w.on,
+                also: w.also,
+            })
+            .collect(),
+        paused_at: kept.as_ref().map(|(at, _)| *at),
+        kept: kept.map(|(_, off)| off).unwrap_or_default(),
+    })
+}
+
+fn said(view: TakeoverWork) -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(view))
+}
+
+/// What a connected service does by itself, part by part, asked of it now, and what of it
+/// Singularr turned off.
+#[utoipa::path(get, path = "/api/v1/takeovers/{id}/work", tag = "settings",
+    params(("id" = String, Path, description = "The service's integration id")),
+    responses((status = 200, body = TakeoverWork), (status = 401, body = ProblemDoc),
+        (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 502, description = "The service does not answer", body = ProblemDoc)))]
+async fn work(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<String>,
+) -> AppResult<impl IntoResponse> {
+    caller.owner_only("Takeovers")?;
+    s.engines.access.refresh_actions(&s.pool, &id).await?;
+    Ok(said(own_work(&s, &id).await?))
+}
+
 /// One change of a service at a time, while nothing is on hold and the owner allows it. The turn
 /// is a transaction of its own, so no other writer waits for the service's answer, and it is over
 /// before the answer leaves, whatever came of the change: the next one never finds it still held.
 async fn in_turn(
     s: &AppState,
-    id: &str,
     i: &Integration,
+    action: &str,
     change: impl Future<Output = AppResult<()>>,
 ) -> AppResult<()> {
     let mut turn = s.pool.begin().await?;
-    let done = match admitted(&mut turn, s, id, i).await {
+    let done = match admitted(&mut turn, s, i, action).await {
         Ok(()) => change.await,
         Err(e) => Err(e),
     };
@@ -480,11 +622,11 @@ async fn in_turn(
 async fn admitted(
     turn: &mut sqlx::PgConnection,
     s: &AppState,
-    id: &str,
     i: &Integration,
+    action: &str,
 ) -> AppResult<()> {
     if !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("takeover:{id}"))
+        .bind(format!("takeover:{}", i.id))
         .fetch_one(&mut *turn)
         .await?
     {
@@ -495,94 +637,119 @@ async fn admitted(
     if let Some(h) = hold::held_locked(&mut *turn).await? {
         return Err(AppError::Held(h.refusal()));
     }
-    s.engines.access.refresh_actions(&s.pool, id).await?;
-    if i.workspace_key.is_some() || !s.engines.access.allows(id, PAUSE_SEARCH) {
+    s.engines.access.refresh_actions(&s.pool, &i.id).await?;
+    if i.workspace_key.is_some() || !s.engines.access.allows(&i.id, action) {
+        let asked = i.kind.manifest().actions.iter().find(|a| a.id == action);
         return Err(AppError::Forbidden(format!(
-            "Allow Singularr to turn {}'s own searching off and on first.",
-            i.name
+            "Give Singularr the permission in {} first: {}.",
+            i.name,
+            asked.map_or(action, |a| a.label)
         )));
     }
     Ok(())
 }
 
-/// Turn off the service's own searching: new releases and automatic searches, on every indexer.
-/// What it is downloading it finishes. What was on is kept for the way back.
+fn names(list: &[String]) -> String {
+    match list {
+        [all @ .., last] if !all.is_empty() => format!("{} and {last}", all.join(", ")),
+        _ => list.join(""),
+    }
+}
+
+/// What a change that did not work out says. A refusal is the service's own; a call it lost may
+/// have arrived.
+fn undone(i: &Integration, e: &EngineError) -> AppError {
+    match e {
+        EngineError::NotSent { .. }
+        | EngineError::Login { .. }
+        | EngineError::Outbound(OutboundError::Status { .. }) => AppError::Upstream(format!(
+            "{} did not take the change. Check its version and its key, and try again.",
+            i.name
+        )),
+        _ => unread(&i.name),
+    }
+}
+
+/// Turn off what the service does by itself: Radarr's and Sonarr's searching, Bazarr's sources,
+/// Maintainerr's rules, Cleanuparr's cleaners, who may ask in Seerr. What was on is kept for the
+/// way back.
 #[utoipa::path(post, path = "/api/v1/takeovers/{id}/pause", tag = "settings",
     params(("id" = String, Path, description = "The service's integration id")),
-    responses((status = 200, body = TakeoverOutline), (status = 401, body = ProblemDoc),
+    request_body = Option<TakeoverPause>,
+    responses((status = 200, body = TakeoverWork), (status = 401, body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 400, body = ProblemDoc),
-        (status = 502, description = "The service does not answer, or still searches", body = ProblemDoc)))]
+        (status = 502, description = "The service does not answer, or still does it", body = ProblemDoc)))]
 async fn pause(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
+    body: Bytes,
 ) -> AppResult<impl IntoResponse> {
     caller.owner_only("Takeovers")?;
-    let (i, client) = service(&s, &id)?;
-    in_turn(&s, &id, i, async {
-        let on: Vec<IndexerSwitch> = client
-            .indexer_switches()
+    let (i, service) = pausable(&s, &id)?;
+    let asked: TakeoverPause = if body.is_empty() {
+        TakeoverPause::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| AppError::bad_request("Name the parts to turn off."))?
+    };
+    in_turn(&s, i, service.action(), async {
+        let on: Vec<Work> = service
+            .work()
             .await
             .map_err(|_| unread(&i.name))?
             .into_iter()
-            .filter(IndexerSwitch::on)
+            .filter(|w| w.on && asked.parts.as_ref().is_none_or(|p| p.contains(&w.id)))
             .collect();
-        if !on.is_empty() {
-            // Kept before it is sent: a lost answer never loses what was on. An indexer
-            // switched on in the service since an earlier pause joins what that one kept.
-            let mut tx = s.journal.begin(&s.pool).await?;
-            sqlx::query(
-                "INSERT INTO service_pauses (integration, indexers, actor) VALUES ($1, $2, $3)
-                 ON CONFLICT (integration) DO UPDATE SET paused_at = now(), actor = EXCLUDED.actor,
-                     indexers = EXCLUDED.indexers || (
-                         SELECT coalesce(jsonb_agg(o), '[]') FROM jsonb_array_elements(service_pauses.indexers) o
-                         WHERE NOT EXISTS (SELECT FROM jsonb_array_elements(EXCLUDED.indexers) n
-                                           WHERE n->'id' = o->'id'))",
-            )
-            .bind(&id)
-            .bind(DbJson(&on))
-            .bind(caller.actor())
-            .execute(tx.conn())
-            .await?;
-            tx.append_one(event(
-                "service_search_paused",
-                "integration",
-                &id,
-                &caller.actor(),
-                serde_json::json!({"indexers": on.len()}),
-            ))
-            .await?;
-            tx.commit().await?;
-            let off: Vec<_> = on
-                .into_iter()
-                .map(|x| IndexerSwitch {
-                    rss: false,
-                    search: false,
-                    ..x
-                })
-                .collect();
-            let now = client
-                .switch_indexers(&off)
-                .await
-                .map_err(|_| unread(&i.name))?;
-            if now.iter().any(IndexerSwitch::on) {
-                return Err(AppError::Upstream(format!(
-                    "{} still searches by itself. Check its indexers and try again.",
-                    i.name
-                )));
-            }
+        if on.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // Kept before it is sent: a lost answer never loses what was on. What was switched on in
+        // the service since an earlier pause joins what that one kept.
+        let mut tx = s.journal.begin(&s.pool).await?;
+        sqlx::query(
+            "INSERT INTO service_pauses (integration, kept, actor) VALUES ($1, $2, $3)
+             ON CONFLICT (integration) DO UPDATE SET paused_at = now(), actor = EXCLUDED.actor,
+                 kept = EXCLUDED.kept || (
+                     SELECT coalesce(jsonb_agg(o), '[]') FROM jsonb_array_elements(service_pauses.kept) o
+                     WHERE NOT EXISTS (SELECT FROM jsonb_array_elements(EXCLUDED.kept) n
+                                       WHERE n->'id' = o->'id'))",
+        )
+        .bind(&id)
+        .bind(DbJson(on.iter().map(Kept::of).collect::<Vec<_>>()))
+        .bind(caller.actor())
+        .execute(tx.conn())
+        .await?;
+        let parts: Vec<String> = on.iter().map(|w| shown(i, w.name.clone())).collect();
+        tx.append_one(event(
+            "service_work_paused",
+            "integration",
+            &id,
+            &caller.actor(),
+            serde_json::json!({ "parts": parts }),
+        ))
+        .await?;
+        tx.commit().await?;
+        let still = service.turn(&on, false).await.map_err(|e| undone(i, &e))?;
+        if still.is_empty() {
+            return Ok(());
+        }
+        let still: Vec<String> = still.into_iter().map(|n| shown(i, n)).collect();
+        Err(AppError::Upstream(format!(
+            "{} did not turn off {}. Check it there and try again.",
+            i.name,
+            names(&still)
+        )))
     })
     .await?;
-    Ok(answer(read(&s, &id).await?))
+    Ok(said(own_work(&s, &id).await?))
 }
 
-/// Turn on again what the pause turned off, on each indexer the service still has.
+/// Turn on again what the pause turned off, as it was set, where the service still has it.
 #[utoipa::path(post, path = "/api/v1/takeovers/{id}/resume", tag = "settings",
     params(("id" = String, Path, description = "The service's integration id")),
-    responses((status = 200, body = TakeoverOutline), (status = 401, body = ProblemDoc),
+    responses((status = 200, body = TakeoverWork), (status = 401, body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 400, body = ProblemDoc),
         (status = 502, description = "The service does not answer", body = ProblemDoc)))]
@@ -592,27 +759,22 @@ async fn resume(
     ApiPath(id): ApiPath<String>,
 ) -> AppResult<impl IntoResponse> {
     caller.owner_only("Takeovers")?;
-    let (i, client) = service(&s, &id)?;
-    in_turn(&s, &id, i, async {
+    let (i, service) = pausable(&s, &id)?;
+    in_turn(&s, i, service.action(), async {
         let Some(kept) = paused(&s, &id).await? else {
             return Err(AppError::bad_request(format!(
-                "Singularr did not turn {}'s searching off. Turn it on there.",
+                "Singularr did not turn anything off in {}. Turn it on there.",
                 i.name
             )));
         };
-        let now = client
-            .switch_indexers(&kept.indexers)
-            .await
-            .map_err(|_| unread(&i.name))?;
-        let back = |w: &IndexerSwitch| {
-            now.iter()
-                .find(|n| n.id == w.id)
-                .is_none_or(|n| (n.rss, n.search) == (w.rss, w.search))
-        };
-        if !kept.indexers.iter().all(back) {
+        let kept: Vec<Work> = kept.kept.0.into_iter().map(Kept::work).collect();
+        let off = service.turn(&kept, true).await.map_err(|e| undone(i, &e))?;
+        if !off.is_empty() {
+            let off: Vec<String> = off.into_iter().map(|n| shown(i, n)).collect();
             return Err(AppError::Upstream(format!(
-                "{} did not turn all of its searching on again. Check its indexers and try again.",
-                i.name
+                "{} did not turn {} on again. Check it there and try again.",
+                i.name,
+                names(&off)
             )));
         }
         let mut tx = s.journal.begin(&s.pool).await?;
@@ -620,19 +782,20 @@ async fn resume(
             .bind(&id)
             .execute(tx.conn())
             .await?;
+        let parts: Vec<String> = kept.into_iter().map(|w| shown(i, w.name)).collect();
         tx.append_one(event(
-            "service_search_resumed",
+            "service_work_resumed",
             "integration",
             &id,
             &caller.actor(),
-            serde_json::json!({"indexers": kept.indexers.len()}),
+            serde_json::json!({ "parts": parts }),
         ))
         .await?;
         tx.commit().await?;
         Ok(())
     })
     .await?;
-    Ok(answer(read(&s, &id).await?))
+    Ok(said(own_work(&s, &id).await?))
 }
 
 pub(super) fn router() -> Router<AppState> {
@@ -640,22 +803,28 @@ pub(super) fn router() -> Router<AppState> {
         .route("/takeovers", get(working))
         .route("/takeovers/{id}", get(outline))
         .route("/takeovers/{id}/plan", get(plan))
+        .route("/takeovers/{id}/scores", get(scores::scores))
+        .route("/takeovers/{id}/work", get(work))
         .route("/takeovers/{id}/pause", post(pause))
         .route("/takeovers/{id}/resume", post(resume))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(working, outline, plan, pause, resume),
+    paths(working, outline, plan, scores::scores, work, pause, resume),
     components(schemas(
         TakeoverOutline,
+        scores::TakeoverScores,
         TakeoverItem,
         TakeoverLeft,
         TakeoverFolder,
         TakeoverPlan,
         TakeoverPlays,
         TakeoverWorking,
-        TakeoverKept
+        TakeoverKept,
+        TakeoverPart,
+        TakeoverPause,
+        TakeoverWork
     ))
 )]
 struct TakeoverApi;

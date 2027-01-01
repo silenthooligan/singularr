@@ -124,7 +124,7 @@ async fn every_save_is_a_version_and_an_earlier_one_can_be_restored() {
     let journal = Journal::new();
     let config = Config::from(&env(&[])).unwrap();
     let file = ActivePolicy::builtin();
-    let seed = saved::imported(&file.policy, &config, None);
+    let seed = saved::imported(&file, &config, None);
     let (_, v1, _) = saved::change(
         &t.pool,
         &journal,
@@ -452,7 +452,7 @@ async fn the_routes_read_change_and_refuse_as_the_source_says() {
     let (status, tiers, _) = call(
         &app,
         "POST",
-        "/api/v1/policy/import?dryRun=true",
+        "/api/v1/policy/import?mode=tiers&dryRun=true",
         &owner,
         None,
     )
@@ -469,7 +469,7 @@ async fn the_routes_read_change_and_refuse_as_the_source_says() {
     let (status, exact, _) = call(
         &app,
         "POST",
-        "/api/v1/policy/import?mode=exact&dryRun=true",
+        "/api/v1/policy/import?dryRun=true",
         &owner,
         None,
     )
@@ -1419,7 +1419,7 @@ tags = ["keep"]
     .unwrap();
     let journal = Journal::new();
     let config = Config::from(&env(&[])).unwrap();
-    let seed = saved::imported(&policy, &config, None);
+    let seed = saved::imported_as(&policy, &config, None, Default::default());
     saved::change(
         &t.pool,
         &journal,

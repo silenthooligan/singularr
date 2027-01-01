@@ -328,7 +328,7 @@ mod tests {
                 !actions.is_empty(),
                 matches!(
                     kind,
-                    IntegrationType::Hush
+                    IntegrationType::Bridge
                         | IntegrationType::Tdarr
                         | IntegrationType::Radarr
                         | IntegrationType::Sonarr
@@ -338,6 +338,9 @@ mod tests {
                         | IntegrationType::Sabnzbd
                         | IntegrationType::Nzbget
                         | IntegrationType::Seerr
+                        | IntegrationType::Bazarr
+                        | IntegrationType::Maintainerr
+                        | IntegrationType::Cleanuparr
                         | IntegrationType::Plex
                         | IntegrationType::Jellyfin
                         | IntegrationType::Emby
@@ -384,7 +387,15 @@ mod tests {
                 "pause-search"
             ]
         );
-        assert_eq!(ids(IntegrationType::Seerr), ["request"]);
+        assert_eq!(ids(IntegrationType::Seerr), ["request", "pause-requests"]);
+        // A service Singularr takes a job over from: only its own work off, and on again.
+        for kind in [
+            IntegrationType::Bazarr,
+            IntegrationType::Maintainerr,
+            IntegrationType::Cleanuparr,
+        ] {
+            assert_eq!(ids(kind), ["pause-work"]);
+        }
         // The two download clients that add a release.
         assert_eq!(
             ids(IntegrationType::Qbittorrent),
@@ -392,7 +403,7 @@ mod tests {
         );
         assert_eq!(ids(IntegrationType::Sabnzbd), ["grab"]);
         assert_eq!(
-            actions_of(IntegrationType::Hush),
+            actions_of(IntegrationType::Bridge),
             &[Action {
                 id: "send",
                 label: "Send a file to a flow"
@@ -406,14 +417,14 @@ mod tests {
     #[test]
     fn the_access_is_read_by_default_and_the_configuration_fixes_it() {
         // By default: read, and the owner may change it.
-        let c = config(&[("HUSH_URL", BRIDGE)], None);
-        let allow = listed("hush");
+        let c = config(&[("BRIDGE_URL", BRIDGE)], None);
+        let allow = listed("bridge");
         let book = access_book(&c, &allow);
-        let hush = book.of("hush");
-        assert_eq!((hush.access, hush.source), (Access::Read, "default"));
-        assert!(hush.editable() && !hush.fixed());
+        let bridge = book.of("bridge");
+        assert_eq!((bridge.access, bridge.source), (Access::Read, "default"));
+        assert!(bridge.editable() && !bridge.fixed());
         assert_eq!(
-            serde_json::to_value(hush.action_views()).unwrap(),
+            serde_json::to_value(bridge.action_views()).unwrap(),
             json!([{"id": "send", "label": "Send a file to a flow", "access": "read"}])
         );
         assert!(book.acting().is_empty() && !may_stage(&allow));
@@ -425,33 +436,36 @@ mod tests {
         assert_eq!(book.of("nothing"), AccessState::read_only());
 
         // The environment fixes it, and the host rule lets the act through at once.
-        let c = config(&[("HUSH_URL", BRIDGE), ("HUSH_ACCESS", "act")], None);
-        let allow = listed("hush");
+        let c = config(&[("BRIDGE_URL", BRIDGE), ("BRIDGE_ACCESS", "act")], None);
+        let allow = listed("bridge");
         let book = access_book(&c, &allow);
-        let hush = book.of("hush");
+        let bridge = book.of("bridge");
         assert_eq!(
-            (hush.access, hush.source, hush.env.as_deref()),
-            (Access::Act, "environment", Some("HUSH_ACCESS"))
+            (bridge.access, bridge.source, bridge.env.as_deref()),
+            (Access::Act, "environment", Some("BRIDGE_ACCESS"))
         );
-        assert!(hush.fixed() && !hush.editable());
+        assert!(bridge.fixed() && !bridge.editable());
         assert_eq!(
-            hush.fixed_by().as_deref(),
-            Some("HUSH_ACCESS in the environment")
+            bridge.fixed_by().as_deref(),
+            Some("BRIDGE_ACCESS in the environment")
         );
         assert_eq!(
             book.acting(),
-            vec![("hush".to_string(), "HUSH".to_string())]
+            vec![("bridge".to_string(), "Bridge".to_string())]
         );
         assert!(may_stage(&allow));
         // It can fix reading too.
-        let c = config(&[("HUSH_URL", BRIDGE), ("HUSH_ACCESS", "read")], None);
-        let allow = listed("hush");
-        let hush = access_book(&c, &allow).of("hush");
-        assert_eq!((hush.access, hush.source), (Access::Read, "environment"));
+        let c = config(&[("BRIDGE_URL", BRIDGE), ("BRIDGE_ACCESS", "read")], None);
+        let allow = listed("bridge");
+        let bridge = access_book(&c, &allow).of("bridge");
+        assert_eq!(
+            (bridge.access, bridge.source),
+            (Access::Read, "environment")
+        );
         assert!(!may_stage(&allow));
 
         // The instance file fixes it for an integration it lists, and is named.
-        let file = "[[integration]]\nid = \"bridge\"\ntype = \"hush\"\nname = \"Bridge\"\nurl = \"http://10.0.0.60:8787\"\naccess = \"act\"\n";
+        let file = "[[integration]]\nid = \"bridge\"\ntype = \"bridge\"\nname = \"Bridge\"\nurl = \"http://10.0.0.60:8787\"\naccess = \"act\"\n";
         let c = config(&[], Some(file));
         let allow = listed("bridge");
         let book = access_book(&c, &allow);

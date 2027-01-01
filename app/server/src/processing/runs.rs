@@ -3290,8 +3290,8 @@ mod tests {
     #[test]
     fn a_file_is_staged_under_the_root_of_its_own_dataset() {
         let roots = [
-            root("plex", "/srv/main/hush/queue"),
-            root("jellyfin", "/srv/side/hush/queue"),
+            root("plex", "/srv/main/bridge/queue"),
+            root("jellyfin", "/srv/side/bridge/queue"),
         ];
         let both = ["plex".to_string(), "jellyfin".to_string()];
         // A path's dataset is its second folder here: /srv/main, /srv/side.
@@ -3329,8 +3329,8 @@ mod tests {
         );
         let day: DateTime<Utc> = "2026-11-28T12:00:00Z".parse().unwrap();
         assert_eq!(
-            recycle_of("/srv/main/hush/queue", day).as_deref(),
-            Some("/srv/main/hush/_discard/20261128/recycle")
+            recycle_of("/srv/main/bridge/queue", day).as_deref(),
+            Some("/srv/main/bridge/_discard/20261128/recycle")
         );
         assert_eq!(recycle_of("/queue", day), None);
         assert!(flow_run::is_run_id(&new_run_id(day)));

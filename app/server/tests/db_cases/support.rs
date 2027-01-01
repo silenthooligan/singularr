@@ -56,7 +56,7 @@ pub(super) fn test_allowlist() -> Allowlist {
         .unwrap();
     // The processing services, with the calls beyond GET their adapters declare.
     allow
-        .allow_integration("hush", HUSH, singularr::engines::hush::calls())
+        .allow_integration("bridge", BRIDGE, singularr::engines::bridge::calls())
         .unwrap();
     allow
         .allow_integration("tdarr", TDARR, singularr::engines::tdarr::calls())
@@ -1088,15 +1088,15 @@ pub(super) async fn get_ok(app: &axum::Router, path: &str) -> serde_json::Value 
 pub(super) fn record_processing(recorded: &Recorded, health: &str) {
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/health"),
+        &format!("{BRIDGE}/health"),
         200,
         &fixture(health),
     );
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/history.json"),
+        &format!("{BRIDGE}/history.json"),
         200,
-        &fixture("hush_history.json"),
+        &fixture("bridge_history.json"),
     );
     recorded.answer(
         Method::Get,
@@ -1134,7 +1134,7 @@ pub(super) fn staged_calls(recorded: &Recorded) -> usize {
     recorded
         .calls_sent()
         .iter()
-        .filter(|c| c.method == Method::Post && c.url.starts_with(HUSH))
+        .filter(|c| c.method == Method::Post && c.url.starts_with(BRIDGE))
         .count()
 }
 
@@ -1246,22 +1246,22 @@ pub(super) async fn sending_bridge(
 ) -> AppState {
     use singularr::core::outbound::Access;
     ledger_catalog(&t.pool, journal, recorded).await;
-    record_processing(recorded, "hush_health_live.json");
+    record_processing(recorded, "bridge_health_live.json");
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         201,
-        &fixture("hush_stage_staged.json"),
+        &fixture("bridge_stage_staged.json"),
     );
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?ids=20261123T160500Z-0a1b2c3d"),
+        &format!("{BRIDGE}/jobs?ids=20261123T160500Z-0a1b2c3d"),
         200,
-        &fixture("hush_jobs_by_id.json"),
+        &fixture("bridge_jobs_by_id.json"),
     );
     let out = outbound(recorded.clone());
-    let st = state_over(&t.pool, journal.clone(), &[("HUSH_URL", HUSH)], &out);
-    let bridge = st.engines.processor("hush").unwrap().clone();
+    let st = state_over(&t.pool, journal.clone(), &[("BRIDGE_URL", BRIDGE)], &out);
+    let bridge = st.engines.processor("bridge").unwrap().clone();
     processing::pass(&t.pool, &bridge, processing::Read::Whole)
         .await
         .unwrap();
@@ -1271,7 +1271,7 @@ pub(super) async fn sending_bridge(
             &t.pool,
             journal,
             "user:owner@example.com",
-            "hush",
+            "bridge",
             Access::Act,
         )
         .await
@@ -1337,7 +1337,7 @@ pub(super) fn tdarr_as(
     let mut libraries: serde_json::Value =
         serde_json::from_str(&fixture("tdarr_libraries.json")).unwrap();
     for l in libraries.as_array_mut().unwrap() {
-        if l["_id"] == "HushShowHEVC_1080" {
+        if l["_id"] == "BridgeShowHEVC_1080" {
             l["folderWatching"] = serde_json::json!(watching);
             l["flowId"] = serde_json::json!(flow);
         }
@@ -1360,7 +1360,14 @@ pub(super) async fn tdarr_worker(
 ) -> AppState {
     use singularr::core::outbound::Access;
     record_worker(recorded);
-    tdarr_as(recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    tdarr_as(
+        recorded,
+        4,
+        false,
+        "d99SYzi",
+        true,
+        "bridge_tv_hevc_1080_v1",
+    );
     let out = outbound(recorded.clone());
     let st = state_over(&t.pool, journal.clone(), &[("TDARR_URL", TDARR)], &out);
     let worker = st.engines.processor("tdarr").unwrap().clone();

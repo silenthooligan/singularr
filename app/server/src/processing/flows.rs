@@ -20,24 +20,19 @@
 //!
 //! Nothing here writes to Tdarr. What the compiler writes is shown (it is what Apply will
 //! write), next to what Tdarr holds under the flow's ids and the worker libraries the flow
-//! replaces. The parity compares the settings those libraries' flows give a file with the flow's
-//! own for the file's height and kind; the reader of those worker flows is part of a build with
-//! the `bridge-parity` feature alone.
+//! replaces.
 
 use super::setup::Saved;
 use super::store::{self, FlowRow};
 use crate::core::journal::{Journal, event};
 use crate::engines::WorkerSetup;
-#[cfg(feature = "bridge-parity")]
-use crate::engines::hush_flows;
 use crate::engines::service::EngineSet;
 use crate::settings::Settings;
 use serde_json::{Value, json};
 use singularr_core::flow::compile::{self, Compiled, Controller, Form, Root, Target};
 use singularr_core::flow::native::Catalog;
 use singularr_core::flow::run::check_stored;
-use singularr_core::flow::words::{self, Setting};
-use singularr_core::flow::{Flow, Height, Installation, Replaced, StepRunner};
+use singularr_core::flow::{Flow, Installation, StepRunner};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -52,9 +47,6 @@ pub const CONTROLLER_FILE: &str = "_controller.toml";
 pub const SAVED: &str = "processing_flow_saved";
 /// The largest file of the flows folder that is read, in bytes.
 pub const LARGEST_FILE: u64 = 256 * 1024;
-/// This build reads the processing bridge's worker flows, so the parity has them to compare.
-pub const READS_WORKER_FLOWS: bool = cfg!(feature = "bridge-parity");
-
 /// Where the flows in force come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -824,146 +816,6 @@ pub fn replaced(flow: &Flow, setup: &WorkerSetup) -> Vec<ReplacedLibrary> {
             flow: runs_of(setup, &r.folder).map(named),
         })
         .collect()
-}
-
-/// One setting compared: the flow's value and the worker flow's.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
-pub struct Compared {
-    pub key: String,
-    /// The flow's value. `None`: the flow does not set it.
-    pub flow: Option<String>,
-    /// The worker flow's value. `None`: its nodes do not give it.
-    pub live: Option<String>,
-    /// The worker flow's node it was read from.
-    pub node: Option<String>,
-    pub same: bool,
-    /// Why they differ, as the flow says. `None` for a setting that is the same, or a
-    /// difference the flow does not explain.
-    pub why: Option<String>,
-}
-
-/// One worker library a flow replaces, its flow, and the settings compared for its files.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
-pub struct LibraryParity {
-    pub folder: String,
-    /// `movie` or `episode`: what the library's files are.
-    pub kind: Option<String>,
-    /// `1080p` or `2160p`.
-    pub height: Option<String>,
-    pub library: Option<Named>,
-    pub flow: Option<Named>,
-    pub settings: Vec<Compared>,
-    /// The settings that differ, and of those the ones the flow does not explain.
-    pub differences: usize,
-    pub unexplained: usize,
-}
-
-/// What a file of this height goes through in a worker flow, setting by setting, with the node
-/// each one is read from.
-#[cfg(feature = "bridge-parity")]
-fn worker_settings(
-    runs: Option<&Value>,
-    folder: &str,
-    height: Option<Height>,
-) -> Vec<(Setting, String)> {
-    runs.map(|f| {
-        hush_flows::settings(f, folder, height)
-            .into_iter()
-            .map(|r| (r.setting, r.node))
-            .collect()
-    })
-    .unwrap_or_default()
-}
-
-/// Without the bridge's reader, no worker flow is read.
-#[cfg(not(feature = "bridge-parity"))]
-fn worker_settings(
-    _runs: Option<&Value>,
-    _folder: &str,
-    _height: Option<Height>,
-) -> Vec<(Setting, String)> {
-    Vec::new()
-}
-
-/// The flow's settings against the flows of the worker libraries it replaces, library by
-/// library, for the height and kind of each library's files. A library that takes files of
-/// every height is compared at each height when either side's settings for its files differ by
-/// height: a setting by height is never compared at none. Empty in a build that reads no worker
-/// flows ([`READS_WORKER_FLOWS`]).
-pub fn parity(flow: &Flow, setup: &WorkerSetup) -> Vec<LibraryParity> {
-    if !READS_WORKER_FLOWS {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for r in &flow.replaces {
-        let runs = runs_of(setup, &r.folder);
-        let by_height = r.height.is_none()
-            && (words::settings(flow, Some(Height::P1080), r.kind)
-                != words::settings(flow, Some(Height::P2160), r.kind)
-                || worker_settings(runs, &r.folder, Some(Height::P1080))
-                    != worker_settings(runs, &r.folder, Some(Height::P2160)));
-        if by_height {
-            out.extend(Height::ALL.map(|h| compare(flow, setup, r, Some(h))));
-        } else {
-            out.push(compare(flow, setup, r, r.height));
-        }
-    }
-    out
-}
-
-/// One replaced library's parity for its files of one height (`None`: of every height). Two
-/// values are the same when their words and their numbers are ([`words::same`]).
-fn compare(
-    flow: &Flow,
-    setup: &WorkerSetup,
-    r: &Replaced,
-    height: Option<Height>,
-) -> LibraryParity {
-    let mine = words::settings(flow, height, r.kind);
-    let runs = runs_of(setup, &r.folder);
-    let theirs = worker_settings(runs, &r.folder, height);
-    let mut keys: Vec<&str> = mine.iter().map(|s| s.key.as_str()).collect();
-    for (t, _) in &theirs {
-        if !keys.contains(&t.key.as_str()) {
-            keys.push(&t.key);
-        }
-    }
-    let settings: Vec<Compared> = keys
-        .into_iter()
-        .map(|key| {
-            let ours = mine.iter().find(|s| s.key == key).map(|s| s.value.clone());
-            let read = theirs.iter().find(|(t, _)| t.key == key);
-            let worker = read.map(|(t, _)| t.value.clone());
-            let same = match (&ours, &worker) {
-                (Some(a), Some(b)) => words::same(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            Compared {
-                key: key.to_string(),
-                why: (!same)
-                    .then(|| r.why.get(key).or_else(|| flow.why.get(key)).cloned())
-                    .flatten(),
-                flow: ours,
-                live: worker,
-                node: read.map(|(_, n)| n.clone()),
-                same,
-            }
-        })
-        .collect();
-    LibraryParity {
-        folder: r.folder.clone(),
-        kind: r.kind.map(|k| k.label().to_string()),
-        height: height.map(|h| h.label().to_string()),
-        library: library_at(setup, &r.folder).map(named),
-        flow: runs.map(named),
-        differences: settings.iter().filter(|c| !c.same).count(),
-        unexplained: settings
-            .iter()
-            .filter(|c| !c.same && c.why.is_none())
-            .count(),
-        settings,
-    }
 }
 
 #[cfg(test)]

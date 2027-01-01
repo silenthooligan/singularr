@@ -1,4 +1,5 @@
-//! Bazarr, Maintainerr and Cleanuparr: how each is set to work, and what it did lately.
+//! Bazarr, Maintainerr and Cleanuparr: how each is set to work, and what it did lately, and its
+//! own work turned off and on again.
 //!
 //! Each answers a closed list of reads. Maintainerr changes things on some of its GETs, so no
 //! path passes that is not named here. Bazarr's settings hold passwords: the fields read are
@@ -11,57 +12,71 @@ pub mod maintainerr;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use singularr_sdk::http::{Calls, QueryEndpoint};
+use singularr_sdk::http::{Body, Calls, Method, OutResponse};
 use singularr_sdk::kinds::EngineError;
 use singularr_sdk::manifest::{Manifest, SecretSpec};
-use singularr_sdk::upkeep::Upkeep;
-use singularr_sdk::{DateTime, NaiveDateTime, Utc};
+use singularr_sdk::upkeep::{Upkeep, Work};
+use singularr_sdk::{DateTime, NaiveDateTime, Utc, async_trait};
 use std::sync::Arc;
 
-/// The host's reader for one path of a service.
-type Reader = Box<dyn Fn(&str) -> Arc<dyn QueryEndpoint> + Send + Sync>;
+/// The action that turns a service's own work off and on again.
+pub const PAUSE_WORK: &str = "pause-work";
+
+/// The host's way to a service. It owns the address and the key, and it passes only what
+/// [`Registration::calls`] lists.
+#[async_trait]
+pub trait Endpoint: Send + Sync {
+    async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<OutResponse, EngineError>;
+    /// One call of [`PAUSE_WORK`], sent once.
+    async fn pause(
+        &self,
+        method: Method,
+        path: &str,
+        body: Body,
+    ) -> Result<OutResponse, EngineError>;
+}
 
 pub struct Registration {
     pub manifest: &'static Manifest,
     /// Every path it reads. `{id}` stands for one segment.
     paths: &'static [&'static str],
+    acts: fn(Calls) -> Calls,
     build: fn(Service) -> Arc<dyn Upkeep>,
 }
 
 pub const BAZARR: Registration = Registration {
     manifest: &bazarr::MANIFEST,
     paths: bazarr::PATHS,
+    acts: bazarr::acts,
     build: |s| Arc::new(bazarr::Bazarr(s)),
 };
 pub const MAINTAINERR: Registration = Registration {
     manifest: &maintainerr::MANIFEST,
     paths: maintainerr::PATHS,
+    acts: maintainerr::acts,
     build: |s| Arc::new(maintainerr::Maintainerr(s)),
 };
 pub const CLEANUPARR: Registration = Registration {
     manifest: &cleanuparr::MANIFEST,
     paths: cleanuparr::PATHS,
+    acts: cleanuparr::acts,
     build: |s| Arc::new(cleanuparr::Cleanuparr(s)),
 };
 
 impl Registration {
     pub fn calls(&self) -> Calls {
-        self.paths
+        let reads = self
+            .paths
             .iter()
-            .fold(Calls::default(), |calls, path| calls.get(path))
+            .fold(Calls::default(), |calls, path| calls.get(path));
+        (self.acts)(reads)
     }
 
-    /// The host supplies an authenticated reader for a path. Its rule passes only those of
-    /// [`Registration::calls`].
-    pub fn connect(
-        &self,
-        id: String,
-        reader: impl Fn(&str) -> Arc<dyn QueryEndpoint> + Send + Sync + 'static,
-    ) -> Arc<dyn Upkeep> {
+    pub fn connect(&self, id: String, endpoint: Arc<dyn Endpoint>) -> Arc<dyn Upkeep> {
         (self.build)(Service {
             id,
             name: self.manifest.name,
-            reader: Box::new(reader),
+            endpoint,
         })
     }
 }
@@ -70,7 +85,7 @@ impl Registration {
 pub struct Service {
     id: String,
     name: &'static str,
-    reader: Reader,
+    endpoint: Arc<dyn Endpoint>,
 }
 
 impl Service {
@@ -79,7 +94,7 @@ impl Service {
         path: &str,
         params: &[(&str, String)],
     ) -> Result<T, EngineError> {
-        let reply = (self.reader)(path).get(params).await?;
+        let reply = self.endpoint.get(path, params).await?;
         reply.json().map_err(|_| EngineError::Decode {
             engine: self.name.into(),
             what: "answer",
@@ -87,6 +102,25 @@ impl Service {
             message: "Unexpected answer".into(),
         })
     }
+
+    async fn change(&self, method: Method, path: &str, body: Body) -> Result<(), EngineError> {
+        let reply = self.endpoint.pause(method, path, body).await?;
+        if (200..300).contains(&reply.status) {
+            return Ok(());
+        }
+        Err(EngineError::NotSent {
+            engine: self.id.clone(),
+            message: format!("{} answered {}", self.name, reply.status),
+        })
+    }
+}
+
+/// The names of those that are not on, or off, as asked. One the service no longer has is neither.
+fn not_so(of: &[Work], now: &[Work], on: bool) -> Vec<String> {
+    of.iter()
+        .filter(|w| now.iter().any(|n| n.id == w.id && n.on != on))
+        .map(|w| w.name.clone())
+        .collect()
 }
 
 const fn key(optional: bool, help: &'static str) -> SecretSpec {

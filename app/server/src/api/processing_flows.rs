@@ -48,7 +48,7 @@ use crate::processing::controller_acts::{
     self, FLOW_REMOVE, FLOW_WRITE, LIBRARY_REMOVE, LIBRARY_WRITE,
 };
 use crate::processing::flows::{
-    self, Folder, FolderProblem, InForce, LibraryParity, Named, Origin, ReplacedLibrary,
+    self, Folder, FolderProblem, InForce, Named, Origin, ReplacedLibrary,
 };
 use crate::processing::store::{self, FlowApply};
 use crate::settings::PatchError;
@@ -578,21 +578,6 @@ pub struct TdarrCard {
     pub live: LiveView,
     /// The worker libraries the flow replaces, with their flows.
     pub replaces: Vec<ReplacedLibrary>,
-}
-
-/// `GET /api/v1/processing/flows/{key}/parity`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct ParityAnswer {
-    pub key: String,
-    pub version: Option<i32>,
-    pub worker: Option<Named>,
-    /// The worker's configuration was read.
-    pub read: bool,
-    /// This build reads the worker's flows. `false`: there are no worker flows to compare.
-    pub compared: bool,
-    pub libraries: Vec<LibraryParity>,
-    pub differences: usize,
-    pub unexplained: usize,
 }
 
 /// `POST /api/v1/processing/flows/import`: one flow file, or the flows folder's files.
@@ -2291,35 +2276,6 @@ pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
         .collect())
 }
 
-/// The flow's settings against the flows of the worker libraries it replaces: for each library,
-/// every setting of either side for the height and kind of its files, each difference with
-/// both values and the flow's reason.
-#[utoipa::path(get, path = "/api/v1/processing/flows/{key}/parity", tag = "processing",
-    params(("key" = String, Path, description = "The flow's key")),
-    responses((status = 200, body = ParityAnswer), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn flows_parity(
-    State(state): State<AppState>,
-    ApiPath(key): ApiPath<String>,
-) -> AppResult<Json<ParityAnswer>> {
-    let folder = folder_of(&state, false).await;
-    let f = one(&state, &key, folder.as_deref()).await?;
-    let (worker, setup) = worker(&state);
-    let libraries = setup
-        .as_ref()
-        .map(|s| flows::parity(&f.flow, s))
-        .unwrap_or_default();
-    Ok(Json(ParityAnswer {
-        key,
-        version: f.version,
-        worker,
-        read: setup.is_some(),
-        compared: flows::READS_WORKER_FLOWS,
-        differences: libraries.iter().map(|l| l.differences).sum(),
-        unexplained: libraries.iter().map(|l| l.unexplained).sum(),
-        libraries,
-    }))
-}
-
 /// The flows routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -2337,7 +2293,6 @@ pub fn router() -> Router<AppState> {
         .route("/processing/flows/{key}/apply", post(flows_apply))
         .route("/processing/flows/{key}/adopt", post(flows_adopt))
         .route("/processing/flows/{key}/restore", post(flows_restore))
-        .route("/processing/flows/{key}/parity", get(flows_parity))
 }
 
 #[derive(OpenApi)]
@@ -2354,8 +2309,7 @@ pub fn router() -> Router<AppState> {
     flows_apply,
     flows_adopt,
     flows_restore,
-    flows_remove,
-    flows_parity
+    flows_remove
 ))]
 struct FlowsDoc;
 

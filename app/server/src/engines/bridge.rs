@@ -1,5 +1,5 @@
 //! Bridge protocol re-exports and transport checks against the host.
-pub use singularr_connector_processing::hush::*;
+pub use singularr_connector_processing::bridge::*;
 
 pub fn trigger_words(raw: &str) -> super::TriggerWords {
     describe_trigger(raw, super::EARLIER_SENDERS)
@@ -28,16 +28,16 @@ mod tests {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
     }
 
-    fn hush(recorded: Arc<Recorded>) -> Hush {
+    fn bridge(recorded: Arc<Recorded>) -> Bridge {
         let mut allow = Allowlist::default();
-        allow.allow_engine("hush", BASE, &[]).unwrap();
+        allow.allow_engine("bridge", BASE, &[]).unwrap();
         let config = ProcessorConfig {
-            id: "hush".to_string(),
-            kind: ProcessorKind::Hush,
+            id: "bridge".to_string(),
+            kind: ProcessorKind::Bridge,
             url: Some(BASE.to_string()),
             api_key: None,
         };
-        Hush::new(
+        Bridge::new(
             crate::engines::processors::connection(
                 &config,
                 &Outbound::with_transport(allow, recorded),
@@ -57,9 +57,9 @@ mod tests {
             Method::Get,
             &format!("{BASE}/history.json?limit=2000"),
             200,
-            &fixture("hush_history.json"),
+            &fixture("bridge_history.json"),
         );
-        let h = hush(recorded.clone());
+        let h = bridge(recorded.clone());
         // More than the bridge gives in one answer is asked for as its most.
         let runs = h.runs(5000).await.unwrap();
         assert_eq!(runs.len(), 12);
@@ -107,18 +107,18 @@ mod tests {
         assert_eq!(
             triggers,
             vec![
-                "hush_rules",
-                "hush_rules",
-                "hush_rules",
-                "hush_rules",
-                "hush_rules",
-                "tag:hush-downscale",
-                "tag:hush-audio",
+                "bridge_rules",
+                "bridge_rules",
+                "bridge_rules",
+                "bridge_rules",
+                "bridge_rules",
+                "tag:bridge-downscale",
+                "tag:bridge-audio",
                 "backlog drain",
                 "backlog drain",
                 "backlog drain",
-                "hush_rules",
-                "hush_rules"
+                "bridge_rules",
+                "bridge_rules"
             ]
         );
 
@@ -171,15 +171,15 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                ("staged", Some("hushq"), None),
+                ("staged", Some("bridgeq"), None),
                 ("output_staged", Some("sonarr-finalizer"), None),
                 (
                     "identity_ok",
-                    Some("hush-api"),
+                    Some("bridge-api"),
                     Some("content identity, 1 file(s)")
                 ),
-                ("promoted", Some("hush-api"), None),
-                ("removed", Some("hush-api"), Some("import confirmed")),
+                ("promoted", Some("bridge-api"), None),
+                ("removed", Some("bridge-api"), Some("import confirmed")),
             ]
         );
         assert_eq!(imported.events[0].at, at("2026-11-23T14:55:00Z"));
@@ -257,7 +257,7 @@ mod tests {
         assert!(recorded.urls_seen()[0].ends_with("/history.json?limit=2000"));
         // The bridge works on nothing itself.
         assert!(h.workers().await.unwrap().is_empty());
-        assert_eq!((h.kind(), h.role()), ("hush", "bridge"));
+        assert_eq!((h.kind(), h.role()), ("bridge", "bridge"));
     }
 
     #[test]
@@ -269,7 +269,7 @@ mod tests {
             "id": "b", "state": "output_staged", "trigger": "manual",
             "staged_output": "/q/staging/b.mkv",
             "events": [
-                {"ts": "2026-11-23T10:00:00", "event": "staged", "actor": "hushq"},
+                {"ts": "2026-11-23T10:00:00", "event": "staged", "actor": "bridgeq"},
                 {"event": "no time"},
                 {"ts": "2026-11-23T10:20:00Z", "event": "output_staged", "state": "output_staged",
                  "error": "second", "note": "first"}
@@ -318,9 +318,9 @@ mod tests {
             Method::Get,
             &format!("{BASE}/health"),
             200,
-            &fixture("hush_health.json"),
+            &fixture("bridge_health.json"),
         );
-        let h = hush(recorded.clone());
+        let h = bridge(recorded.clone());
         let s = h.status().await.unwrap();
         assert_eq!(s.detail, "Ledger on, tag watcher running");
         assert_eq!(s.version, None);
@@ -341,7 +341,7 @@ mod tests {
         let odd = Recorded::new();
         odd.answer(Method::Get, "/health", 200, "[]");
         assert!(matches!(
-            hush(odd).status().await,
+            bridge(odd).status().await,
             Err(EngineError::Decode { .. })
         ));
     }
@@ -350,11 +350,11 @@ mod tests {
     async fn an_answer_without_jobs_is_not_an_empty_ledger() {
         let recorded = Recorded::new();
         recorded.answer(Method::Get, "/history.json", 200, r#"{"error": "busy"}"#);
-        let err = hush(recorded).runs(10).await.unwrap_err();
+        let err = bridge(recorded).runs(10).await.unwrap_err();
         assert!(matches!(err, EngineError::Decode { .. }), "{err}");
         let down = Recorded::new();
         down.answer(Method::Get, "/history.json", 503, "");
-        assert!(hush(down).runs(10).await.is_err());
+        assert!(bridge(down).runs(10).await.is_err());
     }
 
     #[test]
@@ -389,13 +389,13 @@ mod tests {
             (
                 "Convert to HEVC",
                 Some("Re-encodes the video to HEVC"),
-                Some("hush-hevc")
+                Some("bridge-hevc")
             )
         );
         assert_eq!(flow("dual-audio").label, "Rebuild audio, two languages");
         assert_eq!(flow("dual-audio").about, flow("audio").about);
         assert_eq!(flow("dual-encode").about, flow("encode").about);
-        assert_eq!(flow("strip").tag.as_deref(), Some("hush-strip"));
+        assert_eq!(flow("strip").tag.as_deref(), Some("bridge-strip"));
         let mut labels: Vec<&str> = all.iter().map(|f| f.label.as_str()).collect();
         labels.sort_unstable();
         labels.dedup();
@@ -428,11 +428,11 @@ mod tests {
             let t = trigger_words(raw);
             (t.kind, t.label)
         };
-        assert_eq!(words("hush_rules"), ("rule", "Import rule".to_string()));
+        assert_eq!(words("bridge_rules"), ("rule", "Import rule".to_string()));
         assert_eq!(words("backlog drain"), ("backlog", "Backlog".to_string()));
         assert_eq!(
-            words("tag:hush-audio"),
-            ("tag", "Tag hush-audio".to_string())
+            words("tag:bridge-audio"),
+            ("tag", "Tag bridge-audio".to_string())
         );
         assert_eq!(words("manual"), ("manual", "By hand".to_string()));
         assert_eq!(
@@ -449,8 +449,8 @@ mod tests {
         }
         assert_eq!(words("api"), ("other", "api".to_string()));
         assert_eq!(
-            words("tag: hush-audio "),
-            ("tag", "Tag hush-audio".to_string())
+            words("tag: bridge-audio "),
+            ("tag", "Tag bridge-audio".to_string())
         );
         for word in ["staged", "output_staged", "promoted", "failed", "pruned"] {
             let state = product_state(word);
@@ -466,23 +466,23 @@ mod tests {
 
     /// A bridge that says what it offers, with the one act its adapter declares and the
     /// switch that allows it.
-    fn offering(recorded: Arc<Recorded>, key: Option<&str>) -> (Hush, AccessSwitch) {
+    fn offering(recorded: Arc<Recorded>, key: Option<&str>) -> (Bridge, AccessSwitch) {
         recorded.answer(
             Method::Get,
             &format!("{BASE}/health"),
             200,
-            &fixture("hush_health_live.json"),
+            &fixture("bridge_health_live.json"),
         );
         let mut allow = Allowlist::default();
-        allow.allow_integration("hush", BASE, calls()).unwrap();
-        let switch = allow.switch("hush").unwrap();
+        allow.allow_integration("bridge", BASE, calls()).unwrap();
+        let switch = allow.switch("bridge").unwrap();
         let config = ProcessorConfig {
-            id: "hush".to_string(),
-            kind: ProcessorKind::Hush,
+            id: "bridge".to_string(),
+            kind: ProcessorKind::Bridge,
             url: Some(BASE.to_string()),
             api_key: key.map(str::to_string),
         };
-        let bridge = Hush::new(
+        let bridge = Bridge::new(
             crate::engines::processors::connection(
                 &config,
                 &Outbound::with_transport(allow, recorded),
@@ -499,9 +499,9 @@ mod tests {
             Method::Get,
             &format!("{BASE}/health"),
             200,
-            &fixture("hush_health.json"),
+            &fixture("bridge_health.json"),
         );
-        let h = hush(recorded.clone());
+        let h = bridge(recorded.clone());
         assert_eq!(h.options(DAMSEL).await.unwrap(), None);
         assert_eq!(
             h.send(DAMSEL, "hevc", SENDER).await.unwrap(),
@@ -520,7 +520,8 @@ mod tests {
             }
         );
         // A bridge that says so has it among its facts.
-        let facts = status(&serde_json::from_str(&fixture("hush_health_live.json")).unwrap()).facts;
+        let facts =
+            status(&serde_json::from_str(&fixture("bridge_health_live.json")).unwrap()).facts;
         assert_eq!(
             facts.unwrap()["api"],
             json!({"stage": true, "jobs": true, "auth": "none"})
@@ -529,7 +530,7 @@ mod tests {
         let keyed = status(&json!({"api": {"stage": true, "jobs": true, "auth": "bearer"}}));
         assert_eq!(keyed.facts.unwrap()["api"]["auth"], "bearer");
         // The tag that keeps a title away from it is the adapter's to name.
-        assert_eq!(h.protecting_tag(), Some("hush-keep"));
+        assert_eq!(h.protecting_tag(), Some("bridge-keep"));
     }
 
     #[tokio::test]
@@ -539,7 +540,7 @@ mod tests {
             Method::Get,
             &format!("{BASE}/stage?path="),
             200,
-            &fixture("hush_stage_movie_live.json"),
+            &fixture("bridge_stage_movie_live.json"),
         );
         let (h, _) = offering(recorded.clone(), None);
         let options = h.options(DAMSEL).await.unwrap().unwrap();
@@ -594,7 +595,7 @@ mod tests {
             Method::Get,
             "/stage?path=",
             200,
-            &fixture("hush_stage_outside_live.json"),
+            &fixture("bridge_stage_outside_live.json"),
         );
         let (h, _) = offering(outside, None);
         let options = h.options("/elsewhere/a.mkv").await.unwrap().unwrap();
@@ -662,7 +663,7 @@ mod tests {
             Method::Post,
             &format!("{BASE}/stage"),
             201,
-            &fixture("hush_stage_staged.json"),
+            &fixture("bridge_stage_staged.json"),
         );
         let (h, switch) = offering(recorded.clone(), Some("bridge-key"));
         // While the access is `read` the call is refused on the way out: nothing but the
@@ -778,12 +779,12 @@ mod tests {
         assert_eq!(
             refusal(
                 422,
-                json!({"staged": false, "reason": "refused", "detail": "hushq: not a video file"})
+                json!({"staged": false, "reason": "refused", "detail": "bridgeq: not a video file"})
             ),
             (
                 Refusal::Refused,
                 word("refused"),
-                word("hushq: not a video file"),
+                word("bridgeq: not a video file"),
                 None
             )
         );
@@ -959,7 +960,7 @@ mod tests {
             Method::Get,
             &format!("{BASE}/jobs?ids="),
             200,
-            &fixture("hush_jobs_by_id_live.json"),
+            &fixture("bridge_jobs_by_id_live.json"),
         );
         let (h, _) = offering(recorded.clone(), None);
         let asked = [
@@ -982,7 +983,7 @@ mod tests {
         );
         // A job Singularr sent says so in its trigger (this capture is from before the
         // rename: `api:marquee`).
-        let ours: Value = serde_json::from_str(&fixture("hush_jobs_by_id.json")).unwrap();
+        let ours: Value = serde_json::from_str(&fixture("bridge_jobs_by_id.json")).unwrap();
         let ours = run(&ours["jobs"][0]).unwrap();
         assert_eq!(ours.source.as_ref().unwrap().path, DAMSEL);
         let words = trigger_words(&ours.trigger);
@@ -1017,7 +1018,7 @@ mod tests {
             Method::Get,
             "/jobs?before=",
             200,
-            &fixture("hush_jobs_page_live.json"),
+            &fixture("bridge_jobs_page_live.json"),
         );
         let (h, _) = offering(pages.clone(), None);
         let page = h

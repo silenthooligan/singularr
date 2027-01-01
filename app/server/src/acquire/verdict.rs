@@ -578,7 +578,7 @@ mod tests {
         file.manager = manager(
             "WEBDL-1080p",
             600,
-            &["5.1 Surround", "HUSH SHH", "Opus", "x265 (HD)"],
+            &["5.1 Surround", "House SHH", "Opus", "x265 (HD)"],
         );
         let h = [file];
         let tags = ["open-matte".to_string()];

@@ -28,6 +28,11 @@ def save(page, name, width, theme):
         page.screenshot(path=Path(folder) / f"{name}-{width}-{theme}.png", full_page=True)
 
 
+# Files that have other points in Singularr than in Radarr: the same rules counted otherwise, and a rule one side lacks.
+OTHERS = [dict(title="An Older Movie", season=None, episodes=[], there=1700, here=1300, onlyThere=[], onlyHere=[]),
+          dict(title="A Newer Movie", season=None, episodes=[], there=250, here=0, onlyThere=["Opus", "AMZN"], onlyHere=["5.1"])]
+
+
 class Installation:
     """Radarr does the movies (1,200 of them) and Sonarr the shows (23); Plex, a download client and an import
     worker are connected. Singularr has no library of its own yet."""
@@ -41,6 +46,9 @@ class Installation:
         self.schedule = {}
         self.paused = {"radarr": None, "sonarr": None}
         self.brought = {"radarr": {}, "sonarr": {}}
+        # Singularr's own profiles stand for theirs with other points, until theirs are written over them.
+        self.exact = {"radarr": set(), "sonarr": set()}
+        self.scores = {"radarr": dict(files=1140, same=1140, waiting=0, others=[]), "sonarr": dict(files=230, same=230, waiting=0, others=[])}
         self.queue = {"radarr": 2, "sonarr": 0}
         self.fail = {}
         self.reading = None
@@ -82,7 +90,8 @@ class Installation:
             counts[t["profile"]] = counts.get(t["profile"], 0) + 1
         suggested = {"HD-1080p": "movies-hd" if movies else "shows-hd", "Ultra-HD": "movies-uhd"}
         return dict(manager=ident, name=self.service(ident)["name"], kind=ident, titles=len(self.titles[ident]),
-                    profiles=[dict(name=n, titles=c, suggested=self.brought[ident].get(n, suggested[n]), brought=n in self.brought[ident], rules=54, problem=None,
+                    profiles=[dict(name=n, titles=c, suggested=self.brought[ident].get(n, suggested[n]),
+                                   brought=n in self.brought[ident] or n in self.exact[ident], exact=n in self.brought[ident] or n in self.exact[ident], rules=54, problem=None,
                                    left=[dict(name="Moon phase", points=-25, reason="Unknown specification: MoonPhaseSpecification")] if n == "Ultra-HD" else [],
                                    qualitiesLeft=["Unknown"] if n == "Ultra-HD" else []) for n, c in sorted(counts.items(), key=lambda x: -x[1])],
                     folders=[dict(path="/movies" if movies else "/tv", accessible=True)], renames=True, exclusions=12 if movies else 0,
@@ -144,9 +153,22 @@ class Installation:
             _, ident, *act = path.split("/")
             if ident not in self.titles:
                 return reply(404, dict(title="Not found", detail="This service is not connected."))
+            if act == ["scores"]:
+                assert method == "GET"
+                told = dict(self.scores[ident])
+                if told["waiting"]:
+                    # Scored again a part at a time.
+                    self.scores[ident]["waiting"] = max(0, told["waiting"] - 700)
+                return reply(200, told)
             if act:
                 if act == ["profiles"]:
                     assert self.policy == "saved", "a policy file takes no profile"
+                    if body.get("exact"):
+                        self.exact[ident].update(body["profiles"])
+                        files = self.scores[ident]["files"]
+                        self.scores[ident] = dict(files=files, same=files - 2, waiting=files, others=OTHERS[1:2])
+                        ours = {"HD-1080p": "movies-hd", "Ultra-HD": "movies-uhd"}
+                        return reply(200, dict(version=3, profiles=[dict(name=n, id=ours[n], label=n, changed=True, rules=54) for n in body["profiles"]]))
                     ids = {"HD-1080p": f"from-{ident}-p1", "Ultra-HD": f"from-{ident}-p2"}
                     self.brought[ident].update({n: ids[n] for n in body["profiles"]})
                     return reply(200, dict(version=2, profiles=[dict(name=n, id=ids[n], label=n, changed=True, rules=54) for n in body["profiles"]]))
@@ -202,6 +224,42 @@ class Installation:
         if method != "GET":
             return reply(200, dict(ok=True))
         return reply(200, self.answers.get(path, {}))
+
+
+class OwnWork:
+    """What a connected service does by itself, as the server answers it: its parts go off and come back on again.
+    A part is (id, name, on, also)."""
+
+    def __init__(self, action, *parts):
+        self.action, self.parts = action, [dict(zip(("id", "name", "on", "also"), p)) for p in parts]
+        self.kept, self.calls = [], []
+
+    def working(self):
+        return any(p["on"] for p in self.parts)
+
+    def view(self, ident, may):
+        return dict(service=ident, action=self.action, mayPause=may, parts=self.parts, kept=[p["name"] for p in self.kept],
+                    pausedAt="2026-12-31T12:00:00Z" if self.kept else None)
+
+    def answer(self, ident, name, may, method, what, body):
+        assert (method, what) in (("GET", "work"), ("POST", "pause"), ("POST", "resume")), (method, what)
+        if what != "work" and not may:
+            return 403, dict(title="Forbidden", detail=f"Give Singularr the permission in {name} first.")
+        if what == "pause":
+            assert body["parts"] and all(any(p["id"] == i and p["on"] for p in self.parts) for i in body["parts"]), body
+            off = [p for p in self.parts if p["id"] in body["parts"]]
+            self.kept += off
+            self.calls.append(("off", [p["id"] for p in off]))
+            for p in off:
+                p["on"] = False
+        if what == "resume":
+            if not self.kept:
+                return 400, dict(title="Nothing to turn on", detail=f"Singularr did not turn anything off in {name}. Turn it on there.")
+            self.calls.append(("on", [p["id"] for p in self.kept]))
+            for p in self.kept:
+                p["on"] = True
+            self.kept = []
+        return 200, self.view(ident, may)
 
 
 def step(page, ident):
@@ -295,9 +353,11 @@ def whole_way(browser, base, width, theme):
     assert [b for _, p, b in world.sent if p == "takeovers/radarr/profiles"] == [dict(profiles=["HD-1080p", "Ultra-HD"])]
     assert made["choices"]["profile"] == "from-radarr-p1", made
     assert all(b["profiles"] == {"Ultra-HD": "from-radarr-p2"} for _, p, b in world.sent if p == "setup/monitoring-transfer")
-    for ident, value in (("bring", "done"), ("trial", "open"), ("switch", "now"), ("back", "open")):
+    for ident, value in (("bring", "done"), ("scores", "done"), ("trial", "open"), ("switch", "now"), ("back", "open")):
         state(page, ident, value)
     expect(step(page, "bring")).to_contain_text("1,198 movies copied to Movies")
+    expect(step(page, "scores")).to_contain_text("All 1,140 files score the same here")
+    expect(step(page, "switch").locator("[data-replace]")).to_be_checked()
     expect(step(page, "trial")).to_contain_text("Singularr notes what it would take and sends nothing")
     swaps = step(page, "trial").locator(".tk-swaps")
     expect(swaps).to_contain_text("5 of the 7 files it would replace")
@@ -381,6 +441,61 @@ def stops_and_goes_on(browser, base, width):
     world.reading = None
     step(page, "switch").get_by_role("button", name="Read again").click()
     expect(step(page, "switch").get_by_role("button", name="Switch to Singularr")).to_be_enabled()
+    assert not errors, errors
+    page.close()
+
+
+def scores_as_there(browser, base, width, theme):
+    """Files with other points here: the guide says so before the switch, leaves replacing off, and takes the service's
+    points over into the profiles that are there."""
+    world = Installation()
+    page, errors = open_page(browser, width, world)
+    page.emulate_media(color_scheme=theme)
+    page.goto(base + GUIDE + "radarr")
+    state(page, "scores", "later")
+    page.locator(".tk-into details summary").click()
+    page.locator('.tk-into [data-set="profile"]').select_option("movies-hd")
+    page.get_by_label("Singularr profile for HD-1080p").select_option("")
+    page.get_by_label("Singularr profile for Ultra-HD").select_option("movies-uhd")
+    world.scores["radarr"] = dict(files=1140, same=595, waiting=0, others=OTHERS)
+    page.get_by_role("button", name="Copy and start the trial").click()
+    ends(page, "Copied. Radarr was not changed, and the trial is running.")
+    state(page, "scores", "now")
+    scores = step(page, "scores")
+    expect(scores).to_contain_text("545 of 1,140 files score differently here")
+    rows = scores.locator(".tk-scores tbody tr")
+    expect(rows).to_have_count(2)
+    expect(rows.nth(0)).to_contain_text("The same rules with other points")
+    for text in ("1,700", "1,300"):
+        expect(rows.nth(0)).to_contain_text(text)
+    expect(rows.nth(1)).to_contain_text("Opus and AMZN only in Radarr. 5.1 only in Singularr")
+    switch = step(page, "switch")
+    expect(switch.locator('[data-check="scores"]')).to_contain_text("545 files have other points here than in Radarr")
+    expect(switch.locator("[data-replace]")).not_to_be_checked()
+    expect(switch.get_by_role("button", name="Switch to Singularr")).to_be_enabled()
+    no_sideways(page)
+    save(page, "takeover-scores-1-differ", width, theme)
+    scores.get_by_role("button", name="Take Radarr's points over exactly").click()
+    agree(page, "Take them over")
+    ends(page, "1,138 of 1,140 files score as in Radarr now.")
+    assert [b for _, p, b in world.sent if p == "takeovers/radarr/profiles"] == [dict(profiles=["HD-1080p", "Ultra-HD"], exact=True)]
+    # What is left cannot be taken over: the guide says why, and has no button for it.
+    state(page, "scores", "open")
+    expect(scores).to_contain_text("2 of 1,140 files score differently here")
+    expect(scores).to_contain_text("rules that cannot come over")
+    expect(scores.locator(".tk-left summary")).to_contain_text("2 things in them cannot come over")
+    expect(scores.get_by_role("button", name="Take Radarr's points over exactly")).to_have_count(0)
+    save(page, "takeover-scores-2-left", width, theme)
+    # So few do not speak against replacing by itself.
+    expect(switch.locator("[data-replace]")).to_be_checked()
+    switch.get_by_role("button", name="Switch to Singularr").click()
+    agree(page, "Switch to Singularr")
+    ends(page, "Singularr does the movies now.")
+    assert world.schedule["own-1"]["replaceMode"] == "auto", world.schedule
+    # The answer is missing: nothing is claimed.
+    world.fail[("GET", "takeovers/radarr/scores")] = (502, dict(title="Radarr"))
+    page.reload()
+    expect(scores).to_contain_text("Not compared")
     assert not errors, errors
     page.close()
 
@@ -471,6 +586,7 @@ if __name__ == "__main__":
             for width in widths:
                 for theme in ("dark", "light"):
                     whole_way(browser, base, width, theme)
+                    scores_as_there(browser, base, width, theme)
                 print(width, "takeover passed in both themes", flush=True)
             for case in (offered, stops_and_goes_on, leaves_and_returns, shows, from_a_file, not_there):
                 case(browser, base, widths[0])

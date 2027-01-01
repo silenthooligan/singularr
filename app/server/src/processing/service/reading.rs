@@ -111,12 +111,12 @@ impl Reading<'_> {
         (None, None)
     }
 
-    /// The label of a run's flow, in its adapter's words; the flow's id when the run's service
-    /// is not configured any more.
+    /// The label of a run's flow, in its adapter's words; the flow's id as words when the run's
+    /// service is not configured any more.
     pub fn flow_label(&self, run: &Run) -> String {
         match self.engines.processor(&run.integration) {
             Some(p) => p.flow_label(&run.flow),
-            None => run.flow.clone(),
+            None => id_words(&run.flow),
         }
     }
 
@@ -134,7 +134,7 @@ impl Reading<'_> {
             Some(p) => p.trigger(&run.trigger),
             None => TriggerWords {
                 kind: "other",
-                label: run.trigger.clone(),
+                label: "An earlier service".to_string(),
             },
         };
         ProcessingRun {
@@ -186,6 +186,46 @@ impl Reading<'_> {
                 .collect(),
             in_worker: facts,
             stuck_why: why,
+        }
+    }
+}
+
+/// A flow's id as words, for a run whose service is gone: `uhd-audio` reads "UHD audio".
+fn id_words(id: &str) -> String {
+    const SHORT: [&str; 7] = ["hevc", "av1", "uhd", "hd", "sd", "hdr", "h264"];
+    let words: Vec<String> = id
+        .split(['-', '_', ' '])
+        .filter(|w| !w.is_empty())
+        .enumerate()
+        .map(|(n, word)| {
+            let lower = word.to_ascii_lowercase();
+            if SHORT.contains(&lower.as_str()) {
+                return lower.to_ascii_uppercase();
+            }
+            let mut letters = word.chars();
+            match letters.next() {
+                Some(first) if n == 0 => first.to_uppercase().chain(letters).collect(),
+                _ => word.to_string(),
+            }
+        })
+        .collect();
+    words.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::id_words;
+
+    #[test]
+    fn a_flow_of_a_service_that_is_gone_reads_as_words() {
+        for (id, words) in [
+            ("hevc", "HEVC"),
+            ("uhd-audio", "UHD audio"),
+            ("downscale", "Downscale"),
+            ("dual_audio", "Dual audio"),
+            ("", ""),
+        ] {
+            assert_eq!(id_words(id), words, "{id}");
         }
     }
 }

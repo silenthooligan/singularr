@@ -732,7 +732,7 @@ async fn naming_put(
             subject: &subject,
             actor: &actor,
         },
-        || saved::imported(&in_force.policy, config, None),
+        || saved::imported(&in_force, config, None),
         |m| {
             let mut all = convention::in_force_with(&m.naming, &first);
             if let Some(c) = all.iter_mut().find(|c| c.kind == kind) {

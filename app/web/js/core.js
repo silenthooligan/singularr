@@ -1113,7 +1113,7 @@
   MQ.sectionName = key => (MQ.sectionNumber(key) ? `Media server section ${key}` : 'Media server section');
   /* What a control needs before it can act: the integration of a group, found by the type of its record (or by its
      group, where the record carries one). The order is the one a name is taken in. */
-  const NEED = { manager: ['radarr', 'sonarr'], requests: ['seerr'], downloads: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'], server: MEDIA_SERVERS, processing: ['hush', 'tdarr'], mediaServer: MEDIA_SERVERS };
+  const NEED = { manager: ['radarr', 'sonarr'], requests: ['seerr'], downloads: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'], server: MEDIA_SERVERS, processing: ['tdarr'], mediaServer: MEDIA_SERVERS };
   /** The tooltip of a control that cannot act. needs: 'manager' (kind 'movie' or 'show' picks the manager of that kind;
       without a kind every manager is named), 'requests', 'downloads', 'server', 'mediaServer' or 'processing'. action: the id of the
       act the control sends (grab, search, import, remove). It reads "Needs write access to Radarr" when an integration

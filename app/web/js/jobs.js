@@ -110,7 +110,7 @@
           takeover ||= works === true ? takeoverOf(i) : null;
         }
         if (!takeover) return;
-        /* Both do it: nothing to switch. The guide says what to turn off there. Downloads have two owners by nature. */
+        /* Both do it: nothing to switch. The guide turns it off there. Downloads have two owners by nature. */
         if (doers.some(d => d.by === SELF && !d.trial)) {
           for (const d of doers) if (d.external) { d.guide = takeover.href; if (job.id !== 'queue') { d.attention = true; d.note += ', and so does Singularr'; } }
           takeover = null;

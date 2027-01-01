@@ -72,11 +72,11 @@ Read the screen with a single item, with several similar items, and with informa
 | The server did not answer /activity. | Couldn't load Activity (Retry) |
 | Singularr reads your services and changes nothing on them yet. | Read-only |
 | Nothing is done until a person asks for it. | (removed) |
-| Send stages this file with HUSH. What the flow makes replaces it after the service's own checks. | Replaces the file when processing completes |
+| Send stages this file with this service. What the flow makes replaces it after the service's own checks. | Replaces the file when processing completes |
 | Every event back to 22 Nov, 20:23 is loaded. | Loaded through 22 Nov 20:23 (Load older) |
 | The newest 484 of 985 runs are loaded. | 484 of 985 loaded (Load all) |
 | No library of the worker watches the queue this flow uses, so the file would only wait there. | No worker library for this flow |
-| This title carries the tag hush-keep in its manager, which protects it from processing. | Protected by tag hush-keep |
+| This title carries the tag keep in its manager, which protects it from processing. | Protected by tag keep |
 | Rebuild audio has been waiting 8 d. No worker has a record of this file, so it can never finish. | Stuck 8 d, not in worker queue |
 | The processing service answers | Processing service |
 | Read the whole ledger: 1,019 jobs. | 1,019 runs |

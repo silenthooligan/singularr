@@ -14,12 +14,12 @@
    "created": "2026-11-23T14:55:00Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "hevc",
      "path": "/media/shows/Avatar - The Last Airbender (2024) {tvdb-385925}/Season 01/Avatar - The Last Airbender (2024) - S01E01 - Aang [WEBDL-1080p][EAC3 Atmos 5.1][x264]-Kitsune.mkv",
      "size": 2562033987,
-     "trigger": "hush_rules",
+     "trigger": "bridge_rules",
      "ts": "2026-11-23T14:55:00Z"
     },
     {
@@ -38,14 +38,14 @@
      "ts": "2026-11-23T15:06:13Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "identity_ok",
      "identity": "match",
      "note": "content identity, 1 file(s)",
      "ts": "2026-11-23T15:06:13Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "promoted",
      "identity": "match",
      "promoted": {
@@ -66,7 +66,7 @@
      "ts": "2026-11-23T15:06:15Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "removed",
      "kind": "file",
      "path": "/media/processing/staging/shows/hevc_1080p/Avatar - The Last Airbender (2024) -/Season 01/Avatar - The Last Airbender (2024) - - S01E01 [NF WEB-DL-1080p][Opus 5.1][HEVC HUSH]-[Kitsune].mkv",
@@ -110,19 +110,19 @@
    },
    "staged_output": "/media/processing/staging/shows/hevc_1080p/Avatar - The Last Airbender (2024) -/Season 01/Avatar - The Last Airbender (2024) - - S01E01 [NF WEB-DL-1080p][Opus 5.1][HEVC HUSH]-[Kitsune].mkv",
    "state": "promoted",
-   "trigger": "hush_rules",
+   "trigger": "bridge_rules",
    "updated": "2026-11-23T15:06:15Z"
   },
   {
    "created": "2026-11-23T13:47:00Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "hevc",
      "path": "/media/shows/The Expanse {tvdb-280619}/Season 01/The Expanse (2015) - S01E07 - Windmills [WEBDL-1080p][EAC3 5.1][h264]-playWEB.mkv",
      "size": 2966666220,
-     "trigger": "hush_rules",
+     "trigger": "bridge_rules",
      "ts": "2026-11-23T13:47:00Z"
     },
     {
@@ -141,14 +141,14 @@
      "ts": "2026-11-23T13:54:46Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "identity_ok",
      "identity": "match",
      "note": "content identity, 1 file(s)",
      "ts": "2026-11-23T13:54:46Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "promoted",
      "identity": "match",
      "promoted": {
@@ -169,7 +169,7 @@
      "ts": "2026-11-23T13:54:48Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "removed",
      "kind": "file",
      "path": "/media/processing/staging/shows/hevc_1080p/The Expanse (2015) -/Season 01/The Expanse (2015) - - S01E07 [AMZN WEB-DL-1080p][Opus 5.1][HEVC HUSH]-[SHH].mkv",
@@ -213,19 +213,19 @@
    },
    "staged_output": "/media/processing/staging/shows/hevc_1080p/The Expanse (2015) -/Season 01/The Expanse (2015) - - S01E07 [AMZN WEB-DL-1080p][Opus 5.1][HEVC HUSH]-[SHH].mkv",
    "state": "promoted",
-   "trigger": "hush_rules",
+   "trigger": "bridge_rules",
    "updated": "2026-11-23T13:54:48Z"
   },
   {
    "created": "2026-11-22T12:15:01Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "hevc",
      "path": "/media/movies/Damsel (2024) {tmdb-763215}/Damsel (2024) {imdb-tt13452446} [WEBDL-1080p][EAC3 Atmos 5.1][x264]-FLUX.mkv",
      "size": 6101211908,
-     "trigger": "hush_rules",
+     "trigger": "bridge_rules",
      "ts": "2026-11-22T12:15:01Z"
     },
     {
@@ -244,14 +244,14 @@
      "ts": "2026-11-22T12:34:50Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "identity_ok",
      "identity": "match",
      "note": "content identity, 1 file(s)",
      "ts": "2026-11-22T12:34:52Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "promoted",
      "identity": "match",
      "promoted": {
@@ -308,19 +308,19 @@
    },
    "staged_output": "/media/processing/staging/movies/hevc_1080p/Damsel (2024) {tmdb-763215} [NF WEB-DL-1080p][Opus 5.1][HEVC HUSH]-[FLUX].mkv",
    "state": "promoted",
-   "trigger": "hush_rules",
+   "trigger": "bridge_rules",
    "updated": "2026-11-22T12:34:54Z"
   },
   {
    "created": "2026-11-22T06:27:00Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "encode",
      "path": "/media/movies/Ghosts of Girlfriends Past (2009) {tmdb-12556}/Ghosts of Girlfriends Past (2009) {imdb-tt0821640} [Remux-1080p][TrueHD 5.1][VC1]-FraMeSToR.mkv",
      "size": 16345229977,
-     "trigger": "hush_rules",
+     "trigger": "bridge_rules",
      "ts": "2026-11-22T06:27:01Z"
     },
     {
@@ -339,14 +339,14 @@
      "ts": "2026-11-22T06:48:11Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "identity_ok",
      "identity": "match",
      "note": "content identity, 1 file(s)",
      "ts": "2026-11-22T06:48:13Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "promoted",
      "identity": "match",
      "promoted": {
@@ -403,19 +403,19 @@
    },
    "staged_output": "/media/processing/staging/movies/encode_1080p/Ghosts of Girlfriends Past (2009) {tmdb-12556} [BluRay-1080p][Opus 5.1][HEVC 10bit HUSH]-[SHR].mkv",
    "state": "promoted",
-   "trigger": "hush_rules",
+   "trigger": "bridge_rules",
    "updated": "2026-11-22T06:48:15Z"
   },
   {
    "created": "2026-11-20T18:46:00Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "uhd-audio",
      "path": "/media/4kmovies/The Matrix Reloaded (2003) {tmdb-604}/The Matrix Reloaded (2003) {imdb-tt0234215} {edition-Open Matte} [WEBDL-2160p][DTS 5.1][AV1].mkv",
      "size": 42390678232,
-     "trigger": "hush_rules",
+     "trigger": "bridge_rules",
      "ts": "2026-11-20T18:46:01Z"
     },
     {
@@ -434,14 +434,14 @@
      "ts": "2026-11-20T18:59:47Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "identity_ok",
      "identity": "match",
      "note": "content identity, 1 file(s)",
      "ts": "2026-11-20T18:59:49Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "promoted",
      "identity": "match",
      "promoted": {
@@ -506,19 +506,19 @@
    },
    "staged_output": "/media/processing/staging/movies/encode_4k/The Matrix Reloaded (2003) {tmdb-604} [Open Matte][WEB-DL-2160p][UHD][Opus 5.1][AV1 10bit HUSH]-[SHT].mkv",
    "state": "promoted",
-   "trigger": "hush_rules",
+   "trigger": "bridge_rules",
    "updated": "2026-11-23T04:00:28Z"
   },
   {
    "created": "2026-11-19T13:47:57Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "downscale",
      "path": "/media/4kmovies/War for the Planet of the Apes (2017) {tmdb-281338}/War for the Planet of the Apes (2017) {imdb-tt3450958} [Remux-2160p][HDR10][Opus 7.1][HEVC]-SHR.mkv",
      "size": 38806020795,
-     "trigger": "tag:hush-downscale",
+     "trigger": "tag:bridge-downscale",
      "ts": "2026-11-19T13:47:58Z"
     },
     {
@@ -537,14 +537,14 @@
      "ts": "2026-11-19T14:19:21Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "identity_ok",
      "identity": "match",
      "note": "content identity, 1 file(s)",
      "ts": "2026-11-19T14:19:23Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "promoted",
      "identity": "match",
      "promoted": {
@@ -617,19 +617,19 @@
    },
    "staged_output": "/media/processing/staging/movies/encode_1080p/War for the Planet of the Apes (2017) {tmdb-281338} [BluRay-1080p][HDR10][Opus 7.1][HEVC 10bit HUSH]-[SHR].mkv",
    "state": "promoted",
-   "trigger": "tag:hush-downscale",
+   "trigger": "tag:bridge-downscale",
    "updated": "2026-11-23T04:00:28Z"
   },
   {
    "created": "2026-11-15T00:10:15Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "audio",
      "path": "/media/movies/Kingdom of Heaven (2005) {tmdb-1495}/Kingdom of Heaven (2005) {imdb-tt0320661} {edition-Director's Cut} [Bluray-1080p][DV HDR10][EAC3 Atmos 5.1][x265]-SM737.mkv",
      "size": 9295592609,
-     "trigger": "tag:hush-audio",
+     "trigger": "tag:bridge-audio",
      "ts": "2026-11-15T00:10:24Z"
     }
    ],
@@ -645,14 +645,14 @@
     "size": 9295592609
    },
    "state": "staged",
-   "trigger": "tag:hush-audio",
+   "trigger": "tag:bridge-audio",
    "updated": "2026-11-15T00:10:24Z"
   },
   {
    "created": "2026-11-11T21:47:40Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "hevc",
      "path": "/media/shows/Shoresy {tvdb-409902}/Season 01/Shoresy (2022) - S01E03 - Know Your Role [HDTV-1080p][EAC3 5.1][h264].mkv",
@@ -680,7 +680,7 @@
    "created": "2026-11-11T16:27:54Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "hevc",
      "path": "/media/shows/Shoresy {tvdb-409902}/Season 01/Shoresy (2022) - S01E03 - Know Your Role [HDTV-1080p][EAC3 5.1][h264].mkv",
@@ -689,7 +689,7 @@
      "ts": "2026-11-11T16:27:55Z"
     },
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "superseded",
      "note": "staged again",
      "state": "superseded",
@@ -715,7 +715,7 @@
    "created": "2026-11-11T15:08:53Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "hevc",
      "path": "/media/shows/Darkness - Those Who Kill {tvdb-360369}/Season 04/Darkness - Those Who Kill (2019) - S04E04 - Episode 4 [WEBDL-1080p][EAC3 5.1][h264]-Kitsune.mkv",
@@ -782,12 +782,12 @@
    "created": "2026-11-11T14:36:51Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "hevc",
      "path": "/media/shows/The Lord of the Rings - The Rings of Power {tvdb-367506}/Season 03/The Lord of the Rings - The Rings of Power (2022) - S03E03 - The Secret Fire [WEBDL-1080p][EAC3 Atmos 5.1][h264]-playWEB.mkv",
      "size": 3513543336,
-     "trigger": "hush_rules",
+     "trigger": "bridge_rules",
      "ts": "2026-11-11T14:36:51Z"
     },
     {
@@ -818,19 +818,19 @@
     "size": 3513543336
    },
    "state": "pruned",
-   "trigger": "hush_rules",
+   "trigger": "bridge_rules",
    "updated": "2026-11-13T04:01:27Z"
   },
   {
    "created": "2026-11-11T14:35:41Z",
    "events": [
     {
-     "actor": "hushq",
+     "actor": "bridgeq",
      "event": "staged",
      "mode": "hevc",
      "path": "/media/shows/The Lord of the Rings - The Rings of Power {tvdb-367506}/Season 03/The Lord of the Rings - The Rings of Power (2022) - S03E02 - The Gift of Men [WEBDL-1080p][EAC3 Atmos 5.1][h264]-playWEB.mkv",
      "size": 4244141013,
-     "trigger": "hush_rules",
+     "trigger": "bridge_rules",
      "ts": "2026-11-11T14:35:41Z"
     },
     {
@@ -849,7 +849,7 @@
      "ts": "2026-11-11T14:49:35Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "discarded",
      "path": "/media/processing/staging/shows/hevc_1080p/The Lord of the Rings - The Rings of Power (2022) -/Season 03/The Lord of the Rings - The Rings of Power (2022) - - S03E02 [WEB-DL-1080p][Opus 5.1][HEVC HUSH]-[SHH].mkv",
      "reason": "source_changed: the arr now holds /media/shows/The Lord of the Rings - The Rings of Power {tvdb-367506}/Season 03/The Lord of the Rings - The Rings of Power (2022) - S03E02 - The Gift of Men [WEBDL-1080p][EAC3 Atmos 5.1][h264]-NTb.mkv, not the file this job was staged from (/media/shows/The Lord of the Rings - The Rings of Power {tvdb-367506}/Season 03/The Lord of the Rings - The Rings of Power (2022) - S03E02 - The Gift of Men [WEBDL-1080p][EAC3 Atmos 5.1][h264]-playWEB.mkv)",
@@ -857,7 +857,7 @@
      "ts": "2026-11-11T14:49:35Z"
     },
     {
-     "actor": "hush-api",
+     "actor": "bridge-api",
      "event": "refused",
      "identity": "source_changed",
      "refusal": {
@@ -904,13 +904,13 @@
    },
    "staged_output": "/media/processing/staging/shows/hevc_1080p/The Lord of the Rings - The Rings of Power (2022) -/Season 03/The Lord of the Rings - The Rings of Power (2022) - - S03E02 [WEB-DL-1080p][Opus 5.1][HEVC HUSH]-[SHH].mkv",
    "state": "refused",
-   "trigger": "hush_rules",
+   "trigger": "bridge_rules",
    "updated": "2026-11-13T04:01:27Z"
   }
  ],
  "removals": [
   {
-   "actor": "hush-api",
+   "actor": "bridge-api",
    "event": "removed",
    "job": "20261123T145500Z-57ec91da",
    "kind": "file",
@@ -919,7 +919,7 @@
    "ts": "2026-11-23T15:06:15Z"
   },
   {
-   "actor": "hush-api",
+   "actor": "bridge-api",
    "event": "removed",
    "job": "20261123T134700Z-6b66bd7b",
    "kind": "file",
@@ -928,7 +928,7 @@
    "ts": "2026-11-23T13:54:48Z"
   },
   {
-   "actor": "hush-api",
+   "actor": "bridge-api",
    "event": "removed",
    "job": "20261123T061300Z-f107757c",
    "kind": "file",

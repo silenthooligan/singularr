@@ -50,7 +50,7 @@ pub trait Integrations: Clone + Send + Sync + 'static {
 pub struct IntegrationPanel {
     pub id: String,
     /// `plex`, `radarr`, `sonarr`, the download clients `qbittorrent`,
-    /// `transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `jackett`, `tdarr`, `hush`,
+    /// `transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `jackett`, `tdarr`,
     /// `seerr`, `tautulli`, and the metadata providers `tmdb`, `tvdb`.
     #[serde(rename = "type")]
     pub kind: String,

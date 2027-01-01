@@ -24,43 +24,43 @@ version = "2026-11-23"
 # ----------------------------------------------------------------------------------------------
 
 [[traits]]
-id = "group.hush-shr"
+id = "group.house-shr"
 label = "SHR, the fleet's master encode"
 category = "group"
 why = "SHR is the fleet's own master encode and the final copy of a title."
-arr_formats = ["radarr:HUSH SHR", "sonarr:HUSH SHR"]
+arr_formats = ["radarr:House SHR", "sonarr:House SHR"]
 when = { group = ["SHR"] }
 
 [[traits]]
-id = "group.hush-shk"
+id = "group.house-shk"
 label = "SHK, the fleet's size-first encode"
 category = "group"
 why = "SHK is the fleet's size-first encode for seasons that are deleted once watched, so nothing larger should replace it."
-arr_formats = ["sonarr:HUSH SHK"]
+arr_formats = ["sonarr:House SHK"]
 when = { group = ["SHK"] }
 
 [[traits]]
-id = "group.hush-sht"
+id = "group.house-sht"
 label = "SHT, a fleet conversion held above its source"
 category = "group"
 why = "SHT marks a fleet conversion that would score below the release it was made from, so that release is not grabbed again."
-arr_formats = ["radarr:HUSH SHT", "sonarr:HUSH SHT"]
+arr_formats = ["radarr:House SHT", "sonarr:House SHT"]
 when = { group = ["SHT"] }
 
 [[traits]]
-id = "group.hush-shh"
+id = "group.house-shh"
 label = "SHH, the fleet's HEVC conversion"
 category = "group"
 why = "SHH is the fleet's HEVC conversion of an H.264 release."
-arr_formats = ["radarr:HUSH SHH", "sonarr:HUSH SHH"]
+arr_formats = ["radarr:House SHH", "sonarr:House SHH"]
 when = { group = ["SHH"] }
 
 [[traits]]
-id = "group.hush-sha"
+id = "group.house-sha"
 label = "SHA, the fleet's AV1 conversion"
 category = "group"
 why = "SHA is the fleet's AV1 conversion of a release."
-arr_formats = ["radarr:HUSH SHA", "sonarr:HUSH SHA"]
+arr_formats = ["radarr:House SHA", "sonarr:House SHA"]
 when = { group = ["SHA"] }
 
 # ----------------------------------------------------------------------------------------------
@@ -1130,8 +1130,8 @@ upgrade_step = 75
 cutoff_score = 3000
 
 [lanes.points]
-"group.hush-shr"              = 3000
-"group.hush-sht"              = 2000
+"group.house-shr"              = 3000
+"group.house-sht"              = 2000
 "group.hevk"                  = 1750
 "group.cinephiles"            = 1650
 "group.framestor"             = 1600
@@ -1152,8 +1152,8 @@ cutoff_score = 3000
 "group.kk650"                 = 600
 "group.edge2020"              = 600
 "group.bhdstudio"             = 600
-"group.hush-shh"              = 500
-"group.hush-sha"              = 500
+"group.house-shh"              = 500
+"group.house-sha"              = 500
 "edition.imax"                = 500
 "video.hdr10"                 = 500
 "group.taoe"                  = 400
@@ -1215,11 +1215,11 @@ upgrade_step = 1
 cutoff_score = 3000
 
 [lanes.points]
-"group.hush-shr"                = 3000
-"group.hush-sht"                = 2000
+"group.house-shr"                = 3000
+"group.house-sht"                = 2000
 "group.dirtyhippie"             = 1000
-"group.hush-shh"                = 600
-"group.hush-sha"                = 600
+"group.house-shh"                = 600
+"group.house-sha"                = 600
 "group.triton"                  = 500
 "edition.imax"                  = 500
 "edition.imax-enhanced"         = 500
@@ -1259,16 +1259,16 @@ upgrade_step = 1
 cutoff_score = 3000
 
 [lanes.points]
-"group.hush-shr"                = 3000
-"group.hush-shk"                = 3000
-"group.hush-sht"                = 2000
+"group.house-shr"                = 3000
+"group.house-shk"                = 3000
+"group.house-sht"                = 2000
 "group.sm737"                   = 1500
 "group.qxr"                     = 1500
 "group.afm72"                   = 1500
 "group.d3g"                     = 1000
 "group.web-tier-1.shows"        = 1000
-"group.hush-shh"                = 500
-"group.hush-sha"                = 450
+"group.house-shh"                = 500
+"group.house-sha"                = 450
 "group.utr"                     = 400
 "group.web-tier-2.shows"        = 400
 "group.vyndros"                 = 300
@@ -1311,10 +1311,10 @@ upgrade_step = 1
 cutoff_score = 1000
 
 [lanes.points]
-"group.hush-shr"                = 1000
-"group.hush-sht"                = 900
-"group.hush-shh"                = 400
-"group.hush-sha"                = 400
+"group.house-shr"                = 1000
+"group.house-sht"                = 900
+"group.house-shh"                = 400
+"group.house-sha"                = 400
 "group.remux-tier-1.shows"      = 200
 "group.remux-tier-2.shows"      = 175
 "group.hd-bluray-tier-1"        = 150
@@ -1377,13 +1377,13 @@ tags = ["open-matte"]
 current = { edition = ["Open Matte"], not = { group = ["DirtyHippie", "60fps-DirtyHippie"] } }
 allow = { edition = ["Open Matte"] }
 
-# The hush-keep tag in Radarr and Sonarr. The arrs only stop their own encode rules for it and
+# The house-keep tag in Radarr and Sonarr. The arrs only stop their own encode rules for it and
 # rely on the title being unmonitored. Here the tag itself holds the copy.
 [[protections]]
-id = "hush-keep"
-label = "a title tagged hush-keep is left exactly as it is"
+id = "house-keep"
+label = "a title tagged house-keep is left exactly as it is"
 why = "The owner keeps this copy as it was imported, for example as the source of a lossless audio track."
-tags = ["hush-keep"]
+tags = ["house-keep"]
 
 # The two release profiles with ignored terms are guards, not protections, because they must
 # also stop a first grab: see penalty.odyssey-mockbusters (Radarr profile 4, tag

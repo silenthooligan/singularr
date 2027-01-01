@@ -312,7 +312,7 @@ async fn seed_workspace(pool: &PgPool) {
                      'user:owner@example.com',
                      '[{\"area\": \"processing\", \"actions\": {\"tdarr\": [\"pause\"]}}]');
          INSERT INTO processing_rules (name, enabled, run_on, service, flow, created_by, updated_by)
-             VALUES ('Opus audio', true, 'import', 'hush', 'audio', 'user:o', 'user:o');
+             VALUES ('Opus audio', true, 'import', 'bridge', 'audio', 'user:o', 'user:o');
          INSERT INTO plays (server, kind, title, started_at) VALUES
              ('plex', 'movie', 'First play', now() - interval '2 days'),
              ('plex', 'movie', 'Second play', now() - interval '1 day');
@@ -2321,7 +2321,7 @@ async fn populated_upgrade_and_rollback_keep_the_library_and_saved_policy() {
             subject: "list:recovery",
             actor: "user:fixture",
         },
-        || policy::saved::imported(&ActivePolicy::builtin().policy, &st.config, None),
+        || policy::saved::imported(&ActivePolicy::builtin(), &st.config, None),
         |m| {
             m.lists.push(List {
                 id: "recovery".into(),

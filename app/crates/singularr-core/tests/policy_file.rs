@@ -384,7 +384,7 @@ fn protections() {
         blocked
     );
 
-    // (c) hush-keep: nothing replaces it, not even the library's own master encode.
+    // (c) house-keep: nothing replaces it, not even the library's own master encode.
     let held = parse(
         "Master.and.Commander.The.Far.Side.of.the.World.2003.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-FraMeSToR",
     );
@@ -392,10 +392,10 @@ fn protections() {
         outcome(
             &policy,
             "movies-hd",
-            (&held, &tagged("hush-keep")),
+            (&held, &tagged("house-keep")),
             "Master and Commander (2003) {tmdb-8619} [Remux-1080p][Opus 5.1][HEVC 10bit HUSH]-[SHR].mkv"
         ),
-        (Action::Hold, Some("hush-keep".to_string()))
+        (Action::Hold, Some("house-keep".to_string()))
     );
     // The same pair with no tag: the master encode replaces the remux on score.
     assert_eq!(

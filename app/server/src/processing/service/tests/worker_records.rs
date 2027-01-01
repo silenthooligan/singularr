@@ -456,7 +456,7 @@ async fn a_run_is_working_while_its_worker_runs_a_flow_on_a_copy_of_its_file() {
         let mut job = base.clone();
         job.job_id = job_id.to_string();
         job.queue_path = Some(queue.to_string());
-        Run::listed("hush", &job, Link::default(), at("2026-11-23T10:00:05Z"))
+        Run::listed("bridge", &job, Link::default(), at("2026-11-23T10:00:05Z"))
     };
     let run = staged_at("tron", TRON_QUEUE);
     let worker = worker_service(
@@ -505,7 +505,7 @@ async fn a_run_is_working_while_its_worker_runs_a_flow_on_a_copy_of_its_file() {
     );
     assert_eq!(
         run_of(&busy[0], &open, &files).map(|r| r.id.as_str()),
-        Some("hush:tron")
+        Some("bridge:tron")
     );
     // The filters by state know the run by the path it waits at.
     let live = Live {

@@ -900,7 +900,7 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    // Eleven for Radarr, six for Sonarr, two for qBittorrent and a request for Seerr.
+    // Eleven for Radarr, six for Sonarr, two for qBittorrent and two for Seerr.
     for action in ["delete-file", "mark-failed", "manage-folders"] {
         assert!(recorded.contains(&("radarr".to_owned(), action.to_owned())));
         assert!(!book.allows("radarr", action));
@@ -911,7 +911,8 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     assert!(recorded.contains(&("radarr".to_owned(), "import-edit".to_owned())));
     assert!(!book.allows("radarr", "import-edit"));
     assert!(recorded.contains(&("seerr".to_owned(), "request".to_owned())));
-    assert_eq!(recorded.len(), 20, "{recorded:?}");
+    assert!(recorded.contains(&("seerr".to_owned(), "pause-requests".to_owned())));
+    assert_eq!(recorded.len(), 21, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -944,11 +945,11 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let journal = Journal::new();
     let recorded = Recorded::new();
     let out = outbound(recorded.clone());
-    let services = [("HUSH_URL", HUSH), ("TDARR_URL", TDARR)];
+    let services = [("BRIDGE_URL", BRIDGE), ("TDARR_URL", TDARR)];
     let st = state_over(&t.pool, journal.clone(), &services, &out);
     let app = routes::router(st.clone());
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
-    let stage = format!("{HUSH}/stage");
+    let stage = format!("{BRIDGE}/stage");
     let may_stage = |out: &Outbound| out.allowlist().check(Method::Post, &stage).is_ok();
     let integration = |ws: &serde_json::Value, id: &str| {
         ws["integrations"]
@@ -991,7 +992,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         (&ws["mode"], &ws["acting"]),
         (&json!("observe"), &json!([]))
     );
-    let bridge = integration(&ws, "hush");
+    let bridge = integration(&ws, "bridge");
     assert_eq!(
         (
             &bridge["access"],
@@ -1042,7 +1043,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         assert_eq!(panel["accessSource"], "default", "{panel}");
         assert_eq!(
             panel["actions"],
-            if panel["id"] == "hush" {
+            if panel["id"] == "bridge" {
                 send.clone()
             } else if panel["id"] == "tdarr" {
                 worker["actions"].clone()
@@ -1051,7 +1052,8 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
             } else if panel["id"] == "sonarr" {
                 sonarr_actions.clone()
             } else if panel["id"] == "seerr" {
-                json!([{"id":"request","label":"Submit a movie or whole seasons for the requester","access":"read"}])
+                json!([{"id":"request","label":"Submit a movie or whole seasons for the requester","access":"read"},
+                    {"id":"pause-requests","label":"Turn asking there off and on","access":"read"}])
             } else if panel["id"] == "qbittorrent" {
                 json!([
                     {"id": "grab", "label": "Add a release", "access": "read"},
@@ -1071,12 +1073,12 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
             .find(|f| f["key"] == key)
             .cloned()
     };
-    let one = get_ok(&app, "/api/v1/integrations/hush").await;
+    let one = get_ok(&app, "/api/v1/integrations/bridge").await;
     assert_eq!(
         (&one["access"], &one["accessSource"]),
         (&json!("read"), &json!("default"))
     );
-    let access = field(&one, "integrations.hush.access").expect("the bridge has an access field");
+    let access = field(&one, "integrations.bridge.access").expect("the bridge has an access field");
     assert_eq!(
         (
             &access["value"],
@@ -1128,14 +1130,14 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let (status, _, refused) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &[("authorization", bearer.as_str())],
         Some(act),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     assert_eq!(refused["code"], "singularr.forbidden");
-    let (status, _, _) = call(&app, "PATCH", "/api/v1/integrations/hush", &[], Some(act)).await;
+    let (status, _, _) = call(&app, "PATCH", "/api/v1/integrations/bridge", &[], Some(act)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // What cannot be asked for: an integration that is not there, a type without an action
     // (a metadata provider), a word that is neither, a field that is not
@@ -1144,16 +1146,16 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         ("/api/v1/integrations/nothing", act, StatusCode::NOT_FOUND),
         ("/api/v1/integrations/tmdb", act, StatusCode::BAD_REQUEST),
         (
-            "/api/v1/integrations/hush",
+            "/api/v1/integrations/bridge",
             r#"{"access": "write"}"#,
             StatusCode::BAD_REQUEST,
         ),
         (
-            "/api/v1/integrations/hush",
+            "/api/v1/integrations/bridge",
             r#"{"access": "act", "name": "Bridge"}"#,
             StatusCode::BAD_REQUEST,
         ),
-        ("/api/v1/integrations/hush", "{}", StatusCode::BAD_REQUEST),
+        ("/api/v1/integrations/bridge", "{}", StatusCode::BAD_REQUEST),
     ] {
         let (status, content_type, problem) = call(&app, "PATCH", path, &session, Some(body)).await;
         assert_eq!(status, expected, "{path} {body}: {problem}");
@@ -1189,7 +1191,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let (status, _, allowed) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &session,
         Some(act),
     )
@@ -1197,14 +1199,14 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     assert_eq!(status, StatusCode::OK, "{allowed}");
     assert_eq!(
         (&allowed["id"], &allowed["access"], &allowed["accessSource"]),
-        (&json!("hush"), &json!("act"), &json!("saved"))
+        (&json!("bridge"), &json!("act"), &json!("saved"))
     );
     assert_eq!(
         allowed["actions"],
         json!([{"id": "send", "label": "Send a file to a flow", "access": "act"}])
     );
     assert_eq!(allowed["writes"], json!(["Send a file to a flow"]));
-    let access = field(&allowed, "integrations.hush.access").unwrap();
+    let access = field(&allowed, "integrations.bridge.access").unwrap();
     assert_eq!(
         (&access["value"], &access["source"], &access["editable"]),
         (&json!("act"), &json!("saved"), &json!(true))
@@ -1212,7 +1214,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     assert!(may_stage(&out), "the act passes with the next call");
     // Acting never turns a host into a free one, and one integration's access is its own.
     for (method, url) in [
-        (Method::Post, format!("{HUSH}/strip-subs")),
+        (Method::Post, format!("{BRIDGE}/strip-subs")),
         (Method::Delete, stage.clone()),
         (Method::Post, format!("{TDARR}/stage")),
         (Method::Post, format!("{RADARR}/api/v3/command")),
@@ -1226,9 +1228,9 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let ws = get_ok(&app, "/api/v1/workspace").await;
     assert_eq!(
         (&ws["mode"], &ws["acting"]),
-        (&json!("act"), &json!([{"id": "hush", "name": "HUSH"}]))
+        (&json!("act"), &json!([{"id": "bridge", "name": "Bridge"}]))
     );
-    assert_eq!(integration(&ws, "hush")["access"], "act");
+    assert_eq!(integration(&ws, "bridge")["access"], "act");
     assert_eq!(integration(&ws, "tdarr")["access"], "read");
     assert_eq!(get_ok(&app, "/api/v1/system").await["mode"], "act");
     // The journal has the change, in the owner's name, about the integration.
@@ -1253,13 +1255,13 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     );
     assert_eq!(
         changes[0]["subject"],
-        json!({"type": "integration", "id": "hush", "label": "HUSH"})
+        json!({"type": "integration", "id": "bridge", "label": "Bridge"})
     );
     assert_eq!(
         changes[0]["body"],
         json!({
-            "integration": "hush",
-            "name": "HUSH",
+            "integration": "bridge",
+            "name": "Bridge",
             "action": "send",
             "label": "Send a file to a flow",
             "from": "read",
@@ -1270,7 +1272,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let (status, _, same) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &session,
         Some(act),
     )
@@ -1282,7 +1284,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let (status, _, back) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &session,
         Some(r#"{"access": "read"}"#),
     )
@@ -1309,7 +1311,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let (status, _, _) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &session,
         Some(act),
     )
@@ -1320,7 +1322,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     assert!(!may_stage(&restarted), "nothing saved is known yet");
     assert_eq!(st.engines.access.load(&t.pool).await.unwrap(), 1);
     assert!(may_stage(&restarted));
-    let saved = st.engines.access.of("hush");
+    let saved = st.engines.access.of("bridge");
     assert_eq!(
         (saved.access.as_str(), saved.source, saved.editable()),
         ("act", "saved", true)
@@ -1333,26 +1335,30 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let st = state_over(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH), ("HUSH_ACCESS", "read")],
+        &[("BRIDGE_URL", BRIDGE), ("BRIDGE_ACCESS", "read")],
         &pinned,
     );
     st.engines.access.load(&t.pool).await.unwrap();
     assert!(!may_stage(&pinned), "the saved `act` does not win");
     let app = routes::router(st.clone());
-    let one = get_ok(&app, "/api/v1/integrations/hush").await;
+    let one = get_ok(&app, "/api/v1/integrations/bridge").await;
     assert_eq!(
         (&one["access"], &one["accessSource"]),
         (&json!("read"), &json!("environment"))
     );
-    let access = field(&one, "integrations.hush.access").unwrap();
+    let access = field(&one, "integrations.bridge.access").unwrap();
     assert_eq!(
         (&access["source"], &access["env"], &access["editable"]),
-        (&json!("environment"), &json!("HUSH_ACCESS"), &json!(false))
+        (
+            &json!("environment"),
+            &json!("BRIDGE_ACCESS"),
+            &json!(false)
+        )
     );
     let (status, content_type, fixed) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &session,
         Some(act),
     )
@@ -1362,7 +1368,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     assert_eq!(fixed["code"], "singularr.conflict");
     assert_eq!(
         fixed["detail"],
-        "Access to HUSH is set by HUSH_ACCESS in the environment."
+        "Access to Bridge is set by BRIDGE_ACCESS in the environment."
     );
     assert!(!may_stage(&pinned));
     assert_eq!(get_ok(&app, "/api/v1/workspace").await["mode"], "observe");
@@ -1371,18 +1377,18 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let st = state_over(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH), ("HUSH_ACCESS", "act")],
+        &[("BRIDGE_URL", BRIDGE), ("BRIDGE_ACCESS", "act")],
         &pinned,
     );
     assert!(may_stage(&pinned));
     let app = routes::router(st.clone());
     let ws = get_ok(&app, "/api/v1/workspace").await;
     assert_eq!(ws["mode"], "act");
-    assert_eq!(integration(&ws, "hush")["accessSource"], "environment");
+    assert_eq!(integration(&ws, "bridge")["accessSource"], "environment");
     let (status, _, _) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &session,
         Some(r#"{"access": "read"}"#),
     )
@@ -1405,7 +1411,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let again = outbound(recorded.clone());
     let st = state_over(&t.pool, journal.clone(), &services, &again);
     assert_eq!(st.engines.access.load(&t.pool).await.unwrap(), 0);
-    assert_eq!(st.engines.access.of("hush").source, "default");
+    assert_eq!(st.engines.access.of("bridge").source, "default");
     assert!(!may_stage(&again));
     // No call left for a service in all of this.
     assert!(recorded.seen.lock().unwrap().is_empty());

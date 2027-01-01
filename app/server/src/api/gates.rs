@@ -894,6 +894,8 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/takeovers/{id}/pause"),
     ("post", "/takeovers/{id}/profiles"),
     ("post", "/takeovers/{id}/resume"),
+    ("get", "/takeovers/{id}/scores"),
+    ("get", "/takeovers/{id}/work"),
     ("get", "/manager-connections/{id}"),
     ("put", "/manager-connections/{id}"),
     ("get", "/service-connections/{id}"),
@@ -1418,7 +1420,7 @@ fn owner_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit.".to_string();
     }
     if path.starts_with("/takeovers") && OWNER_ONLY.contains(&(method, path)) {
-        return "**Grant:** the owner alone. Pause and resume require the service's pause-search action."
+        return "**Grant:** the owner alone. Pause and resume require the service's own permission for it: pause-search, pause-work or pause-requests."
             .to_string();
     }
     if path == "/manager-connections/{id}" && OWNER_ONLY.contains(&(method, path)) {

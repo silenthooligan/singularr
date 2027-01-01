@@ -684,7 +684,6 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | qBittorrent, Transmission, Deluge | `remove-download` Remove a download Singularr added, with its files. Only the owner or the environment can allow it. |
 | Radarr | `edit` Change a movie's profile and folder. `manage-folders` Register an existing root, or with `edit` change the next destination of one missing movie. `import-edit`, `delete-file` and `mark-failed` control the import actions above. |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
-| The processing bridge (type `hush`) | `send` Send a file to a flow |
 | OpenSubtitles.com (id `opensubtitles`) | `download-subtitles` Download subtitles within the account's daily allowance. Only the owner or the environment can allow it. |
 | Whisper (id `whisper`) | `make-subtitles` Make subtitles from a video's sound. Only the owner or the environment can allow it. |
 | The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `replace-processed`, `rename-files`, `delete-files`, `move-folders`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, processed files, changes to library files, subtitles and recording outputs as described above. |
@@ -724,7 +723,7 @@ portal_url = "https://requests.example.org"
 [[integration]]
 id = "radarr-4k"             # a-z, 0-9 and -, unique; also the id of its library
 type = "radarr"              # plex, radarr, sonarr, qbittorrent, transmission,
-                             # deluge, sabnzbd, nzbget, prowlarr, tdarr, hush, seerr, tautulli,
+                             # deluge, sabnzbd, nzbget, prowlarr, tdarr, seerr, tautulli,
                              # bazarr, maintainerr, cleanuparr
 name = "Radarr 4K"
 url = "http://radarr-4k:7878"

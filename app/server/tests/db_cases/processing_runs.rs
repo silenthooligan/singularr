@@ -26,14 +26,14 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     let avatar = title_with_tvdb(&t.pool, 385925).await;
 
     // The two services answer as they were recorded.
-    let ledger = fixture("hush_history.json");
+    let ledger = fixture("bridge_history.json");
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/health"),
+        &format!("{BRIDGE}/health"),
         200,
-        &fixture("hush_health.json"),
+        &fixture("bridge_health.json"),
     );
-    recorded.answer(Method::Get, &format!("{HUSH}/history.json"), 200, &ledger);
+    recorded.answer(Method::Get, &format!("{BRIDGE}/history.json"), 200, &ledger);
     recorded.answer(
         Method::Get,
         &format!("{TDARR}/api/v2/status"),
@@ -70,7 +70,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         &t.pool,
         journal.clone(),
         &[
-            ("HUSH_URL", HUSH),
+            ("BRIDGE_URL", BRIDGE),
             ("TDARR_URL", TDARR),
             ("RADARR_API_KEY", "test-key"),
             ("SONARR_API_KEY", "test-key"),
@@ -78,7 +78,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         ],
         recorded.clone(),
     );
-    let bridge = st.engines.processor("hush").unwrap().clone();
+    let bridge = st.engines.processor("bridge").unwrap().clone();
     let worker = st.engines.processor("tdarr").unwrap().clone();
 
     // The first pass of a process reads the whole ledger: every job becomes a run, linked to
@@ -108,13 +108,13 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     );
     assert_eq!(first.ok.version, None);
     st.engines
-        .report(&t.pool, &journal, "hush", processing::PASS, Ok(first.ok))
+        .report(&t.pool, &journal, "bridge", processing::PASS, Ok(first.ok))
         .await
         .unwrap();
     let run = |job: &'static str| {
         let pool = t.pool.clone();
         async move {
-            processing_store::one(&pool, &format!("hush:{job}"))
+            processing_store::one(&pool, &format!("bridge:{job}"))
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!("{job} is stored"))
@@ -205,7 +205,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     // of an address wins: the whole ledger, and what the short read is answered with.
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/history.json"),
+        &format!("{BRIDGE}/history.json"),
         200,
         &moved.to_string(),
     );
@@ -216,7 +216,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     };
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/history.json?limit=60"),
+        &format!("{BRIDGE}/history.json?limit=60"),
         200,
         &newest(5),
     );
@@ -249,7 +249,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     // A job the service no longer lists stays: the table is the history.
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/history.json?limit=60"),
+        &format!("{BRIDGE}/history.json?limit=60"),
         200,
         &newest(2),
     );
@@ -260,7 +260,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     for part in ["", "?limit=60"] {
         recorded.answer(
             Method::Get,
-            &format!("{HUSH}/history.json{part}"),
+            &format!("{BRIDGE}/history.json{part}"),
             200,
             &ledger,
         );
@@ -348,15 +348,15 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         .unwrap();
     // A service that does not answer fails its pass and nothing is lost. A whole read that
     // failed is made again by the next pass.
-    recorded.answer(Method::Get, &format!("{HUSH}/health"), 503, "");
+    recorded.answer(Method::Get, &format!("{BRIDGE}/health"), 503, "");
     let due = late + processing::WHOLE_READ_EVERY;
     let failed = reader.pass(&t.pool, due).await.unwrap_err();
     assert!(failed.contains("503"), "{failed}");
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/health"),
+        &format!("{BRIDGE}/health"),
         200,
-        &fixture("hush_health.json"),
+        &fixture("bridge_health.json"),
     );
     let retried = reader.pass(&t.pool, due + minute).await.unwrap();
     assert_eq!(read(&retried), (processing::Read::Whole, 12, 0, 0));
@@ -540,7 +540,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         integration: Some(integration.to_string()),
         ..RunFilter::default()
     };
-    assert_eq!((by(of("hush")).await, by(of("tdarr")).await), (12, 0));
+    assert_eq!((by(of("bridge")).await, by(of("tdarr")).await), (12, 0));
     let linked_to = |titles: Vec<i64>| RunFilter {
         titles: Some(titles),
         ..RunFilter::default()
@@ -611,7 +611,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(
         services[0],
         json!({
-            "id": "hush", "type": "hush", "name": "HUSH", "role": "bridge", "state": "ok",
+            "id": "bridge", "type": "bridge", "name": "Bridge", "role": "bridge", "state": "ok",
             "detail": "Ledger on, tag watcher running", "version": null,
             "lastSync": services[0]["lastSync"],
             "facts": {
@@ -650,9 +650,9 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(
         worker_libraries[4],
         json!({
-            "id": "HushMovHEVC_1080", "name": "Movies - HUSH HEVC 1080p",
+            "id": "BridgeMovHEVC_1080", "name": "Movies - Bridge HEVC 1080p",
             "folder": "/media/processing/queue/movies/hevc_1080p",
-            "flow": {"id": "hush_movie_hevc_1080_v1", "name": "HUSH Movie HEVC 1080p (SHH)"},
+            "flow": {"id": "bridge_movie_hevc_1080_v1", "name": "Bridge Movie HEVC 1080p (SHH)"},
             "priority": 15, "held": false, "watching": true, "transcodes": 108,
             "savedBytes": 224_777_461_416_i64
         })
@@ -663,7 +663,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(
         (&worker_flows[1]["id"], &worker_flows[1]["steps"]),
         (
-            &json!("hush_movie_hevc_1080_v1"),
+            &json!("bridge_movie_hevc_1080_v1"),
             &json!([
                 "Input",
                 "Check File Size (Skip tiny samples)",
@@ -708,7 +708,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         flows[0],
         json!({
             "id": "hevc", "label": "Convert to HEVC", "about": "Re-encodes the video to HEVC",
-            "service": "hush", "tag": "hush-hevc", "modes": ["hevc"],
+            "service": "bridge", "tag": "bridge-hevc", "modes": ["hevc"],
             "needs": {"notCodec": ["HEVC", "AV1"]}, "runs": 8, "imported": 3,
             "lastRun": "2026-11-23T14:55:00Z", "savedPercent": 26.5, "medianSeconds": 675
         })
@@ -717,7 +717,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         flows[3],
         json!({
             "id": "audio", "label": "Rebuild audio", "about": "Rebuilds the audio tracks",
-            "service": "hush", "tag": "hush-audio", "modes": ["audio", "uhd-audio"],
+            "service": "bridge", "tag": "bridge-audio", "modes": ["audio", "uhd-audio"],
             "runs": 2, "imported": 1, "lastRun": "2026-11-20T18:46:00Z",
             "savedPercent": 1.2, "medianSeconds": 831
         }),
@@ -741,7 +741,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     let open = page["open"].as_array().unwrap();
     assert_eq!(open.len(), 2);
     let waiting = &open[0];
-    assert_eq!(waiting["id"], "hush:20261111T214740Z-e90af04d");
+    assert_eq!(waiting["id"], "bridge:20261111T214740Z-e90af04d");
     assert_eq!(
         (&waiting["state"], &waiting["stuck"], &waiting["title"]),
         (&json!("staged"), &json!(true), &json!(null))
@@ -763,8 +763,8 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         waiting["inWorker"],
         json!({
             "service": "tdarr",
-            "library": {"id": "HushShowHEVC_1080", "name": "TV - HUSH HEVC 1080p"},
-            "flow": {"id": "hush_tv_hevc_1080_v1", "name": "HUSH TV HEVC 1080p (SHH)"},
+            "library": {"id": "BridgeShowHEVC_1080", "name": "TV - Bridge HEVC 1080p"},
+            "flow": {"id": "bridge_tv_hevc_1080_v1", "name": "Bridge TV HEVC 1080p (SHH)"},
             "state": "absent", "words": null,
             "checkedAt": waiting["inWorker"]["checkedAt"]
         })
@@ -784,7 +784,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     );
     assert_eq!(
         staged["trigger"],
-        json!({"kind": "tag", "label": "Tag hush-audio", "raw": "tag:hush-audio"})
+        json!({"kind": "tag", "label": "Tag bridge-audio", "raw": "tag:bridge-audio"})
     );
     for absent in [
         "output", "result", "saved", "finished", "took", "worker", "detail", "episode",
@@ -802,9 +802,9 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
             &staged["inWorker"]["words"]
         ),
         (
-            &json!({"id": "DRItYe5ns", "name": "Movies - HUSH 1080p Audio"}),
+            &json!({"id": "DRItYe5ns", "name": "Movies - Bridge 1080p Audio"}),
             &json!({
-                "id": "hush_pipeline_movie_1080_master_v1", "name": "HUSH Movie 1080p Master"
+                "id": "bridge_pipeline_movie_1080_master_v1", "name": "Bridge Movie 1080p Master"
             }),
             &json!("queued"),
             &json!("Queued")
@@ -840,9 +840,9 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(
         recent[0],
         json!({
-            "id": "hush:20261123T145500Z-57ec91da", "service": "hush", "trial": false,
+            "id": "bridge:20261123T145500Z-57ec91da", "service": "bridge", "trial": false,
             "flow": "hevc", "flowLabel": "Convert to HEVC",
-            "trigger": {"kind": "rule", "label": "Import rule", "raw": "hush_rules"},
+            "trigger": {"kind": "rule", "label": "Import rule", "raw": "bridge_rules"},
             "state": "imported",
             "at": "2026-11-23T14:55:00Z", "updated": "2026-11-23T15:06:15Z",
             "finished": "2026-11-23T15:06:15Z", "took": 675,
@@ -871,20 +871,20 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
             "stuck": false,
             "worker": null,
             "events": [
-                {"at": "2026-11-23T14:55:00Z", "event": "staged", "actor": "hushq", "note": null},
+                {"at": "2026-11-23T14:55:00Z", "event": "staged", "actor": "bridgeq", "note": null},
                 {"at": "2026-11-23T15:06:13Z", "event": "output_staged",
                  "actor": "sonarr-finalizer", "note": null},
-                {"at": "2026-11-23T15:06:13Z", "event": "identity_ok", "actor": "hush-api",
+                {"at": "2026-11-23T15:06:13Z", "event": "identity_ok", "actor": "bridge-api",
                  "note": "content identity, 1 file(s)"},
-                {"at": "2026-11-23T15:06:15Z", "event": "promoted", "actor": "hush-api",
+                {"at": "2026-11-23T15:06:15Z", "event": "promoted", "actor": "bridge-api",
                  "note": null},
-                {"at": "2026-11-23T15:06:15Z", "event": "removed", "actor": "hush-api",
+                {"at": "2026-11-23T15:06:15Z", "event": "removed", "actor": "bridge-api",
                  "note": "import confirmed"}
             ],
             "inWorker": {
                 "service": "tdarr",
-                "library": {"id": "HushShowHEVC_1080", "name": "TV - HUSH HEVC 1080p"},
-                "flow": {"id": "hush_tv_hevc_1080_v1", "name": "HUSH TV HEVC 1080p (SHH)"},
+                "library": {"id": "BridgeShowHEVC_1080", "name": "TV - Bridge HEVC 1080p"},
+                "flow": {"id": "bridge_tv_hevc_1080_v1", "name": "Bridge TV HEVC 1080p (SHH)"},
                 "state": null, "words": null, "checkedAt": null
             },
             "stuckWhy": null
@@ -958,10 +958,10 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(total("?flow=audio").await, 2);
     assert_eq!(total("?flow=uhd-audio").await, 1);
     assert_eq!(total("?flow=hevc").await, 8);
-    assert_eq!(total("?flow=encode&service=hush").await, 1);
+    assert_eq!(total("?flow=encode&service=bridge").await, 1);
     assert_eq!(total("?flow=audio&state=open").await, 1);
     assert_eq!(total("?flow=shrink").await, 0);
-    assert_eq!(total("?service=hush").await, 12);
+    assert_eq!(total("?service=bridge").await, 12);
     assert_eq!(total("?service=tdarr").await, 0);
     assert_eq!(total("?title=movie-763215").await, 1);
     assert_eq!(total("?title=show-82452").await, 1);
@@ -994,7 +994,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     // One run, with the job exactly as the service gave it.
     let one = get_ok(
         &app,
-        "/api/v1/processing/runs/hush:20261122T121501Z-52c0381d",
+        "/api/v1/processing/runs/bridge:20261122T121501Z-52c0381d",
     )
     .await;
     assert_eq!(one["title"]["id"], "movie-763215");
@@ -1021,7 +1021,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     let listed_run = runs.iter().find(|r| r["id"] == one["id"]).unwrap();
     assert_eq!(
         listed_run["inWorker"]["flow"],
-        json!({"id": "hush_movie_hevc_1080_v1", "name": "HUSH Movie HEVC 1080p (SHH)"})
+        json!({"id": "bridge_movie_hevc_1080_v1", "name": "Bridge Movie HEVC 1080p (SHH)"})
     );
     let flow = &one["inWorker"]["flow"];
     assert_eq!(keys(flow), ["about", "id", "name", "steps"]);
@@ -1042,14 +1042,14 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     );
     let encoded = get_ok(
         &app,
-        "/api/v1/processing/runs/hush%3A20261122T121501Z-52c0381d",
+        "/api/v1/processing/runs/bridge%3A20261122T121501Z-52c0381d",
     )
     .await;
     assert_eq!(encoded["id"], one["id"]);
     let (status, content_type, body) = call(
         &app,
         "GET",
-        "/api/v1/processing/runs/hush:nothing",
+        "/api/v1/processing/runs/bridge:nothing",
         &session,
         None,
     )
@@ -1116,7 +1116,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(held[0]["fileName"], DAMSEL_FILE);
     assert_eq!(
         held[0]["processing"],
-        json!({"state": "processed", "run": "hush:20261122T121501Z-52c0381d"})
+        json!({"state": "processed", "run": "bridge:20261122T121501Z-52c0381d"})
     );
     // A movie whose file an open run was staged from: the file is being processed.
     let in_a_queue = get_ok(&app, "/api/v1/metadata/titles/movie/1495").await;
@@ -1136,7 +1136,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(held[0]["fileName"], KINGDOM_FILE);
     assert_eq!(
         held[0]["processing"],
-        json!({"state": "processing", "run": "hush:20261115T001015Z-cb34e7ec"})
+        json!({"state": "processing", "run": "bridge:20261115T001015Z-cb34e7ec"})
     );
     // A show: its runs name their episodes, and a season's episode carries the mark on its
     // file.
@@ -1157,7 +1157,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     );
     assert_eq!(
         first["file"]["processing"],
-        json!({"state": "processed", "run": "hush:20261123T145500Z-57ec91da"})
+        json!({"state": "processed", "run": "bridge:20261123T145500Z-57ec91da"})
     );
     let (copy_id, manager): (i64, String) = sqlx::query_as(
         "SELECT id, engine FROM copies WHERE engine = 'sonarr' AND engine_file_id = 34462",
@@ -1190,7 +1190,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
             .cloned()
             .unwrap_or_else(|| panic!("{id} is listed"))
     };
-    let bridge_panel = panel("hush");
+    let bridge_panel = panel("bridge");
     assert_eq!(
         (
             &bridge_panel["type"],
@@ -1199,7 +1199,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
             &bridge_panel["configured"]
         ),
         (
-            &json!("hush"),
+            &json!("bridge"),
             &json!("processing"),
             &json!("ok"),
             &json!(true)
@@ -1218,7 +1218,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         (&worker_panel["group"], &worker_panel["detail"]),
         (&json!("processing"), &json!("1 node, 0 busy"))
     );
-    let bridge_page = get_ok(&app, "/api/v1/integrations/hush").await;
+    let bridge_page = get_ok(&app, "/api/v1/integrations/bridge").await;
     let fields: Vec<&str> = bridge_page["settings"]
         .as_array()
         .unwrap()
@@ -1228,11 +1228,11 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(
         fields,
         vec![
-            "integrations.hush.name",
-            "integrations.hush.address",
-            "integrations.hush.apiKey",
-            "integrations.hush.syncEvery",
-            "integrations.hush.access"
+            "integrations.bridge.name",
+            "integrations.bridge.address",
+            "integrations.bridge.apiKey",
+            "integrations.bridge.syncEvery",
+            "integrations.bridge.access"
         ]
     );
     let system = get_ok(&app, "/api/v1/system").await;
@@ -1245,10 +1245,10 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
             .cloned()
     };
     assert_eq!(
-        check("processing-hush"),
+        check("processing-bridge"),
         Some(json!({
-            "id": "processing-hush", "label": "Processing service",
-            "state": "ok", "detail": "HUSH: 12 runs, 2 open"
+            "id": "processing-bridge", "label": "Processing service",
+            "state": "ok", "detail": "Bridge: 12 runs, 2 open"
         }))
     );
     assert_eq!(
@@ -1260,7 +1260,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     );
     let together = check("integrations").unwrap();
     assert!(
-        !together["detail"].as_str().unwrap().contains("HUSH"),
+        !together["detail"].as_str().unwrap().contains("Bridge"),
         "a processing service is said by its own check: {together}"
     );
     let ws = get_ok(&app, "/api/v1/workspace").await;
@@ -1272,7 +1272,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         .map(|i| (i["id"].as_str().unwrap(), i["state"].as_str().unwrap()))
         .collect();
     in_workspace.sort_unstable();
-    assert_eq!(in_workspace, vec![("hush", "ok"), ("tdarr", "ok")]);
+    assert_eq!(in_workspace, vec![("bridge", "ok"), ("tdarr", "ok")]);
     // The two staged runs started days ago and no worker is on them: both are in the bell,
     // the newer first, each named by its title or, with no title, by its file.
     let bell: Vec<&serde_json::Value> = ws["attention"]
@@ -1290,7 +1290,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
             &bell[0]["since"]
         ),
         (
-            &json!("hush:20261115T001015Z-cb34e7ec"),
+            &json!("bridge:20261115T001015Z-cb34e7ec"),
             &json!("Kingdom of Heaven"),
             &json!("warn"),
             &staged["at"]
@@ -1305,7 +1305,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(
         (&bell[1]["id"], &bell[1]["title"]),
         (
-            &json!("hush:20261111T214740Z-e90af04d"),
+            &json!("bridge:20261111T214740Z-e90af04d"),
             &json!("Shoresy (2022) - S01E03 - Know Your Role [HDTV-1080p][EAC3 5.1][h264].mkv")
         )
     );
@@ -1361,7 +1361,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     );
     // What the services say is kept a few seconds, so a state of its own asks them again.
     let env = [
-        ("HUSH_URL", HUSH),
+        ("BRIDGE_URL", BRIDGE),
         ("TDARR_URL", TDARR),
         ("RADARR_API_KEY", "test-key"),
         ("SONARR_API_KEY", "test-key"),
@@ -1374,7 +1374,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         json!([{
             "service": "tdarr", "node": "Tdarr-Node-5090", "file": queue, "percent": 43.2,
             "fps": 58.0, "eta": "0:12:00", "status": "Processing", "kind": "transcodegpu",
-            "startedAt": "2026-11-23T15:01:00Z", "run": "hush:20261115T001015Z-cb34e7ec"
+            "startedAt": "2026-11-23T15:01:00Z", "run": "bridge:20261115T001015Z-cb34e7ec"
         }])
     );
     assert_eq!(page["services"][1]["detail"], "1 node, 1 busy");
@@ -1436,7 +1436,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(listed["runs"][0]["worker"], on_it);
     let one = get_ok(
         &busy,
-        "/api/v1/processing/runs/hush:20261115T001015Z-cb34e7ec",
+        "/api/v1/processing/runs/bridge:20261115T001015Z-cb34e7ec",
     )
     .await;
     assert_eq!((&one["state"], &one["worker"]), (&json!("working"), &on_it));
@@ -1557,7 +1557,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     // failure is weeks old, so the table is told it closed an hour ago.
     sqlx::query(
         "UPDATE processing_runs SET finished_at = now() - interval '1 hour'
-         WHERE id = 'hush:20261111T150853Z-4cec4841'",
+         WHERE id = 'bridge:20261111T150853Z-4cec4841'",
     )
     .execute(&t.pool)
     .await
@@ -1570,7 +1570,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         .find(|a| a["kind"] == "processing" && a["tone"] == "bad")
         .cloned()
         .unwrap_or_else(|| panic!("{ws}"));
-    assert_eq!(failed_lately["id"], "hush:20261111T150853Z-4cec4841");
+    assert_eq!(failed_lately["id"], "bridge:20261111T150853Z-4cec4841");
     assert_eq!(
         failed_lately["detail"],
         "Failed: import not confirmed; the output stays in staging"

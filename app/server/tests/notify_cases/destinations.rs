@@ -444,10 +444,10 @@ async fn an_address_is_judged_by_what_it_resolves_to() {
     s.recorded.resolves("loopback.example.net", &["127.0.0.1"]);
     s.recorded
         .resolves("metadata.example.net", &["169.254.169.254"]);
-    s.recorded.resolves("hush.example.net", &["10.0.0.60"]);
+    s.recorded.resolves("bridge.example.net", &["10.0.0.60"]);
     // With its closing dot the name is another to the resolver; here it answers alike, as DNS
     // does where no search list applies.
-    s.recorded.resolves("hush.example.net.", &["10.0.0.60"]);
+    s.recorded.resolves("bridge.example.net.", &["10.0.0.60"]);
     s.recorded
         .resolves("mixed.example.net", &["203.0.113.9", "::1"]);
     s.recorded.resolves("lan.example.net", &["10.0.0.61"]);
@@ -490,10 +490,18 @@ async fn an_address_is_judged_by_what_it_resolves_to() {
             "http://[::ffff:10.0.0.60]:8787/hook",
             INTEGRATION,
         ),
-        ("webhook", "http://hush.example.net:8787/hook", INTEGRATION),
-        ("webhook", "http://HUSH.example.net.:8787/hook", INTEGRATION),
-        ("ntfy", "http://hush.example.net:8787", INTEGRATION),
-        ("email", "hush.example.net:8787", INTEGRATION),
+        (
+            "webhook",
+            "http://bridge.example.net:8787/hook",
+            INTEGRATION,
+        ),
+        (
+            "webhook",
+            "http://Bridge.example.net.:8787/hook",
+            INTEGRATION,
+        ),
+        ("ntfy", "http://bridge.example.net:8787", INTEGRATION),
+        ("email", "bridge.example.net:8787", INTEGRATION),
     ];
     for (kind, address, words) in refused {
         let field = format!("settings.{}", field_of(kind));

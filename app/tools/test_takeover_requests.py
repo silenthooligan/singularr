@@ -17,7 +17,7 @@ from integrations_fixture import replies, workspace_rows
 from test_desktop_navigation import SIZES
 from test_management_paths import QuietFiles, QuietServer
 from test_native_first import no_sideways, open_page
-from test_takeover import GUIDE, Installation, agree, ends, save, state, step
+from test_takeover import GUIDE, Installation, OwnWork, agree, ends, save, state, step
 
 ROOT = "requests/migrations/seerr"
 SITE = "https://requests.example.org"
@@ -33,6 +33,8 @@ class Household(Installation):
         super().__init__()
         rows = self.answers["integrations"]["integrations"]
         rows.append(next(i for i in replies()["integrations"]["integrations"] if i["type"] == "seerr"))
+        rows[-1]["actions"] = [dict(id="request", label="Send requests", access="act"), dict(id="pause-requests", label="Turn asking off and on", access="read")]
+        self.own = OwnWork("pause-requests", *((str(n), NAMES[n], True, None) for n in range(2, 8)), ("new", "People who sign in for the first time", True, None))
         self.answers["workspace"]["integrations"] = workspace_rows([i for i in rows if i["id"] != "placement"])
         flags = {1: ADMIN, 6: REQUEST | AUTO_MOVIES | MANAGE}
         self.users = [dict(id=n, plexId=None if n == 7 else 1000 + n, permissions=flags.get(n, REQUEST | AUTO_MOVIES | ISSUES), movieQuotaLimit=None,
@@ -90,6 +92,10 @@ class Household(Installation):
         path, method = urlsplit(req.url).path.removeprefix("/api/v1/"), req.method
         body = json.loads(req.post_data) if req.post_data else {}
         reply = lambda status, data: route.fulfill(status=status, json=data)
+        if path.startswith("takeovers/seerr/"):
+            if method != "GET":
+                self.orders.append(path)
+            return reply(*self.own.answer("seerr", "Seerr", self.may("seerr", "pause-requests"), method, path.split("/")[-1], body))
         if not path.startswith("requests/"):
             return super().__call__(route)
         if method != "GET" and path != ROOT + "/preview":
@@ -198,6 +204,14 @@ def whole_way(browser, base, width, theme):
     expect(switch.locator('[data-check="shows"]')).to_contain_text("No library of Singularr takes shows yet")
     expect(switch.get_by_role("link", name="Take shows over from Sonarr")).to_have_attribute("href", re.compile("from=sonarr$"))
     expect(switch.get_by_role("radio", name=re.compile("^The 6 people who can ask today"))).to_be_checked()
+    # Asking in Seerr itself goes off with the switch. The permission for it is asked for right here.
+    shut = switch.get_by_role("checkbox", name=re.compile("^Turn asking off in Seerr"))
+    expect(shut).to_be_checked()
+    expect(switch).to_contain_text("For 6 people and anyone new. Administrators can always ask there")
+    expect(switch.locator(".tk-allow")).to_contain_text("turn asking in Seerr off, and on again on the way back")
+    shut.uncheck()
+    expect(switch.locator(".tk-allow")).to_have_count(0)
+    shut.check()
     no_sideways(page)
     save(page, "takeover-seerr-2-trial", width, theme)
     expect(page.locator("[data-jobs-line]")).to_have_text("Singularr does 1 of 9 jobs here")
@@ -206,19 +220,23 @@ def whole_way(browser, base, width, theme):
     agree(page, "Switch to Singularr")
     ends(page, "Singularr takes the requests now.")
     # Everyone keeps access before Seerr stops giving it, and the open requests follow the switch.
-    assert world.orders == [f"requests/viewers/{n}" for n in range(1001, 1007)] + ["requests/viewers/policy", ROOT + "/3/open"], world.orders
+    assert world.orders == [f"requests/viewers/{n}" for n in range(1001, 1007)] + ["requests/viewers/policy", ROOT + "/3/open", "takeovers/seerr/pause"], world.orders
+    assert world.own.calls == [("off", ["2", "3", "4", "5", "6", "7", "new"])] and world.may("seerr", "pause-requests"), world.own.calls
     assert len(world.viewers) == 6 and not world.portal["autoEnroll"]
     for ident, value in (("bring", "done"), ("trial", "done"), ("switch", "done"), ("back", "open")):
         state(page, ident, value)
     expect(switch).to_contain_text("Tell people the new address: requests.example.org")
-    expect(switch).to_contain_text("Turn Seerr off")
+    expect(switch.locator('[data-check="off"]')).to_contain_text("Only administrators can still ask in Seerr")
     expect(switch.locator('[data-check="shows"]')).to_contain_text("No library of Singularr takes shows yet")
     expect(page.locator("[data-jobs-line]")).to_have_text("Singularr does 2 of 9 jobs here")
     save(page, "takeover-seerr-3-done", width, theme)
+    expect(step(page, "back")).to_contain_text("Everyone who could ask in Seerr can again, as before.")
+    world.orders.clear()
     page.get_by_role("button", name="Give it back to Seerr").click()
     agree(page, "Give it back")
     ends(page, "Seerr takes the requests again.")
     assert not world.portal["singularrOnly"] and world.transfer is None
+    assert world.orders == ["takeovers/seerr/resume", "requests/viewers/policy", ROOT + "/3/rollback"] and not world.own.kept, world.orders
     state(page, "bring", "now")
     assert not errors, errors
     page.close()
@@ -236,6 +254,8 @@ def stops_and_goes_on(browser, base, width):
     page.get_by_role("button", name="Copy people, rules and requests").click()
     ends(page, "Copied. Seerr was not changed and still takes the requests.")
     step(page, "switch").get_by_role("radio", name=re.compile("^Everyone on Living room")).check()
+    step(page, "switch").get_by_role("checkbox", name=re.compile("^Turn asking off in Seerr")).uncheck()
+    expect(step(page, "switch").get_by_role("radio", name=re.compile("^Everyone on Living room"))).to_be_checked()
     world.fail[("POST", ROOT + "/3/open")] = (409, dict(title="Check the transfer", detail="The rules changed meanwhile."))
     step(page, "switch").get_by_role("button", name="Switch to Singularr").click()
     agree(page, "Switch to Singularr")
@@ -247,6 +267,12 @@ def stops_and_goes_on(browser, base, width):
     page.get_by_role("button", name="Go on with the open requests").click()
     ends(page, "The open requests are sorted out.")
     state(page, "switch", "done")
+    # Left on at the switch, it can still be turned off afterwards, here.
+    assert not world.own.calls
+    expect(step(page, "switch").locator('[data-check="off"]')).to_contain_text("6 people and anyone new can still ask in Seerr")
+    step(page, "switch").get_by_role("button", name="Turn asking off in Seerr").click()
+    agree(page, "Turn it off")
+    ends(page, "Only administrators can still ask in Seerr.")
     # A rule changed since is kept by the way back, and the page says so first.
     world.policy["revision"] += 1
     page.reload()

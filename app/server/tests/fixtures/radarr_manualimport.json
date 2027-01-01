@@ -368,7 +368,7 @@
   "indexerFlags": 1,
   "rejections": [
    {
-    "reason": "Not a Custom Format upgrade for existing movie file(s). New: [5.1 Surround, Bluray, DD+, Open Matte, x264] (300) do not improve on Existing: [5.1 Surround, HUSH SHH, Opus, x265 (HD)] (600)",
+    "reason": "Not a Custom Format upgrade for existing movie file(s). New: [5.1 Surround, Bluray, DD+, Open Matte, x264] (300) do not improve on Existing: [5.1 Surround, House SHH, Opus, x265 (HD)] (600)",
     "type": "permanent"
    }
   ],

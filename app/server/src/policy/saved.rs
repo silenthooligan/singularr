@@ -72,9 +72,19 @@ pub fn kind_by<'a>(
     }
 }
 
-/// A policy file read into the model. The naming conventions are kept from `keep`.
-pub fn imported(file: &Policy, config: &Config, keep: Option<&Model>) -> Model {
-    imported_as(file, config, keep, profile::ImportMode::Tiers)
+/// How a policy becomes the first saved model unasked: one of the owner's keeps its points to the
+/// number, the one that comes with Singularr is gathered in tiers.
+fn first_mode(active: &ActivePolicy) -> profile::ImportMode {
+    if active.hash == ActivePolicy::builtin().hash {
+        profile::ImportMode::Tiers
+    } else {
+        profile::ImportMode::Exact
+    }
+}
+
+/// The policy in force read into the model. The naming conventions are kept from `keep`.
+pub fn imported(active: &ActivePolicy, config: &Config, keep: Option<&Model>) -> Model {
+    imported_as(&active.policy, config, keep, first_mode(active))
 }
 
 /// A policy file read into the model, its lists gathered as `mode` says (tiers, or one list per
@@ -92,10 +102,10 @@ pub fn imported_as(
     model
 }
 
-/// A policy file read into the model by what `of` says an integration's id is: for a caller
+/// The policy in force read into the model by what `of` says an integration's id is: for a caller
 /// that keeps the integrations' types and not the configuration.
-pub fn imported_by(file: &Policy, of: impl Fn(&str) -> Option<IntegrationType>) -> Model {
-    profile::import_as(file, kind_by(of), profile::ImportMode::Tiers)
+pub fn imported_by(active: &ActivePolicy, of: impl Fn(&str) -> Option<IntegrationType>) -> Model {
+    profile::import_as(&active.policy, kind_by(of), first_mode(active))
 }
 
 /// One saved version.
@@ -286,7 +296,7 @@ pub async fn starting_policy(
             }
         },
         Ok(None) => {
-            let model = imported(&file.policy, config, None);
+            let model = imported(&file, config, None);
             let what = Change {
                 action: "seeded",
                 subject: "policy",

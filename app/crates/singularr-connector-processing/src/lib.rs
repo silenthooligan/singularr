@@ -10,7 +10,7 @@ use singularr_sdk::manifest::{CountWords, Group, Kind, Manifest, Maturity, PassS
 use singularr_sdk::{Value, async_trait};
 use std::sync::Arc;
 
-pub mod hush;
+pub mod bridge;
 pub mod tdarr;
 
 /// A service may use a non-2xx response as a documented answer.
@@ -72,10 +72,10 @@ pub const WORKER: Registration = Registration {
 };
 
 pub const BRIDGE: Registration = Registration {
-    manifest: &HUSH,
-    calls: hush::calls,
+    manifest: &BRIDGE_SERVICE,
+    calls: bridge::calls,
     authentication: Authentication::BearerOnPost,
-    connect: |c| Arc::new(hush::Hush::new(c)),
+    connect: |c| Arc::new(bridge::Bridge::new(c)),
 };
 
 pub const ALL: &[&Registration] = &[&WORKER, &BRIDGE];
@@ -154,12 +154,13 @@ pub const TDARR: Manifest = Manifest {
     http: HttpProfile::DEFAULT,
 };
 
-/// The HUSH bridge: it stages files for a worker and imports what the worker made. It has no
-/// port of its own to name. It needs a key only when it is set up to ask for one.
-pub const HUSH: Manifest = Manifest {
-    type_id: "hush",
-    name: "HUSH",
-    label: "HUSH",
+/// A service that stages files for a worker and imports what the worker made. Singularr does that
+/// itself, so no page offers it and it goes with the code behind it. It has no port of its own to
+/// name, and needs a key only when it is set up to ask for one.
+pub const BRIDGE_SERVICE: Manifest = Manifest {
+    type_id: "bridge",
+    name: "Bridge",
+    label: "Bridge",
     description: "Processing runs, their results and imports",
     reads: &[
         "Runs: flow, trigger, state, source, output and result",
@@ -167,12 +168,13 @@ pub const HUSH: Manifest = Manifest {
         "Ledger and watcher status",
         "Flow options for a file",
     ],
-    env_prefixes: &["HUSH"],
+    env_prefixes: &["BRIDGE"],
     secret: SecretSpec {
         help: Some("Needed only when the service requires a key"),
         ..secret("apiKey", "API key", "API_KEY", true)
     },
-    default_address: "http://hush",
-    actions: hush::ACTIONS,
+    default_address: "http://bridge",
+    actions: bridge::ACTIONS,
+    maturity: Maturity::Retired,
     ..TDARR
 };

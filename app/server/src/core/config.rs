@@ -6,7 +6,7 @@
 //!
 //! The connections are **integrations**: typed (`plex`, `radarr`, `sonarr`,
 //! the download clients `qbittorrent`, `transmission`, `deluge`, `sabnzbd` and `nzbget`,
-//! `prowlarr`, `jackett`, `tdarr`, `hush`, `seerr`, `tautulli`), any number per type, each with an id, a display name,
+//! `prowlarr`, `jackett`, `tdarr`, `seerr`, `tautulli`), any number per type, each with an id, a display name,
 //! an address and a secret. The code names no instance. A simple install lists them in the
 //! environment, one per type (`RADARR_URL` and `RADARR_API_KEY`); a larger one lists them in
 //! the instance file named by `SINGULARR_INSTANCE` (`singularr.toml`), which names each secret's
@@ -53,8 +53,8 @@ pub enum IntegrationType {
     /// Jackett: an indexer manager as Prowlarr is, for torrents alone.
     Jackett,
     Tdarr,
-    /// The HUSH bridge: it stages files for a worker and imports what the worker made.
-    Hush,
+    /// A service that stages files for a worker and imports what the worker made. Retired.
+    Bridge,
     Seerr,
     /// Tautulli: the media server's plays, kept for years, with durations and delivery.
     Tautulli,
@@ -79,7 +79,7 @@ impl IntegrationType {
         IntegrationType::Prowlarr,
         IntegrationType::Jackett,
         IntegrationType::Tdarr,
-        IntegrationType::Hush,
+        IntegrationType::Bridge,
         IntegrationType::Seerr,
         IntegrationType::Tautulli,
         IntegrationType::Bazarr,
@@ -104,7 +104,7 @@ impl IntegrationType {
             IntegrationType::Prowlarr => "prowlarr",
             IntegrationType::Jackett => "jackett",
             IntegrationType::Tdarr => "tdarr",
-            IntegrationType::Hush => "hush",
+            IntegrationType::Bridge => "bridge",
             IntegrationType::Seerr => "seerr",
             IntegrationType::Tautulli => "tautulli",
             IntegrationType::Bazarr => "bazarr",
@@ -193,7 +193,7 @@ pub struct Integration {
     /// What the environment or the instance file says Singularr may do with it. `None`: neither
     /// says, and the access is the one saved in the interface, else `read`.
     pub access: Option<Grant>,
-    /// What says so, for messages: the variable of the environment form (`HUSH_ACCESS`), or
+    /// What says so, for messages: the variable of the environment form (`BRIDGE_ACCESS`), or
     /// the integration's `access` in the instance file.
     pub access_var: String,
     /// `environment` or `instance file`.
@@ -416,19 +416,19 @@ impl SeerrConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessorKind {
     Tdarr,
-    Hush,
+    Bridge,
 }
 
 impl ProcessorKind {
     pub fn as_str(self) -> &'static str {
         match self {
             ProcessorKind::Tdarr => "tdarr",
-            ProcessorKind::Hush => "hush",
+            ProcessorKind::Bridge => "bridge",
         }
     }
 }
 
-/// One processing integration (a Tdarr, a HUSH bridge), as its adapter takes it.
+/// One processing integration (a Tdarr, a bridge in front of one), as its adapter takes it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProcessorConfig {
     /// The integration id.
@@ -1051,7 +1051,7 @@ pub struct Config {
     pub downloads: Vec<DownloadClientConfig>,
     /// The first Seerr integration (this version reads requests from one), when there is one.
     pub seerr: Vec<SeerrConfig>,
-    /// The processing integrations (Tdarr, HUSH), every one of them.
+    /// The processing integrations (Tdarr, Bridge), every one of them.
     pub processors: Vec<ProcessorConfig>,
     /// The first Tautulli integration (plays are imported from one), when there is one.
     pub tautulli: Option<TautulliConfig>,
@@ -1283,7 +1283,7 @@ pub const NOT_FOR_THE_FACE: &[&str] = &[
     "NZBGET_PASS",
     "PROWLARR_API_KEY",
     "TDARR_API_KEY",
-    "HUSH_API_KEY",
+    "BRIDGE_API_KEY",
     "SEERR_API_KEY",
     "PLEXSEERR_API_KEY",
     "TAUTULLI_API_KEY",
@@ -2054,7 +2054,7 @@ impl Config {
             .filter_map(|i| {
                 let kind = match i.kind {
                     IntegrationType::Tdarr => ProcessorKind::Tdarr,
-                    IntegrationType::Hush => ProcessorKind::Hush,
+                    IntegrationType::Bridge => ProcessorKind::Bridge,
                     _ => return None,
                 };
                 Some(ProcessorConfig {

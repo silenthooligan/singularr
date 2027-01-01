@@ -1,10 +1,38 @@
 //! Services that do one of Singularr's own jobs beside it: they fetch subtitles, remove watched
 //! titles, or clear a download queue. Singularr reads how each is set and what it did lately,
-//! shows it, and can take the job over. It changes nothing in them.
+//! shows it, and can take the job over. The one change it makes there, once the owner allows it, is
+//! the service's own work off and on again ([`Pausable`]).
 
 use crate::kinds::{EngineError, EngineInfo};
-use crate::{DateTime, Utc, async_trait};
+use crate::{DateTime, Utc, Value, async_trait};
 use serde::{Deserialize, Serialize};
+
+/// One thing a service does by itself that Singularr can turn off there, and on again: an
+/// indexer it searches, a rule, a source, a person who may ask.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Work {
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+    /// What else stops or is lost with it, in a sentence.
+    pub also: Option<String>,
+    /// How it is set. Turning it on again sets it so.
+    pub set: Value,
+}
+
+/// A service whose own work Singularr can turn off while it does the job, and on again on the way
+/// back.
+#[async_trait]
+pub trait Pausable: Send + Sync {
+    /// The action it takes, by the id its manifest lists.
+    fn action(&self) -> &'static str;
+    /// What it does by itself now.
+    async fn work(&self) -> Result<Vec<Work>, EngineError>;
+    /// Turn these off, or on again as they were set. One the service no longer has is left out.
+    /// Its answer alone proves nothing: the names are returned of those that are not so
+    /// afterwards, as the service says it then.
+    async fn turn(&self, of: &[Work], on: bool) -> Result<Vec<String>, EngineError>;
+}
 
 /// What a service is set to do. One of the three parts is given: the one for its job.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -103,6 +131,8 @@ pub enum RemovalReason {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RemovalRule {
+    /// Its part of the service's own work ([`Work::id`]). None: it is turned off there alone.
+    pub id: Option<String>,
     pub name: String,
     pub active: bool,
     pub kind: UpkeepKind,
@@ -176,9 +206,9 @@ pub struct UpkeepAct {
     pub trial: bool,
 }
 
-/// A service that does one of Singularr's jobs beside it: read-only.
+/// A service that does one of Singularr's jobs beside it.
 #[async_trait]
-pub trait Upkeep: Send + Sync {
+pub trait Upkeep: Pausable {
     /// The integration id.
     fn id(&self) -> &str;
     async fn status(&self) -> Result<EngineInfo, EngineError>;

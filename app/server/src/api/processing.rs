@@ -2537,7 +2537,7 @@ mod tests {
             .into_iter()
             .map(labels::codec)
             .collect();
-        for p in crate::engines::hush::flows() {
+        for p in crate::engines::bridge::flows() {
             for codec in p.needs.map(|n| n.not_codec).unwrap_or_default() {
                 assert!(shown.contains(&codec.as_str()), "{codec}");
             }
@@ -2616,7 +2616,7 @@ mod tests {
         use crate::processing::model::Link;
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/hush_history.json"
+            "/tests/fixtures/bridge_history.json"
         );
         let ledger: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let seen: DateTime<Utc> = "2026-11-23T16:00:00Z".parse().unwrap();
@@ -2629,8 +2629,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter_map(crate::engines::hush::run)
-            .map(|job| Run::listed("hush", &job, episode, seen))
+            .filter_map(crate::engines::bridge::run)
+            .map(|job| Run::listed("bridge", &job, episode, seen))
             .collect();
         let title = |kind: &str, name: &str| RunTitle {
             id: None,
@@ -2646,7 +2646,7 @@ mod tests {
         assert_eq!(
             stuck,
             RunAlert {
-                id: "hush:20261115T001015Z-cb34e7ec".to_string(),
+                id: "bridge:20261115T001015Z-cb34e7ec".to_string(),
                 title: "Kingdom of Heaven".to_string(),
                 detail: "Stuck 8 d, no worker".to_string(),
                 hold_until: None,
@@ -2712,15 +2712,18 @@ mod tests {
     #[test]
     fn a_hand_off_says_why_in_one_sentence() {
         assert_eq!(
-            read_only_words("Send a file to a flow", "HUSH"),
-            "Send a file to a flow is read-only on HUSH."
+            read_only_words("Send a file to a flow", "Bridge"),
+            "Send a file to a flow is read-only on Bridge."
         );
         assert_eq!(protected_words("keep-away"), "Protected by tag keep-away");
         assert_eq!(
-            unconfirmed_words("HUSH"),
-            "HUSH gave no clear answer and may have taken the file."
+            unconfirmed_words("Bridge"),
+            "Bridge gave no clear answer and may have taken the file."
         );
-        assert_eq!(not_offered_words("HUSH"), "Sending not supported by HUSH");
+        assert_eq!(
+            not_offered_words("Bridge"),
+            "Sending not supported by Bridge"
+        );
         // A flow as an option, in the names the client reads.
         let option = FlowOption {
             flow: "convert".to_string(),

@@ -246,18 +246,18 @@ mod tests {
                 "DRItYe5ns",
                 "d448URBcV",
                 "JellMoV01",
-                "HushMovHEVC_1080",
-                "HushMovHEVC_4K",
-                "HushShowHEVC_1080"
+                "BridgeMovHEVC_1080",
+                "BridgeMovHEVC_4K",
+                "BridgeShowHEVC_1080"
             ]
         );
         assert_eq!(
             setup.libraries[0],
             WorkerLibrary {
                 id: "jGVfjOD1m".to_string(),
-                name: "Movies - HUSH 4K Downscale".to_string(),
+                name: "Movies - Bridge 4K Downscale".to_string(),
                 folder: "/media/processing/queue/movies/downscale".to_string(),
-                flow_id: Some("hush_pipeline_movie_1080_master_v1".to_string()),
+                flow_id: Some("bridge_pipeline_movie_1080_master_v1".to_string()),
                 priority: Some(1),
                 held: false,
                 watching: true,
@@ -274,7 +274,7 @@ mod tests {
                 shows.transcodes,
                 shows.health_checks
             ),
-            ("TV - HUSH HEVC 1080p", Some(19), 1194, 2358)
+            ("TV - Bridge HEVC 1080p", Some(19), 1194, 2358)
         );
         assert_eq!(shows.saved_bytes, 883_913_332_363);
         // A library that has done nothing yet has no counters: they read as 0.
@@ -286,7 +286,7 @@ mod tests {
                 fresh.saved_bytes,
                 fresh.held
             ),
-            ("HushMovHEVC_4K", 0, 0, false)
+            ("BridgeMovHEVC_4K", 0, 0, false)
         );
 
         // The flows: what each is for, and its steps in order.
@@ -294,20 +294,20 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "HUSH Movie 1080p Master",
-                "HUSH Movie HEVC 1080p (SHH)",
-                "HUSH Movie HEVC 4K (SHH)",
-                "HUSH TV HEVC 1080p (SHH)"
+                "Bridge Movie 1080p Master",
+                "Bridge Movie HEVC 1080p (SHH)",
+                "Bridge Movie HEVC 4K (SHH)",
+                "Bridge TV HEVC 1080p (SHH)"
             ]
         );
-        let master = setup.flow("hush_pipeline_movie_1080_master_v1").unwrap();
+        let master = setup.flow("bridge_pipeline_movie_1080_master_v1").unwrap();
         assert_eq!(master.steps.len(), 24);
         assert_eq!(
             &master.steps[..3],
             [
                 "Input",
                 "Check File Size (Skip tiny samples)",
-                "HUSH Grain Gate"
+                "Bridge Grain Gate"
             ]
         );
         assert!(
@@ -317,7 +317,7 @@ mod tests {
                 .unwrap()
                 .starts_with("Master encode (SHR), the quality work.")
         );
-        let hevc = setup.flow("hush_movie_hevc_1080_v1").unwrap();
+        let hevc = setup.flow("bridge_movie_hevc_1080_v1").unwrap();
         assert_eq!(
             hevc.steps,
             vec![
@@ -333,18 +333,18 @@ mod tests {
 
         // A file belongs to the library whose folder it lies below, the longest one.
         let library = setup.library_of(KNOWN_FILE).unwrap();
-        assert_eq!(library.id, "HushShowHEVC_1080");
+        assert_eq!(library.id, "BridgeShowHEVC_1080");
         assert_eq!(
             setup
                 .flow(library.flow_id.as_deref().unwrap())
                 .map(|f| f.name.as_str()),
-            Some("HUSH TV HEVC 1080p (SHH)")
+            Some("Bridge TV HEVC 1080p (SHH)")
         );
         assert_eq!(
             setup
                 .library_of("/media/processing/queue/movies/hevc_1080p/A (2001)/a.mkv")
                 .map(|l| l.name.as_str()),
-            Some("Movies - HUSH HEVC 1080p")
+            Some("Movies - Bridge HEVC 1080p")
         );
         for outside in [
             "/media/processing/queue/movies/hevc_1080p",
@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(
             known,
             FileAnswer::Known(WorkerFile {
-                library: Some("HushShowHEVC_1080".to_string()),
+                library: Some("BridgeShowHEVC_1080".to_string()),
                 state: Some("done"),
                 words: Some("Transcode success".to_string()),
                 health: Some("Success".to_string()),
@@ -541,7 +541,7 @@ mod tests {
         assert_eq!(done.files[0].0, KNOWN_FILE);
         assert_eq!(
             (done.files[1].1.library.as_deref(), done.files[1].1.state),
-            (Some("HushShowHEVC_1080"), Some("done"))
+            (Some("BridgeShowHEVC_1080"), Some("done"))
         );
         let queue = t.table(1, 5).await.unwrap();
         assert_eq!((queue.total, queue.files.len()), (0, 0));
@@ -674,7 +674,7 @@ mod tests {
                 Some("1080p"),
                 false,
                 None,
-                Some("HushShowHEVC_1080")
+                Some("BridgeShowHEVC_1080")
             )
         );
         assert_eq!(
@@ -877,17 +877,17 @@ mod tests {
                 path: KNOWN_FILE.into(),
             },
             WorkerAct::Scan {
-                library: "HushShowHEVC_1080".into(),
+                library: "BridgeShowHEVC_1080".into(),
                 folder: "/media/processing/queue/shows/hevc_1080p".into(),
             },
             WorkerAct::Watch {
-                library: "HushShowHEVC_1080".into(),
+                library: "BridgeShowHEVC_1080".into(),
                 folder: "/media/processing/queue/shows/hevc_1080p".into(),
                 on: false,
             },
             WorkerAct::Flow {
-                library: "HushShowHEVC_1080".into(),
-                flow: "hush_tv_hevc_1080_v1".into(),
+                library: "BridgeShowHEVC_1080".into(),
+                flow: "bridge_tv_hevc_1080_v1".into(),
             },
         ];
         for act in &every {
@@ -956,15 +956,15 @@ mod tests {
                 ),
                 (
                     SCAN_PATH.to_string(),
-                    json!({"data": {"scanConfig": {"dbID": "HushShowHEVC_1080", "mode": "scanFindNew", "arrayOrPath": "/media/processing/queue/shows/hevc_1080p"}}})
+                    json!({"data": {"scanConfig": {"dbID": "BridgeShowHEVC_1080", "mode": "scanFindNew", "arrayOrPath": "/media/processing/queue/shows/hevc_1080p"}}})
                 ),
                 (
                     WATCH_PATH.to_string(),
-                    json!({"data": {"auto": false, "folder": "/media/processing/queue/shows/hevc_1080p", "dbID": "HushShowHEVC_1080", "status": false}})
+                    json!({"data": {"auto": false, "folder": "/media/processing/queue/shows/hevc_1080p", "dbID": "BridgeShowHEVC_1080", "status": false}})
                 ),
                 (
                     RECORDS_PATH.to_string(),
-                    json!({"data": {"collection": "LibrarySettingsJSONDB", "mode": "update", "docID": "HushShowHEVC_1080", "obj": {"flowId": "hush_tv_hevc_1080_v1"}}})
+                    json!({"data": {"collection": "LibrarySettingsJSONDB", "mode": "update", "docID": "BridgeShowHEVC_1080", "obj": {"flowId": "bridge_tv_hevc_1080_v1"}}})
                 ),
             ]
         );
@@ -1341,11 +1341,11 @@ mod tests {
             // A write under an id that is not Singularr's, or of a document whose own id is not.
             (
                 RECORDS_PATH,
-                json!({"data": {"collection": FLOWS, "mode": "insert", "docID": "hush_flow", "obj": {"_id": "hush_flow"}}}),
+                json!({"data": {"collection": FLOWS, "mode": "insert", "docID": "bridge_flow", "obj": {"_id": "bridge_flow"}}}),
             ),
             (
                 RECORDS_PATH,
-                json!({"data": {"collection": FLOWS, "mode": "update", "docID": "singularr-a", "obj": {"_id": "hush_flow"}}}),
+                json!({"data": {"collection": FLOWS, "mode": "update", "docID": "singularr-a", "obj": {"_id": "bridge_flow"}}}),
             ),
             (
                 RECORDS_PATH,
@@ -1359,7 +1359,7 @@ mod tests {
             // A library of Singularr's that runs a flow that is not.
             (
                 RECORDS_PATH,
-                json!({"data": {"collection": LIBRARIES, "mode": "insert", "docID": "singularr-a-plex", "obj": {"_id": "singularr-a-plex", "flowId": "hush_flow"}}}),
+                json!({"data": {"collection": LIBRARIES, "mode": "insert", "docID": "singularr-a-plex", "obj": {"_id": "singularr-a-plex", "flowId": "bridge_flow"}}}),
             ),
             // Another mode, another collection, more than the document.
             (
@@ -1396,7 +1396,7 @@ mod tests {
             // fresh scan.
             (
                 SCAN_PATH,
-                json!({"data": {"scanConfig": {"dbID": "HushShowHEVC_1080", "mode": "scanFolderWatcher", "arrayOrPath": ["/q/a.mkv"]}}}),
+                json!({"data": {"scanConfig": {"dbID": "BridgeShowHEVC_1080", "mode": "scanFolderWatcher", "arrayOrPath": ["/q/a.mkv"]}}}),
             ),
             (
                 SCAN_PATH,
@@ -1422,7 +1422,7 @@ mod tests {
             ),
             (
                 RECORDS_PATH,
-                json!({"data": {"collection": LIBRARIES, "mode": "update", "docID": "singularr-a-plex", "obj": {"flowId": "hush_flow"}}}),
+                json!({"data": {"collection": LIBRARIES, "mode": "update", "docID": "singularr-a-plex", "obj": {"flowId": "bridge_flow"}}}),
             ),
             (
                 RECORDS_PATH,
@@ -1477,7 +1477,7 @@ mod tests {
         for (body, absent) in [
             ("null", true),
             ("{}", true),
-            (r#"{"_id": "hush_flow"}"#, false),
+            (r#"{"_id": "bridge_flow"}"#, false),
             ("[]", false),
         ] {
             let odd = Recorded::new();

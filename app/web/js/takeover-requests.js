@@ -1,10 +1,11 @@
 /* The guide that takes requests over from Seerr (takeover.js draws it): the people and what each may ask for, who
    asked for what, and the requests Seerr has not filled yet. Everything is read from the connected Seerr and from what
-   Singularr saved: no file, no script. Seerr itself is never changed. */
+   Singularr saved: no file, no script. The switch takes the right to ask from the people there, if that is wanted, and
+   the way back gives each what they had. */
 (() => {
   'use strict';
   const { html, icon, raw } = MQ;
-  const { Stop, must, get, num, many, words, choice, chosen, run, row, button, pick, some, check } = MQ.takeover.kit;
+  const { Stop, must, get, num, many, words, choice, chosen, run, row, button, pick, some, check, missing, permissions, granting, work, parts, switching, turnOff, turnOn } = MQ.takeover.kit;
   const ROOT = '/requests/migrations/seerr';
   const ADMIN = 2, ISSUES = 1048576 | 2097152 | 4194304;
   const SITE = MQ.to('requests', null, { tab: 'portal' });
@@ -13,12 +14,12 @@
   /* ---- What is there ---- */
 
   async function read(f) {
-    const [cut, rules, viewers] = await Promise.all([get('/requests/cutover'), get('/requests/policies'), get('/requests/viewers')]);
+    const [cut, rules, viewers, own] = await Promise.all([get('/requests/cutover'), get('/requests/policies'), get('/requests/viewers'), work(f.id)]);
     for (const [answer, what] of [[cut, 'The request site'], [rules, 'The request rules'], [viewers, 'The people who may ask']]) {
       if (!answer.ok) return { problem: `${what} could not be read. ${answer.data?.detail || 'Try again.'}` };
     }
     const { portal, impact, routes } = cut.data;
-    Object.assign(f, { portal, impact, routes: routes.filter(r => r.quality === 'hd'), rules: rules.data, site: MQ.viewerAddress(cut.data.portalOrigin),
+    Object.assign(f, { portal, impact, work: own, routes: routes.filter(r => r.quality === 'hd'), rules: rules.data, site: MQ.viewerAddress(cut.data.portalOrigin),
       viewers: viewers.data, inherited: viewers.data.filter(v => v.allowed && v.source === 'seerr'), live: portal.singularrOnly, copied: !!impact.transfer });
     if (f.copied) return f;
     const source = await get(ROOT + '/source');
@@ -35,7 +36,7 @@
   /* What a person chooses. What the rules here already say is kept until they do. */
   function draft(f) {
     const now = f.rules.policy?.defaults || {}, set = f.rules.enabled && Object.keys(now).length > 0;
-    return { seasons: set && now.seasons === 'automatic' && now.seasonsPerShow ? now.seasonsPerShow : 0, later: !set, admins: true, who: 'people' };
+    return { seasons: set && now.seasons === 'automatic' && now.seasonsPerShow ? now.seasonsPerShow : 0, later: !set, admins: true, who: 'people', shut: true };
   }
   const settle = (f, c) => { if (c.who === 'everyone' && !(f.portal.server && f.portal.machine)) c.who = 'people'; };
   const input = (f, c) => ({ enable: true, samples: [], export: { ...f.source.export, useDefaults: c.later, approveAdmins: c.admins,
@@ -83,11 +84,20 @@
     'reviewIssueAccess', 'keepPersonalSettings', 'enableHouseholdRules', 'leaveInFlightWithSeerr', 'skipUnmatchedHistory', 'noSyncedHistory', 'exactEpisodesOff'];
   const MORE = { incompleteExport: 'Some people Singularr read earlier are no longer there. They are left out.' };
   function blocks(f) {
-    const v = f.view;
-    return v.plan.blockers.map(k => (k === 'finishUnmatchedRequests'
+    const v = f.view, shut = f.work?.kept.length ? [`Singularr turned asking off in ${f.name}, so what each person may ask for cannot be read there now. Give the requests back below, then copy.`] : [];
+    return [...shut, ...v.plan.blockers.map(k => (k === 'finishUnmatchedRequests'
       ? `Singularr cannot tell who asked for ${v.unmatchedInFlight.length === 1 ? 'request' : 'requests'} ${some(v.unmatchedInFlight.map(n => '#' + n), 8)}, or for what. Finish or delete ${verb(v.unmatchedInFlight.length, 'it', 'them')} in ${f.name}, then read again.`
-      : BLOCKS[k]?.(f.name) || `${f.name} holds something Singularr cannot read (${k}).`));
+      : BLOCKS[k]?.(f.name) || `${f.name} holds something Singularr cannot read (${k}).`))];
   }
+
+  /* Who can still ask in the service itself: people, and whoever signs in there for the first time. */
+  const asking = f => ({ people: parts(f).filter(p => p.id !== 'new').map(p => p.name), anyone: parts(f).some(p => p.id === 'new') });
+  function askers(f) {
+    const { people, anyone } = asking(f);
+    return words([people.length > 3 ? many(people.length, 'person', 'people') : words(people), anyone ? 'anyone new' : ''].filter(Boolean));
+  }
+  const shutting = (f, on) => missing(on && parts(f).length ? [[switching(f)[0], switching(f)[1], `turn asking in ${f.name} off, and on again on the way back`]] : []);
+  const shutPart = f => turnOff(f, parts(f), `Turn asking off in ${f.name}`);
 
   function inventory(f) {
     const v = f.view, all = v.plan.members, stay = v.inFlight - v.canGoOn;
@@ -160,18 +170,21 @@
         body: () => html`${open ? html`<p>${many(open, 'request')} ${verb(open, 'was', 'were')} still open in ${f.name}. Singularr can go on with those its libraries follow.</p>` : ''}
           <ul class="tk-checks">${tests.filter(t => !t.ok).map(check)}
             <li data-check="tell">${icon('users', 'mq-icon--sm')}<span>Tell people the new address${f.site ? html`: <a class="mq-link" href="${f.site}" target="_blank" rel="noopener noreferrer">${new URL(f.site).host}</a>` : ''}</span>${f.site ? html`<button type="button" class="mq-link" data-act="link">Copy it</button>` : ''}</li>
-            <li data-check="off">${icon('power', 'mq-icon--sm')}<span>Turn ${f.name} off, or give its address to the request site. What someone still asks there is not carried out here.</span></li></ul>`,
-        foot: () => (open ? button('open', 'Go on with the open requests', true) : '') }
+            ${parts(f).length ? check({ id: 'off', ok: false, no: `${askers(f)} can still ask in ${f.name}, and nothing there is carried out here` })
+              : check({ id: 'off', ok: true, yes: f.work ? `Only administrators can still ask in ${f.name}` : `${f.name} does not answer, so nobody can ask there` })}
+            <li data-check="old">${icon('info', 'mq-icon--sm')}<span>Let the old address lead to the request site, so links people saved go on working. Then ${f.name} can go.</span></li></ul>${permissions(shutting(f, true))}`,
+        foot: () => html`${open ? button('open', 'Go on with the open requests', true) : ''}${parts(f).length ? button('off', `Turn asking off in ${f.name}`, !open) : ''}` }
         : { id: 'switch', title: 'Switch to Singularr', state: copied ? 'now' : 'later', short: copied ? '' : 'People ask in Singularr, and it goes on with the open requests',
           body: () => html`<fieldset class="tk-who"><legend>Who can ask</legend>
               <label class="tk-option"><input type="radio" name="tk-who" data-who="people"${raw(c.who === 'people' ? ' checked' : '')}> <span>The ${many(mine, 'person', 'people')} who can ask today<small>You allow anyone new yourself</small></span></label>
               <label class="tk-option"><input type="radio" name="tk-who" data-who="everyone"${raw(c.who === 'everyone' ? ' checked' : '')}${raw(sure ? '' : ' disabled')}> <span>Everyone on ${sure ? f.portal.server : 'your Plex server'}<small>${sure ? 'Plex confirms them each time they sign in' : 'Connect Plex first'}</small></span></label></fieldset>
             <ul class="tk-checks">${tests.map(check)}
               ${open ? html`<li data-check="open">${icon('info', 'mq-icon--sm')}<span>${many(open, 'request')} ${verb(open, 'is', 'are')} still open in ${f.name}. Singularr goes on with those its libraries follow. The others stay as history and can be asked for again.</span></li>` : ''}
-              <li data-check="sign-in">${icon('info', 'mq-icon--sm')}<span>Everyone signs in again, and ${f.name} gets nothing new from here.</span></li></ul>`,
+              <li data-check="sign-in">${icon('info', 'mq-icon--sm')}<span>Everyone signs in again, and ${f.name} gets nothing new from here.</span></li></ul>
+            ${parts(f).length ? html`<label class="tk-option tk-choice"><input type="checkbox" data-set="shut"${raw(c.shut ? ' checked' : '')}> <span>Turn asking off in ${f.name}<small>For ${askers(f)}. Administrators can always ask there, and everyone can still look at what they asked for</small></span></label>` : ''}${permissions(shutting(f, c.shut))}`,
           foot: () => html`${button('switch', 'Switch to Singularr', true, shut)}${shut ? html`<span>First set right what is marked above.</span>${button('again', 'Read again')}` : ''}` },
       { id: 'back', title: `Way back to ${f.name}`, state: copied || live ? 'open' : 'later', short: copied || live ? '' : 'Whenever you want, before or after the switch',
-        body: () => html`<p>${[live ? `${f.name} takes new requests again, and everyone signs in again.` : '', copied ? `Open requests that came from ${f.name} are its own again.` : '',
+        body: () => html`<p>${[f.work?.kept.length ? `Everyone who could ask in ${f.name} can again, as before.` : '', live ? `${f.name} takes new requests again, and everyone signs in again.` : '', copied ? `Open requests that came from ${f.name} are its own again.` : '',
           !copied ? '' : f.impact.canRestoreRules ? 'The rules go back to how they were before the copy.' : 'The rules stay as they are now, because you changed them since.',
           'What people asked for here stays here, and no file is removed.'].filter(Boolean).join(' ')}</p>`,
         foot: () => button('back', `Give it back to ${f.name}`) },
@@ -207,9 +220,9 @@
     },
     async switch(f, c) {
       const all = c.who === 'everyone';
-      if (!await MQ.ask('Let Singularr take the requests?', `${all ? `Everyone on ${f.portal.server} can ask` : 'The people who can ask today still can'}, on ${new URL(f.site).host}. ${f.name} gets nothing new from here. Everyone signs in again. You can go back later.`, 'Switch to Singularr')) return;
+      if (!await MQ.ask('Let Singularr take the requests?', `${all ? `Everyone on ${f.portal.server} can ask` : 'The people who can ask today still can'}, on ${new URL(f.site).host}. ${f.name} gets nothing new from here. Everyone signs in again.${c.shut && parts(f).length ? ` Asking in ${f.name} itself goes off.` : ''} You can go back later.`, 'Switch to Singularr')) return;
       const keep = all ? [] : f.inherited;
-      await run(f, 'Switching to Singularr', [
+      await run(f, 'Switching to Singularr', [...granting(shutting(f, c.shut)),
         ...(keep.length ? [{ label: `Keep access for ${many(keep.length, 'person', 'people')}`, work: async progress => {
           for (const [i, v] of keep.entries()) {
             must(await MQ.send('PUT', '/requests/viewers/' + v.plexAccountId, { allowed: true, onlyIfSynced: true }));
@@ -218,13 +231,18 @@
         } }] : []),
         { label: 'Let Singularr take new requests', work: () => route(p => ({ singularrOnly: true, autoEnroll: all, machine: all ? p.machine : null })) },
         ...(f.impact.importedOpen ? [openPart(f)] : []),
+        ...(c.shut ? shutPart(f) : []),
       ], () => 'Singularr takes the requests now.');
+    },
+    async off(f) {
+      if (!await MQ.ask(`Turn asking off in ${f.name}?`, `${askers(f)} can no longer ask there. They ask on ${f.site ? new URL(f.site).host : 'the request site'} instead. The way back gives each what they had.`, 'Turn it off')) return;
+      await run(f, `Turning asking off in ${f.name}`, [...granting(shutting(f, true)), ...shutPart(f)], () => `Only administrators can still ask in ${f.name}.`);
     },
     open: f => run(f, 'Going on with the open requests', [openPart(f)], () => 'The open requests are sorted out.'),
     link: f => MQ.copy(f.site, 'Link'),
     async back(f) {
       if (!await MQ.ask(`Give the requests back to ${f.name}?`, `${f.live ? `${f.name} takes new requests again, and everyone signs in again. ` : ''}What people asked for in Singularr itself stays here.`, 'Give it back')) return;
-      await run(f, 'Giving the requests back', [
+      await run(f, 'Giving the requests back', [...turnOn(f, `Turn asking on again in ${f.name}`),
         ...(f.live ? [{ label: `Let ${f.name} take new requests`, work: () => route(() => ({})) }] : []),
         ...(f.copied ? [{ label: f.impact.canRestoreRules ? 'Put back the rules and the open requests' : 'Put back the open requests', work: async () => {
           const rules = must(await get('/requests/policies'));
@@ -237,6 +255,7 @@
 
   function change(f, c, t) {
     if (t.dataset.who) { c.who = t.dataset.who; return false; }
+    if (t.dataset.set === 'shut') { c.shut = t.checked; return 'draw'; }
     if (t.dataset.set === 'seasons') c.seasons = Number(t.value);
     else if (t.dataset.set) c[t.dataset.set] = t.checked;
     else return false;

@@ -1,65 +1,404 @@
 //! The three services against answers of their own shape, with everything private left out.
 use serde_json::{Value, json};
-use singularr_connector_upkeep::{BAZARR, CLEANUPARR, MAINTAINERR, Registration};
+use singularr_connector_upkeep::{
+    BAZARR, CLEANUPARR, Endpoint, MAINTAINERR, PAUSE_WORK, Registration,
+};
 use singularr_sdk::async_trait;
 use singularr_sdk::error::OutboundError;
-use singularr_sdk::http::{OutResponse, QueryEndpoint, check_calls};
+use singularr_sdk::http::{Allowlist, Body, Method, OutResponse, check_calls};
+use singularr_sdk::kinds::EngineError;
 use singularr_sdk::testkit::check_manifest;
-use singularr_sdk::upkeep::{RemovalReason, Upkeep, UpkeepKind};
+use singularr_sdk::upkeep::{RemovalReason, Upkeep, UpkeepKind, Work};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-type Asked = Arc<Mutex<Vec<String>>>;
-
-struct Reply {
-    path: String,
-    body: Option<Value>,
-    asked: Asked,
+/// A service that answers what it holds, and takes the change of [`PAUSE_WORK`] as the real one.
+struct Fake {
+    of: &'static str,
+    holds: Mutex<HashMap<String, Value>>,
+    asked: Mutex<Vec<String>>,
+    /// The changes sent, each as `METHOD path body`.
+    changed: Mutex<Vec<String>>,
+    /// Answers a change with this and keeps everything as it is.
+    refuses: Mutex<Option<u16>>,
 }
 
-#[async_trait]
-impl QueryEndpoint for Reply {
-    async fn get(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
-        let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        self.asked
-            .lock()
-            .unwrap()
-            .push(format!("{}?{}", self.path, query.join("&")));
-        let body = self
-            .body
-            .clone()
-            .ok_or(OutboundError::AuthorityUnavailable)?;
-        Ok(OutResponse {
-            status: 200,
-            headers: vec![],
-            body: body.to_string().into_bytes(),
-        })
+fn answered(status: u16, body: &Value) -> OutResponse {
+    OutResponse {
+        status,
+        headers: vec![],
+        body: body.to_string().into_bytes(),
     }
 }
 
-fn service(of: &Registration, answers: &[(&str, Value)]) -> (Arc<dyn Upkeep>, Asked) {
-    let answers: HashMap<String, Value> = answers
-        .iter()
-        .map(|(path, body)| ((*path).to_string(), body.clone()))
-        .collect();
-    let asked = Asked::default();
-    let log = asked.clone();
-    let service = of.connect("one".into(), move |path| {
-        Arc::new(Reply {
-            path: path.to_string(),
-            body: answers.get(path).cloned(),
-            asked: log.clone(),
-        })
+#[async_trait]
+impl Endpoint for Fake {
+    async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<OutResponse, EngineError> {
+        let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let asked = format!("{path}?{}", query.join("&"));
+        self.asked.lock().unwrap().push(asked);
+        match self.holds.lock().unwrap().get(path) {
+            Some(body) => Ok(answered(200, body)),
+            None => Err(OutboundError::AuthorityUnavailable.into()),
+        }
+    }
+
+    async fn pause(
+        &self,
+        method: Method,
+        path: &str,
+        body: Body,
+    ) -> Result<OutResponse, EngineError> {
+        let text = match &body {
+            Body::None => String::new(),
+            Body::Json(text) => text.clone(),
+            Body::Form(fields) => fields
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&"),
+            _ => panic!("another body"),
+        };
+        let line = format!("{method:?} {path} {text}");
+        self.changed.lock().unwrap().push(line.trim_end().into());
+        if let Some(status) = *self.refuses.lock().unwrap() {
+            return Ok(answered(status, &json!({"secret": "do-not-repeat"})));
+        }
+        let mut holds = self.holds.lock().unwrap();
+        match (self.of, body) {
+            ("Bazarr", Body::Form(fields)) => {
+                let on: Vec<String> = fields
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .filter(|v| !v.is_empty())
+                    .collect();
+                holds.get_mut("/api/system/settings").unwrap()["general"]["enabled_providers"] =
+                    json!(on);
+            }
+            ("Cleanuparr", Body::Json(text)) => {
+                let set: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+                let held = holds.get_mut(path).unwrap().as_object_mut().unwrap();
+                held.extend(set);
+            }
+            ("Maintainerr", Body::None) => {
+                let (to, id) = path.rsplit_once('/').unwrap();
+                let id: i64 = id.parse().unwrap();
+                let groups = holds.get_mut("/api/rules").unwrap();
+                for g in groups.as_array_mut().unwrap() {
+                    if g["collectionId"] == id {
+                        g["isActive"] = json!(to == "/api/collections/activate");
+                    }
+                }
+            }
+            (of, _) => panic!("{of} takes no such change"),
+        }
+        Ok(answered(200, &json!({})))
+    }
+}
+
+fn service(of: &Registration, answers: &[(&str, Value)]) -> (Arc<dyn Upkeep>, Arc<Fake>) {
+    let fake = Arc::new(Fake {
+        of: of.manifest.name,
+        holds: Mutex::new(
+            answers
+                .iter()
+                .map(|(path, body)| ((*path).to_string(), body.clone()))
+                .collect(),
+        ),
+        asked: Mutex::default(),
+        changed: Mutex::default(),
+        refuses: Mutex::default(),
     });
-    (service, asked)
+    (of.connect("one".into(), fake.clone()), fake)
 }
 
 #[test]
-fn each_reads_and_changes_nothing() {
+fn each_changes_its_own_work_only_and_only_once_allowed() {
+    let base = "https://media.example.org/one";
     for of in [&BAZARR, &MAINTAINERR, &CLEANUPARR] {
+        let name = of.manifest.name;
         check_manifest(of.manifest).unwrap();
         check_calls(&of.calls()).unwrap();
-        assert!(of.manifest.actions.is_empty(), "{}", of.manifest.name);
+        let actions: Vec<&str> = of.manifest.actions.iter().map(|a| a.id).collect();
+        assert_eq!(actions, [PAUSE_WORK], "{name}");
+
+        let mut rules = Allowlist::default();
+        rules.allow_integration("one", base, of.calls()).unwrap();
+        let form = |fields: &[(&str, &str)]| {
+            Body::Form(
+                fields
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            )
+        };
+        let text = |v: Value| Body::Json(v.to_string());
+        let clock = json!({"enabled": false, "cronExpression": "0 0 * * * ?", "useAdvancedScheduling": false});
+        let with = |more: Value| {
+            let mut all = clock.as_object().unwrap().clone();
+            all.extend(more.as_object().unwrap().clone());
+            Value::Object(all)
+        };
+        // A method, a path, a body, and whether it passes once the owner allowed it.
+        let calls: Vec<(Method, &str, Body, bool)> = match name {
+            "Bazarr" => vec![
+                (
+                    Method::Post,
+                    "/api/system/settings",
+                    form(&[("settings-general-enabled_providers", "")]),
+                    true,
+                ),
+                (
+                    Method::Post,
+                    "/api/system/settings",
+                    form(&[("settings-auth-apikey", "x")]),
+                    false,
+                ),
+                (
+                    Method::Post,
+                    "/api/system/settings",
+                    form(&[
+                        ("settings-general-enabled_providers", ""),
+                        ("settings-auth-apikey", "x"),
+                    ]),
+                    false,
+                ),
+                (Method::Post, "/api/system/settings", form(&[]), false),
+            ],
+            "Maintainerr" => vec![
+                (
+                    Method::Get,
+                    "/api/collections/deactivate/7",
+                    Body::None,
+                    true,
+                ),
+                (Method::Get, "/api/collections/activate/7", Body::None, true),
+                (Method::Get, "/api/collections/handle/7", Body::None, false),
+                (
+                    Method::Get,
+                    "/api/collections/deactivate/all",
+                    Body::None,
+                    false,
+                ),
+            ],
+            _ => vec![
+                (
+                    Method::Put,
+                    "/api/configuration/queue_cleaner",
+                    text(with(json!({"failedImport": {"maxStrikes": 3}}))),
+                    true,
+                ),
+                (
+                    Method::Put,
+                    "/api/configuration/download_cleaner",
+                    text(with(json!({"ignoredDownloads": []}))),
+                    true,
+                ),
+                (
+                    Method::Put,
+                    "/api/configuration/download_cleaner",
+                    text(with(json!({"clients": []}))),
+                    false,
+                ),
+                (
+                    Method::Put,
+                    "/api/configuration/malware_blocker",
+                    text(clock.clone()),
+                    false,
+                ),
+            ],
+        };
+        let passes = |rules: &Allowlist, call: &(Method, &str, Body, bool)| {
+            rules
+                .check_call(call.0, &format!("{base}{}", call.1), &call.2)
+                .is_ok()
+        };
+        for call in &calls {
+            assert!(!passes(&rules, call), "{name} before: {}", call.1);
+        }
+        rules.switch("one").unwrap().set_actions([PAUSE_WORK]);
+        for call in &calls {
+            assert_eq!(
+                passes(&rules, call),
+                call.3,
+                "{name}: {} {:?}",
+                call.1,
+                call.2
+            );
+        }
+    }
+}
+
+/// Names and whether each is on.
+fn on(work: &[Work]) -> Vec<(&str, bool)> {
+    work.iter().map(|w| (w.name.as_str(), w.on)).collect()
+}
+
+fn changed(fake: &Fake) -> Vec<String> {
+    std::mem::take(&mut *fake.changed.lock().unwrap())
+}
+
+#[tokio::test]
+async fn bazarr_s_sources_go_off_and_come_back() {
+    let (service, fake) = service(&BAZARR, &bazarr());
+    let was = service.work().await.unwrap();
+    assert_eq!(
+        on(&was),
+        [
+            ("OpenSubtitles.com", true),
+            ("Whisper", true),
+            ("new_one", true)
+        ]
+    );
+    assert!(service.turn(&was, false).await.unwrap().is_empty());
+    assert_eq!(
+        changed(&fake),
+        ["Post /api/system/settings settings-general-enabled_providers="]
+    );
+    assert!(service.work().await.unwrap().is_empty() && !service.working().await.unwrap());
+    // Nothing to turn off twice.
+    assert!(service.turn(&was, false).await.unwrap().is_empty());
+    assert!(changed(&fake).is_empty());
+
+    // One was turned on there meanwhile, by hand, beside one of Singularr's: both stay, once.
+    fake.holds
+        .lock()
+        .unwrap()
+        .get_mut("/api/system/settings")
+        .unwrap()["general"]["enabled_providers"] = json!(["another", "whisperai"]);
+    assert!(service.turn(&was, true).await.unwrap().is_empty());
+    let name = "settings-general-enabled_providers";
+    assert_eq!(
+        changed(&fake),
+        [format!(
+            "Post /api/system/settings {name}=another&{name}=whisperai&{name}=opensubtitlescom&{name}=new_one"
+        )]
+    );
+
+    // Only one of them off: the others stay as they are.
+    assert!(service.turn(&was[1..2], false).await.unwrap().is_empty());
+    assert_eq!(
+        on(&service.work().await.unwrap()),
+        [
+            ("another", true),
+            ("OpenSubtitles.com", true),
+            ("new_one", true)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cleanuparr_s_cleaners_go_off_with_their_settings_kept() {
+    let (service, fake) = service(&CLEANUPARR, &cleanuparr());
+    let was = service.work().await.unwrap();
+    assert_eq!(
+        on(&was),
+        [
+            ("Failed, stalled and slow downloads", true),
+            ("Finished downloads", true)
+        ]
+    );
+    // What stops with it and Singularr does not do is said.
+    assert!(was[0].also.is_none(), "{:?}", was[0].also);
+    assert!(
+        was[1]
+            .also
+            .as_ref()
+            .unwrap()
+            .starts_with("Singularr has nothing like: ")
+    );
+    let before = fake.holds.lock().unwrap().clone();
+    assert!(service.turn(&was, false).await.unwrap().is_empty());
+    let sent = changed(&fake);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    let body = |line: &str| -> Value {
+        serde_json::from_str(line.splitn(3, ' ').nth(2).unwrap()).unwrap()
+    };
+    // The queue cleaner takes its whole record back, with the one switch changed.
+    assert!(sent[0].starts_with("Put /api/configuration/queue_cleaner "));
+    let mut whole = before["/api/configuration/queue_cleaner"].clone();
+    whole["enabled"] = json!(false);
+    assert_eq!(body(&sent[0]), whole);
+    // The download cleaner takes its own settings alone: its clients are not its to send.
+    assert!(sent[1].starts_with("Put /api/configuration/download_cleaner "));
+    assert!(body(&sent[1]).get("clients").is_none());
+    assert!(!service.working().await.unwrap());
+
+    assert!(service.turn(&was, true).await.unwrap().is_empty());
+    assert_eq!(*fake.holds.lock().unwrap(), before);
+}
+
+#[tokio::test]
+async fn maintainerr_s_rules_go_off_one_by_one() {
+    let mut second = group("Never played", "movie", 0, 7, &[when([0, 43], 2, 3, "1")]);
+    second["collectionId"] = json!(2);
+    let mut off = group("Off already", "movie", 0, 7, &[when([0, 43], 2, 3, "1")]);
+    (off["collectionId"], off["isActive"]) = (json!(3), json!(false));
+    let (service, fake) = service(
+        &MAINTAINERR,
+        &maintainerr(json!([
+            group("Watched", "movie", 0, 7, &[when([0, 43], 2, 3, "1")]),
+            second,
+            off
+        ])),
+    );
+    let was = service.work().await.unwrap();
+    assert_eq!(
+        on(&was),
+        [
+            ("Watched", true),
+            ("Never played", true),
+            ("Off already", false)
+        ]
+    );
+    // The plan names a rule by the same id, so a guide can turn off those that come over.
+    let rules = service.plan().await.unwrap().removals.unwrap().rules;
+    assert_eq!(rules[1].id.as_deref(), Some(was[1].id.as_str()));
+    assert!(was[0].also.as_ref().unwrap().contains("3 titles anew"));
+    assert!(was[2].also.is_none());
+
+    assert!(service.turn(&was[..1], false).await.unwrap().is_empty());
+    assert_eq!(changed(&fake), ["Get /api/collections/deactivate/1"]);
+    assert!(service.turn(&was, false).await.unwrap().is_empty());
+    assert_eq!(changed(&fake), ["Get /api/collections/deactivate/2"]);
+    assert!(service.turn(&was[..2], true).await.unwrap().is_empty());
+    assert_eq!(
+        changed(&fake),
+        [
+            "Get /api/collections/activate/1",
+            "Get /api/collections/activate/2"
+        ]
+    );
+    assert_eq!(
+        on(&service.work().await.unwrap())[2],
+        ("Off already", false)
+    );
+
+    // A rule deleted there meanwhile is no reason to fail the way back.
+    fake.holds
+        .lock()
+        .unwrap()
+        .insert("/api/rules".into(), json!([]));
+    assert!(service.turn(&was[..2], true).await.unwrap().is_empty());
+    assert!(changed(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_change_says_so_and_repeats_nothing() {
+    let rules = json!([group("Watched", "movie", 0, 7, &[when([0, 43], 2, 3, "1")])]);
+    for (of, answers) in [
+        (&BAZARR, bazarr()),
+        (&CLEANUPARR, cleanuparr()),
+        (&MAINTAINERR, maintainerr(rules)),
+    ] {
+        let (service, fake) = service(of, &answers);
+        let was = service.work().await.unwrap();
+        *fake.refuses.lock().unwrap() = Some(401);
+        let why = service.turn(&was, false).await.unwrap_err();
+        assert!(matches!(why, EngineError::NotSent { .. }), "{why}");
+        assert!(why.to_string().contains("401") && !why.to_string().contains("do-not-repeat"));
+        assert_eq!(changed(&fake).len(), 1, "{}", of.manifest.name);
+        assert_eq!(on(&service.work().await.unwrap()), on(&was));
     }
 }
 
@@ -119,7 +458,7 @@ fn bazarr() -> Vec<(&'static str, Value)> {
 
 #[tokio::test]
 async fn bazarr_says_what_it_fetches_and_for_how_many_titles() {
-    let (service, asked) = service(&BAZARR, &bazarr());
+    let (service, fake) = service(&BAZARR, &bazarr());
     assert_eq!(
         service.status().await.unwrap().version.as_deref(),
         Some("1.6.3")
@@ -161,7 +500,7 @@ async fn bazarr_says_what_it_fetches_and_for_how_many_titles() {
         .collect();
     assert_eq!(wants, [("en", "sdh"), ("de", "forced")]);
     assert!(
-        asked
+        fake.asked
             .lock()
             .unwrap()
             .contains(&"/api/movies?start=0&length=500".to_string())
@@ -377,7 +716,7 @@ async fn a_rule_of_either_or_and_one_that_cannot_be_read_stay_there() {
 
 #[tokio::test]
 async fn maintainerr_s_last_acts_come_from_every_collection() {
-    let (service, asked) = service(&MAINTAINERR, &maintainerr(json!([])));
+    let (service, fake) = service(&MAINTAINERR, &maintainerr(json!([])));
     let acts = service.lately(10).await.unwrap();
     let shown: Vec<(&str, &str)> = acts
         .iter()
@@ -391,7 +730,7 @@ async fn maintainerr_s_last_acts_come_from_every_collection() {
         ]
     );
     assert!(
-        asked
+        fake.asked
             .lock()
             .unwrap()
             .contains(&"/api/collections/logs/1/content/1?size=10".to_string())

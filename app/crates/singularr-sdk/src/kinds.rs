@@ -2064,6 +2064,10 @@ pub trait RequestSite: Send + Sync {
     async fn requests(&self, take: u32, skip: u32) -> Result<SiteRequestPage, EngineError>;
     /// One page of the site's accounts, oldest first.
     async fn users(&self, take: u32, skip: u32) -> Result<SiteUserPage, EngineError>;
+    /// Who may ask there, turned off and on again. None: this site has no such switch.
+    fn pausable(&self) -> Option<&dyn crate::upkeep::Pausable> {
+        None
+    }
     /// The rules of the site and of every account, for taking its job over. All or nothing: an
     /// account that could not be read fails the read, so nobody is left out unseen.
     async fn household(&self) -> Result<SiteHousehold, EngineError> {
@@ -2785,7 +2789,7 @@ pub trait Processor: Send + Sync {
 
     /// The integration id.
     fn id(&self) -> &str;
-    /// The integration type: `hush`, `tdarr`.
+    /// The integration type: `bridge`, `tdarr`.
     fn kind(&self) -> &'static str;
     /// What it is in the pipeline: `bridge` or `worker`.
     fn role(&self) -> &'static str;

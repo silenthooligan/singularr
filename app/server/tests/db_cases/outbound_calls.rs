@@ -14,54 +14,54 @@ async fn a_send_that_fails_names_no_host_or_path() {
     let journal = Journal::new();
     let recorded = Recorded::new();
     ledger_catalog(&t.pool, &journal, &recorded).await;
-    record_processing(&recorded, "hush_health_live.json");
+    record_processing(&recorded, "bridge_health_live.json");
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/stage?path="),
+        &format!("{BRIDGE}/stage?path="),
         200,
-        &fixture("hush_stage_movie_live.json"),
+        &fixture("bridge_stage_movie_live.json"),
     );
     let out = outbound(recorded.clone());
-    let st = state_over(&t.pool, journal.clone(), &[("HUSH_URL", HUSH)], &out);
+    let st = state_over(&t.pool, journal.clone(), &[("BRIDGE_URL", BRIDGE)], &out);
     let app = routes::router(st.clone());
     let acts = acts_runtime(&st);
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
-    let bridge = st.engines.processor("hush").unwrap().clone();
+    let bridge = st.engines.processor("bridge").unwrap().clone();
     processing::pass(&t.pool, &bridge, processing::Read::Whole)
         .await
         .unwrap();
     let (status, _, allowed) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &session,
         Some(r#"{"access": "act"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{allowed}");
     let send = json!({"title": "movie-1495", "file": KINGDOM_FILE, "flow": "hevc"}).to_string();
-    let stage = format!("{HUSH}/stage");
+    let stage = format!("{BRIDGE}/stage");
 
     // A refusal: the bridge's own words, on one line.
     recorded.answer_once(
         Method::Post,
         &stage,
         422,
-        r#"{"staged": false, "reason": "refused", "detail": "hushq:\n  no such\tqueue"}"#,
+        r#"{"staged": false, "reason": "refused", "detail": "bridgeq:\n  no such\tqueue"}"#,
         &[],
     );
     let (status, _, refused) = send_click(&app, &send).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(
         refused["detail"],
-        "HUSH refused the file: hushq: no such queue"
+        "Bridge refused the file: bridgeq: no such queue"
     );
 
     // No connection: one sentence. The act keeps the connection's own error.
     recorded.fail_once(Method::Post, &stage, UNREACHABLE);
     let (status, _, unreached) = send_click(&app, &send).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{unreached}");
-    assert_eq!(unreached["detail"], "Could not reach HUSH.");
+    assert_eq!(unreached["detail"], "Could not reach Bridge.");
     let act = singularr::core::outbox::act(&t.pool, unreached["act"].as_i64().unwrap())
         .await
         .unwrap()
@@ -70,7 +70,7 @@ async fn a_send_that_fails_names_no_host_or_path() {
     assert!(act.error.unwrap().contains("10.0.0.60"));
 
     // The options of the file while the bridge does not answer: said so, in short.
-    recorded.fail(Method::Get, &format!("{HUSH}/stage?path="), UNREACHABLE);
+    recorded.fail(Method::Get, &format!("{BRIDGE}/stage?path="), UNREACHABLE);
     let options = get_ok(
         &app,
         &format!(
@@ -81,7 +81,7 @@ async fn a_send_that_fails_names_no_host_or_path() {
     .await;
     assert_eq!(
         (&options["canSend"], &options["why"]),
-        (&json!(false), &json!("No answer from HUSH"))
+        (&json!(false), &json!("No answer from Bridge"))
     );
     acts.stop().await;
     t.drop_db().await;

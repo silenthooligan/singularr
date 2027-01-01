@@ -12,7 +12,7 @@ pub use singularr_connector_requests::{
     API, BACKDROP_SIZE, KIND, POSTER_SIZE, RATINGS_WAIT_MAX, REGISTRATION, TMDB_IMAGES, calls,
     image_url, tmdb_path,
 };
-use singularr_connector_requests::{Connection, Endpoint, Read};
+use singularr_connector_requests::{Connection, Endpoint, PAUSE_REQUESTS, Read};
 use singularr_sdk::kinds::EngineError;
 use std::sync::Arc;
 
@@ -94,6 +94,19 @@ impl Endpoint for Configured {
         let res = self.out.send_checked(req, check).await?;
         expect_ok(&url, &res)?;
         Ok(res)
+    }
+
+    async fn pause(
+        &self,
+        path: &str,
+        body: &singularr_sdk::Value,
+    ) -> Result<OutResponse, EngineError> {
+        let url = format!("{}{API}{path}", self.base);
+        let req = self.authorize(
+            OutRequest::post(&url, Body::Json(body.to_string())),
+            Class::Act(PAUSE_REQUESTS),
+        )?;
+        Ok(self.out.send(req).await?)
     }
 }
 

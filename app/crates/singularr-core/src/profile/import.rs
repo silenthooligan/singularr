@@ -25,10 +25,11 @@ use std::fmt::Debug;
 #[serde(rename_all = "lowercase")]
 pub enum ImportMode {
     /// Tiers: traits whose points are within a tenth of the profile's largest list points of
-    /// each other, in every profile, share one list with their mean points.
-    #[default]
+    /// each other, in every profile, share one list with their mean points. Releases score near the
+    /// file's points, not at them, so files they decided on once may be replaced.
     Tiers,
     /// One list per distinct points vector: every release scores exactly as in the file.
+    #[default]
     Exact,
 }
 

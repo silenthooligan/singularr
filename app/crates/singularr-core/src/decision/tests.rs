@@ -502,6 +502,62 @@ fn an_upgrade_is_taken_only_above_the_current_file_and_under_the_cutoff() {
     );
 }
 
+/// Groups whose points lie close together, as a guide gives them, imported with no mode named.
+#[test]
+fn an_import_keeps_close_points_apart_and_a_file_gives_way_only_above_the_step() {
+    use crate::profile::{self, ImportMode};
+    let groups = [
+        ("Gone", 1800),
+        ("Gtwo", 1750),
+        ("Gthree", 1700),
+        ("Gfour", 1650),
+        ("Gfive", 1600),
+        ("Gsix", 1500),
+    ];
+    let mut text = String::from("name = \"close\"\nversion = \"1\"\n");
+    for (group, _) in groups {
+        text += &format!(
+            "[[traits]]\nid = \"group.{group}\"\nlabel = \"{group}\"\nwhy = \"Group\"\n\
+             category = \"group\"\nwhen = {{ group = [\"{group}\"] }}\n"
+        );
+    }
+    text += "[[lanes]]\nid = \"movies-hd\"\nlabel = \"Movies\"\nladder = [[\"Bluray-1080p\"]]\n\
+             min_score = 100\nupgrade_step = 75\ncutoff_score = 3000\n[lanes.points]\n";
+    for (group, points) in groups {
+        text += &format!("\"group.{group}\" = {points}\n");
+    }
+    let file = Policy::from_toml(&text).unwrap();
+    let model = profile::import_as(&file, profile::guess_kind, ImportMode::default());
+    let policy = profile::compile(&model, "1").unwrap();
+    let name = |group: &str| format!("Night.Harbor.2019.1080p.BluRay.x265-{group}");
+    let against = |current: &str| {
+        let holding = Holding::Files(vec![held(&name(current))]);
+        let c = judge_with(
+            &policy,
+            "movies-hd",
+            &movie(),
+            &holding,
+            &[offer(&name("Gtwo"))],
+        );
+        let choice = choose_in(&policy, HASH, "movies-hd", &holding, &c);
+        (c[0].score, taken(&choice).is_some())
+    };
+    for (group, points) in groups {
+        let c = judge_with(
+            &policy,
+            "movies-hd",
+            &movie(),
+            &Holding::Nothing,
+            &[offer(&name(group))],
+        );
+        assert_eq!(c[0].score, Some(points), "{group}");
+    }
+    // 1,750 points: not over 1,800, nor over 1,700 with a step of 75; over 1,650 it is.
+    assert_eq!(against("Gone"), (Some(1750), false));
+    assert_eq!(against("Gthree"), (Some(1750), false));
+    assert_eq!(against("Gfour"), (Some(1750), true));
+}
+
 #[test]
 fn a_proper_or_repack_is_judged_by_the_profile() {
     let web = Holding::Files(vec![held("Night.Harbor.2019.1080p.WEB-DL.x265-GRP")]);

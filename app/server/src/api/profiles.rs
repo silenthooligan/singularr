@@ -159,11 +159,7 @@ async fn current(state: &AppState) -> Result<Current, Refused> {
         _ => {
             // The policy in force read into the model; the naming as saved.
             let active = state.policy.current();
-            let mut m = saved::imported(
-                &active.policy,
-                &state.config,
-                latest.as_ref().map(|s| &s.model),
-            );
+            let mut m = saved::imported(&active, &state.config, latest.as_ref().map(|s| &s.model));
             m.fill();
             m
         }
@@ -261,7 +257,7 @@ async fn edit<T>(
         &state.pool,
         &state.journal,
         what,
-        || saved::imported(&in_force.policy, config, None),
+        || saved::imported(&in_force, config, None),
         f,
     )
     .await
@@ -1351,8 +1347,8 @@ async fn rule_delete(
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
 struct ImportQuery {
-    /// `tiers` (the default): groups with close points in every profile share a list, with
-    /// their mean points. `exact`: one list per distinct points vector, as the file scores.
+    /// `exact` (the default): one list per distinct points vector, as the file scores. `tiers`:
+    /// groups with close points in every profile share a list, with their mean points.
     #[param(value_type = Option<String>)]
     mode: Option<profile::ImportMode>,
     /// Save nothing; say what the import would change on the library's files.

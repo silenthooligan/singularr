@@ -1,14 +1,16 @@
-//! Maintainerr 3: its rules in words, what they found, and what it never removes.
-use crate::{Service, days, key, moment};
+//! Maintainerr 3: its rules in words, what they found, and what it never removes. Its work is
+//! its rules, each turned off and on by its collection.
+use crate::{PAUSE_WORK, Service, count, days, key, moment, not_so};
 use serde::Deserialize;
 use serde_json::Value;
 use singularr_sdk::async_trait;
-use singularr_sdk::http::HttpProfile;
+use singularr_sdk::http::{Body, Calls, HttpProfile, Method};
 use singularr_sdk::kinds::{EngineError, EngineInfo};
-use singularr_sdk::manifest::{Group, Kind, Manifest, Maturity};
+use singularr_sdk::manifest::{Action, Group, Kind, Manifest, Maturity};
 use singularr_sdk::read::number;
 use singularr_sdk::upkeep::{
-    KeptThere, RemovalPlan, RemovalReason, RemovalRule, Upkeep, UpkeepAct, UpkeepKind, UpkeepPlan,
+    KeptThere, Pausable, RemovalPlan, RemovalReason, RemovalRule, Upkeep, UpkeepAct, UpkeepKind,
+    UpkeepPlan, Work,
 };
 use std::collections::HashMap;
 
@@ -31,7 +33,10 @@ pub const MANIFEST: Manifest = Manifest {
     web_url: false,
     default_address: "http://maintainerr:6246",
     max_instances: Some(1),
-    actions: &[],
+    actions: &[Action {
+        id: PAUSE_WORK,
+        label: "Turn its rules off and on",
+    }],
     passes: &[],
     counts: &[],
     maturity: Maturity::Stable,
@@ -46,6 +51,16 @@ const COLLECTIONS: &str = "/api/collections";
 const LOG: &str = "/api/collections/logs/{id}/content/{id}";
 
 pub const PATHS: &[&str] = &[STATUS, RULES, WORDS, EXCLUSIONS, COLLECTIONS, LOG];
+
+/// Maintainerr takes both as a GET.
+const OFF: &str = "/api/collections/deactivate";
+const ON: &str = "/api/collections/activate";
+
+pub fn acts(calls: Calls) -> Calls {
+    calls
+        .act_record(PAUSE_WORK, Method::Get, OFF)
+        .act_record(PAUSE_WORK, Method::Get, ON)
+}
 
 const DAY: f64 = 86_400.0;
 
@@ -494,6 +509,7 @@ fn rule(group: RuleGroup, known: &Known, waiting: &HashMap<i64, u32>) -> Removal
         .map(|(_, words)| words.clone())
         .collect();
     RemovalRule {
+        id: group.collection_id.map(|id| id.to_string()),
         name: group.name,
         active: group.is_active,
         kind: if of == "movie" {
@@ -526,6 +542,66 @@ impl Maintainerr {
     async fn collections(&self) -> Result<Vec<Collection>, EngineError> {
         self.0.read(COLLECTIONS, &[]).await
     }
+
+    /// The titles each collection holds: found, and not removed yet.
+    async fn waiting(&self) -> Result<HashMap<i64, u32>, EngineError> {
+        Ok(self
+            .collections()
+            .await?
+            .into_iter()
+            .map(|c| {
+                let listed = c.media.map_or(0, |m| m.len());
+                let count = c.media_count.unwrap_or(listed.try_into().unwrap_or(0));
+                (c.id, count)
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl Pausable for Maintainerr {
+    fn action(&self) -> &'static str {
+        PAUSE_WORK
+    }
+
+    async fn work(&self) -> Result<Vec<Work>, EngineError> {
+        let groups: Vec<RuleGroup> = self.0.read(RULES, &[]).await?;
+        let waiting = self.waiting().await?;
+        Ok(groups
+            .into_iter()
+            .filter_map(|g| {
+                let id = g.collection_id.filter(|id| *id > 0)?;
+                let found = waiting.get(&id).copied().unwrap_or_default();
+                Some(Work {
+                    id: id.to_string(),
+                    name: g.name,
+                    on: g.is_active,
+                    also: (found > 0).then(|| {
+                        format!(
+                            "Its collection on the media server goes. Turned on again, the rule \
+                             has to find its {} anew, and their waiting time starts over",
+                            count(found.into(), "title", "titles")
+                        )
+                    }),
+                    set: Value::Null,
+                })
+            })
+            .collect())
+    }
+
+    async fn turn(&self, of: &[Work], on: bool) -> Result<Vec<String>, EngineError> {
+        let now = self.work().await?;
+        let to = if on { ON } else { OFF };
+        for w in now
+            .iter()
+            .filter(|n| n.on != on && of.iter().any(|w| w.id == n.id))
+        {
+            self.0
+                .change(Method::Get, &format!("{to}/{}", w.id), Body::None)
+                .await?;
+        }
+        Ok(not_so(of, &self.work().await?, on))
+    }
 }
 
 #[async_trait]
@@ -550,16 +626,7 @@ impl Upkeep for Maintainerr {
     async fn plan(&self) -> Result<UpkeepPlan, EngineError> {
         let groups: Vec<RuleGroup> = self.0.read(RULES, &[]).await?;
         let known = Known::of(self.0.read(WORDS, &[]).await?);
-        let waiting: HashMap<i64, u32> = self
-            .collections()
-            .await?
-            .into_iter()
-            .map(|c| {
-                let listed = c.media.map_or(0, |m| m.len());
-                let count = c.media_count.unwrap_or(listed.try_into().unwrap_or(0));
-                (c.id, count)
-            })
-            .collect();
+        let waiting = self.waiting().await?;
         let exclusions: Vec<Exclusion> = self.0.read(EXCLUSIONS, &[]).await?;
         let kept = exclusions
             .into_iter()

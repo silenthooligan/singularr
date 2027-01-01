@@ -117,6 +117,8 @@ pub enum Maturity {
     Stable,
     /// Written from the service's API reference and never run against the service itself.
     Untested,
+    /// Singularr does its work. An installation that names it keeps it, and no page offers it.
+    Retired,
 }
 
 /// A type's secret: its field, its label and the end of its variable's name.

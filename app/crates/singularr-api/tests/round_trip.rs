@@ -78,7 +78,7 @@ fn full() -> Workspace {
     let mut w = sparse();
     w.mode = "act".into();
     w.acting = vec![Acting {
-        id: "hush".into(),
+        id: "bridge".into(),
         name: "Processing".into(),
     }];
     w.libraries[0] = WorkspaceLibrary {
@@ -99,8 +99,8 @@ fn full() -> Workspace {
         ..w.libraries[0].clone()
     };
     w.integrations = vec![IntegrationView {
-        id: "hush".into(),
-        kind: "hush".into(),
+        id: "bridge".into(),
+        kind: "bridge".into(),
         name: "Processing".into(),
         role: "processing".into(),
         state: "ok".into(),
@@ -187,7 +187,7 @@ fn the_parts_left_out_when_empty_stay_out_of_the_json() {
 #[test]
 fn an_integration_is_named_by_its_type_on_the_wire() {
     let json = serde_json::to_value(&full().integrations[0]).unwrap();
-    assert_eq!(json["type"], "hush");
+    assert_eq!(json["type"], "bridge");
     assert_eq!(json["accessSource"], "environment");
     assert_eq!(json["actions"][0]["label"], "Send a file to a flow");
 }

@@ -1,4 +1,4 @@
-//! The HUSH adapter, behind [`Processor`]. HUSH is a bridge in front of a worker: it stages a
+//! The Bridge adapter, behind [`Processor`]. Bridge is a bridge in front of a worker: it stages a
 //! file into a queue folder the worker watches (a job), checks that what the worker made is
 //! the same content, has the manager import it, and keeps a ledger of every job.
 //!
@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::{PoisonError, RwLock};
 
 /// The kind of engine the bridge is, in the engine list.
-pub const KIND: &str = "hush";
+pub const KIND: &str = "bridge";
 /// What it is in the pipeline: it hands files to a worker and has the results imported.
 pub const ROLE: &str = "bridge";
 /// Where a file is staged on demand: asked with GET, done with POST.
@@ -45,7 +45,7 @@ const JOBS_PATH: &str = "/jobs";
 const IDS_MAX: usize = 100;
 /// The manager tag with which the owner keeps a title away from the bridge. The bridge's own
 /// rules and tags honor it; staging on demand has a path, not a title, and does not see it.
-pub const KEEP_TAG: &str = "hush-keep";
+pub const KEEP_TAG: &str = "bridge-keep";
 /// What Singularr can do to the bridge beyond reading it, when the owner allows it.
 pub const ACTIONS: &[Action] = &[Action {
     id: "send",
@@ -68,55 +68,55 @@ const FLOWS: &[(&str, &str, &str, &[&str])] = &[
     (
         "Convert to HEVC",
         "Re-encodes the video to HEVC",
-        "hush-hevc",
+        "bridge-hevc",
         &["hevc"],
     ),
     (
         "Convert to AV1",
         "Re-encodes the video to AV1",
-        "hush-av1",
+        "bridge-av1",
         &["av1"],
     ),
     (
         "Master encode",
         "Quality-preserving re-encode from the best source",
-        "hush-encode",
+        "bridge-encode",
         &["encode", "uhd"],
     ),
     (
         "Rebuild audio",
         "Rebuilds the audio tracks",
-        "hush-audio",
+        "bridge-audio",
         &["audio", "uhd-audio"],
     ),
     (
         "Downscale to 1080p",
         "1080p file from a 4K source",
-        "hush-downscale",
+        "bridge-downscale",
         &["downscale"],
     ),
     (
         "Shrink",
         "Re-encodes for a smaller file",
-        "hush-shrink",
+        "bridge-shrink",
         &["shrink"],
     ),
     (
         "Master encode, two languages",
         "Quality-preserving re-encode from the best source",
-        "hush-dual-encode",
+        "bridge-dual-encode",
         &["dual-encode"],
     ),
     (
         "Rebuild audio, two languages",
         "Rebuilds the audio tracks",
-        "hush-dual-audio",
+        "bridge-dual-audio",
         &["dual-audio"],
     ),
     (
         "Strip image subtitles",
         "Removes image subtitle tracks",
-        "hush-strip",
+        "bridge-strip",
         &["strip"],
     ),
 ];
@@ -179,7 +179,7 @@ pub fn sent_trigger() -> String {
 pub fn describe_trigger(raw: &str, earlier_senders: &[&str]) -> TriggerWords {
     let raw = raw.trim();
     let (kind, label) = match raw {
-        "hush_rules" => ("rule", "Import rule".to_string()),
+        "bridge_rules" => ("rule", "Import rule".to_string()),
         "backlog drain" => ("backlog", "Backlog".to_string()),
         "manual" => ("manual", "By hand".to_string()),
         _ => match raw.split_once(':').map(|(what, who)| (what, who.trim())) {
@@ -476,7 +476,7 @@ fn runs_of(jobs: &[Value]) -> Vec<ProcessorRun> {
     runs
 }
 
-pub struct Hush {
+pub struct Bridge {
     id: String,
     endpoint: Arc<dyn Endpoint>,
     earlier_senders: &'static [&'static str],
@@ -484,9 +484,9 @@ pub struct Hush {
     offered: RwLock<Option<Offered>>,
 }
 
-impl Hush {
+impl Bridge {
     pub fn new(connection: Connection<'_>) -> Self {
-        Hush {
+        Bridge {
             id: connection.id.to_owned(),
             endpoint: connection.endpoint,
             earlier_senders: connection.earlier_senders,
@@ -540,7 +540,7 @@ impl Hush {
 }
 
 #[async_trait]
-impl Processor for Hush {
+impl Processor for Bridge {
     fn id(&self) -> &str {
         &self.id
     }

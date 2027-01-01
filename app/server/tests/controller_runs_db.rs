@@ -595,7 +595,7 @@ impl Place {
         for d in [
             "media/movies/Film (2001)",
             "media/shows",
-            "media/hush/queue",
+            "media/bridge/queue",
             "flows",
         ] {
             std::fs::create_dir_all(top.join(d)).unwrap();
@@ -604,7 +604,7 @@ impl Place {
         std::fs::create_dir(&ipc).unwrap();
         let roots = top.join("roots.json");
         let mut libraries = vec![top.join("media/movies"), top.join("media/shows")];
-        let mut staging = vec![top.join("media/hush/queue")];
+        let mut staging = vec![top.join("media/bridge/queue")];
         // The recording mount is beside the flows folder. The second
         // manager's movies, series and queue get a distinct filesystem on Linux.
         let second = (!matches!(storage, Storage::Primary)).then(|| {
@@ -675,7 +675,7 @@ impl Place {
     }
 
     fn queue(&self) -> String {
-        self.at("media/hush/queue")
+        self.at("media/bridge/queue")
     }
 }
 
@@ -1745,7 +1745,7 @@ async fn a_failed_run_is_retried_a_cancelled_one_leaves_and_a_lost_one_fails() {
     // A source the bridge holds open is refused too.
     sqlx::query(
         "INSERT INTO processing_runs (id, integration, job_id, flow, state, created_at, source_path, raw)
-         VALUES ('hush:j1', 'hush', 'j1', 'hevc', 'staged', now(), $1, '{}')",
+         VALUES ('bridge:j1', 'bridge', 'j1', 'hevc', 'staged', now(), $1, '{}')",
     )
     .bind(place.source())
     .execute(&st.pool)
@@ -1753,7 +1753,7 @@ async fn a_failed_run_is_retried_a_cancelled_one_leaves_and_a_lost_one_fails() {
     .unwrap();
     let (status, held) = call(&app, "POST", "/api/v1/processing/runs", Some(start)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{held}");
-    assert_eq!(held["run"], json!("hush:j1"));
+    assert_eq!(held["run"], json!("bridge:j1"));
 
     // The queue: by class, with its limits.
     let (status, queue) = call(&app, "GET", "/api/v1/processing/queue", None).await;
@@ -6730,7 +6730,7 @@ async fn an_output_placed_in_place_closes_placed_and_a_changed_source_refuses_th
     );
     assert!(Path::new(&folder).is_dir(), "the run folder is kept");
     assert!(
-        !Path::new(&place.at("media/hush/_discard")).exists(),
+        !Path::new(&place.at("media/bridge/_discard")).exists(),
         "nothing written beside the queue root"
     );
     let (_, detail) = call(

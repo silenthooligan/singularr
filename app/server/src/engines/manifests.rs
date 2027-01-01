@@ -28,7 +28,7 @@ pub const PROWLARR: Manifest = *singularr_connector_prowlarr::REGISTRATION.manif
 pub const JACKETT: Manifest = *singularr_connector_jackett::REGISTRATION.manifest;
 
 pub const TDARR: Manifest = *singularr_connector_processing::WORKER.manifest;
-pub const HUSH: Manifest = *singularr_connector_processing::BRIDGE.manifest;
+pub const BRIDGE: Manifest = *singularr_connector_processing::BRIDGE.manifest;
 
 pub const SEERR: Manifest = *singularr_connector_requests::REGISTRATION.manifest;
 
@@ -53,7 +53,7 @@ pub static ALL: &[&Manifest] = &[
     &PROWLARR,
     &JACKETT,
     &TDARR,
-    &HUSH,
+    &BRIDGE,
     &SEERR,
     &TAUTULLI,
     &BAZARR,
@@ -128,7 +128,7 @@ impl IntegrationType {
     }
 
     /// qBittorrent can trust its subnet, Transmission and NZBGet can run without a password, and
-    /// Tdarr and the HUSH bridge without a key, so for them an address alone is a usable
+    /// Tdarr and a bridge in front of one without a key, so for them an address alone is a usable
     /// integration.
     pub fn secret_optional(self) -> bool {
         self.manifest().secret.optional
@@ -140,7 +140,7 @@ impl IntegrationType {
     }
 
     /// The types that process files after their import: a worker (Tdarr) and a bridge in
-    /// front of one (HUSH).
+    /// front of one (Bridge).
     pub fn processes(self) -> bool {
         self.manifest().fills(Kind::Processor)
     }
@@ -168,7 +168,7 @@ impl IntegrationType {
             IntegrationType::Prowlarr => &PROWLARR,
             IntegrationType::Jackett => &JACKETT,
             IntegrationType::Tdarr => &TDARR,
-            IntegrationType::Hush => &HUSH,
+            IntegrationType::Bridge => &BRIDGE,
             IntegrationType::Seerr => &SEERR,
             IntegrationType::Tautulli => &TAUTULLI,
             IntegrationType::Bazarr => &BAZARR,

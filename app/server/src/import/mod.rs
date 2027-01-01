@@ -317,9 +317,8 @@ impl ImportDeps {
             .map(|i| (i.id.clone(), i.kind))
             .collect();
         let in_force = policy.clone();
-        let seed: Arc<dyn Fn() -> Model + Send + Sync> = Arc::new(move || {
-            saved::imported_by(&in_force.current().policy, |id| types.get(id).copied())
-        });
+        let seed: Arc<dyn Fn() -> Model + Send + Sync> =
+            Arc::new(move || saved::imported_by(&in_force.current(), |id| types.get(id).copied()));
         let mut deps = ImportDeps {
             pool,
             journal,

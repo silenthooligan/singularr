@@ -62,14 +62,14 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
             at("/requeue"),
             Some(json!({"path": queue_file}).to_string()),
         ),
-        (at("/libraries/HushShowHEVC_1080/scan"), None),
+        (at("/libraries/BridgeShowHEVC_1080/scan"), None),
         (
-            at("/libraries/HushShowHEVC_1080/watch"),
+            at("/libraries/BridgeShowHEVC_1080/watch"),
             Some(json!({"on": false}).to_string()),
         ),
         (
-            at("/libraries/HushShowHEVC_1080/flow"),
-            Some(json!({"flow": "hush_movie_hevc_1080_v1"}).to_string()),
+            at("/libraries/BridgeShowHEVC_1080/flow"),
+            Some(json!({"flow": "bridge_movie_hevc_1080_v1"}).to_string()),
         ),
     ];
 
@@ -163,7 +163,7 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
         ),
         (at("/libraries/gone/scan"), None, StatusCode::NOT_FOUND),
         (
-            at("/libraries/HushShowHEVC_1080/flow"),
+            at("/libraries/BridgeShowHEVC_1080/flow"),
             Some(json!({"flow": "gone"})),
             StatusCode::BAD_REQUEST,
         ),
@@ -174,7 +174,7 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
         ),
         (at("/requeue"), Some(json!({})), StatusCode::BAD_REQUEST),
         (
-            "/api/v1/processing/workers/hush/requeue".to_string(),
+            "/api/v1/processing/workers/bridge/requeue".to_string(),
             Some(json!({"path": queue_file})),
             StatusCode::NOT_FOUND,
         ),
@@ -225,7 +225,7 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
     );
     assert_eq!(
         sent[6].1,
-        json!({"data": {"collection": "LibrarySettingsJSONDB", "mode": "update", "docID": "HushShowHEVC_1080", "obj": {"flowId": "hush_movie_hevc_1080_v1"}}})
+        json!({"data": {"collection": "LibrarySettingsJSONDB", "mode": "update", "docID": "BridgeShowHEVC_1080", "obj": {"flowId": "bridge_movie_hevc_1080_v1"}}})
     );
     // Each change the worker took is one event, by the owner, about the worker.
     let events = core_store::events_after(&t.pool, after_access, 100)
@@ -264,9 +264,9 @@ async fn the_worker_is_changed_by_the_owner_only_with_write_access() {
         ),
         (
             &json!("flow"),
-            &json!("TV - HUSH HEVC 1080p"),
-            &json!("HUSH Movie HEVC 1080p (SHH)"),
-            &json!("hush_tv_hevc_1080_v1")
+            &json!("TV - Bridge HEVC 1080p"),
+            &json!("Bridge Movie HEVC 1080p (SHH)"),
+            &json!("bridge_tv_hevc_1080_v1")
         )
     );
     // The worker says no in its own words: nothing is journaled.
@@ -378,20 +378,20 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
         ),
         (
             "scan",
-            at("/libraries/HushShowHEVC_1080/scan"),
+            at("/libraries/BridgeShowHEVC_1080/scan"),
             None,
             "/api/v2/scan-files",
         ),
         (
             "watch",
-            at("/libraries/HushShowHEVC_1080/watch"),
+            at("/libraries/BridgeShowHEVC_1080/watch"),
             Some(json!({"on": false}).to_string()),
             "/api/v2/toggle-folder-watch",
         ),
         (
             "flow",
-            at("/libraries/HushShowHEVC_1080/flow"),
-            Some(json!({"flow": "hush_movie_hevc_1080_v1"}).to_string()),
+            at("/libraries/BridgeShowHEVC_1080/flow"),
+            Some(json!({"flow": "bridge_movie_hevc_1080_v1"}).to_string()),
             "/api/v2/cruddb",
         ),
     ];
@@ -534,31 +534,31 @@ async fn each_worker_change_is_an_act_sent_once_for_its_key() {
         Change::requeue(
             "tdarr",
             other_file,
-            "HushShowHEVC_1080",
-            "TV - HUSH HEVC 1080p",
+            "BridgeShowHEVC_1080",
+            "TV - Bridge HEVC 1080p",
             None,
         ),
         // The unknown scan of the TV library waits for the owner and holds its key: this scan is
         // of the movies.
         Change::scan(
             "tdarr",
-            "HushMovHEVC_1080",
-            "Movies - HUSH HEVC 1080p",
+            "BridgeMovHEVC_1080",
+            "Movies - Bridge HEVC 1080p",
             "/media/processing/queue/movies/hevc_1080p",
         ),
         Change::watch(
             "tdarr",
-            "HushShowHEVC_1080",
-            "TV - HUSH HEVC 1080p",
+            "BridgeShowHEVC_1080",
+            "TV - Bridge HEVC 1080p",
             "/media/processing/queue/shows/hevc_1080p",
             false,
         ),
         Change::flow(
             "tdarr",
-            "HushShowHEVC_1080",
-            "TV - HUSH HEVC 1080p",
-            "hush_movie_hevc_1080_v1",
-            "HUSH Movie HEVC 1080p (SHH)",
+            "BridgeShowHEVC_1080",
+            "TV - Bridge HEVC 1080p",
+            "bridge_movie_hevc_1080_v1",
+            "Bridge Movie HEVC 1080p (SHH)",
             None,
             None,
         ),
@@ -639,7 +639,7 @@ async fn a_key_names_its_change_however_tdarr_moved_on() {
     };
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
     let limits = json!({"kind": "transcodeGpu", "to": 5}).to_string();
-    let flow = json!({"flow": "hush_movie_hevc_1080_v1"}).to_string();
+    let flow = json!({"flow": "bridge_movie_hevc_1080_v1"}).to_string();
     let cancel = at("/nodes/TNUn37R/workers/yearly-yak/cancel");
     let acts_running = acts_runtime(&st);
     let mut first = Vec::new();
@@ -650,7 +650,7 @@ async fn a_key_names_its_change_however_tdarr_moved_on() {
             "k-limits",
         ),
         (
-            at("/libraries/HushShowHEVC_1080/flow"),
+            at("/libraries/BridgeShowHEVC_1080/flow"),
             Some(flow.as_str()),
             "k-flow",
         ),
@@ -667,7 +667,7 @@ async fn a_key_names_its_change_however_tdarr_moved_on() {
         false,
         "d99SYzi",
         true,
-        "hush_movie_hevc_1080_v1",
+        "bridge_movie_hevc_1080_v1",
     );
     recorded.answer(
         Method::Get,
@@ -696,7 +696,7 @@ async fn a_key_names_its_change_however_tdarr_moved_on() {
         false,
         "d99SYzi",
         true,
-        "hush_movie_hevc_1080_v1",
+        "bridge_movie_hevc_1080_v1",
     );
     let mut ids = Vec::new();
     for paused in [true, false, true] {
@@ -738,7 +738,7 @@ async fn a_key_names_its_change_however_tdarr_moved_on() {
         false,
         "AnOtherJob",
         true,
-        "hush_movie_hevc_1080_v1",
+        "bridge_movie_hevc_1080_v1",
     );
     assert_eq!(
         outbox.send(moved.id).await.unwrap(),
@@ -774,29 +774,29 @@ async fn a_key_names_its_change_however_tdarr_moved_on() {
             Change::requeue(
                 "tdarr",
                 "/media/processing/queue/shows/hevc_1080p/Show (2020)/Season 01/Show - S01E03.mkv",
-                "HushShowHEVC_1080",
-                "TV - HUSH HEVC 1080p",
+                "BridgeShowHEVC_1080",
+                "TV - Bridge HEVC 1080p",
                 None,
             ),
             Change::scan(
                 "tdarr",
-                "HushShowHEVC_1080",
-                "TV - HUSH HEVC 1080p",
+                "BridgeShowHEVC_1080",
+                "TV - Bridge HEVC 1080p",
                 "/media/processing/queue/shows/hevc_1080p",
             ),
             Change::watch(
                 "tdarr",
-                "HushShowHEVC_1080",
-                "TV - HUSH HEVC 1080p",
+                "BridgeShowHEVC_1080",
+                "TV - Bridge HEVC 1080p",
                 "/media/processing/queue/shows/hevc_1080p",
                 false,
             ),
             Change::flow(
                 "tdarr",
-                "HushShowHEVC_1080",
-                "TV - HUSH HEVC 1080p",
-                "hush_tv_hevc_1080_v1",
-                "HUSH TV HEVC 1080p",
+                "BridgeShowHEVC_1080",
+                "TV - Bridge HEVC 1080p",
+                "bridge_tv_hevc_1080_v1",
+                "Bridge TV HEVC 1080p",
                 None,
                 None,
             ),
@@ -859,7 +859,7 @@ async fn each_worker_read_says_what_it_saw() {
             problem["act"].as_i64().unwrap()
         }
     };
-    let library = "/libraries/HushShowHEVC_1080";
+    let library = "/libraries/BridgeShowHEVC_1080";
     let acts_running = acts_runtime(&st);
     let limit = unclear(
         at("/nodes/TNUn37R/limits"),
@@ -881,7 +881,7 @@ async fn each_worker_read_says_what_it_saw() {
     .await;
     let flow = unclear(
         at(&format!("{library}/flow")),
-        json!({"flow": "hush_movie_hevc_1080_v1"}),
+        json!({"flow": "bridge_movie_hevc_1080_v1"}),
         "/api/v2/cruddb",
     )
     .await;
@@ -893,7 +893,7 @@ async fn each_worker_read_says_what_it_saw() {
         true,
         "d99SYzi",
         false,
-        "hush_movie_hevc_1080_v1",
+        "bridge_movie_hevc_1080_v1",
     );
     deliver_acts(&st).await;
     for id in [limit, pause, watch, flow] {
@@ -912,7 +912,7 @@ async fn each_worker_read_says_what_it_saw() {
         true,
         "d99SYzi",
         false,
-        "hush_movie_hevc_1080_v1",
+        "bridge_movie_hevc_1080_v1",
     );
     let acts_running = acts_runtime(&st);
     let limit = unclear(
@@ -948,7 +948,7 @@ async fn each_worker_read_says_what_it_saw() {
         true,
         "d99SYzi",
         false,
-        "hush_movie_hevc_1080_v1",
+        "bridge_movie_hevc_1080_v1",
     );
     let acts_running = acts_runtime(&st);
     let pause = unclear(
@@ -984,7 +984,14 @@ async fn each_worker_read_says_what_it_saw() {
             .await
             .unwrap();
     }
-    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    tdarr_as(
+        &recorded,
+        4,
+        false,
+        "d99SYzi",
+        true,
+        "bridge_tv_hevc_1080_v1",
+    );
     let limits = format!("{TDARR}/api/v2/alter-worker-limit");
     recorded.answer_once(Method::Post, &limits, 200, r#""OK""#, &[]);
     recorded.answer_once(
@@ -1026,7 +1033,14 @@ async fn each_worker_read_says_what_it_saw() {
         act_of(lost).await.result,
         Some(json!({"steps": 1, "start": 4}))
     );
-    tdarr_as(&recorded, 5, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    tdarr_as(
+        &recorded,
+        5,
+        false,
+        "d99SYzi",
+        true,
+        "bridge_tv_hevc_1080_v1",
+    );
     deliver_acts(&st).await;
     let stopped = act_of(lost).await;
     assert_eq!(
@@ -1092,8 +1106,8 @@ async fn a_worker_change_past_the_wait_is_answered_by_its_key() {
     // Sent while the sync is off: held back.
     let mut new = Change::scan(
         "tdarr",
-        "HushShowHEVC_1080",
-        "TV - HUSH HEVC 1080p",
+        "BridgeShowHEVC_1080",
+        "TV - Bridge HEVC 1080p",
         "/media/processing/queue/shows/hevc_1080p",
     )
     .act("tdarr", "Tdarr", "user:owner@example.com");
@@ -1130,14 +1144,14 @@ async fn the_worker_page_and_the_rules_routes_answer() {
     use singularr::processing::rules;
     let journal = Journal::new();
     let recorded = Recorded::new();
-    record_processing(&recorded, "hush_health_live.json");
+    record_processing(&recorded, "bridge_health_live.json");
     ledger_catalog(&t.pool, &journal, &recorded).await;
     let out = outbound(recorded.clone());
-    let services = [("HUSH_URL", HUSH), ("TDARR_URL", TDARR)];
+    let services = [("BRIDGE_URL", BRIDGE), ("TDARR_URL", TDARR)];
     let st = state_over(&t.pool, journal.clone(), &services, &out);
     let app = routes::router(st.clone());
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
-    for id in ["hush", "tdarr"] {
+    for id in ["bridge", "tdarr"] {
         let p = st.engines.processor(id).unwrap().clone();
         processing::pass(&t.pool, &p, processing::Read::Whole)
             .await
@@ -1169,7 +1183,7 @@ async fn the_worker_page_and_the_rules_routes_answer() {
     assert_eq!(page["queue"]["total"], 0);
     assert_eq!(page["unread"], json!(["Resources", "History"]));
     for path in [
-        "/api/v1/processing/workers/hush",
+        "/api/v1/processing/workers/bridge",
         "/api/v1/processing/workers/nothing",
     ] {
         let (status, _, _) = call(&app, "GET", path, &session, None).await;
@@ -1204,7 +1218,7 @@ async fn the_worker_page_and_the_rules_routes_answer() {
         let mut b = json!({
             "name": "Atmos audio", "enabled": false, "when": "import",
             "conditions": {"file": {"audio_codec": ["Eac3"], "atmos": true}},
-            "service": "hush", "flow": "audio"
+            "service": "bridge", "flow": "audio"
         });
         b.as_object_mut()
             .unwrap()
@@ -1277,7 +1291,7 @@ async fn the_worker_page_and_the_rules_routes_answer() {
         ),
         (
             &json!(1),
-            &json!("HUSH"),
+            &json!("Bridge"),
             &json!("Rebuild audio"),
             &json!("import")
         )
@@ -1348,8 +1362,8 @@ async fn the_worker_page_and_the_rules_routes_answer() {
     assert_eq!(
         (&entry["serviceDid"]["run"], &entry["serviceDid"]["trigger"]),
         (
-            &json!("hush:20261115T001015Z-cb34e7ec"),
-            &json!("tag:hush-audio")
+            &json!("bridge:20261115T001015Z-cb34e7ec"),
+            &json!("tag:bridge-audio")
         )
     );
     assert_eq!(
@@ -1379,7 +1393,7 @@ async fn the_worker_page_and_the_rules_routes_answer() {
         (
             StatusCode::FORBIDDEN,
             &json!("singularr.not_allowed"),
-            &json!("Send a file to a flow is read-only on HUSH.")
+            &json!("Send a file to a flow is read-only on Bridge.")
         )
     );
     assert_eq!(staged_calls(&recorded), 0);
@@ -1499,7 +1513,14 @@ async fn a_cancel_names_its_job_and_a_limit_its_start() {
     assert_eq!(by_footprint.request["job"], "QEdffjm");
     assert_eq!(cancels(), 1);
     // No clear answer, then the worker is off the job: the read cannot tell, the act stays.
-    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    tdarr_as(
+        &recorded,
+        4,
+        false,
+        "d99SYzi",
+        true,
+        "bridge_tv_hevc_1080_v1",
+    );
     recorded.fail_once(
         Method::Post,
         &format!("{TDARR}/api/v2/cancel-worker-item"),
@@ -1516,7 +1537,7 @@ async fn a_cancel_names_its_job_and_a_limit_its_start() {
         false,
         "AnOtherJob",
         true,
-        "hush_tv_hevc_1080_v1",
+        "bridge_tv_hevc_1080_v1",
     );
     deliver_acts(&st).await;
     let off = act_of(unclear).await;
@@ -1532,7 +1553,14 @@ async fn a_cancel_names_its_job_and_a_limit_its_start() {
     ];
     let limits = "/api/v1/processing/workers/tdarr/nodes/TNUn37R/limits";
     let six = json!({"kind": "transcodeGpu", "to": 6}).to_string();
-    tdarr_as(&recorded, 4, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    tdarr_as(
+        &recorded,
+        4,
+        false,
+        "d99SYzi",
+        true,
+        "bridge_tv_hevc_1080_v1",
+    );
     recorded.fail_once(
         Method::Post,
         &format!("{TDARR}/api/v2/alter-worker-limit"),
@@ -1547,7 +1575,14 @@ async fn a_cancel_names_its_job_and_a_limit_its_start() {
         act_of(limit).await.result.unwrap(),
         json!({"steps": 0, "start": 4})
     );
-    tdarr_as(&recorded, 6, false, "d99SYzi", true, "hush_tv_hevc_1080_v1");
+    tdarr_as(
+        &recorded,
+        6,
+        false,
+        "d99SYzi",
+        true,
+        "bridge_tv_hevc_1080_v1",
+    );
     deliver_acts(&st).await;
     let seen = act_of(limit).await;
     assert_eq!(seen.state, "confirmed");

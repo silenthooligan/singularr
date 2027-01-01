@@ -1165,7 +1165,7 @@
   /* ------------------------------------------------------------ Tdarr */
   async function tdarrPart(host, st) {
     host.innerHTML = String(MQ.empty('Loading', '', 'refresh'));
-    const [t, parity] = await Promise.all([flowRecord(st.key, '/tdarr', 'processing-flow-tdarr.json'), flowRecord(st.key, '/parity', 'processing-flow-parity.json')]);
+    const t = await flowRecord(st.key, '/tdarr', 'processing-flow-tdarr.json');
     if (!st.here() || st.tab !== 'tdarr') return;
     if (!t) { host.innerHTML = String(MQ.empty(MQ.live ? "Couldn't load Tdarr" : 'Not available', '', 'alert')); return; }
     const wname = t.worker?.name || 'Tdarr';
@@ -1197,7 +1197,6 @@
           ...(degraded && t.adoptReason ? [['Adopt', t.adoptReason]] : []),
         ])}</div></section>
       ${(t.replaces || []).length ? html`<section class="fl-section"><h3>Replaces <span class="mq-count">${t.replaces.length}</span></h3><div id="fl-replaced"></div></section>` : ''}
-      ${parity?.compared && parity.read && (parity.libraries || []).length ? html`<details class="fl-compare"><summary>Compare with the bridge's flows <span class="mq-count">${MQ.plural(parity.differences || 0, 'difference')}</span></summary>${(parity.libraries || []).map(parityBlock)}</details>` : ''}
       </div>`);
     if ((t.replaces || []).length) MQ.table($('#fl-replaced', host), { id: 'fl-replaced', rows: t.replaces, toolbar: false, pageSize: 0, rowId: r => r.folder,
       columns: [
@@ -1239,15 +1238,10 @@
   const docValue = v => (v == null ? html`<span class="faint">Not set</span>` : html`<code>${typeof v === 'string' ? v : JSON.stringify(v)}</code>`);
   const docDiffs = (docs, worker) => (docs || []).map(d => {
     const badge = !d.inTdarr ? ['Missing', 'warn'] : !d.written ? ['Not written', 'warn'] : d.counted ? [MQ.plural(d.counted, 'difference'), 'warn'] : ['No differences', 'ok'];
-    return html`<details class="pr-parity"${raw(d.counted ? ' open' : '')}><summary><code class="mq-proc-id">${d.id}</code> <span class="pr-meta">${MQ.join([d.document === 'flow' ? 'Flow' : 'Library', d.root], ' · ')}</span> <span class="mq-badge" data-tone="${badge[1]}">${badge[0]}</span></summary>
-      ${(d.changes || []).length ? html`<table class="pr-parity-table"><thead><tr><th>Field</th><th>Written</th><th>${worker}</th></tr></thead><tbody>${d.changes.map(c => html`<tr${raw(c.counts ? '' : ' class="pr-same"')}><td class="mono">${c.at}</td><td>${docValue(c.written)}</td><td>${docValue(c.live)}</td></tr>`)}</tbody></table>` : ''}
+    return html`<details class="pr-diff"${raw(d.counted ? ' open' : '')}><summary><code class="mq-proc-id">${d.id}</code> <span class="pr-meta">${MQ.join([d.document === 'flow' ? 'Flow' : 'Library', d.root], ' · ')}</span> <span class="mq-badge" data-tone="${badge[1]}">${badge[0]}</span></summary>
+      ${(d.changes || []).length ? html`<table class="pr-diff-table"><thead><tr><th>Field</th><th>Written</th><th>${worker}</th></tr></thead><tbody>${d.changes.map(c => html`<tr${raw(c.counts ? '' : ' class="pr-same"')}><td class="mono">${c.at}</td><td>${docValue(c.written)}</td><td>${docValue(c.live)}</td></tr>`)}</tbody></table>` : ''}
       ${d.more ? html`<p class="pr-meta">${MQ.plural(d.more, 'more field')}</p>` : ''}</details>`;
   });
-  /* One library the flow replaces: each setting of the flow against the bridge's worker flow. */
-  const PARITY_PART = { video: 'Video', clean: 'Clean', grainy: 'Grainy', probe: 'Probe', audio: 'Audio', subtitles: 'Subtitles', verify: 'Verify', output: 'Output', check: 'Check', quality_search: 'Quality search' };
-  const settingWord = key => { const [part, field] = key.includes('.') ? key.split('.') : ['', key]; return MQ.join([PARITY_PART[part] || fmt.cap(part), fmt.cap(String(field).replace(/_/g, ' '))], ', '); };
-  const parityBlock = p => html`<details class="pr-parity"${raw(p.unexplained ? ' open' : '')}><summary><b>${p.library?.name || p.folder}</b> <span class="pr-meta">${MQ.join([p.flow?.name, p.kind, p.height], ' · ')}</span> <span class="mq-badge" data-tone="${p.unexplained ? 'warn' : p.differences ? 'info' : 'ok'}">${p.differences ? MQ.plural(p.differences, 'difference') : 'No differences'}</span></summary>
-    <table class="pr-parity-table"><thead><tr><th>Setting</th><th>Flow</th><th>Worker flow</th><th>Why</th></tr></thead><tbody>${[...p.settings.filter(c => !c.same), ...p.settings.filter(c => c.same)].map(c => html`<tr${raw(c.same ? ' class="pr-same"' : '')}><td>${settingWord(c.key)}</td><td>${c.flow ?? html`<span class="faint">Not set</span>`}</td><td title="${c.node || ''}">${c.live ?? html`<span class="faint">Not set</span>`}</td><td class="pr-meta">${c.same ? '' : c.why || html`<span class="mq-badge" data-tone="warn">Missing</span>`}</td></tr>`)}</tbody></table></details>`;
 
   /* ------------------------------------------------------------ History */
   async function historyPart(host, st) {

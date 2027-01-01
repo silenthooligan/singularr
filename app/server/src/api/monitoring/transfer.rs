@@ -880,7 +880,7 @@ pub(super) async fn run(
             .from
             .map(|id| crate::api::panels::integration_name(&s.config, &id));
         if body.confirm.is_some() && !now.adopt.is_empty() {
-            let seed = || saved::imported(&s.policy.current().policy, &s.config, None);
+            let seed = || saved::imported(&s.policy.current(), &s.config, None);
             conventions::settle(&s.pool, &s.journal, arrs, side, &caller.actor(), &seed)
                 .await
                 .map_err(|e| unnamed(&s, e))?;

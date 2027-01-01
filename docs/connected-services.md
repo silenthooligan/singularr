@@ -32,7 +32,7 @@ These services do a job Singularr can also do itself. Each can be connected on t
 | Cleanuparr | Download cleanup |
 | Tautulli | Play history |
 
-The page connects one of each. A second Radarr or Sonarr is added in the instance file ([configuration](configuration.md)). Singularr only reads Bazarr, Maintainerr, Cleanuparr and Tautulli. **Settings → Integrations → Services** shows what each does here, and what Bazarr, Maintainerr and Cleanuparr did last.
+The page connects one of each. A second Radarr or Sonarr is added in the instance file ([configuration](configuration.md)). Connecting a service allows nothing: Singularr reads it and changes nothing there until you say so in a guide. **Settings → Integrations → Services** shows what each does here, and what Bazarr, Maintainerr and Cleanuparr did last.
 
 ## Take a job over from another service
 
@@ -41,8 +41,8 @@ Connect the service that does the job today. Singularr says so once, and **Switc
 1. **Connected.** Singularr reads the service through its API. Nothing in it is changed.
 2. **What comes over,** what Singularr has of its own, and what stays with the service and why.
 3. **Try it side by side,** while the service still does the work.
-4. **Switch.** Singularr does the job, and the guide says what to turn off in the service.
-5. **Way back,** at any time.
+4. **Switch.** Singularr does the job, and turns it off in the service. You choose what goes off, and the guide asks there for the permission it needs.
+5. **Way back,** at any time. The service gets back on exactly what was on before.
 
 The guide reads where things stand each time it is opened, so you can stop and go on later. It needs the owner, signed in on a desktop browser.
 
@@ -54,6 +54,19 @@ The guide reads where things stand each time it is opened, so you can stop and g
 | Maintainerr | Rules for watched titles and for titles nobody plays, with their waiting time and the titles it never removes. A rule with a condition Singularr does not have stays there, and the guide names the condition |
 | Cleanuparr | Removing stalled, failed and finished downloads, with the time and ratio to share. Singularr clears only the downloads it added itself, so there is no trial |
 | Tautulli | The play history. Singularr records new plays by itself |
+
+With Radarr and Sonarr, the guide also compares points. It shows how many of your files score the same in Singularr, and the largest differences with both numbers. A file that scores lower here can be replaced by a release Radarr would have left alone, so the guide leaves replacing files by itself off while more than one file in a hundred differs. **Take Radarr's points over exactly** writes Radarr's points over the quality profile your library uses. The profile keeps its name and everything you blocked yourself.
+
+What the switch turns off, and the way back turns on again:
+
+| Service | Goes off there |
+| --- | --- |
+| Radarr, Sonarr | Searching by itself, for every indexer. Searching by hand goes on working |
+| Seerr | Asking, for each person and for new accounts. Administrators can always ask, and everyone can still look at what they asked for |
+| Bazarr | The subtitle sources you choose. Without a source, searching by hand finds nothing there either |
+| Maintainerr | The rules you choose. The collection of a rule on the media server goes with it, and Maintainerr makes it again on the way back |
+| Cleanuparr | The cleaners you choose. Its malware blocker is not touched |
+| Tautulli | Nothing. Both can record plays |
 
 ## Connect a subtitle, speech or AI service
 

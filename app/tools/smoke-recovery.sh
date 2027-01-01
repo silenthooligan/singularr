@@ -18,7 +18,7 @@ INSERT INTO api_keys (name, prefix, sha256, scopes, created_by, grants)
     VALUES ('narrow', 'mq_backup01', repeat('ab', 32), ARRAY['read'],
             'user:owner@example.com', '[{"area":"processing","actions":{"tdarr":["pause"]}}]');
 INSERT INTO processing_rules (name, enabled, run_on, service, flow, created_by, updated_by)
-    VALUES ('Recovery audio', true, 'import', 'hush', 'audio', 'user:o', 'user:o');
+    VALUES ('Recovery audio', true, 'import', 'bridge', 'audio', 'user:o', 'user:o');
 INSERT INTO request_viewer_grants (plex_account_id, display_name, allowed, generation, auto_approve)
     VALUES (55001, 'Recovery viewer', true, 0, false);
 -- Use the disposable viewer and normal intake triggers. End the fixture

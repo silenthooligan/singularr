@@ -138,21 +138,21 @@ fn an_integration_says_where_it_comes_from_and_what_is_read() {
     // the action is, and the same in words as what Singularr can change in it.
     let with_bridge = Config::from(&BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
-        ("HUSH_URL", "http://10.0.0.60:8787"),
+        ("BRIDGE_URL", "http://10.0.0.60:8787"),
     ]))
     .unwrap();
-    let hush = with_bridge.integration("hush").unwrap();
+    let bridge = with_bridge.integration("bridge").unwrap();
     let allowed = AccessState {
         access: Access::Act,
         source: "saved",
         env: None,
         file: None,
-        actions: actions_of(hush.kind),
+        actions: actions_of(bridge.kind),
         acting: vec!["send"],
     };
     let p = integration_panel(
-        hush,
-        integration_view(hush, None, &allowed),
+        bridge,
+        integration_view(bridge, None, &allowed),
         None,
         &[],
         Vec::new(),
@@ -179,9 +179,10 @@ fn the_types_and_groups_are_data() {
     let kinds = kinds();
     assert_eq!(
         kinds.len(),
-        IntegrationType::ALL.len() + 5,
-        "and the three providers, Whisper and the AI service"
+        IntegrationType::ALL.len() - 1 + 5,
+        "without the retired one, and the three providers, Whisper and the AI service"
     );
+    assert!(kinds.iter().all(|k| k.kind != "bridge"), "retired");
     for k in &kinds {
         assert!(groups.contains(&k.group), "{}", k.kind);
         // Every type has a secret but Whisper and the AI service: one at home asks for none.
@@ -197,8 +198,7 @@ fn the_types_and_groups_are_data() {
             !k.writes.is_empty(),
             matches!(
                 k.kind.as_str(),
-                "hush"
-                    | "tdarr"
+                "tdarr"
                     | "radarr"
                     | "sonarr"
                     | "qbittorrent"
@@ -210,6 +210,9 @@ fn the_types_and_groups_are_data() {
                     | "jellyfin"
                     | "emby"
                     | "seerr"
+                    | "bazarr"
+                    | "maintainerr"
+                    | "cleanuparr"
                     | "opensubtitles"
                     | "whisper"
                     | "ai"
@@ -221,28 +224,21 @@ fn the_types_and_groups_are_data() {
     let prowlarr = kinds.iter().find(|k| k.kind == "prowlarr").unwrap();
     assert!(prowlarr.available && !prowlarr.reads.is_empty());
     assert!(!prowlarr.fields.iter().any(|f| f.key == "syncEvery"));
-    // The processing services are read: a worker and a bridge, any number of each.
-    for id in ["tdarr", "hush"] {
-        let k = kinds.iter().find(|k| k.kind == id).unwrap();
-        assert!(k.available && !k.reads.is_empty(), "{id}");
-        assert_eq!((k.group.as_str(), k.max), ("processing", None), "{id}");
-        assert!(k.fields.iter().any(|f| f.key == "syncEvery"), "{id}");
-    }
+    // The processing service is a worker, any number of them.
+    let worker = kinds.iter().find(|k| k.kind == "tdarr").unwrap();
+    assert!(worker.available && !worker.reads.is_empty());
+    assert_eq!((worker.group.as_str(), worker.max), ("processing", None));
+    assert!(worker.fields.iter().any(|f| f.key == "syncEvery"));
+    // A retired type is offered by no page; what it once did stays readable.
+    assert!(!kinds.iter().any(|k| k.kind == "bridge"));
     let seerr = kinds.iter().find(|k| k.kind == "seerr").unwrap();
     assert_eq!(
         seerr.writes,
-        vec!["Submit a movie or whole seasons for the requester"]
+        vec![
+            "Submit a movie or whole seasons for the requester",
+            "Turn asking there off and on"
+        ]
     );
-    let hush = kinds.iter().find(|k| k.kind == "hush").unwrap();
-    assert_eq!(hush.label, "HUSH");
-    assert_eq!(
-        hush.fields
-            .iter()
-            .map(|f| f.key.as_str())
-            .collect::<Vec<_>>(),
-        vec!["address", "apiKey", "syncEvery"]
-    );
-    assert_eq!(hush.writes, vec!["Send a file to a flow"]);
     let radarr = kinds.iter().find(|k| k.kind == "radarr").unwrap();
     assert_eq!(
         radarr.writes,
@@ -674,8 +670,15 @@ fn a_new_manifest_is_listed_with_no_other_edit() {
         Some("http://sample:8400")
     );
     assert_eq!(sample.reads, ["Plays", "Users"]);
+    // A retired type is known, for what it did, and offered nowhere.
+    let offered: Vec<&Manifest> = ALL
+        .iter()
+        .copied()
+        .filter(|m| m.maturity != singularr_sdk::manifest::Maturity::Retired)
+        .collect();
+    assert_eq!(offered.len(), ALL.len() - 1);
     assert_eq!(
-        serde_json::to_value(kinds_in(ALL)).unwrap(),
+        serde_json::to_value(kinds_in(&offered)).unwrap(),
         serde_json::to_value(kinds()).unwrap()
     );
 }
