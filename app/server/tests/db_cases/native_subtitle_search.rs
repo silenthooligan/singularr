@@ -4,7 +4,7 @@
 //! AI service translates from another one of the video (#673). The provider and the services answer
 //! from the test and the placement worker runs as its own process on the test's folders. Nothing here
 //! reaches a real service.
-use super::native_import::{FFMPEG, Fx, OWNER, library, video};
+use super::native_import::{FFMPEG, Fx, OWNER, deps_of, library, video};
 use super::native_place::{grow, with_worker_and};
 use super::native_replacements::finish;
 use super::{Area, Folder, Grant, Method, StatusCode, call, granted, routes};
@@ -987,6 +987,56 @@ async fn with_whisper(fx: &Fx, mode: &str) {
         "machine": false, "dailyLimit": 20, "timing": true, "whisper": mode, "ai": false,
         "upgradeDays": 7});
     save(fx, "films", body).await;
+}
+
+/// What the owner allowed on a service that is no source of titles stands after a restart, and goes
+/// when the service does.
+#[tokio::test]
+async fn a_restart_keeps_what_the_owner_allowed_on_the_subtitle_services() {
+    use singularr::api::state::prune_unconfigured;
+    const ALLOWED: [(&str, &str); 4] = [
+        ("placement", "write-subtitles"),
+        ("opensubtitles", "download-subtitles"),
+        ("whisper", "make-subtitles"),
+        ("ai", "translate-subtitles"),
+    ];
+    let env = [
+        &ACCOUNT[..],
+        &[("QBIT_URL", "http://downloads.example:8080")],
+    ]
+    .concat();
+    let Some((fx, _top, _worker)) = setup_with("subtitles_restart", &env).await else {
+        return;
+    };
+    for (id, action) in &ALLOWED[2..] {
+        let path = format!("/api/v1/integrations/{id}");
+        let body = json!({"actions": {*action: "act"}});
+        let (status, detail) = owner(&fx, "PATCH", &path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+    }
+    let config = &fx.st.config;
+    assert!(!config.integrations.is_empty());
+    let stand = || async {
+        let book = deps_of(&fx.st).access;
+        book.load(fx.pool()).await.unwrap();
+        ALLOWED.map(|(id, action)| book.allows(id, action))
+    };
+    assert_eq!(stand().await, [true; 4]);
+    let kept = prune_unconfigured(fx.pool(), &fx.st.journal, config)
+        .await
+        .unwrap();
+    assert_eq!(kept.access, 0, "{kept:?}");
+    assert_eq!(stand().await, [true; 4]);
+
+    // Without Whisper its permission goes, and Whisper does not find it when it comes back.
+    let mut without = config.clone();
+    without.whisper = None;
+    let removed = prune_unconfigured(fx.pool(), &fx.st.journal, &without)
+        .await
+        .unwrap();
+    assert_eq!(removed.access, 1, "{removed:?}");
+    assert_eq!(stand().await, [true, true, false, true]);
+    fx.db.drop_db().await;
 }
 
 async fn made(fx: &Fx) -> Vec<(String, Option<String>)> {

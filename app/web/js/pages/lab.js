@@ -222,7 +222,7 @@
   const LIVE_FIELDS = [
     ['title', 'Title', 'text'], ['year', 'Year', 'text'], ['season', 'Season', 'text'], ['episodes', 'Episode', 'text'], ['air_date', 'Air date', 'text'],
     ['editions', 'Edition', 'name'], ['resolution', 'Resolution', 'qual'], ['source', 'Source', 'qual'], ['service', 'Service', 'qual'],
-    ['video_codec', 'Video codec', 'video'], ['bit_depth', 'Bit depth', 'video'], ['hdr', 'HDR', 'video'], ['sdr', 'SDR', 'video'], ['fps', 'Frame rate', 'video'], ['ai_upscaled', 'Upscaled', 'video'],
+    ['video_codec', 'Video codec', 'video'], ['bit_depth', 'Bit depth', 'video'], ['hdr', 'HDR', 'video'], ['sdr', 'SDR', 'video'], ['fps', 'Frame rate', 'video'], ['ai_upscaled', 'Upscaled', 'video'], ['sign_language', 'Sign language', 'video'],
     ['audio_codec', 'Audio', 'audio'], ['audio_channels', 'Channels', 'audio'], ['atmos', 'Atmos', 'audio'], ['languages', 'Language', 'audio'],
     ['proper', 'Proper', 'name'], ['repack', 'Repack', 'name'], ['group', 'Release group', 'name'], ['collective', 'Collective', 'name'],
   ];

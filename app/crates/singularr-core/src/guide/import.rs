@@ -2,7 +2,9 @@
 use super::{App, Kind, catalog::Catalog, item::QualityProfile, scoring::GuideMatch};
 use crate::{
     policy::Condition,
-    profile::{self, Group, Model, Pick, Profile, Rule, Scores, Stance, Target, TitleKind},
+    profile::{
+        self, Group, Model, Pick, Profile, Rule, SIGNED_KEY, Scores, Stance, Target, TitleKind,
+    },
     release::Quality,
 };
 use serde::Serialize;
@@ -157,7 +159,13 @@ fn profile_from(
         },
     );
     for group in Group::ALL {
-        for pick in p.picks_mut(group) {
+        // The guide scores everything by its own formats, but it has none for a sign language
+        // version: that one stays refused.
+        for pick in p
+            .picks_mut(group)
+            .iter_mut()
+            .filter(|x| x.key != SIGNED_KEY)
+        {
             pick.stance = Stance::Allow;
             pick.points = Some(0);
         }

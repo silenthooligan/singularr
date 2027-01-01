@@ -49224,6 +49224,7 @@
           "atmos",
           "editions",
           "ai_upscaled",
+          "sign_language",
           "proper",
           "repack",
           "languages",
@@ -49357,6 +49358,10 @@
               "null"
             ],
             "description": "Streaming service tag, upper case: `AMZN`, `NF`."
+          },
+          "sign_language": {
+            "type": "boolean",
+            "description": "An interpreter signs in the picture."
           },
           "source": {
             "type": [

@@ -4,6 +4,9 @@
 //! it was last written to. A file that is gone leaves, but for those in a folder that could not be
 //! read, and but for a folder that is another one than at the last reading and holds none or less
 //! than half of its files: a share that is not mounted leaves an empty folder behind.
+//!
+//! Listing a whole library takes a while, and an import may place a file meanwhile. Where the
+//! listing and what is known differ, those folders are looked at once more ([`look_again`]).
 
 use super::facts::{Facts, READER, Unread};
 use super::outside::{self, Seen};
@@ -22,6 +25,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The rows of one statement.
 const ROWS: usize = 1000;
+/// The most folders at the top of a library's folder that are looked at again.
+const AGAIN: usize = 200;
 
 /// What was read of one of a library's folders.
 pub struct Read {
@@ -160,11 +165,77 @@ async fn listed(conn: &mut PgConnection, library: &str, folder: &str) -> Result<
     .await
 }
 
+/// The name at the top of a library's folder that a path lies below.
+fn top<'a>(folder: &str, path: &'a str) -> Option<&'a str> {
+    path.strip_prefix(trimmed(folder))?
+        .strip_prefix('/')?
+        .split('/')
+        .next()
+}
+
+/// Look again where a listing of whole folders differs from what is known, now that nobody else
+/// writes what is known: a file an import placed, replaced or renamed since the folders were listed
+/// is seen as it is. A first reading, and one where more differs than can have changed in a moment,
+/// stay as they were listed.
+async fn look_again(
+    library: &Library,
+    stored: &HashMap<String, Option<String>>,
+    known: &[Known],
+    places: &mut [Place],
+) {
+    let by_path: HashMap<&str, &Known> = known.iter().map(|k| (k.path.as_str(), k)).collect();
+    for place in places {
+        let Ok(read) = &mut place.read else {
+            continue;
+        };
+        let mount = library.folders.iter().find(|(_, f)| *f == place.folder);
+        let (Some((mount, base)), true) = (mount, stored.contains_key(&place.folder)) else {
+            continue;
+        };
+        let listed: HashSet<&str> = read.walk.files.iter().map(|f| f.path.as_str()).collect();
+        let gone = known
+            .iter()
+            .map(|k| k.path.as_str())
+            .filter(|p| !listed.contains(p));
+        let other = read
+            .walk
+            .files
+            .iter()
+            .filter(|f| by_path.get(f.path.as_str()).is_none_or(|k| !same(k, f)))
+            .map(|f| f.path.as_str());
+        let tops: BTreeSet<String> = gone
+            .chain(other)
+            .filter_map(|p| top(base, p))
+            .map(String::from)
+            .collect();
+        if tops.is_empty() || tops.len() > AGAIN {
+            continue;
+        }
+        let (mount, folder, movies, names) =
+            (mount.clone(), base.clone(), library.movies(), tops.clone());
+        let now = tokio::task::spawn_blocking(move || {
+            super::look(&mount, &folder, movies, Some(&names)).map(|(_, read)| read)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match now {
+            Ok(now) if now.inode == read.inode => {
+                let files = &mut read.walk.files;
+                files.retain(|f| top(base, &f.path).is_none_or(|t| !tops.contains(t)));
+                files.extend(now.walk.files);
+                read.walk.unread.extend(now.walk.unread);
+            }
+            Ok(_) => place.read = Err(format!("{base} became another folder while it was read")),
+            Err(why) => place.read = Err(why),
+        }
+    }
+}
+
 /// Take what was read of a library's folders. `only`: the names at their top that were read.
 pub async fn apply(
     deps: &ReadingDeps,
     library: &Library,
-    places: Vec<Place>,
+    mut places: Vec<Place>,
     only: Option<&BTreeSet<String>>,
 ) -> Result<Applied, sqlx::Error> {
     let mut tx = deps.pool.begin().await?;
@@ -190,6 +261,9 @@ pub async fn apply(
     .bind(&library.id)
     .fetch_all(&mut *tx)
     .await?;
+    if only.is_none() {
+        look_again(library, &stored, &known, &mut places).await;
+    }
     let mut out = Applied {
         whole: true,
         ..Applied::default()

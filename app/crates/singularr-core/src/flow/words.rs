@@ -703,6 +703,9 @@ fn policy_words(c: &policy::Condition) -> Vec<String> {
     if let Some(a) = c.ai_upscaled {
         out.push(flag(a, "AI upscaled"));
     }
+    if let Some(s) = c.sign_language {
+        out.push(flag(s, "sign language version"));
+    }
     if let Some(p) = c.prerelease {
         out.push(flag(p, "prerelease"));
     }

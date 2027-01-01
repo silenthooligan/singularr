@@ -193,6 +193,37 @@ fn below_the_minimum_score_is_never_taken() {
 }
 
 #[test]
+fn a_sign_language_version_is_refused_unless_the_policy_says_otherwise() {
+    let (plain, signed) = (
+        "Movie.2019.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb",
+        "Movie.2019.with.ASL.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb",
+    );
+    // This policy does not name them: neither for a missing title nor as an upgrade.
+    for held in [None, Some("Movie.2019.1080p.WEBRip.DDP5.1.x264-NTb")] {
+        let d = hd(held, signed);
+        assert_eq!(d.action, Action::Hold, "{held:?}");
+        assert_eq!(
+            d.reasons,
+            ["Sign language version: HD-1080p never takes it."]
+        );
+        assert_eq!(d.candidate.trace[0].evidence, "with.ASL");
+    }
+    assert_eq!(hd(None, plain).action, Action::Grab);
+    // One that is there gives way to the version without.
+    assert_eq!(hd(Some(signed), plain).action, Action::Upgrade);
+
+    // A rule of its own about them, here one that costs nothing, decides instead.
+    let own = POLICY.replace(
+        "[[lanes]]\nid = \"hd-1080p\"",
+        "[[traits]]\nid = \"signed\"\nlabel = \"Signed\"\nwhy = \"Wanted here\"\nwhen = { sign_language = true }\n\n[[lanes]]\nid = \"hd-1080p\"",
+    );
+    let policy = Policy::from_toml(&own).unwrap();
+    let lane = policy.lane("hd-1080p").unwrap();
+    let d = decide(&policy, lane, None, &parse(signed), &EvalContext::default());
+    assert_eq!((d.action, d.candidate.score), (Action::Grab, 1050));
+}
+
+#[test]
 fn a_better_quality_step_is_an_upgrade() {
     let d = hd(
         Some("Movie.2019.1080p.BluRay.DDP5.1.x265-Tigole"),

@@ -1361,6 +1361,12 @@ fn condition() -> Vec<Field> {
             "Not AI upscaled",
         ),
         flag(
+            "file.sign_language",
+            "Sign language version",
+            "Sign language version",
+            "Not a sign language version",
+        ),
+        flag(
             "file.prerelease",
             "Prerelease",
             "Prerelease",

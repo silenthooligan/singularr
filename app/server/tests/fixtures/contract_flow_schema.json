@@ -649,6 +649,21 @@
   {
    "choices": [
     {
+     "label": "Sign language version",
+     "value": true
+    },
+    {
+     "label": "Not a sign language version",
+     "value": false
+    }
+   ],
+   "key": "file.sign_language",
+   "label": "Sign language version",
+   "type": "flag"
+  },
+  {
+   "choices": [
+    {
      "label": "Prerelease",
      "value": true
     },

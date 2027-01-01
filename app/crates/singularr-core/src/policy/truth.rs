@@ -293,6 +293,9 @@ impl Condition {
         if let Some(a) = self.ai_upscaled {
             no!(r.ai_upscaled == a);
         }
+        if let Some(s) = self.sign_language {
+            no!(r.sign_language == s);
+        }
         if let Some(pre) = self.prerelease {
             match r.source {
                 Some(s) => no!(s.is_prerelease() == pre),

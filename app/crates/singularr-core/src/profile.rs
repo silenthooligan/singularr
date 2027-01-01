@@ -509,6 +509,7 @@ pub const CHOICES: &[Choice] = &[
     choice(Group::Release, "repack", "Repack or proper"),
     choice(Group::Release, "upscaled", "AI upscale"),
     choice(Group::Release, "prerelease", "Cam or screener"),
+    choice(Group::Release, SIGNED_KEY, "Sign language version"),
     choice(Group::Release, "hardsub", "Hardcoded subtitles"),
     choice(Group::Release, "3d", "3D"),
     choice(Group::Release, "sample", "Sample"),
@@ -521,6 +522,10 @@ pub const CHOICES: &[Choice] = &[
     choice(Group::Editions, "remastered", "Remastered"),
     choice(Group::Editions, "criterion", "Criterion"),
 ];
+
+/// A version with a sign language interpreter in the picture. A profile that does not answer it
+/// never takes one, where any other option it does not answer is allowed.
+pub const SIGNED_KEY: &str = "sign-language";
 
 /// The built-in options of one group.
 pub fn choices(group: Group) -> impl Iterator<Item = &'static Choice> {
@@ -620,6 +625,10 @@ pub fn condition_of(group: Group, key: &str) -> Option<Condition> {
             prerelease: Some(true),
             ..c
         },
+        (Group::Release, SIGNED_KEY) => Condition {
+            sign_language: Some(true),
+            ..c
+        },
         (Group::Release, "hardsub") => name(r"(?i)\b(HC|hardsubs?|hardcoded[ ._-]?subs?)\b"),
         (Group::Release, "3d") => name(r"(?i)\b(3D|SBS|HSBS|Half[ ._-]?OU)\b"),
         (Group::Release, "sample") => name(r"(?i)\bsample\b"),
@@ -644,7 +653,9 @@ pub fn default_stance(group: Group, key: &str, target: &Target) -> Stance {
         (Group::Languages, "other") => Stance::Avoid,
         (Group::Release, "repack") => Stance::Prefer,
         (Group::Release, "hardsub") => Stance::Avoid,
-        (Group::Release, "upscaled" | "prerelease" | "3d" | "sample" | "program") => Stance::Block,
+        (Group::Release, "upscaled" | "prerelease" | SIGNED_KEY | "3d" | "sample" | "program") => {
+            Stance::Block
+        }
         _ => Stance::Allow,
     }
 }

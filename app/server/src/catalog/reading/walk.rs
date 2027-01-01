@@ -69,6 +69,17 @@ pub struct Walk {
     pub unread: Vec<String>,
 }
 
+/// Whether an entry at the top is asked for: by its name, or as a file beside a video that is,
+/// its subtitles.
+fn asked(only: &BTreeSet<String>, entry: &Entry) -> bool {
+    only.contains(&entry.relative)
+        || (entry.kind != EntryKind::Folder
+            && only.iter().filter(|name| video(name)).any(|name| {
+                name.rsplit_once('.')
+                    .is_some_and(|(stem, _)| entry.relative.starts_with(stem))
+            }))
+}
+
 /// Read one of a library's folders, `base`, which is `real` on this host. `only`: just these
 /// folders and files at its top.
 pub fn read(
@@ -84,7 +95,7 @@ pub fn read(
     let mut out = Walk::default();
     let mut loose = Vec::new();
     for entry in top {
-        if hidden(&entry.relative) || only.is_some_and(|o| !o.contains(&entry.relative)) {
+        if hidden(&entry.relative) || only.is_some_and(|o| !asked(o, &entry)) {
             continue;
         }
         match entry.kind {
