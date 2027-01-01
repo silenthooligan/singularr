@@ -442,6 +442,9 @@ const MOVES: &[&str] = &[
          (SELECT id FROM defined_libraries WHERE definition->>'kind' = $1)",
     "UPDATE library_keeps SET tmdb_id = $3 WHERE kind = $1 AND tmdb_id = $2",
     "UPDATE library_leaving SET tmdb_id = $3 WHERE kind = $1 AND tmdb_id = $2",
+    "UPDATE shelved_titles SET tmdb_id = $3,
+         held = jsonb_set(held, '{titles,0,tmdb_id}', to_jsonb($3::bigint))
+         WHERE kind = $1 AND tmdb_id = $2",
     "UPDATE library_subtitles SET tmdb_id = $3 WHERE kind = $1 AND tmdb_id = $2",
     "UPDATE subtitle_videos SET tmdb_id = $3 WHERE kind = $1 AND tmdb_id = $2",
     "UPDATE subtitle_refusals SET tmdb_id = $3 WHERE kind = $1 AND tmdb_id = $2",

@@ -123,6 +123,7 @@ jobs:
           python app/tools/test_viewer_access_ui.py
           python app/tools/test_request_admin.py
           WIDTHS=1280,1920 python app/tools/test_who_does_what.py
+          WIDTHS=1280,1920 python app/tools/test_library_shelf.py
           WIDTHS=1280,1920 python app/tools/test_takeover.py
           WIDTHS=1280,1920 python app/tools/test_takeover_requests.py
           WIDTHS=1280,1920 python app/tools/test_takeover_upkeep.py

@@ -1264,9 +1264,11 @@
         const scoped = (twins.length > 1 || l.ownerDefined || (desktop && l.kind === 'movie' && l.manager)) && ['movie', 'show'].includes(l.kind);
         const identity = labels.get(l.id);
         return { id: libKey(l), label: identity?.label || l.name, libraryName: l.name, owner: identity?.detail, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
-          children: [...views(l.kind), ...(desktop && MQ.folderRoutes() && ['movie','show'].includes(l.kind)
-            ? [{label:'Manage library', page:'settings', hash:{tab:'libraries', library:l.id}}] : [])] };
+          children: [...views(l.kind), ...(desktop && MQ.folderRoutes()
+            ? [{label:'Manage library', page:'settings', hash:{tab:'libraries', [['movie','show'].includes(l.kind) ? 'library' : 'open']:l.id}}] : [])] };
       }),
+      ...(desktop && MQ.live && MQ.caller?.kind === 'owner' && !(ws.libraries || []).length && MQ.folderRoutes()
+        ? [{ id:'add-library', label:'Add library', icon:'plus', page:'settings', hash:{tab:'libraries', add:'library'} }] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.permits('library') ? [{ id:'subtitles', label:'Subtitles', icon:'subtitles', page:'library', query:{workspace:'subtitles',library:MQ.param('workspace')==='subtitles'?MQ.param('library'):null},
         children:[sub('Inventory'),...(MQ.caller?.kind==='owner'?[sub('Automatic search',{tab:'search'})]:[]),sub('Preferences',{tab:'preferences'}),sub('File details',{tab:'preview'})] }] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'lists', label:'Import lists', icon:'layers', page:'library', query:{workspace:'lists',library:MQ.param('workspace')==='lists'?MQ.param('library'):null} }] : []),

@@ -8747,6 +8747,58 @@
         }
       }
     },
+    "/api/v1/libraries/sidebar": {
+      "put": {
+        "tags": [
+          "catalog"
+        ],
+        "summary": "Save which libraries the sidebar shows, and their order, for every browser. No library changes.",
+        "description": "**Grant:** `library`, or `library` narrowed to `singularr: configuration`.",
+        "operationId": "arrange_sidebar",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Sidebar"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Saved"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/libraries/{id}": {
       "get": {
         "tags": [
@@ -8798,7 +8850,7 @@
         "tags": [
           "catalog"
         ],
-        "summary": "Archive a library. Its Native monitoring choices hold nothing from then on: the titles only\nthey held leave the catalog in the same transaction (`title_removed` with `source:\n\"monitoring\"` and `archived`), and the choices stay with the archived library.",
+        "summary": "Archive a library. Its Native monitoring choices hold nothing from then on: the titles only\nthey held are set aside and leave the catalog in the same transaction (`title_removed` with\n`source: \"monitoring\"` and `archived`), and the choices stay with the archived library.\n`POST /libraries/{id}/restore` brings all of it back.",
         "description": "**Grant:** `library`, or `library` narrowed to `singularr: configuration`.",
         "operationId": "archive_library",
         "parameters": [
@@ -8943,6 +8995,56 @@
         }
       }
     },
+    "/api/v1/libraries/{id}/archive": {
+      "get": {
+        "tags": [
+          "catalog"
+        ],
+        "summary": "What archiving the library does: how many titles leave the catalog, and what is under way.",
+        "description": "**Grant:** `library`, or `library` narrowed to `singularr: configuration`.",
+        "operationId": "archive_effect",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArchiveEffect"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/libraries/{id}/configuration": {
       "get": {
         "tags": [
@@ -9048,6 +9150,75 @@
           },
           "409": {
             "description": "Section identity or revision changed"
+          }
+        }
+      }
+    },
+    "/api/v1/libraries/{id}/restore": {
+      "post": {
+        "tags": [
+          "catalog"
+        ],
+        "summary": "Bring an archived library back with its choices, folders and titles. Refused while another\nlibrary has its folders or its media server section, or a folder is not there.",
+        "description": "**Grant:** `library`, or `library` narrowed to `singularr: configuration`.",
+        "operationId": "restore_library",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Restore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restored"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library changed, or another one has its section",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -28023,6 +28194,88 @@
           }
         }
       },
+      "ArchiveEffect": {
+        "type": "object",
+        "description": "What archiving a library would do now.",
+        "required": [
+          "revision",
+          "name",
+          "kind",
+          "own",
+          "titles",
+          "leaving",
+          "underWay"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "leaving": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Movies and shows nothing else holds: they leave the catalog until the library comes back."
+          },
+          "name": {
+            "type": "string"
+          },
+          "own": {
+            "type": "boolean",
+            "description": "Singularr searches and imports for it."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "titles": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What the library holds: movies, shows, albums or recordings."
+          },
+          "underWay": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Downloads and imports under way for it."
+          }
+        }
+      },
+      "ArchivedLibrary": {
+        "type": "object",
+        "description": "An archived library, for Settings.",
+        "required": [
+          "id",
+          "revision",
+          "name",
+          "kind",
+          "titles"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The quality profile it used, and comes back with while there is such a profile."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "titles": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Titles set aside that come back with it."
+          }
+        }
+      },
       "Area": {
         "type": "string",
         "description": "A part of what Singularr does that a key may be granted: everything the owner does in it. A\nkey reads whatever its grants; a grant adds the changes and the acts of its area.",
@@ -42887,6 +43140,13 @@
           "total"
         ],
         "properties": {
+          "archived": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArchivedLibrary"
+            },
+            "description": "Archived libraries that can come back; for those who may configure libraries."
+          },
           "canCreate": {
             "type": "boolean"
           },
@@ -55607,6 +55867,26 @@
           }
         }
       },
+      "Restore": {
+        "type": "object",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A quality profile for it, where the one it had is gone."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "RestoreView": {
         "type": "object",
         "description": "Restore: whether it can act and why not.",
@@ -55622,6 +55902,23 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "Restored": {
+        "type": "object",
+        "required": [
+          "library",
+          "titles"
+        ],
+        "properties": {
+          "library": {
+            "$ref": "#/components/schemas/DefinedLibrary"
+          },
+          "titles": {
+            "type": "integer",
+            "description": "Titles that are in the catalog again.",
+            "minimum": 0
           }
         }
       },
@@ -60200,6 +60497,37 @@
             "format": "int32"
           }
         }
+      },
+      "Sidebar": {
+        "type": "object",
+        "description": "The sidebar's libraries, in order.",
+        "required": [
+          "libraries"
+        ],
+        "properties": {
+          "libraries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SidebarEntry"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "SidebarEntry": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "hidden": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "Sidecar": {
         "type": "object",

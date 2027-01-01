@@ -332,6 +332,17 @@ pub async fn archive(
         .bind(id).bind(revision).fetch_optional(conn).await
 }
 
+/// Bring an archived library back under `d`, its definition as it may stand now.
+pub async fn restore(
+    conn: &mut PgConnection,
+    id: &str,
+    revision: i64,
+    d: &LibraryDefinition,
+) -> Result<Option<DefinedLibrary>, sqlx::Error> {
+    sqlx::query_as("UPDATE defined_libraries SET archived=false,definition=$3,revision=revision+1 WHERE id=$1 AND revision=$2 AND archived RETURNING id,revision,archived,definition")
+        .bind(id).bind(revision).bind(Json(d)).fetch_optional(conn).await
+}
+
 /// Consistent inputs to the library readiness projection. Unlike the editor,
 /// it also needs archived definitions, missing links and duplicate observations.
 pub(crate) struct Inventory {

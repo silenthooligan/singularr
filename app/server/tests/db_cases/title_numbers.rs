@@ -262,7 +262,9 @@ async fn a_record_tmdb_drops_stays_and_the_title_moves_on_with_all_it_has() {
          INSERT INTO library_keeps (library_id, kind, tmdb_id, title, kept_by)
            VALUES ('films', 'movie', 901, 'Pier Lights', 'user:owner');
          INSERT INTO title_exclusions (kind, tmdb_id, title, excluded_by)
-           VALUES ('movie', 901, 'Pier Lights', 'user:owner');",
+           VALUES ('movie', 901, 'Pier Lights', 'user:owner');
+         INSERT INTO shelved_titles (library_id, title_id, kind, tmdb_id, held)
+           VALUES ('films', 9101, 'movie', 901, '{\"titles\": [{\"id\": 9101, \"tmdb_id\": 901}]}');",
     )
     .execute(pool)
     .await
@@ -318,6 +320,13 @@ async fn a_record_tmdb_drops_stays_and_the_title_moves_on_with_all_it_has() {
     .await
     .unwrap();
     assert_eq!(left, []);
+    // An archived library's title set aside is the same title when it comes back.
+    let shelved: (i64, Value) =
+        sqlx::query_as("SELECT tmdb_id, held->'titles'->0->'tmdb_id' FROM shelved_titles")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(shelved, (951, json!(951)));
     // The episode's own choice is the same episode's under its new number.
     let chosen: Option<i64> = sqlx::query_scalar(
         "SELECT episode_tmdb_id FROM native_monitoring WHERE tmdb_id = 952 AND episode = 2",

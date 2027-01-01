@@ -1,4 +1,10 @@
 //! Create, edit and archive independent library definitions. The only writes are to the catalog.
+mod shelf;
+pub(super) use shelf::{
+    __path_archive_effect, __path_arrange_sidebar, __path_restore_library, ArchivedLibrary,
+    archive_effect, archived, arrange_sidebar, restore_library,
+};
+
 use super::library_configuration::{self, LibraryManagementOptions};
 use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
@@ -733,6 +739,9 @@ pub(super) async fn update_defined_library(
             "This library changed. Reopen its configuration before saving.",
         ));
     };
+    if current.definition.choices.visible != u.definition.choices.visible {
+        crate::catalog::sidebar::shown(tx.conn(), &id, u.definition.choices.visible).await?;
+    }
     // One folder out and one in, music: the artists of the old folder move to the new one,
     // keeping their ids; the next scan keeps those at the same place there. Recordings never
     // move by name: the scan relinks a recording whose file it finds by size, with its notes.
@@ -924,8 +933,9 @@ pub(super) struct Revision {
     revision: i64,
 }
 /// Archive a library. Its Native monitoring choices hold nothing from then on: the titles only
-/// they held leave the catalog in the same transaction (`title_removed` with `source:
-/// "monitoring"` and `archived`), and the choices stay with the archived library.
+/// they held are set aside and leave the catalog in the same transaction (`title_removed` with
+/// `source: "monitoring"` and `archived`), and the choices stay with the archived library.
+/// `POST /libraries/{id}/restore` brings all of it back.
 #[utoipa::path(delete,path="/api/v1/libraries/{id}",tag="catalog",params(("id"=String,Path),Revision),responses((status=204,description="Archived"),(status=409,description="Library changed")))]
 pub(super) async fn archive_library(
     State(s): State<AppState>,
@@ -959,6 +969,7 @@ pub(super) async fn archive_library(
     ))
     .await?;
     let chosen = crate::catalog::store::titles_chosen_in(tx.conn(), &id).await?;
+    crate::catalog::shelf::shelve(tx.conn(), &id, &chosen).await?;
     let gone = crate::catalog::store::remove_unheld_titles(tx.conn(), &chosen).await?;
     for chunk in gone.chunks(300) {
         let events = chunk

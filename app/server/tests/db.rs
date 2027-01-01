@@ -116,6 +116,8 @@ mod library_reading;
 mod library_routes;
 #[path = "db_cases/library_rules_down.rs"]
 mod library_rules_down;
+#[path = "db_cases/library_shelf.rs"]
+mod library_shelf;
 #[path = "db_cases/library_types.rs"]
 mod library_types;
 #[path = "db_cases/manager_acts.rs"]
