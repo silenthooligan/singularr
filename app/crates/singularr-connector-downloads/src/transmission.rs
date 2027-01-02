@@ -27,7 +27,7 @@ use singularr_sdk::kinds::{
     AddRelease, Added, AddedDownload, AddedLookup, ClientDownload, DownloadClient, DownloadStatus,
     EngineError, Protocol,
 };
-use singularr_sdk::read::{count, tracker_host, unix};
+use singularr_sdk::read::{base64, count, tracker_host, unix};
 use std::time::Duration;
 
 /// The type of the integration.
@@ -52,6 +52,8 @@ const LABELS: i64 = 16;
 /// The labels a torrent of ours holds at most: the category, `singularr`, the mark, and what its
 /// owner gave it.
 const LABELS_MAX: usize = 50;
+/// What a torrent file begins with in base64.
+const FILE_START: &str = "ZD";
 
 pub use crate::{REMOVE, TORRENT_ACTIONS as ACTIONS};
 
@@ -104,6 +106,15 @@ pub fn calls() -> Calls {
         .into_iter()
         .fold(Calls::default(), add);
     calls
+        // A torrent file, in base64: it begins with a dictionary's `d` and a digit.
+        .act_with(
+            GRAB,
+            Method::Post,
+            RPC_PATH,
+            act(TORRENT_ADD, &["metainfo", "labels"])
+                .starts_with("/arguments/metainfo", FILE_START)
+                .texts("/arguments/labels", LABELS_MAX),
+        )
         .act_with(
             GRAB,
             Method::Post,
@@ -431,8 +442,12 @@ impl DownloadClient for Transmission {
     /// release's hash already. The answer names the torrent. Labels version 3 left out of the add
     /// follow in a call of their own.
     async fn add(&self, release: &AddRelease, check: &dyn SendCheck) -> Result<Added, EngineError> {
-        let Some(link) = crate::link_of(&release.url, true) else {
-            return Err(self.not_sent("the link is no web address and no magnet".to_string()));
+        let file = crate::file_of(release, crate::TORRENT).map(base64);
+        let link = match &file {
+            Some(_) => String::new(),
+            None => crate::link_of(&release.url, true).ok_or_else(|| {
+                self.not_sent("the link is no web address and no magnet".to_string())
+            })?,
         };
         let not_sent = |e: EngineError| self.not_sent(e.to_string());
         let version = self.rpc_version().await.map_err(not_sent)?;
@@ -462,7 +477,10 @@ impl DownloadClient for Transmission {
             .act(
                 GRAB,
                 TORRENT_ADD,
-                json!({"filename": link, "labels": labels}),
+                match &file {
+                    Some(file) => json!({"metainfo": file, "labels": labels}),
+                    None => json!({"filename": link, "labels": labels}),
+                },
                 Some(ADD_LIMIT),
                 check,
             )

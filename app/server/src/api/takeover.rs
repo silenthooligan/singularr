@@ -13,7 +13,7 @@ use crate::core::{
     journal::event,
     schema::ProblemDoc,
 };
-use crate::engines::arr::{ArrClient, IndexerSwitch, Outline, PAUSE_SEARCH};
+use crate::engines::arr::{ArrClient, IndexerSwitch, Judging, Outline, PAUSE_SEARCH};
 use crate::lifecycle::claims;
 use crate::plays::service::WHOLE_AT;
 use axum::{
@@ -25,6 +25,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use singularr_core::guide::{self, App, import, service::ServiceProfiles};
 use singularr_sdk::kinds::PlayHistory;
 use singularr_sdk::upkeep::{UpkeepAct, UpkeepPlan};
 use sqlx::types::Json as DbJson;
@@ -44,13 +45,33 @@ struct TakeoverFolder {
     accessible: Option<bool>,
 }
 
-/// One of the service's quality profiles, with the titles Singularr last read under it.
+/// A rule with points in one of the service's quality profiles that cannot come over.
 #[derive(Serialize, ToSchema)]
+struct TakeoverLeft {
+    name: String,
+    points: i64,
+    reason: String,
+}
+
+/// One of the service's quality profiles, with the titles Singularr last read under it, and what
+/// of it can come over.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 struct TakeoverProfile {
     name: String,
     titles: i64,
     /// The quality profile of Singularr that stands for it. Absent: none does.
     suggested: Option<String>,
+    /// That one came from the service, with its rules.
+    brought: bool,
+    /// Its custom formats with points and the words it refuses or needs, as far as Singularr has
+    /// the like.
+    rules: usize,
+    left: Vec<TakeoverLeft>,
+    /// Qualities it allows that Singularr does not have.
+    qualities_left: Vec<String>,
+    /// Why it cannot come over as a whole.
+    problem: Option<String>,
 }
 
 /// What a connected Radarr or Sonarr holds, its titles as last read and the rest read from it now.
@@ -95,7 +116,10 @@ struct Pause {
     paused_at: DateTime<Utc>,
 }
 
-fn service<'a>(s: &'a AppState, id: &str) -> AppResult<(&'a Integration, &'a ArrClient)> {
+pub(super) fn service<'a>(
+    s: &'a AppState,
+    id: &str,
+) -> AppResult<(&'a Integration, &'a ArrClient)> {
     let i = s
         .config
         .integration(id)
@@ -104,7 +128,7 @@ fn service<'a>(s: &'a AppState, id: &str) -> AppResult<(&'a Integration, &'a Arr
         .ok_or_else(|| AppError::not_found("Connect this service first."))
 }
 
-fn unread(name: &str) -> AppError {
+pub(super) fn unread(name: &str) -> AppError {
     AppError::Upstream(format!(
         "{name} did not answer. Check its connection and try again."
     ))
@@ -129,6 +153,16 @@ async fn paused(s: &AppState, id: &str) -> AppResult<Option<Pause>> {
     )
 }
 
+/// The service's quality profiles, read as Singularr would take them over.
+pub(super) fn theirs(i: &Integration, judging: &Judging) -> ServiceProfiles {
+    let app = if i.kind.as_str() == "sonarr" {
+        App::Sonarr
+    } else {
+        App::Radarr
+    };
+    guide::service::read(app, &judging.formats, &judging.profiles, &judging.releases)
+}
+
 async fn read(s: &AppState, id: &str) -> AppResult<TakeoverOutline> {
     let (i, client) = service(s, id)?;
     let failed = |_| unread(&i.name);
@@ -138,9 +172,8 @@ async fn read(s: &AppState, id: &str) -> AppResult<TakeoverOutline> {
         clients,
         lists,
         notices,
-        formats,
+        judging,
         delays,
-        releases,
         queue,
     } = client.outline().await.map_err(failed)?;
     let folders = client.manager_roots().await.map_err(failed)?;
@@ -165,16 +198,36 @@ async fn read(s: &AppState, id: &str) -> AppResult<TakeoverOutline> {
     .fetch_all(&s.pool)
     .await?;
     let titles = used.iter().map(|(_, n)| n).sum();
+    let (formats, releases) = (judging.formats.len(), judging.releases.len());
+    let mut theirs = theirs(i, &judging).profiles;
     let policy = s.policy.current();
     let profiles = used
         .into_iter()
         .filter_map(|(name, titles)| {
             let name = name?;
-            let lane = policy.policy.lane_for_arr(id, &name).map(|l| l.id.clone());
+            let suggested = policy.policy.lane_for_arr(id, &name).map(|l| l.id.clone());
+            let row = theirs
+                .iter()
+                .position(|p| p.name == name)
+                .map(|at| theirs.swap_remove(at))
+                .unwrap_or_default();
             Some(TakeoverProfile {
+                brought: suggested == Some(import::taken_id(id, &row.key)),
+                suggested,
+                rules: row.rules,
+                left: row
+                    .left
+                    .into_iter()
+                    .map(|l| TakeoverLeft {
+                        name: shown(i, l.name),
+                        points: l.points,
+                        reason: l.reason,
+                    })
+                    .collect(),
+                qualities_left: row.qualities_left,
+                problem: row.problem,
                 name: shown(i, name),
                 titles,
-                suggested: lane,
             })
         })
         .collect();
@@ -597,6 +650,7 @@ pub(super) fn router() -> Router<AppState> {
     components(schemas(
         TakeoverOutline,
         TakeoverItem,
+        TakeoverLeft,
         TakeoverFolder,
         TakeoverPlan,
         TakeoverPlays,

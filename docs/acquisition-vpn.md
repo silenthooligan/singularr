@@ -56,7 +56,7 @@ Native download submission is tracked separately from interactive search.
 
 ## Search a provider with its own API or search page
 
-Use the optional provider worker for a source that has its own search format. The worker shares the acquisition VPN, accepts read-only searches, and returns release names, sizes and any supplied IMDb identifiers to Singularr. Movie and episode matching and quality scoring run in the workspace. The worker runs independently of Prowlarr.
+Use the optional provider worker for a source that has its own search format. The worker shares the acquisition VPN, accepts read-only searches, and returns release names, sizes, any supplied IMDb identifiers and, where the provider gives a magnet link or an info hash, a download link to Singularr. A source without one shows what is out; its releases are downloaded from another source. Movie and episode matching and quality scoring run in the workspace. The worker runs independently of Prowlarr.
 
 Create `instance/providers.json` and the directory `secrets/provider-feeds/`. Each entry specifies the adapter and the exact HTTPS origin the operator uses for that provider. For example:
 

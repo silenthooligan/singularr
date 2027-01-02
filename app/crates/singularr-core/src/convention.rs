@@ -346,6 +346,48 @@ fn codec_word(v: VideoCodec, raw: &str) -> &'static str {
     }
 }
 
+/// A word with its letters and digits alone, in capitals: `H.265` is `H265`.
+fn plain(word: &str) -> String {
+    word.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// The codec behind the words names have for it: `x265` and `HEVC` are one.
+fn video_family(word: &str) -> String {
+    match plain(word).as_str() {
+        "AVC" | "X264" | "H264" => "AVC".to_string(),
+        "HEVC" | "X265" | "H265" => "HEVC".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The sound codec without its extension: `EAC3 Atmos` is EAC3, `DTS-HD MA` is DTS.
+fn sound_family(word: &str) -> String {
+    let first = plain(word.split_whitespace().next().unwrap_or_default());
+    if first.starts_with("DTS") {
+        "DTS".to_string()
+    } else {
+        first
+    }
+}
+
+/// What a metadata source writes for an episode's title until it has one, as a pattern PostgreSQL
+/// reads the same way: `TBA`, `Episode 4`.
+pub const PLACEHOLDER_TITLE: &str = r"^\s*(tba|tbd|tbc|(episode|ep\.?|folge|épisode|episodio|episódio|aflevering|avsnitt|afsnit|odcinek|jakso|bölüm|epizoda|эпизод|серия)\s*#?\d+)?\s*$";
+
+/// Whether an episode's title is none yet. Some shows do name their episodes that way.
+pub fn is_placeholder_title(title: &str) -> bool {
+    static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+        regex::RegexBuilder::new(PLACEHOLDER_TITLE)
+            .case_insensitive(true)
+            .build()
+            .expect("the pattern is fixed")
+    });
+    PATTERN.is_match(title)
+}
+
 /// Codec and channels as one: `EAC3 Atmos 5.1`.
 fn audio_of(codec: Option<&str>, channels: Option<&str>) -> Option<String> {
     match (codec, channels) {
@@ -543,6 +585,40 @@ impl Facts {
                 .map(|c| format!("{c:.1}"));
             self.audio = audio_of(self.audio_codec.as_deref(), self.audio_channels.as_deref());
             self.audio_languages = text("audioLanguages").and_then(|l| languages_word(&l));
+        }
+        self
+    }
+
+    /// These facts of a name, with what the file's own streams deny of it corrected: a video or
+    /// sound codec the file does not have, and a dynamic range it no longer has. A name says what
+    /// the release was; a file converted since is something else. Where both mean the same, the
+    /// name's words stay. `probed` are the facts of the file's streams alone.
+    pub fn corrected_by(mut self, probed: &Facts) -> Facts {
+        if probed.codec.is_none() {
+            return self;
+        }
+        if let (Some(named), Some(is)) = (&self.codec, &probed.codec)
+            && video_family(named) != video_family(is)
+        {
+            self.codec = probed.codec.clone();
+        }
+        let words = |hdr: &Option<String>| -> Vec<String> {
+            hdr.iter()
+                .flat_map(|h| h.split_whitespace())
+                .map(str::to_ascii_uppercase)
+                .collect()
+        };
+        let (named, is) = (words(&self.hdr), words(&probed.hdr));
+        let vision = |all: &[String]| all.iter().any(|w| w == "DV");
+        if !named.is_empty() && (is.is_empty() || (vision(&named) && !vision(&is))) {
+            self.hdr = probed.hdr.clone().filter(|h| !h.trim().is_empty());
+        }
+        if let (Some(named), Some(is)) = (&self.audio_codec, &probed.audio_codec)
+            && sound_family(named) != sound_family(is)
+        {
+            self.audio = probed.audio.clone();
+            self.audio_codec = probed.audio_codec.clone();
+            self.audio_channels = probed.audio_channels.clone();
         }
         self
     }
@@ -1129,6 +1205,78 @@ mod tests {
             ..Facts::of_release(&parse_release(
                 "Harry.Potter.and.the.Prisoner.of.Azkaban.2004.1080p.WEB-DL.DDP5.1.H.265-PeruGuy",
             ))
+        }
+    }
+
+    #[test]
+    fn a_converted_file_is_named_by_what_it_is_now() {
+        let of = |name: &str| Facts::of_release(&parse_release(name));
+        let streams = |codec: &str, hdr: &str, audio: &str, channels: f64| {
+            let info = serde_json::json!({"videoCodec": codec, "videoDynamicRangeType": hdr,
+                "audioCodec": audio, "audioChannels": channels});
+            Facts::default().with_manager(&ManagerFile {
+                media_info: Some(&info),
+                ..ManagerFile::default()
+            })
+        };
+        let said = |f: Facts| (f.codec, f.hdr, f.audio);
+        let some = |s: &str| Some(s.to_string());
+        // Another codec: the file's own word, with its channels.
+        let old = of("Film.2001.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos-GRP");
+        assert_eq!(
+            said(
+                old.clone()
+                    .corrected_by(&streams("AV1", "HDR10", "Opus", 5.1))
+            ),
+            (some("AV1"), some("HDR10"), some("Opus 5.1"))
+        );
+        assert_eq!(
+            said(
+                old.clone()
+                    .corrected_by(&streams("HEVC", "", "TrueHD", 7.1))
+            ),
+            (old.codec.clone(), None, old.audio.clone()),
+            "the same codecs keep the name's words, and a range that is gone goes"
+        );
+        // The cut, the group and everything else the streams cannot say stay.
+        let cut = Facts {
+            edition: some("Director's Cut"),
+            ..old.clone()
+        };
+        let now = cut
+            .clone()
+            .corrected_by(&streams("AV1", "HDR10", "Opus", 5.1));
+        assert_eq!(now.edition, cut.edition);
+        assert_eq!((now.group, now.quality), (cut.group, cut.quality));
+        // One codec by another word, and a file nothing was read of: the name stands.
+        let web = of("Show.S01E04.1080p.WEB-DL.DDP5.1.H.264-NTb");
+        for probed in [streams("x264", "", "EAC3 Atmos", 5.1), Facts::default()] {
+            assert_eq!(web.clone().corrected_by(&probed), web);
+        }
+    }
+
+    #[test]
+    fn a_title_an_episode_does_not_have_yet_is_told() {
+        for none in [
+            "",
+            " ",
+            "TBA",
+            "tbd",
+            "Episode 4",
+            "episode #12",
+            "Folge 3",
+            "Épisode 7",
+        ] {
+            assert!(is_placeholder_title(none), "{none}");
+        }
+        for title in [
+            "Pigs on the Horizon",
+            "Episode IV",
+            "The Episode 4",
+            "4",
+            "Serial 1",
+        ] {
+            assert!(!is_placeholder_title(title), "{title}");
         }
     }
 

@@ -780,7 +780,9 @@ impl Outbound {
 
     /// [`Outbound::check`], a call to a host without a rule passing only as the target listed
     /// under `key`: a channel's call goes under its own label, whatever else is listed at the
-    /// same address.
+    /// same address. A call made under the key of an address that is read ([`Target::read`]) is
+    /// that target's, whatever rule its host has: an indexer manager's rule lists its API alone,
+    /// and a release's file lies beside it.
     fn check_under(
         &self,
         method: Method,
@@ -788,6 +790,20 @@ impl Outbound {
         body: &Body,
         key: Option<&str>,
     ) -> Result<Checked, OutboundError> {
+        if let Some((url, target)) = key
+            .and_then(|key| Some((key, Url::parse(url).ok()?)))
+            .and_then(|(key, url)| Some((self.targets.taking(key, method, &url)?, url)))
+            .filter(|(target, _)| target.is_read() && matches!(body, Body::None))
+            .map(|(target, url)| (url, target))
+        {
+            return Ok(Checked {
+                url,
+                waits: target.waits().to_string(),
+                label: target.label,
+                target: true,
+                class: Class::Own,
+            });
+        }
         match self.allow.classify(method, url, body) {
             Ok((url, rule, class)) => Ok(Checked {
                 url,
@@ -1185,6 +1201,12 @@ impl Outbound {
                 Ok(res)
             }
             Err(message) => {
+                // A target's address holds its secret: no failure's words may name it.
+                let message = if checked.target {
+                    message.replace(checked.url.as_str(), TARGET_ADDRESS)
+                } else {
+                    message
+                };
                 tracing::warn!(
                     target: "singularr::outbound",
                     method = req.method.as_str(),

@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from announces import Announcements
@@ -143,6 +143,25 @@ def caps(adapter):
     return root
 
 
+# Public trackers named in a magnet made from a hash, for a client that finds no peers by DHT alone.
+TRACKERS = ("udp://tracker.opentrackr.org:1337/announce", "udp://open.stealth.si:80/announce",
+            "udp://tracker.torrent.eu.org:451/announce")
+
+
+def magnet(title, torrent):
+    """A provider's own magnet link, or one made from its info hash. None for anything else."""
+    text = str(torrent or "").strip()
+    found = re.match(r"(?i)magnet:\?(?:[^#]*&)?xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?:&|$)", text)
+    if found:
+        if len(text) <= 8192 and text.isascii() and text.isprintable() and " " not in text:
+            return text, found[1]
+        text = found[1]
+    if re.fullmatch(r"[0-9A-Fa-f]{40}", text) and text.strip("0"):
+        names = "".join("&tr=" + quote(t, safe="") for t in TRACKERS)
+        return f"magnet:?xt=urn:btih:{text}&dn={quote(title[:300], safe='')}{names}", text
+    return None
+
+
 def feed(source, rows, limit):
     root = ET.Element("rss", version="2.0")
     channel = ET.SubElement(root, "channel")
@@ -163,6 +182,10 @@ def feed(source, rows, limit):
             ET.SubElement(item,f"{{{NAMESPACE}}}attr",name="seeders",value=str(seeders))
         if imdb and re.fullmatch(r"(?:tt)?[0-9]{5,12}", str(imdb)):
             ET.SubElement(item, f"{{{NAMESPACE}}}attr", name="imdbid", value=str(imdb).removeprefix("tt"))
+        link = magnet(title.strip(), getattr(entry, "torrent", None))
+        if link:
+            ET.SubElement(item, f"{{{NAMESPACE}}}attr", name="magneturl", value=link[0])
+            ET.SubElement(item, f"{{{NAMESPACE}}}attr", name="infohash", value=link[1])
     return root
 
 

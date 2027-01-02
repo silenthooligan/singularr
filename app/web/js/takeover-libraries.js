@@ -9,6 +9,7 @@
     sonarr: { kind: 'show', one: 'show', many: 'shows', name: 'Shows', batch: 10, category: 'singularr-shows' },
   };
   const PATH = '/setup/monitoring-transfer';
+  const SWAPS = 5;
   const ask = body => MQ.send('POST', PATH, body, undefined, { cache: 'no-store' });
   const last = path => String(path || '').replace(/\/+$/, '').split('/').pop().toLowerCase();
 
@@ -37,13 +38,22 @@
       if (!now.ok) return { ...f, problem: now.data?.detail || 'The copied titles could not be read.' };
       items = now.data.items || [];
     }
-    return { ...f, own, receipts, home, all, items, label,
+    /* What the trial would put in place of a file the library has. */
+    const trying = home && plan.get(home.id)?.mode === 'trial' && plan.get(home.id).counts?.replacing;
+    const swaps = trying ? await get(`/acquire/schedules/${encodeURIComponent(home.id)}/results?outcome=trial&upgrade=true`) : null;
+    return { ...f, own, receipts, home, all, items, label, fixed: profiles.data.source?.kind === 'file',
       left: items ? items.filter(r => !r.transferred).length : null,
-      plan: home ? plan.get(home.id) || null : null, plans: plan,
+      plan: home ? plan.get(home.id) || null : null, plans: plan, swaps: swaps?.ok ? swaps.data.rows || [] : [],
       sources: plans.data.sources || [], canReplace: !!plans.data.canReplace,
       options: options.data, choices: options.data[k.kind] || { nativeProfiles: [], managers: [] },
       feeds: feeds.ok && Array.isArray(feeds.data) ? feeds.data.filter(x => x.enabled !== false).length : 0 };
   }
+
+  /* A quality profile is the id of one of Singularr's, or + and the name of one of the service's that comes over as it is.
+     That is what each starts as; one that is here already, or cannot come, is the one that stands for it. */
+  const theirs = (f, p) => !p.brought && !p.problem && !f.fixed;
+  const stands = (f, p) => (!f.home && theirs(f, p) ? '+' + p.name : f.choices.nativeProfiles.includes(p.suggested) ? p.suggested : '');
+  const named = (f, id) => (id.startsWith('+') ? `${id.slice(1)}, as in ${f.name}` : f.label.get(id) || id);
 
   const on = f => f.plan?.mode === 'on';
   const trying = f => f.plan?.mode === 'trial';
@@ -59,12 +69,13 @@
     if (loose.length === 1 && bare.length === 1) bare[0].plex = loose[0];
     const listed = (f.options.downloadClients || []).filter(c => Array.isArray(c.categories));
     const theirs = new Set(['radarr', 'sonarr', 'tv-sonarr', 'radarrjelly', 'sonarrjelly', f.id]);
-    const categories = listed.length ? [...new Set(listed.flatMap(c => c.categories))].filter(c => c && !theirs.has(c)
-      && listed.every(x => x.categories.includes(c)) && !f.all.some(l => l.downloadCategory === c)) : [];
-    const mapped = f.outline.profiles.find(p => p.suggested && f.choices.nativeProfiles.includes(p.suggested))?.suggested;
+    /* A category of its own: one every client has, or the usual one where the client makes what it lacks. */
+    const categories = listed.length ? [...new Set([...listed.flatMap(c => c.categories), f.k.category])].filter(c => c && !theirs.has(c)
+      && listed.every(x => x.makes || x.categories.includes(c)) && !f.all.some(l => l.downloadCategory === c)) : [];
+    const most = f.outline.profiles[0];
     return { into: '', name: section?.name || f.k.name, folders, open, section: section ? MQ.librarySetup.key(section.binding) : '',
       categories, listed: listed.length > 0, category: categories.includes(f.k.category) ? f.k.category : '',
-      profile: mapped || f.choices.nativeProfiles[0] || '', profiles: {} };
+      profile: (most && stands(f, most)) || f.choices.nativeProfiles[0] || '', profiles: {} };
   }
   function start(f) {
     const c = draft(f);
@@ -85,10 +96,27 @@
     return '';
   }
   const standing = (f, c) => (c.into ? f.own.find(l => l.id === c.into)?.profile : c.profile) || '';
-  const match = (f, c) => Object.fromEntries(f.outline.profiles.map(p => [p.name, p.name in c.profiles ? c.profiles[p.name]
-    : p.suggested && p.suggested !== standing(f, c) && f.choices.nativeProfiles.includes(p.suggested) ? p.suggested : '']));
+  const match = (f, c) => Object.fromEntries(f.outline.profiles.map(p => {
+    const id = p.name in c.profiles ? c.profiles[p.name] : stands(f, p);
+    return [p.name, id === standing(f, c) ? '' : id];
+  }));
 
   /* ---- What is done, part by part ---- */
+
+  /* The service's own profiles that were chosen, taken over, and then each choice by the id it has here. */
+  function bringing(f, c) {
+    const all = [...new Set([c.into ? '' : c.profile, ...Object.values(match(f, c))])].filter(x => x?.startsWith('+')).map(x => x.slice(1));
+    const got = new Map(), id = x => (x?.startsWith('+') ? got.get(x.slice(1)) : x);
+    const part = { label: `Bring over ${many(all.length, 'quality profile')}`, work: async () => {
+      const r = must(await MQ.send('POST', `/takeovers/${encodeURIComponent(f.id)}/profiles`, { profiles: all }));
+      for (const p of r.profiles) got.set(p.name, p.id);
+      // A stop after this goes on with these, not with another copy.
+      c.profile = id(c.profile);
+      for (const [name, x] of Object.entries(c.profiles)) c.profiles[name] = id(x);
+      return `With ${many(r.profiles.reduce((n, p) => n + p.rules, 0), 'rule')} and their points`;
+    } };
+    return { parts: all.length ? [part] : [], id };
+  }
 
   async function makeLibrary(f, c) {
     const source = c.open.find(x => MQ.librarySetup.key(x.binding) === c.section);
@@ -171,7 +199,7 @@
     return html`<div class="tk-groups">
       <section><h4>Comes over</h4><ul>
         ${row(many(o.titles, f.k.one, f.k.many), f.k.kind === 'movie' ? 'With which ones you follow' : 'With the seasons and episodes you follow')}
-        ${row('Quality profiles', 'Each becomes the one of Singularr chosen below')}
+        ${row('Quality profiles', f.fixed ? 'Each becomes the one of Singularr chosen below' : 'With their qualities, custom formats and points, upgrade limits and language, or one of Singularr instead')}
         ${o.exclusions ? row(many(o.exclusions, 'exclusion'), 'Titles that are never added again') : ''}
         ${row('Naming', o.renames ? `New files are named as ${f.name} names them` : `${f.name} keeps the names files come with, and so does Singularr`)}
         ${row('Your files', 'They stay where they are. Nothing is moved or renamed')}</ul></section>
@@ -181,18 +209,19 @@
         ${row('Notifications', o.notices.length ? `${f.name} tells ${some(o.notices)}. Singularr sends its own` : 'Singularr sends its own', '#tab=notifications', 'Open')}</ul></section>
       <section><h4>Stays with ${f.name}</h4><ul>
         ${o.lists.length ? row(many(o.lists.length, 'import list'), `${some(o.lists.map(l => l.name))}.${live.length ? ` ${live.length === o.lists.length ? (live.length === 1 ? 'It adds' : 'They add') : `${num(live.length)} of them ${live.length === 1 ? 'adds' : 'add'}`} titles there.` : ''} Make the ones you want in Singularr`, MQ.to('library', { workspace: 'lists' }), 'Import lists') : ''}
-        ${o.formats || o.releases || o.delays ? row('Release rules', `${words([o.formats ? many(o.formats, 'custom format') : '', o.releases ? many(o.releases, 'release profile') : '', o.delays ? many(o.delays, 'delay profile') : ''].filter(Boolean))}. Singularr judges releases by its quality profiles`, MQ.to('rules', null, { tab: 'profiles' }), 'Quality profiles') : ''}
+        ${o.delays ? row(many(o.delays, 'delay profile'), 'Singularr does not wait for a better release. It replaces a file when one comes') : ''}
         ${row('History', 'What it downloaded before stays readable there')}</ul></section></div>`;
   }
 
   function setup(f, c) {
-    const names = f.choices.nativeProfiles, label = id => f.label.get(id) || id;
+    const names = f.choices.nativeProfiles, label = id => named(f, id);
+    const own = f.outline.profiles.filter(p => theirs(f, p)).map(p => '+' + p.name);
     const section = c.open.find(x => MQ.librarySetup.key(x.binding) === c.section), why = lacks(f, c);
     const matched = match(f, c), base = standing(f, c);
     const linked = f.all.find(l => l.ownerDefined && l.management === 'connected' && l.manager === f.id);
     const fields = html`<div class="tk-fields">
       <label class="mq-field"><span>Library name</span><input class="mq-input" data-set="name" value="${c.name}" maxlength="80"></label>
-      <label class="mq-field"><span>Quality profile</span><select class="mq-input" data-set="profile">${names.map(n => pick(n, label(n), c.profile))}</select></label>
+      <label class="mq-field"><span>Quality profile</span><select class="mq-input" data-set="profile">${[...own, ...names].map(n => pick(n, label(n), c.profile))}</select></label>
       ${c.open.length ? html`<label class="mq-field"><span>On the media server</span><select class="mq-input" data-set="section">${pick('', 'Not linked', c.section)}
         ${c.open.map(s => pick(MQ.librarySetup.key(s.binding), s.name, c.section))}</select></label>` : ''}
       ${c.listed ? html`<label class="mq-field"><span>Download category</span><select class="mq-input" data-set="category">${pick('', 'None', c.category)}${c.categories.map(x => pick(x, x, c.category))}</select>
@@ -207,7 +236,28 @@
       ${why ? html`<p class="tk-note" data-why>${why}</p>` : ''}</section>
       ${f.outline.profiles.length ? html`<section class="tk-match"><h4>Quality profiles</h4><table><thead><tr><th>In ${f.name}</th><th>Titles</th><th>In Singularr</th></tr></thead><tbody>
         ${f.outline.profiles.map(p => html`<tr><th scope="row">${p.name}</th><td>${num(p.titles)}</td><td><select class="mq-input" data-match="${p.name}" aria-label="Singularr profile for ${p.name}">
-          ${pick('', `As the library: ${label(base) || 'none'}`, matched[p.name])}${names.filter(n => n !== base).map(n => pick(n, label(n), matched[p.name]))}</select></td></tr>`)}</tbody></table></section>` : ''}</div>`;
+          ${pick('', `As the library: ${label(base) || 'none'}`, matched[p.name])}${[theirs(f, p) ? '+' + p.name : '', ...names].filter(n => n && n !== base).map(n => pick(n, label(n), matched[p.name]))}</select></td></tr>`)}</tbody></table>
+        ${f.fixed ? html`<p>Singularr reads its quality profiles from a file, so ${f.name}'s cannot be added. <a class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles' })}">Change that under Quality profiles</a>.</p>` : leftover(f)}</section>` : ''}</div>`;
+  }
+  /* What of its profiles has no like here: by name, with its points and why. */
+  function leftover(f) {
+    const rows = new Map();
+    for (const p of f.outline.profiles) {
+      if (p.problem) rows.set('p' + p.name, { name: p.name, why: p.problem });
+      for (const q of p.qualitiesLeft || []) rows.set('q' + q, { name: q, why: 'Singularr has no such quality' });
+      for (const x of p.left || []) rows.set(x.name, { name: x.name, points: x.points, why: x.reason });
+    }
+    return rows.size ? html`<details class="tk-left"><summary>${many(rows.size, 'thing')} in them cannot come over</summary><ul>${[...rows.values()].map(x => html`<li><b>${x.name}</b>${x.points ? html` <span>${x.points > 0 ? '+' : ''}${num(x.points)} points</span>` : ''}<small>${x.why}</small></li>`)}</ul></details>` : '';
+  }
+
+  /* The first files a better release would take the place of, each with that release. */
+  function swapped(f) {
+    const total = f.plan?.counts?.replacing || 0, rows = f.swaps.slice(0, SWAPS);
+    if (!rows.length) return '';
+    return html`<div class="tk-swaps"><h4>${total > rows.length ? `${num(rows.length)} of the ${num(total)} files` : many(total, 'file')} it would replace</h4>
+      <table><thead><tr><th scope="col">${f.k.kind === 'show' ? 'Episode' : 'Movie'}</th><th scope="col">In the library</th><th scope="col">Would take its place</th></tr></thead>
+      <tbody>${rows.map(r => html`<tr><th scope="row">${r.title || 'TMDB ' + r.tmdb}<small>${r.season == null ? r.edition || r.year || '' : MQ.fmt.ep(r.season, r.episode)}</small></th>
+        <td>${(r.files || []).join(', ') || 'Not read yet'}</td><td>${r.release}</td></tr>`)}</tbody></table></div>`;
   }
 
   /* The five steps: number, title, state (done, now, later, open) and what is drawn in each. */
@@ -227,7 +277,9 @@
         short: live ? 'Finished' : copied ? '' : `Singularr says what it would download while ${f.name} does the work`,
         body: () => (trial ? html`<p>${waits || (counts.read ? 'The trial is running. Singularr notes what it would take and sends nothing.' : 'The trial has started. The first results come within a few minutes.')}</p>
           <dl class="tk-counts"><div><dt>Followed</dt><dd>${num(counts.monitored)}</dd></div><div><dt>Missing</dt><dd>${num(counts.missing)}</dd></div>
-            <div><dt>Could be better</dt><dd>${num(counts.upgrades)}</dd></div><div><dt>Would take now</dt><dd>${num(counts.trial)}</dd></div></dl>`
+            <div><dt>Could be better</dt><dd>${num(counts.upgrades)}</dd></div>
+            <div><dt>Would download now</dt><dd>${num((counts.trial || 0) - (counts.replacing || 0))}</dd></div><div><dt>Would replace now</dt><dd>${num(counts.replacing)}</dd></div></dl>
+          ${swapped(f)}`
           : html`<p>The trial is not running.</p>`),
         foot: () => (trial ? html`<a class="mq-btn" href="${results}">See what it would take</a>${button('again', 'Read again')}` : button('trial', 'Start the trial', !half)) },
       { id: 'switch', title: live ? `Singularr does the ${n}` : 'Switch to Singularr', state: !copied ? 'later' : live ? (o.searches ? 'open' : 'done') : trial || half ? 'now' : 'later',
@@ -256,10 +308,10 @@
     return html`${[...groups].sort((a, b) => b[1].length - a[1].length).map(([why, titles]) => html`<section><h4>${why}</h4><p>${some(titles.filter(Boolean), 12) || many(titles.length, 'title')}</p></section>`)}`;
   };
   /* The profiles are the ones shown when it starts: a library made on the way does not change what they stand for. */
-  const copyPart = (f, c, target, label) => {
-    const profiles = Object.fromEntries(Object.entries(match(f, c)).filter(([, id]) => id));
+  const copyPart = (f, c, target, label, id = x => x) => {
+    const shown = Object.entries(match(f, c)).filter(([, x]) => x);
     return { label, work: async progress => {
-      const r = await copy(f, target(), profiles, progress);
+      const r = await copy(f, target(), Object.fromEntries(shown.map(([name, x]) => [name, id(x)])), progress);
       return `${many(r.moved, f.k.one, f.k.many)} copied${r.left.length ? `, ${num(r.left.length)} left with ${f.name}` : ''}`;
     } };
   };
@@ -269,13 +321,15 @@
       const why = lacks(f, c);
       if (why) { MQ.toast(why, 'warn'); return; }
       let target = c.into;
+      const own = bringing(f, c);
       await run(f, `Copying from ${f.name}`, [
+        ...own.parts,
         ...(target ? [] : [{ label: `Make the library ${c.name.trim()}`, work: async () => { target = await makeLibrary(f, c); } }]),
         ...(f.outline.exclusions ? [{ label: 'Copy the titles that are never added again', work: async () => {
           const r = must(await MQ.send('POST', '/acquire/title-exclusions/import', { manager: f.id }));
           return `${many(r.added, 'title')} added${r.unmatched?.length ? `, ${num(r.unmatched.length)} without a match` : ''}`;
         } }] : []),
-        copyPart(f, c, () => target, `Copy the ${f.k.many} and what you follow`),
+        copyPart(f, c, () => target, `Copy the ${f.k.many} and what you follow`, own.id),
         { label: 'Start the trial', work: () => schedule(target, { mode: 'trial' }) },
       ], () => `Copied. ${f.name} was not changed, and the trial is running.`);
     },

@@ -202,6 +202,7 @@ mod tests {
     fn release(url: &str, category: Option<&str>) -> AddRelease {
         AddRelease {
             url: url.to_string(),
+            file: None,
             name: "Some.Release.2020.1080p".to_string(),
             category: category.map(str::to_string),
             tags: vec!["singularr".to_string(), MARK.to_string()],
@@ -302,6 +303,23 @@ mod tests {
             .await;
         assert!(matches!(got.unwrap(), Added::Refused(why) if why.contains("Transmission 3")));
         assert_eq!(bodies(&recorded).len(), 1, "the version alone was read");
+    }
+
+    /// A torrent file goes in the link's place, in base64, and the link is not sent.
+    #[tokio::test]
+    async fn a_torrent_file_goes_in_the_place_of_its_link() {
+        let recorded = taking(18, &added(HASH));
+        let with_file = AddRelease {
+            file: Some(b"d4:infodee".to_vec()),
+            ..release("https://indexer.example/dl/7?key=L1NK", None)
+        };
+        let got = acting(recorded.clone()).add(&with_file, &Go).await.unwrap();
+        assert!(matches!(got, Added::Taken { id: Some(id) } if id == HASH));
+        assert_eq!(
+            bodies(&recorded).last().unwrap(),
+            &json!({"method": TORRENT_ADD, "arguments":
+                {"metainfo": "ZDQ6aW5mb2RlZQ==", "labels": ["singularr", MARK]}})
+        );
     }
 
     /// A torrent held already is never added again. Its words are kept without the link. A name
@@ -695,6 +713,7 @@ mod tests {
                 TORRENT_ADD,
                 json!({"filename": "magnet:?xt=urn:btih:AB", "labels": ["singularr"]}),
             ),
+            (TORRENT_ADD, json!({"metainfo": "ZDg=", "labels": ["x"]})),
             (TORRENT_SET, json!({"ids": [HASH], "labels": ["movies"]})),
             (
                 TORRENT_REMOVE,
@@ -716,7 +735,15 @@ mod tests {
                 TORRENT_ADD,
                 json!({"filename": "https://a.example/1", "labels": ["x"], "download-dir": "/"}),
             ),
-            (TORRENT_ADD, json!({"metainfo": "ZDg=", "labels": ["x"]})),
+            // No torrent: it does not begin as one.
+            (
+                TORRENT_ADD,
+                json!({"metainfo": "L2V0Yw==", "labels": ["x"]}),
+            ),
+            (
+                TORRENT_ADD,
+                json!({"metainfo": "ZDg=", "labels": ["x"], "download-dir": "/"}),
+            ),
             (
                 TORRENT_SET,
                 json!({"ids": [HASH, HASH], "labels": ["movies"]}),

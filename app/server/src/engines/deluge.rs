@@ -404,6 +404,7 @@ mod tests {
     fn release(url: &str, category: Option<&str>) -> AddRelease {
         AddRelease {
             url: url.to_string(),
+            file: None,
             name: "Some.Release.2020.1080p".to_string(),
             category: category.map(str::to_string),
             tags: vec!["singularr".to_string(), MARK.to_string()],
@@ -444,6 +445,7 @@ mod tests {
             (GET_LABELS, labels),
             (ADD_URL, added),
             (ADD_MAGNET, added),
+            (ADD_FILE, added),
             (ADD_LABEL, ok.as_str()),
             (SET_LABEL, ok.as_str()),
             (REMOVE_TORRENT, said(json!(true)).as_str()),
@@ -506,6 +508,15 @@ mod tests {
         let (recorded, d) = taking(&said(json!([])), &said(json!(HASH)));
         assert_eq!(d.add(&release(magnet, None), &Go).await.unwrap(), taken);
         assert_eq!(acts(&recorded), [call(ADD_MAGNET, json!([magnet, {}]))]);
+        // A torrent file too: it goes in base64, and its link is not sent.
+        let (recorded, d) = taking(&said(json!([])), &said(json!(HASH)));
+        let with_file = AddRelease {
+            file: Some(b"d4:infodee".to_vec()),
+            ..release(link, None)
+        };
+        assert_eq!(d.add(&with_file, &Go).await.unwrap(), taken);
+        let file = json!([format!("{MARK}.torrent"), "ZDQ6aW5mb2RlZQ==", {}]);
+        assert_eq!(acts(&recorded), [call(ADD_FILE, file)]);
         // The answer's id finds it again, and so does the hash its release names.
         let lookup = |id: Option<&str>, hash: Option<&str>| AddedLookup {
             id: id.map(str::to_string),

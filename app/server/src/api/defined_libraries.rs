@@ -52,6 +52,8 @@ pub(super) struct ClientCategories {
     protocol: String,
     /// Null when the client did not answer in time or lists none.
     categories: Option<Vec<String>>,
+    /// Whether the client makes a category it does not have with the first download.
+    makes: bool,
 }
 
 /// Each download client that adds releases, with the categories it lists now.
@@ -75,6 +77,7 @@ async fn client_categories(s: &AppState) -> Vec<ClientCategories> {
                     Ok(Ok(categories)) => categories,
                     _ => None,
                 },
+                makes: c.makes_categories(),
             }
         });
     futures::future::join_all(reads).await
@@ -230,9 +233,11 @@ fn category_of(text: Option<String>) -> AppResult<Option<String>> {
 }
 
 /// A new download category, checked against the categories each download client that adds
-/// releases lists. A client that does not answer in time, or lists none, is not asked to agree.
+/// releases lists. A client that does not answer in time, or lists none, is not asked to agree; nor
+/// is one that makes the category with the first download.
 async fn check_category(s: &AppState, category: &str) -> AppResult<()> {
-    for client in s.engines.download_clients.iter().filter(|c| c.adds()) {
+    let clients = s.engines.download_clients.iter();
+    for client in clients.filter(|c| c.adds() && !c.makes_categories()) {
         let listed = tokio::time::timeout(Duration::from_secs(4), client.categories()).await;
         if let Ok(Ok(Some(categories))) = listed
             && !categories.iter().any(|c| c == category)
@@ -243,7 +248,7 @@ async fn check_category(s: &AppState, category: &str) -> AppResult<()> {
                 .map_or(client.id(), |i| i.name.as_str())
                 .to_string();
             return Err(AppError::bad_request(format!(
-                "{name} has no category {category}."
+                "{name} has no category {category}. Add it there first."
             )));
         }
     }

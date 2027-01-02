@@ -332,6 +332,8 @@
             ${s.revision?html`<small>${s.used}/${s.dailyLimit} daily${s.hourlyLimit?' · '+s.hourlyUsed+'/'+s.hourlyLimit+' hourly':''}</small>`:''}
             ${s.liveRemaining!=null?html`<small>${s.cooldownUntil?'Rate limited until '+new Date(s.cooldownUntil).toLocaleString():
               s.liveRemaining+(s.liveRemaining===1?' query':' queries')+' left now'+(s.mode!=='off'?', up to '+s.collectionRemaining+' for polling':'')}</small>`:''}
+            ${s.downloads===false?html`<small>No download links, shows what is out</small>`:''}
+            ${s.quietSince?html`<small class="tone-warn">Nothing new since ${MQ.fmt.datetime(s.quietSince)}</small>`:''}
             ${s.mode!=='off'?html`<small>${s.lastSuccess?'Checked '+new Date(s.lastSuccess).toLocaleTimeString():'Awaiting first check'}</small><small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
         }},
         {key:'priority',label:'Priority',m:'sub',value:r=>r.preferences?.priority??25},

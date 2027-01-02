@@ -8,6 +8,11 @@
 //! tag was made from the file imported before it, so that one is read next. A release that names an
 //! edition gives it to the file; one that came from outside and names none ends the search. An
 //! older file of another release says nothing of this one.
+//!
+//! The history also names the release of a file the manager keeps no scene name for
+//! ([`keep_names`]). Sonarr gives that name for about a third of its files, and a file's own name
+//! leaves out the streaming service and more, so such a file scored lower than in the manager, and
+//! its own release would have been taken as an upgrade of it.
 
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -165,9 +170,94 @@ pub async fn keep(
     Ok(count)
 }
 
+/// A file without a release name on its manager's record, and the release its history names.
+#[derive(sqlx::FromRow)]
+struct Named {
+    title_id: i64,
+    file: String,
+    release: String,
+}
+
+/// Whether a release's name is worth reading a file by: one from outside that says what it is.
+fn says_more(release: &str) -> bool {
+    !from_a_library(release) && singularr_core::release::parse(release).quality().is_some()
+}
+
+/// Keep the release each file was imported from, where the manager's own record of the file names
+/// none: the newest import that made this file, by its name, else by its size. Returns how many
+/// files got one now.
+pub async fn keep_names(pool: &PgPool, manager: &str) -> Result<usize, sqlx::Error> {
+    let found: Vec<Named> = sqlx::query_as(
+        "WITH lacking AS (
+            SELECT DISTINCT ON (c.title_id, x.file) c.title_id, t.kind, t.tmdb_id, x.file,
+                   c.season_number AS season, c.size_bytes AS size
+              FROM copies c JOIN titles t ON t.id = c.title_id
+             CROSS JOIN LATERAL (SELECT regexp_replace(c.relative_path, '^.*[/\\\\]', '')) x (file)
+             WHERE c.engine = $1 AND t.tmdb_id IS NOT NULL AND x.file <> ''
+               AND coalesce(btrim(c.scene_name), '') = ''
+               AND coalesce(btrim(c.original_path), '') = ''
+             ORDER BY c.title_id, x.file, c.id),
+         imports AS (
+            SELECT h.kind, h.tmdb_id, h.season, h.release, h.size, h.at, h.record_id,
+                   regexp_replace(coalesce(h.path, ''), '^.*[/\\\\]', '') AS file
+              FROM manager_history h
+             WHERE h.manager = $1 AND h.tmdb_id IS NOT NULL AND h.release <> ''
+               AND h.event IN ('downloadFolderImported', 'movieFolderImported')),
+         named AS (
+            SELECT DISTINCT ON (l.title_id, l.file) l.title_id, l.file, i.release
+              FROM lacking l
+              JOIN imports i ON i.kind = l.kind AND i.tmdb_id = l.tmdb_id
+                   AND (i.file = l.file
+                        OR (l.size > 0 AND i.size = l.size
+                            AND i.season IS NOT DISTINCT FROM l.season))
+             ORDER BY l.title_id, l.file, (i.file = l.file) DESC, i.at DESC, i.record_id DESC)
+         SELECT n.title_id, n.file, n.release FROM named n
+           LEFT JOIN file_releases r ON r.title_id = n.title_id AND r.file = n.file
+          WHERE r.release_name IS DISTINCT FROM n.release",
+    )
+    .bind(manager)
+    .fetch_all(pool)
+    .await?;
+    let found: Vec<Named> = found
+        .into_iter()
+        .filter(|n| says_more(&n.release))
+        .collect();
+    if found.is_empty() {
+        return Ok(0);
+    }
+    let (mut titles, mut files, mut releases) = (Vec::new(), Vec::new(), Vec::new());
+    for n in found {
+        titles.push(n.title_id);
+        files.push(n.file);
+        releases.push(n.release);
+    }
+    sqlx::query(
+        "INSERT INTO file_releases (title_id, file, release_name)
+         SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::text[])
+             ON CONFLICT (title_id, file) DO UPDATE SET release_name = EXCLUDED.release_name",
+    )
+    .bind(&titles)
+    .bind(&files)
+    .bind(&releases)
+    .execute(pool)
+    .await?;
+    Ok(titles.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_from_outside_that_names_a_quality_says_more() {
+        assert!(says_more(
+            "Shrinking (2023) - S02E03 - A Title (1080p ATVP WEB-DL x265 GRP)"
+        ));
+        assert!(!says_more("8d1f5c0e2b"));
+        assert!(!says_more(
+            "A Film (2011) {tmdb-48988} [BluRay-1080p][HEVC]-[OWN]"
+        ));
+    }
 
     fn import(release: &str, group: &str, size: i64) -> Import {
         Import {

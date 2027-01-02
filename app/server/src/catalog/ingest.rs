@@ -144,6 +144,11 @@ pub trait Assess: Send + Sync {
         singularr_core::EditionList::shipped()
     }
 
+    /// Whose turn it is to assess the stored files again.
+    fn passes(&self) -> std::sync::Arc<crate::policy::Passes> {
+        std::sync::Arc::default()
+    }
+
     fn assess(&self, file: &FileFacts, title: &TitleContext<'_>) -> Assessment;
     fn assess_with_tag(
         &self,

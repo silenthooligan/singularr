@@ -892,6 +892,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/takeovers/{id}"),
     ("get", "/takeovers/{id}/plan"),
     ("post", "/takeovers/{id}/pause"),
+    ("post", "/takeovers/{id}/profiles"),
     ("post", "/takeovers/{id}/resume"),
     ("get", "/manager-connections/{id}"),
     ("put", "/manager-connections/{id}"),
@@ -1302,13 +1303,38 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
     if method == "get" || PLAIN.contains(&(method, path)) {
         return Ok(());
     }
+    let method = method.to_ascii_uppercase();
     match caller {
-        Caller::Key { .. } => Err(AppError::Forbidden(format!(
-            "No key may call {} {path}.",
-            method.to_ascii_uppercase()
-        ))),
         Caller::Owner { .. } => Ok(()),
+        Caller::Key { .. } => Err(no_such_call(&method, path)),
     }
+}
+
+/// What a key hears about a call no table names: that the path takes other calls, which is not a
+/// question of its grants, or that no key may make it.
+fn no_such_call(method: &str, path: &str) -> AppError {
+    let calls = calls_of(path);
+    if calls.is_empty() {
+        return AppError::Forbidden(format!("No key may call {method} {path}."));
+    }
+    AppError::not_found(format!(
+        "There is no {method} {path}. It takes {}.",
+        calls.join(", ")
+    ))
+}
+
+/// The methods the tables name for a path, in upper case.
+fn calls_of(path: &str) -> Vec<String> {
+    let gated = GATES.iter().map(|g| (g.method, g.path));
+    let named = gated.chain(OWNER_ONLY.iter().copied());
+    let mut calls: Vec<String> = named
+        .chain(PLAIN.iter().copied())
+        .filter(|(_, p)| *p == path)
+        .map(|(m, _)| m.to_ascii_uppercase())
+        .collect();
+    calls.sort();
+    calls.dedup();
+    calls
 }
 
 /// The table's check for every route, after the read check left the caller in the request. A

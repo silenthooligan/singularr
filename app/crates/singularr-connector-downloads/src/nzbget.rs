@@ -31,7 +31,7 @@ use singularr_sdk::kinds::{
     AddRelease, Added, AddedDownload, AddedLookup, ClientDownload, ClientListing, DownloadClient,
     DownloadStatus, EngineError, Protocol,
 };
-use singularr_sdk::read::{safe_name, text, unix};
+use singularr_sdk::read::{base64, safe_name, text, unix};
 
 /// The type of the integration.
 pub const KIND: &str = "nzbget";
@@ -67,7 +67,7 @@ pub fn calls() -> Calls {
             .written_once("\"method\"")
             .plain()
     };
-    ["http://", "https://"]
+    ["http://", "https://", FILE_START]
         .into_iter()
         .fold(Calls::default(), |calls, scheme| {
             calls.act_with(
@@ -84,6 +84,9 @@ pub fn calls() -> Calls {
         .read_with(Method::Post, RPC_PATH, of(METHODS, 2))
         .no_get()
 }
+
+/// What an NZB begins with in base64: its first byte is `<`.
+const FILE_START: &str = "P";
 
 /// How NZBGet judges a job it may hold already: not at all.
 const FORCE: &str = "force";
@@ -396,8 +399,15 @@ impl DownloadClient for Nzbget {
             engine: self.id.clone(),
             message: message.to_string(),
         };
-        let link = crate::link_of(&release.url, false)
-            .ok_or_else(|| not_sent("the link is no web address"))?;
+        // NZBGet reads what is no web address as the NZB itself, in base64.
+        let (content, link) = match crate::file_of(release, crate::NZB) {
+            Some(file) => (base64(file), String::new()),
+            None => {
+                let link = crate::link_of(&release.url, false)
+                    .ok_or_else(|| not_sent("the link is no web address"))?;
+                (link.clone(), link)
+            }
+        };
         if !is_mark(&release.mark) {
             return Err(not_sent("the release has no mark"));
         }
@@ -407,7 +417,7 @@ impl DownloadClient for Nzbget {
         }
         let params = json!([
             job_name(&release.name),
-            link,
+            content,
             category,
             0,
             false,

@@ -333,7 +333,7 @@
       ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
       ${c.run?.trial ? '' : handbackBlock(c.handback)}
       ${c.retryBlocked ? html`<p class="muted">${c.retryBlocked}. Retry is unavailable.</p>` : ''}
-      ${c.canRemoveFiles ? html`<div class="mq-row" style="margin-top:12px"><button type="button" class="mq-btn mq-btn--sm" data-remove-files>${icon('trash', 'mq-icon--sm')}Remove files</button></div>` : c.run?.trial && c.run.folderRemoved ? html`<p class="muted">Files removed</p>` : ''}
+      ${c.canRemoveFiles ? html`<div class="mq-row" style="margin-top:12px"><button type="button" class="mq-btn mq-btn--sm" data-remove-files>${icon('trash', 'mq-icon--sm')}Remove files</button></div>` : c.run?.folderRemoved && (c.run.trial || ['failed', 'refused', 'cancelled'].includes(c.run.state)) ? html`<p class="muted">Files removed</p>` : ''}
       ${c.canRetry || c.canCancel ? restricted ? html`<p class="muted">Retry and cancellation require Processing runs access.</p>` : html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>${c.run?.trial ? 'Retry verification' : 'Retry'}</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
   }
   function controllerActions(el, run, d, opts, refreshTrial) {
@@ -349,7 +349,7 @@
     };
     const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', run.controller?.run?.trial ? 'Verifying trial' : ['import', 'after', 'confirm', 'verify'].includes(run.controller?.run?.failure) ? 'Importing' : 'Queued'));
     const remove = $('[data-remove-files]', el);
-    if (remove) remove.addEventListener('click', () => MQ.ask('Remove the trial files?', 'The library file stays.', 'Remove files', { danger: true }).then(yes => { if (yes) again('remove-files', 'Removed'); }));
+    if (remove) remove.addEventListener('click', () => MQ.ask(run.controller?.run?.trial ? 'Remove the trial files?' : 'Remove the files of this run?', `The library file stays.${run.controller?.run?.trial ? '' : ' This run cannot be retried afterwards.'}`, 'Remove files', { danger: true }).then(yes => { if (yes) again('remove-files', 'Removed'); }));
     const cancel = $('[data-cancel]', el);
     /* A run that closes at once is Canceled; one whose act settles first, or whose import went through, goes on. */
     if (cancel) cancel.addEventListener('click', () => MQ.ask('Cancel this run?', '', 'Cancel run', { danger: true }).then(yes => { if (yes) again('cancel', a => (a.state === 'cancelled' ? 'Canceled' : 'Cancel asked')); }));

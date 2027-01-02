@@ -11,8 +11,20 @@ name: docker
 # publish, or holding the image a replacement started by hand replaces. A job of a partial re-run has
 # the plan of an earlier attempt, and stops there: Re-run all jobs plans again. After the tags are made,
 # promote reads the version's tag back, and signs it only when it holds exactly this run's images.
+#
+# A release calls this workflow twice: stage build beside its checks, where the images are pushed by
+# digest alone and no tag names them, and stage promote once every check has passed.
+#
+# A push to main builds both images and keeps their layers in the cache. A release tag and a pull
+# request may read main's cache, and nothing else may: what a tag or a pull request stores, only that
+# one reads. So they store nothing, and a release of the newest commit of main compiles nothing twice.
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - app/**
+      - .github/workflows/docker.yml
   pull_request:
     paths:
       - app/Dockerfile
@@ -23,6 +35,10 @@ on:
       publish:
         type: boolean
         default: false
+      stage:
+        description: build (the images, checked and pushed by digest) or promote (their tags and signatures).
+        type: string
+        default: build
       version:
         type: string
         default: ''
@@ -52,6 +68,7 @@ env:
 jobs:
   build:
     name: build and verify (${{ matrix.arch }})
+    if: inputs.stage != 'promote'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -101,7 +118,7 @@ jobs:
           tags: ${{ !inputs.publish && format('singularr-verify:{0}', github.sha) || '' }}
           outputs: ${{ inputs.publish && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_NAME) || '' }}
           cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope={0},mode=max', matrix.arch) || '' }}
       - name: Start, health and smoke check
         env:
           SMOKE_IMAGE: ${{ inputs.publish && format('{0}@{1}', env.IMAGE_NAME, steps.build.outputs.digest) || format('singularr-verify:{0}', github.sha) }}
@@ -137,8 +154,7 @@ jobs:
 
   promote:
     name: tag, sign and attest the verified images
-    if: inputs.publish
-    needs: build
+    if: inputs.publish && inputs.stage == 'promote'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

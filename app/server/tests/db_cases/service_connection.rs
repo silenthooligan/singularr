@@ -175,6 +175,10 @@ async fn the_owner_connects_a_service_that_does_one_of_the_jobs() {
     // The migration's way back keeps what is connected.
     let down = include_str!("../../rollback/0172_manager_service_connections.sql");
     let mut db = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(crate::rollbacks::back_to(172))
+        .execute(&mut *db)
+        .await
+        .unwrap();
     let error = sqlx::raw_sql(down).execute(&mut *db).await.unwrap_err();
     assert!(error.to_string().contains("discard a connected service"));
     sqlx::raw_sql("ROLLBACK").execute(&mut *db).await.unwrap();

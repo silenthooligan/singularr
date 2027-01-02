@@ -536,6 +536,21 @@
   .tk-match :is(th, td) { text-align: start; padding: 6px 24px 6px 0; font-weight: 400; }
   .tk-match thead th { color: var(--text-2); font-size: var(--fs-sm); }
   .tk-match td:nth-child(2) { font-variant-numeric: tabular-nums; }
+  .tk-match select { max-inline-size: 320px; }
+  .tk-match > p { margin: 12px 0 0; color: var(--text-2); }
+  .tk-swaps { margin-block-start: 20px; }
+  .tk-swaps h4 { margin: 0 0 4px; }
+  .tk-swaps table { inline-size: 100%; border-collapse: collapse; table-layout: fixed; }
+  .tk-swaps :is(th, td) { padding: 8px 16px 8px 0; text-align: start; vertical-align: top; font-weight: 400; overflow-wrap: anywhere; border-block-end: 1px solid var(--line); }
+  .tk-swaps thead th { color: var(--text-2); font-size: var(--fs-sm); }
+  .tk-swaps thead th:first-child { inline-size: 24%; }
+  .tk-swaps tbody th { font-weight: 600; }
+  .tk-swaps small { display: block; color: var(--text-2); font-weight: 400; }
+  .tk-left { margin-block-start: 12px; }
+  .tk-left summary { cursor: pointer; inline-size: fit-content; }
+  .tk-left ul { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; max-block-size: 320px; overflow: auto; }
+  .tk-left :is(span, small) { color: var(--text-2); font-size: var(--fs-sm); }
+  .tk-left small { display: block; overflow-wrap: anywhere; }
   .tk-people tbody :is(th, td) small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
   .tk-people tbody :is(th, td) { vertical-align: top; border-block-start: 1px solid var(--line-2); padding-block: 9px; }
   .tk-choices { display: grid; gap: 12px; justify-items: start; }

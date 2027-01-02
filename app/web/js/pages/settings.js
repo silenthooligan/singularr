@@ -737,7 +737,9 @@
         const READ = { 'Awaiting first collection': 'Not read yet', 'Initial snapshot': 'Read', 'Overlap observed': 'Read', 'Coverage gap': 'Some releases missed' };
         const readOf = row => {
           const s = reads.get(row.id);
-          return s ? MQ.join([READ[s.coverage] || s.coverage, s.lastSuccess ? fmt.time(s.lastSuccess) : ''], ' · ') : '';
+          if (!s) return '';
+          if (s.quietSince) return 'Nothing new since ' + fmt.datetime(s.quietSince);
+          return MQ.join([READ[s.coverage] || s.coverage, s.lastSuccess ? fmt.time(s.lastSuccess) : ''], ' · ');
         };
         MQ.table(table, {
           id: 'indexers-' + id, rows, toolbar: rows.length > 5, sticky: false, pageSize: 0,
@@ -748,7 +750,7 @@
             { key: 'name', label: 'Indexer', m: 'main', render: row => html`<strong>${row.name}</strong><small>${row.protocol || 'Protocol unknown'}</small>` },
             { key: 'media', label: 'Media', m: 'sub', render: row => html`<span>${row.media}</span>${row.episodeDetail ? html`<small>${row.episodeDetail}</small>` : ''}` },
             { key: 'modes', label: 'Search modes', m: 'side', render: row => html`<span>${row.modes}</span><small>${row.availability}</small>` },
-            ...(collection ? [{ key: 'collect', label: 'New releases', m: 'sub', sort: false, render: row => html`<label class="st-collect-pick"><input type="checkbox" data-collect="${row.id}" aria-label="New releases from ${row.name}"${raw(chosen.has(row.id) ? ' checked' : '')}${raw(mayCollect ? '' : ' disabled')}><small>${readOf(row)}</small></label>` }] : []),
+            ...(collection ? [{ key: 'collect', label: 'New releases', m: 'sub', sort: false, render: row => html`<label class="st-collect-pick"><input type="checkbox" data-collect="${row.id}" aria-label="New releases from ${row.name}"${raw(chosen.has(row.id) ? ' checked' : '')}${raw(mayCollect ? '' : ' disabled')}><small${raw(reads.get(row.id)?.quietSince ? ' class="tone-warn"' : '')}>${readOf(row)}</small></label>` }] : []),
           ],
         });
       }
@@ -1554,8 +1556,10 @@
             $('#lc-categories', form).replaceChildren(...listed.map(name => new Option(name)));
             const check = () => {
               const typed = category.value.trim();
-              const missing = typed ? clients.filter(cl => Array.isArray(cl.categories) && !cl.categories.includes(typed)).map(cl => cl.name) : [];
-              $('[data-category-note]', form).textContent = missing.length ? `Not a category of ${missing.join(' or ')}` : '';
+              const without = typed ? clients.filter(cl => Array.isArray(cl.categories) && !cl.categories.includes(typed)) : [];
+              const missing = without.filter(cl => !cl.makes).map(cl => cl.name), made = without.filter(cl => cl.makes).map(cl => cl.name);
+              $('[data-category-note]', form).textContent = missing.length ? `Not a category of ${missing.join(' or ')}. Add it there first`
+                : made.length ? `New: ${made.join(' and ')} makes it with the first download` : '';
             };
             category.addEventListener('input', check);
             check();

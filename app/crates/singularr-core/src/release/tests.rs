@@ -1143,3 +1143,72 @@ fn nothing_panics_on_odd_input() {
         }
     }
 }
+
+#[test]
+fn a_language_behind_an_episode_is_read_and_a_title_keeps_its_words() {
+    let of = |name: &str| read(name).languages;
+    for (name, want) in [
+        ("Show.S01E10.FRENCH.1080p.WEB.H264-GRP", vec!["French"]),
+        ("Show.S01E10.French.1080p.WEB-DL.x264-GRP", vec!["French"]),
+        ("show.s01e10.french.1080p.web.h264-grp", vec!["French"]),
+        ("Show.S01.SPANISH.1080p.WEB-DL.H.264-GRP", vec!["Spanish"]),
+        ("Show.S01E10.HINDI.720p.WEB-DL.H.264-GRP", vec!["Hindi"]),
+        (
+            "Show.S01E10.ITA.ENG.1080p.BluRay.x264-GRP",
+            vec!["Italian", "English"],
+        ),
+        (
+            "Show.S01E10.The.Long.Road.HEBREW.1080p.WEB-DL.H.264-GRP",
+            vec!["Hebrew"],
+        ),
+        (
+            "Show.S01E10.The.Long.Road.German.Dubbed.1080p.WEB.h264-GRP",
+            vec!["German"],
+        ),
+        ("Show.S01E10.MULTi.1080p.WEB.H264-GRP", vec!["Multi"]),
+        (
+            "Show.S01E10.The.Long.Road.MULTi.1080p.WEB.H264-GRP",
+            vec!["Multi"],
+        ),
+        // Dual language: the dub and the original.
+        (
+            "Show.S01E10.GERMAN.DL.1080p.WEB.H264-GRP",
+            vec!["German", "Multi"],
+        ),
+        (
+            "Show.S01E10.Der.Weg.GERMAN.DL.1080p.WEB.H264-GRP",
+            vec!["German", "Multi"],
+        ),
+        (
+            "Show.S01E10.German.DUBBED.DL.1080p.WEB.H264-GRP",
+            vec!["German", "Multi"],
+        ),
+        (
+            "Movie.2020.German.DL.1080p.BluRay.x264-GRP",
+            vec!["German", "Multi"],
+        ),
+        (
+            "Show.S01E10.PROPER.FRENCH.1080p.WEB.H264-GRP",
+            vec!["French"],
+        ),
+    ] {
+        assert_eq!(of(name), want, "{name}");
+    }
+    for name in [
+        "Show.S02E05.The.French.Queen.1080p.WEB-DL.H.264-GRP",
+        "Show.S02E05.Pardon.My.French.1080p.WEB-DL.H.264-GRP",
+        "Show.S02E05.The.Italian.Job.1080p.WEB-DL.H.264-GRP",
+        "show.s02e05.pardon.my.french.1080p.web.h264-grp",
+        "SHOW.S02E05.PARDON.MY.FRENCH.1080P.WEB.H264-GRP",
+        "The.Good.German.S01E02.1080p.WEB-DL.H.264-GRP",
+        "Show.S02E05.1080p.WEB-DL.DDP5.1.H.264-GRP",
+    ] {
+        assert!(of(name).is_empty(), "{name}: {:?}", of(name));
+    }
+    assert_eq!(
+        read("The.Good.German.S01E02.1080p.WEB-DL.H.264-GRP")
+            .title
+            .as_deref(),
+        Some("The Good German")
+    );
+}

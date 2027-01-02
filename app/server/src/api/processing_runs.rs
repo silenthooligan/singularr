@@ -14,7 +14,8 @@
 //! - `GET /processing/queue` shows the queue by class with its limits and pauses; `PATCH` changes
 //!   them (settings of the installation: the owner's, or a key's whose `processing` grant covers
 //!   Singularr's `queue`).
-//! - `POST /processing/runs/{id}/remove-files` (the owner's) removes a closed trial's files.
+//! - `POST /processing/runs/{id}/remove-files` (the owner's) removes the files of a closed trial or a
+//!   failed run.
 //! - `POST /processing/runs/{id}/retry` and `/cancel` (the owner's) retry a failed run and cancel
 //!   an open one before its hand-back.
 //! - A run's detail (`GET /processing/runs/{id}`) carries its plan, its steps with their evidence
@@ -189,7 +190,10 @@ struct Planned {
 }
 
 /// The worker the controller writes to: the one asked for, else the first Tdarr.
-fn controller_worker(state: &AppState, asked: Option<&str>) -> AppResult<Arc<dyn Processor>> {
+pub(super) fn controller_worker(
+    state: &AppState,
+    asked: Option<&str>,
+) -> AppResult<Arc<dyn Processor>> {
     let found = match asked.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => state.engines.processor(id).cloned(),
         None => state
@@ -1735,11 +1739,11 @@ pub(super) async fn detail(
         None
     };
     let eligible = run.state == crate::processing::model::FAILED
+        && run.files_unwanted_at.is_none()
         && (!run.trial
             || (run.failure.as_deref() == Some(crate::processing::handback::VERIFY)
                 && run.cancel_asked_at.is_none()
-                && run.act_id.is_none()
-                && run.files_unwanted_at.is_none()));
+                && run.act_id.is_none()));
     let blocked = eligible
         && protections::retry_protected(&mut *state.pool.acquire().await?, &state.engines, run)
             .await?;
@@ -1789,10 +1793,7 @@ pub(super) async fn detail(
             .filter(|j| j.get("schema").is_some()),
         handback: papers.as_ref().and_then(|p| p.handback.clone()),
         can_retry: eligible && !blocked && retry_access && !worker_read_only,
-        can_remove_files: run.trial
-            && !run.is_open()
-            && run.files_unwanted_at.is_none()
-            && trial_access(caller).is_ok(),
+        can_remove_files: run.files_can_go() && files_access(caller, run).is_ok(),
         retry_blocked: if blocked {
             Some(protections::PROTECTED.to_string())
         } else if eligible && worker_read_only {
@@ -1816,6 +1817,14 @@ pub(super) fn trial_access(caller: &Caller) -> AppResult<()> {
     caller.owner_only("Processing trials").map_err(|_| {
         AppError::Forbidden("Only an owner can start or review a processing trial.".into())
     })
+}
+
+/// Removing a closed run's files is the owner's.
+fn files_access(caller: &Caller, run: &Run) -> AppResult<()> {
+    if run.trial {
+        return trial_access(caller);
+    }
+    caller.owner_only("Removing a run's files")
 }
 
 fn trial_for(p: &Planned) -> Option<&catalog_store::TrialSource> {
@@ -2443,13 +2452,14 @@ async fn processing_cancel(
     }
 }
 
-/// Remove the files of a closed trial: its run folder with the output, and the worker's record of
-/// the queued file. The run stays, with what was measured. The library's file is never touched.
+/// Remove the files of a closed trial, or of a run that failed, was refused or was canceled: its run
+/// folder with the output, and the worker's record of the queued file. The run stays, with what was
+/// measured, and cannot be retried. The library's file is never touched.
 #[utoipa::path(post, path = "/api/v1/processing/runs/{id}/remove-files", tag = "processing",
     params(("id" = String, Path, description = "The run's id")),
     responses((status = 200, body = ControllerRunView),
         (status = 403, description = "Not the owner", body = ProblemDoc),
-        (status = 404, body = ProblemDoc), (status = 409, description = "No trial, still running, or removed before", body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 409, description = "Still running or placing, or removed before", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn processing_remove_files(
     State(state): State<AppState>,
@@ -2459,11 +2469,8 @@ async fn processing_remove_files(
     let run = store::one(&state.pool, &id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
-    // Any other run is refused below: its files are not a person's to remove here.
-    if run.trial {
-        trial_access(&caller)?;
-    }
-    match runs::remove_trial_files(&deps(&state), &id, &caller.actor()).await {
+    files_access(&caller, &run)?;
+    match runs::remove_files(&deps(&state), &id, &caller.actor()).await {
         Ok(run) => Ok(Json(ControllerRunView::of(&run)).into_response()),
         Err(e) => refused(e),
     }

@@ -9,6 +9,7 @@
 
 mod comparison;
 mod guide_import;
+mod service_import;
 
 use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
@@ -174,8 +175,12 @@ async fn current(state: &AppState) -> Result<Current, Refused> {
     })
 }
 
-/// Assess the library's files again under the policy now in force, in the background.
+/// Assess the library's files again under the policy now in force, in the background: once for
+/// every change that comes while a pass is running or waiting.
 pub(crate) fn reassess_later(state: &AppState, cause: Option<i64>) {
+    if !state.policy.passes().ask(cause) {
+        return;
+    }
     let (editions, _) = crate::policy::load_editions(&state.config.editions_path)
         .unwrap_or_else(|_| (ActiveEditions::shipped(), None));
     let assess: Arc<dyn Assess> = Arc::new(Assessor::live(
@@ -185,7 +190,7 @@ pub(crate) fn reassess_later(state: &AppState, cause: Option<i64>) {
     ));
     let (pool, journal) = (state.pool.clone(), state.journal.clone());
     tokio::spawn(async move {
-        match crate::catalog::sync::reassess(&pool, &journal, assess, cause).await {
+        match crate::catalog::sync::reassess(&pool, &journal, assess, None).await {
             Ok(r) => tracing::info!(
                 examined = r.examined,
                 updated = r.updated,
@@ -1622,6 +1627,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/profiles", get(profiles_list).post(profile_create))
         .route("/profiles/guide-import", post(guide_import::guide_import))
+        .route(
+            "/takeovers/{id}/profiles",
+            post(service_import::service_import),
+        )
         .route("/profiles/preview", post(profiles_preview))
         .route(
             "/profiles/{id}",
@@ -1645,6 +1654,7 @@ pub fn router() -> Router<AppState> {
     paths(
         profiles_list,
         guide_import::guide_import,
+        service_import::service_import,
         profile_get,
         profile_create,
         profile_put,
@@ -1669,6 +1679,9 @@ pub fn router() -> Router<AppState> {
         guide_import::GuideImport,
         guide_import::GuideImportItem,
         guide_import::GuideImportResult,
+        service_import::TakeoverProfiles,
+        service_import::TakeoverProfilesResult,
+        service_import::TakeoverProfileResult,
         ProfilesView,
         ListsView,
         SourceView,

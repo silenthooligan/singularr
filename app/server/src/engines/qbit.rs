@@ -542,6 +542,7 @@ mod tests {
         let link = "https://tracker.example/dl/7?passkey=K3Y";
         let release = AddRelease {
             url: link.to_string(),
+            file: None,
             name: "Some.Release.2020.1080p".to_string(),
             category: Some("movies".to_string()),
             tags: vec!["singularr".to_string(), MARK.to_string()],
@@ -586,6 +587,71 @@ mod tests {
         }
     }
 
+    /// A torrent file goes in its link's place, in a part of its own: the link is not sent. A file
+    /// that is no torrent is not sent either.
+    #[tokio::test]
+    async fn a_torrent_file_goes_in_the_place_of_its_link() {
+        let recorded = Recorded::new();
+        recorded.answer_with(
+            Method::Post,
+            LOGIN_PATH,
+            200,
+            "Ok.",
+            &[("set-cookie", "SID=abc; path=/")],
+        );
+        recorded.answer(Method::Get, "hashes=", 200, "[]");
+        recorded.answer(Method::Post, ADD_PATH, 200, "Ok.");
+        let release = AddRelease {
+            url: "https://tracker.example/dl/7?passkey=K3Y".to_string(),
+            file: Some(b"d4:infod4:name5:Movieee".to_vec()),
+            name: "Some.Release.2020.1080p".to_string(),
+            category: Some("movies".to_string()),
+            tags: vec!["singularr".to_string(), MARK.to_string()],
+            mark: MARK.to_string(),
+            info_hash: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1".to_string()),
+        };
+        let q = acting(recorded.clone());
+        let taken = Added::Taken { id: None };
+        assert_eq!(q.add(&release, &Go::default()).await.unwrap(), taken);
+        let sent = recorded.calls_sent();
+        let Body::Multipart(parts) = &sent.last().unwrap().body else {
+            panic!("{sent:?}");
+        };
+        assert!(parts.iter().all(|p| p.name != "urls"));
+        let file = parts.iter().find(|p| p.name == FILE_PART).unwrap();
+        assert_eq!(Some(&file.bytes), release.file.as_ref());
+        assert_eq!(file.file_name, Some(format!("{MARK}.torrent")));
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.name == "category" && p.bytes == b"movies")
+        );
+        // Both a file and a link, or a file under another name: not the form of the add.
+        let form = |names: &[&str]| {
+            let part = |name: &&str| Part {
+                name: name.to_string(),
+                file_name: (*name == FILE_PART).then(|| "x.torrent".to_string()),
+                content_type: None,
+                bytes: b"d4:x".to_vec(),
+            };
+            Body::Multipart(names.iter().map(part).collect())
+        };
+        let mut allow = Allowlist::default();
+        allow.allow_integration(ENGINE_ID, BASE, calls()).unwrap();
+        allow.switch(ENGINE_ID).unwrap().set_actions(["grab"]);
+        let add = format!("{BASE}{ADD_PATH}");
+        let good = [FILE_PART, "category", "tags"];
+        let checked = |names: &[&str]| allow.check_call(Method::Post, &add, &form(names));
+        assert!(checked(&[&good[..], &["contentLayout", "root_folder"]].concat()).is_ok());
+        for names in [
+            &[FILE_PART, "urls", "category"][..],
+            &[FILE_PART, FILE_PART, "category"],
+            &[FILE_PART, "category", "savepath"],
+        ] {
+            assert!(checked(names).is_err(), "{names:?}");
+        }
+    }
+
     /// A release whose hash qBittorrent holds already is not added again: the read names the
     /// torrent, the check is not asked and nothing is sent.
     #[tokio::test]
@@ -609,6 +675,7 @@ mod tests {
         let q = acting(recorded.clone());
         let release = AddRelease {
             url: format!("magnet:?xt=urn:btih:{}", hash.to_ascii_lowercase()),
+            file: None,
             name: "Some.Release.2020.1080p".to_string(),
             category: Some("movies".to_string()),
             tags: vec!["singularr".to_string(), MARK.to_string()],

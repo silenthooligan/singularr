@@ -1309,6 +1309,8 @@ mod tests {
                         .map(|c| (c.action, c.method, c.path.as_str()))
                         .collect::<Vec<_>>(),
                     vec![
+                        // The release's file, and a magnet link as it is.
+                        ("grab", Method::Post, "/api/v2/torrents/add"),
                         ("grab", Method::Post, "/api/v2/torrents/add"),
                         ("grab", Method::Post, "/api/v2/torrents/deleteTags"),
                         ("remove-download", Method::Post, "/api/v2/torrents/delete")

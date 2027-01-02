@@ -7,6 +7,7 @@ use singularr::core::model::{Area, Grant, SINGULARR};
 use singularr::import;
 use singularr::processing::protections;
 use singularr::processing::rules::{self, ON_IMPORT};
+use singularr_sdk::testkit::Recorded;
 
 const REPLACE: &str = "Allow replacing processed files under the placement worker.";
 
@@ -282,6 +283,110 @@ async fn a_processed_file_takes_its_place_in_the_library_and_the_original_comes_
     assert_eq!(std::fs::read(r.place.source()).unwrap(), original);
     let rows = read(&r, list).await["rows"].clone();
     assert_eq!(rows[0]["state"], json!("returned"), "{rows}");
+    r.done().await;
+}
+
+/// The import pass of a server that knows the movie at TMDB and has no manager to name files as.
+fn naming(r: &Ruled) -> import::ImportDeps {
+    let tmdb = Recorded::new();
+    tmdb.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/movie/603?",
+        200,
+        &json!({"id": 603, "title": "Film", "release_date": "2001-05-01", "runtime": null,
+                "original_language": "en"})
+        .to_string(),
+    );
+    let out = Outbound::with_transport(Allowlist::with_metadata_providers(), tmdb);
+    let mut config = r.st.config.clone();
+    config.tmdb_token = Some("test-token".to_string());
+    let mut deps = imports_of(&r.st);
+    deps.metadata = Arc::new(ProviderSet::from_config(&config, &out));
+    deps.media = None;
+    deps
+}
+
+/// A converted file is named by what it is now, and the subtitle beside it goes with it. Once the
+/// original is back, so are both names.
+#[tokio::test]
+async fn a_processed_file_gets_the_name_of_what_it_is_and_takes_its_subtitle_along() {
+    let Some(r) = owned("library_processed_name").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    allow(&r, Access::Act).await;
+    let folder = Path::new(&r.place.source()).parent().unwrap().to_path_buf();
+    let names = || {
+        let mut all: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        all.sort();
+        all
+    };
+    let old = NAME.strip_suffix(".mkv").unwrap();
+    std::fs::write(folder.join(format!("{old}.en.srt")), b"1\n").unwrap();
+    let before = names();
+    let (id, processed) = encoded(&r).await;
+    pass(&r).await;
+    let run = store::one(pool, &id).await.unwrap().unwrap();
+    let act = run.act_id.expect("an act places the output");
+    settled(&r, act).await;
+    pass(&r).await;
+    wait_for(pool, &id, "placed").await;
+    assert_eq!(names(), before);
+
+    let imports = naming(&r);
+    let following = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT act_id FROM native_file_changes WHERE action='follow' AND done_at IS NULL",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    import::pass(&imports).await.unwrap();
+    settled(&r, following().await).await;
+    import::pass(&imports).await.unwrap();
+    let now = names();
+    assert_eq!(now.len(), 2, "{now:?}");
+    let new = now[1].strip_suffix(".mkv").unwrap();
+    assert!(new.starts_with("Film (2001) [Bluray-1080p]"), "{new}");
+    assert!(new.contains("[AV1]") && new.contains("[Opus"), "{new}");
+    assert!(!new.contains("x264") && !new.contains("DTS"), "{new}");
+    assert!(new.ends_with("-GRP"), "{new}");
+    assert_eq!(now[0], format!("{new}.en.srt"));
+    let at = folder.join(&now[1]);
+    assert_eq!(std::fs::read(&at).unwrap(), processed);
+    let installed: String = sqlx::query_scalar("SELECT installed FROM native_replacements")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(Path::new(&installed), at);
+    // Nobody asked for the new name by itself, and nothing is left to rename.
+    let renames: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE kind='library_files_renamed'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(renames, 0);
+    import::pass(&imports).await.unwrap();
+    assert_eq!(names(), now);
+
+    let undo = format!("/api/v1/acquire/replacements/{act}/undo");
+    let (status, answer) = call(&r.app, "POST", &undo, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let back: i64 =
+        sqlx::query_scalar("SELECT undo_act_id FROM native_replacements WHERE act_id=$1")
+            .bind(act)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    settled(&r, back).await;
+    import::pass(&imports).await.unwrap();
+    settled(&r, following().await).await;
+    import::pass(&imports).await.unwrap();
+    assert_eq!(names(), before);
     r.done().await;
 }
 

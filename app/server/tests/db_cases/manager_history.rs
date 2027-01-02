@@ -53,6 +53,104 @@ async fn kept(pool: &PgPool) -> i64 {
         .unwrap()
 }
 
+/// A file its manager has no release name for gets the one the history names, by the file's name or
+/// its size.
+#[tokio::test]
+async fn the_history_names_the_release_of_a_file() {
+    let Some(t) = TestDb::new("history_names").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_radarr(
+        &recorded,
+        RADARR,
+        &fixture("radarr_movie.json"),
+        &fixture("radarr_moviefile.json"),
+    );
+    let with = [
+        ("RADARR_API_KEY", "test-key"),
+        ("SINGULARR_SYNC_JITTER_SECS", "0"),
+    ];
+    let st = state_on(&t.pool, Journal::new(), &with, recorded.clone());
+    let (jobs, sync) = start_sync_jobs(&st).await;
+    run(&t.pool, "radarr:titles").await;
+    sqlx::query("UPDATE copies SET scene_name=NULL, original_path=NULL")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let files: Vec<(i64, i64, String, i64)> = sqlx::query_as(
+        "SELECT c.title_id, c.engine_title_id, regexp_replace(c.relative_path,'^.*/',''), c.size_bytes
+           FROM copies c JOIN titles t ON t.id=c.title_id
+          WHERE c.engine='radarr' AND t.tmdb_id IS NOT NULL ORDER BY c.id LIMIT 2",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(files.len(), 2);
+    let import = |n: i64, movie: i64, release: &str, path: &str, size: i64| {
+        let at = DateTime::from_timestamp(1_790_000_000 + n * 60, 0).unwrap();
+        json!({"id": n, "movieId": movie, "sourceTitle": release,
+            "quality": {"quality": {"name": "WEBDL-1080p"}}, "date": at.to_rfc3339(),
+            "eventType": "downloadFolderImported",
+            "data": {"size": size.to_string(), "importedPath": format!("/movies/A Film/{path}")}})
+    };
+    let (by_name, by_size) = (
+        "A.Film.2011.1080p.ATVP.WEB-DL.x265-GRP",
+        "A.Film.2012.1080p.NF.WEB-DL.x265-GRP",
+    );
+    let records = [
+        import(8, files[1].1, by_size, "Another name.mkv", files[1].3),
+        import(7, files[0].1, by_name, &files[0].2, files[0].3 + 1),
+        import(6, files[0].1, "8d1f5c0e2b", "Older.mkv", 5),
+    ];
+    for (page, size) in [(1, 500), (1, 100)] {
+        answer(&recorded, page, size, &records);
+    }
+    run(&t.pool, "radarr:history").await;
+    jobs.stop().await;
+    sync.stop();
+    // An encode of the library's own file, and a name that says nothing, give none.
+    for release in [
+        "A Film (2012) {tmdb-1} [WEBDL-1080p][HEVC]-[GRP]",
+        "8d1f5c0e2b",
+    ] {
+        sqlx::query("DELETE FROM file_releases")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE manager_history SET release=$1 WHERE record_id=8")
+            .bind(release)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        let named = singularr::catalog::origins::keep_names(&t.pool, "radarr").await;
+        assert_eq!(named.unwrap(), 1, "{release}");
+    }
+    sqlx::query("UPDATE manager_history SET release=$1 WHERE record_id=8")
+        .bind(by_size)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let again = async || singularr::catalog::origins::keep_names(&t.pool, "radarr").await;
+    assert_eq!(
+        (again().await.unwrap(), again().await.unwrap()),
+        (1, 0),
+        "only what is new is written"
+    );
+    let ids: Vec<i64> = files.iter().map(|f| f.0).collect();
+    let mut conn = t.pool.acquire().await.unwrap();
+    let known = singularr::catalog::file_releases::of_titles(&mut conn, &ids)
+        .await
+        .unwrap();
+    let scene = |n: usize| known[&files[n].0][&files[n].2].scene_name.clone();
+    assert_eq!(
+        (scene(0).as_deref(), scene(1).as_deref()),
+        (Some(by_name), Some(by_size))
+    );
+    drop(conn);
+    t.drop_db().await;
+}
+
 /// With the manager gone the page lists the same records: the titles, the upgrade as one row, the
 /// times and the sizes. A title that left the catalog keeps its name and its link.
 #[tokio::test]

@@ -865,6 +865,11 @@ impl Handler for HistoryJob {
             tracing::warn!(engine = %id, error = %e, "the manager's history was not kept");
         }
         if passed.is_ok()
+            && let Err(e) = crate::catalog::origins::keep_names(&sync.deps.pool, &id).await
+        {
+            tracing::warn!(engine = %id, error = %e, "the files' release names were not read");
+        }
+        if passed.is_ok()
             && engine.engine().kind == crate::catalog::model::TitleKind::Movie
             && let Err(e) =
                 crate::catalog::origins::keep(&sync.deps.pool, &id, sync.deps.assess.editions())

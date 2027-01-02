@@ -1256,9 +1256,9 @@ pub struct SendRequest {
     pub file: String,
     /// The flow's id, as the options list it.
     pub flow: String,
-    /// The integration id of the service to send through. Left out: the installation's
-    /// bridge. The worker the processing controller writes to starts a run of the controller's:
-    /// `flow` is then a flow's key, applied to that worker.
+    /// The integration id of the service to send through. Left out: the worker the processing
+    /// controller writes to, or the installation's bridge when the flow is one of the bridge's.
+    /// On the controller's worker, `flow` is the key of a flow applied to it.
     #[serde(default)]
     pub service: Option<String>,
     /// For a run of the controller's: the settings chosen, by step kind (the audio step's alone:
@@ -1357,6 +1357,14 @@ pub(super) fn protected_by(processor: &dyn Processor, file: &TitleFile) -> Optio
         .iter()
         .any(|t| t.trim().eq_ignore_ascii_case(tag))
         .then_some(tag)
+}
+
+/// Whether a bridge of the installation takes files through this flow.
+fn bridged(state: &AppState, flow: &str) -> bool {
+    let bridges = state.engines.processors.iter();
+    bridges
+        .filter(|p| p.role() == "bridge")
+        .any(|p| p.flows().iter().any(|f| f.id == flow))
 }
 
 /// The service a file is sent through, with its name: the one asked for, else the first
@@ -1848,12 +1856,15 @@ async fn send(
     if body.trial {
         super::processing_runs::trial_access(caller)?;
     }
-    // The worker the processing controller writes to: a run of the controller's.
-    if let Some(worker) = asked
-        .and_then(|id| state.engines.processor(id))
-        .filter(|p| p.kind() == crate::processing::controller::WORKER)
-    {
-        return super::processing_runs::start(state, caller, body, worker.clone()).await;
+    // The worker the processing controller writes to: a run of the controller's. So is one that
+    // names no service, unless a bridge has the flow.
+    let worker = match asked {
+        Some(id) => state.engines.processor(id).cloned(),
+        None if bridged(state, body.flow.trim()) => None,
+        None => super::processing_runs::controller_worker(state, None).ok(),
+    };
+    if let Some(worker) = worker.filter(|p| p.kind() == crate::processing::controller::WORKER) {
+        return super::processing_runs::start(state, caller, body, worker).await;
     }
     if body.trial {
         return Err(AppError::bad_request(

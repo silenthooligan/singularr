@@ -31,7 +31,7 @@ pub(super) fn reader(fx: &Fx) -> ReadingDeps {
 }
 
 /// A file nobody writes to any more: `hours` old.
-fn aged(path: &Path, hours: u64) {
+pub(super) fn aged(path: &Path, hours: u64) {
     std::fs::File::options()
         .write(true)
         .open(path)

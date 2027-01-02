@@ -300,8 +300,8 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (&json!(true), &json!(null), &json!("act"))
     );
 
-    // What cannot be sent: a title or a file that is not there, a flow the service does not
-    // have, a body with a path in it.
+    // What cannot be sent: a title or a file that is not there, a flow neither the bridge nor
+    // the controller has, a body with a path in it.
     for (body, expected) in [
         (
             json!({"title": "movie-1", "file": DAMSEL_FILE, "flow": "audio"}),
@@ -313,6 +313,10 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         ),
         (
             json!({"title": "movie-763215", "file": DAMSEL_FILE, "flow": "uhd-audio"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"title": "movie-763215", "file": DAMSEL_FILE, "flow": "uhd-audio", "service": "hush"}),
             StatusCode::BAD_REQUEST,
         ),
         (

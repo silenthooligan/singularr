@@ -11,6 +11,7 @@
 //! - [`tables`]: the managers' numbers for sources, resolutions, languages and flags, named.
 //! - [`text`]: a description reduced to plain text.
 //! - [`catalog`]: the items of one revision together: what holds what.
+//! - [`service`]: the profiles of a connected manager, put in the same shape.
 //! - [`view`]: what a catalog answers to a page: the rows of each table, one item in full.
 //!
 //! Every text of a guide is data from outside. No path, key or size in it is trusted. A name,
@@ -25,12 +26,15 @@ pub mod item;
 mod json;
 pub mod layout;
 pub mod scoring;
+pub mod service;
 pub mod tables;
 pub mod text;
 pub mod view;
 
 #[cfg(test)]
 mod hostile;
+#[cfg(test)]
+mod service_tests;
 #[cfg(test)]
 mod tests;
 

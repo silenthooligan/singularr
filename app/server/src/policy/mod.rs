@@ -29,7 +29,7 @@ mod loaded {
     use sha2::{Digest, Sha256};
     use singularr_core::profile::{self, Model, ModelError};
     use singularr_core::{EditionList, EvalContext, MediaInfo, ParsedRelease, Policy, PolicyError};
-    use std::sync::{Arc, PoisonError, RwLock};
+    use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
     /// The fallback policy compiled into the binary.
     pub const BUILTIN: &str = include_str!("builtin.toml");
@@ -66,7 +66,10 @@ mod loaded {
     /// Readers take the policy of the moment with [`PolicyCell::current`] and keep it for the
     /// length of one answer.
     #[derive(Debug)]
-    pub struct PolicyCell(RwLock<Arc<ActivePolicy>>);
+    pub struct PolicyCell {
+        active: RwLock<Arc<ActivePolicy>>,
+        passes: Arc<Passes>,
+    }
 
     pub type PolicyHandle = Arc<PolicyCell>;
 
@@ -76,12 +79,15 @@ mod loaded {
         }
 
         pub fn from_arc(policy: Arc<ActivePolicy>) -> PolicyHandle {
-            Arc::new(PolicyCell(RwLock::new(policy)))
+            Arc::new(PolicyCell {
+                active: RwLock::new(policy),
+                passes: Arc::default(),
+            })
         }
 
         /// The policy in force now.
         pub fn current(&self) -> Arc<ActivePolicy> {
-            self.0
+            self.active
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
@@ -89,7 +95,44 @@ mod loaded {
 
         /// Put another policy in force.
         pub fn replace(&self, policy: ActivePolicy) {
-            *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(policy);
+            *self.active.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(policy);
+        }
+
+        /// The passes over the stored files under this policy.
+        pub fn passes(&self) -> Arc<Passes> {
+            self.passes.clone()
+        }
+    }
+
+    /// The passes that bring the stored files up to the policy and the tags of the moment: one at
+    /// a time, and one more after it for everything that changed meanwhile. Each holds a part of
+    /// the library in memory, so many at once do not fit.
+    #[derive(Debug, Default)]
+    pub struct Passes {
+        turn: tokio::sync::Mutex<()>,
+        /// A change no pass has begun for, with the event that caused it.
+        due: Mutex<Option<Option<i64>>>,
+    }
+
+    impl Passes {
+        /// A change that needs a pass. Whether the caller starts one: a pass that still waits for
+        /// its turn covers this change too.
+        pub fn ask(&self, cause: Option<i64>) -> bool {
+            let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = due.is_none();
+            *due = Some(cause.or(due.flatten()));
+            first
+        }
+
+        /// The caller's turn, once no other pass runs, and the event behind what was due.
+        pub async fn begin(&self) -> (tokio::sync::MutexGuard<'_, ()>, Option<i64>) {
+            let turn = self.turn.lock().await;
+            let due = self
+                .due
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            (turn, due.flatten())
         }
     }
 
@@ -421,6 +464,26 @@ mod loaded {
                 ..EvalContext::default()
             };
             assert_eq!(protections_on(&tagged, &plain, &ctx), vec!["open-matte"]);
+        }
+
+        #[tokio::test]
+        async fn a_hundred_changes_wait_for_one_pass() {
+            let passes = Passes::default();
+            assert!(passes.ask(Some(1)));
+            let (turn, cause) = passes.begin().await;
+            assert_eq!(cause, Some(1));
+            // Everything that changes while it runs is one more pass, caused by the latest event.
+            assert!(passes.ask(None));
+            for cause in [Some(2), None, Some(3), None] {
+                assert!(!passes.ask(cause));
+            }
+            let next = passes.begin();
+            tokio::pin!(next);
+            assert!(futures::poll!(&mut next).is_pending());
+            drop(turn);
+            let (_turn, cause) = next.await;
+            assert_eq!(cause, Some(3));
+            assert!(passes.ask(None));
         }
     }
 }

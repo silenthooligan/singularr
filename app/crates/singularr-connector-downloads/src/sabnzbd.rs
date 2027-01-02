@@ -34,8 +34,12 @@ pub use crate::USENET_ACTIONS as ACTIONS;
 /// The category SABnzbd files a job under when it names none of its own.
 pub const DEFAULT_CATEGORY: &str = "*";
 
-/// Restrict GETs to the fields used by each read mode. The add is a GET too: it passes in its one
-/// form, every key once and no other, while `grab` acts.
+/// The part an NZB goes in.
+pub const FILE_PART: &str = "name";
+
+/// Restrict GETs to the fields used by each read mode. The add by its link is a GET too: it passes
+/// in its one form, every key once and no other, while `grab` acts. An NZB goes by a POST with the
+/// same keys but the link.
 pub fn calls() -> Calls {
     Calls::default()
         .act_query(
@@ -45,6 +49,20 @@ pub fn calls() -> Calls {
             &[
                 ("mode", QueryValue::OneOf(&["addurl"])),
                 ("name", QueryValue::Text),
+                ("cat", QueryValue::Text),
+                ("nzbname", QueryValue::Text),
+                ("output", QueryValue::OneOf(&["json"])),
+                ("apikey", QueryValue::Text),
+            ],
+        )
+        .act_file_with(
+            "grab",
+            singularr_sdk::http::Method::Post,
+            API_PATH,
+            FILE_PART,
+            &[],
+            &[
+                ("mode", QueryValue::OneOf(&["addfile"])),
                 ("cat", QueryValue::Text),
                 ("nzbname", QueryValue::Text),
                 ("output", QueryValue::OneOf(&["json"])),

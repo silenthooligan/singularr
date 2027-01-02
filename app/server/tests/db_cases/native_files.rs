@@ -1,11 +1,13 @@
 //! A title's files in a Native library renamed and deleted by the owner (#650): reviewed first,
 //! moved together with what carries a video's name, kept after a deletion for the library's days,
 //! and taken back on request. The placement worker runs as its own process on the test's folders.
+use super::library_reading::{aged, reader};
 use super::native_import::{FILM, Fx, OWNER, kinds_after, library, settle, video, write};
 use super::native_place::{act_state, entries, grow, with_worker};
 use super::native_replacements::{days_pass, held_film, read, rule};
 use super::{Area, Grant, StatusCode, call, granted, routes};
 use serde_json::{Value, json};
+use singularr::catalog::reading;
 use singularr::import;
 use std::path::{Path, PathBuf};
 
@@ -252,6 +254,60 @@ async fn a_reviewed_rename_takes_the_subtitles_along_and_can_be_taken_back() {
     fx.db.drop_db().await;
 }
 
+/// The catalog names a file as it is called now, right after Singularr gave it the name, took it
+/// away or brought it back. No page waits for the library's next reading.
+#[tokio::test]
+async fn a_changed_file_is_read_again_at_once() {
+    let Some((mut fx, _top, _worker)) = with_worker("files_read_again").await else {
+        return;
+    };
+    library(&fx, "films", "movie", "Films", true).await;
+    known(&fx).await;
+    aged(&film_folder(&fx).join(format!("{FILM}.mkv")), 48);
+    allow(&fx, true).await;
+    fx.deps.reading = Some(reader(&fx));
+    reading::pass(&reader(&fx)).await.unwrap();
+    let pool = fx.pool().clone();
+    let listed = || async {
+        let paths: Vec<String> =
+            sqlx::query_scalar("SELECT path FROM library_files WHERE library_id='films'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let name = |p: &String| p.rsplit('/').next().unwrap().to_string();
+        paths.iter().map(name).collect::<Vec<_>>()
+    };
+    let old = format!("{FILM}.mkv");
+    assert_eq!(listed().await, std::slice::from_ref(&old));
+
+    let review = read(&fx, &film_files()).await;
+    let new = review["files"][0]["proposed"].as_str().unwrap().to_string();
+    assert_ne!(new, old);
+    let body = confirmed(&review, "rename", |_| true);
+    change(&fx, "films", &body, StatusCode::ACCEPTED).await;
+    finish(&fx).await;
+    assert_eq!(listed().await, std::slice::from_ref(&new));
+    let undo = |row: &Value| {
+        let id = row["id"].as_str().unwrap();
+        format!("/api/v1/acquire/file-changes/{id}/undo")
+    };
+    let path = undo(&changes(&fx, "films").await[0]);
+    post(&fx, &path, None, StatusCode::ACCEPTED).await;
+    finish(&fx).await;
+    assert_eq!(listed().await, std::slice::from_ref(&old));
+
+    let review = read(&fx, &film_files()).await;
+    let body = confirmed(&review, "delete", |_| true);
+    change(&fx, "films", &body, StatusCode::ACCEPTED).await;
+    finish(&fx).await;
+    assert!(listed().await.is_empty());
+    let path = undo(&changes(&fx, "films").await[0]);
+    post(&fx, &path, None, StatusCode::ACCEPTED).await;
+    finish(&fx).await;
+    assert_eq!(listed().await, [old]);
+    fx.db.drop_db().await;
+}
+
 /// A deleted movie leaves its folder but not the disk: it comes back while its days run, with its
 /// monitoring, and is gone after them.
 #[tokio::test]
@@ -380,6 +436,44 @@ async fn a_deleted_season_takes_its_empty_folders_and_only_its_episodes() {
     }
     assert_eq!(names(&show), before);
     assert_eq!(choices(&fx).await, [(None, None, true)]);
+    fx.db.drop_db().await;
+}
+
+/// An episode whose title TMDB does not have yet: the catalog's own counts, then the one its name
+/// has. One that nobody knows a title of keeps its name.
+#[tokio::test]
+async fn a_placeholder_is_no_episode_title() {
+    let Some((fx, _top, _worker)) = with_worker("files_placeholder").await else {
+        return;
+    };
+    library(&fx, "series", "show", "Series", true).await;
+    known(&fx).await;
+    sqlx::query(
+        "INSERT INTO episodes(title_id,season_number,episode_number,name)
+         SELECT id,1,n,CASE n WHEN 2 THEN 'The Long Way Home' ELSE 'Episode '||n END
+         FROM titles,generate_series(1,3) n WHERE kind='show'",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    let season = fx.shows.join(SERIES).join("Season 01");
+    for episode in ["E01 - Episode 1", "E02 - Episode 2", "E03 - A Known Title"] {
+        let name = format!("Fixture Show (2001) - S01{episode} [WEBDL-720p]-OLD.mkv");
+        video(&season.join(name));
+    }
+    let review = read(&fx, &format!("{}?kind=show&tmdb=4343", path("series"))).await;
+    let named: Vec<&str> = review["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["proposed"].as_str().unwrap_or_else(|| panic!("{f}")))
+        .collect();
+    for (name, title) in named
+        .iter()
+        .zip(["Episode 1", "The Long Way Home", "A Known Title"])
+    {
+        assert!(name.contains(&format!(" - {title} [")), "{name}: {title}");
+    }
     fx.db.drop_db().await;
 }
 

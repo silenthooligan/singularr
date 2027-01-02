@@ -14,6 +14,8 @@
 //!   the owner said so, and the deleted files go once the library's days have passed.
 //! - **The way back** ([`restore`]): the same files return to their names, and what was looked for
 //!   is looked for again.
+//! - **What follows a replacement** ([`follow`]): the files that stand beside a replaced one, and the
+//!   name of a processed one.
 use super::decide::{self, Folder, Found, blocking, join};
 use super::matching::Title;
 use super::model::{CLOSED, FileRow, ImportRow, Probed};
@@ -28,9 +30,10 @@ use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::file_releases;
 use crate::catalog::model::TitleKind;
 use crate::catalog::own;
+use crate::catalog::reading;
 use crate::catalog::store::{self as catalog, Choice};
 use crate::core::error::{AppError, AppResult};
-use crate::core::journal::{NewEvent, event};
+use crate::core::journal::{JournalTx, NewEvent, event};
 use crate::core::model::{Area, Need, SINGULARR};
 use crate::core::outbox::{
     ACCESS, Act, Confirmation, Deliver, Delivered, EnqueueError, Enqueued, Held, NewAct, Outbox,
@@ -55,7 +58,7 @@ use singularr_platform::placement::{CHANGE_FILES, FileChange, Moved, Standing, s
 use singularr_platform::storage::tree::{self, Entry, EntryKind};
 use singularr_sdk::numbers::at_tmdb;
 use sqlx::PgConnection;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -64,6 +67,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 pub mod folder;
+pub(in crate::import) mod follow;
 
 pub const RENAME: &str = "rename";
 pub const DELETE: &str = "delete";
@@ -250,6 +254,17 @@ fn carried<'a>(file: &str, videos: &[&'a str]) -> Option<&'a str> {
         .filter(|v| stem(v).len() == longest);
     let one = all.next()?;
     all.next().is_none().then_some(*one)
+}
+
+/// The library's folder that a path lies below.
+fn root_above(library: &DefinedLibrary, path: &str) -> Option<String> {
+    library
+        .definition
+        .destinations
+        .iter()
+        .map(|d| d.root.trim_end_matches('/').to_string())
+        .filter(|root| path.starts_with(&format!("{root}/")))
+        .max_by_key(String::len)
 }
 
 /// A regular file below the library's root, its version and its size.
@@ -899,14 +914,7 @@ pub(super) async fn stands(
         let mut conn = deps.pool.acquire().await?;
         defined::read(&mut conn, slot.library).await?
     };
-    let root = library.and_then(|l| {
-        l.definition
-            .destinations
-            .iter()
-            .map(|d| d.root.trim_end_matches('/').to_string())
-            .filter(|root| slot.path.starts_with(&format!("{root}/")))
-            .max_by_key(String::len)
-    });
+    let root = library.and_then(|l| root_above(&l, slot.path));
     let Some(root) = root else {
         return Ok(Err(NO_LIBRARY.to_string()));
     };
@@ -1505,6 +1513,8 @@ struct Row {
     #[sqlx(json)]
     stopped: Vec<Scope>,
     asked_by: String,
+    /// It follows a replacement that a processing run made. None: it follows none.
+    processed: Option<bool>,
 }
 
 impl Row {
@@ -1527,22 +1537,36 @@ fn stood(change: &FileChange) -> String {
 }
 
 const ROW: &str = "c.id,c.library_id,c.kind,c.tmdb_id,c.title,c.action,c.files,c.bytes,c.change,
-    c.stop,c.stopped,c.asked_by";
+    c.stop,c.stopped,c.asked_by,
+    (SELECT r.import_id IS NULL FROM native_replacements r WHERE r.act_id=c.replacement) AS processed";
 
 /// The owner takes a rename or a deletion back. The worker checks every file again before it moves
 /// one. Queued once: a second ask while the first is open changes nothing.
 pub async fn restore(deps: &ImportDeps, id: &str, actor: &str) -> AppResult<()> {
-    let missing = || AppError::not_found("This change does not exist.");
-    let action: String = sqlx::query_scalar("SELECT action FROM native_file_changes WHERE id=$1")
-        .bind(id)
-        .fetch_optional(&deps.pool)
-        .await?
-        .ok_or_else(missing)?;
+    // What followed a replacement comes back with the original, not by itself.
+    let action: String =
+        sqlx::query_scalar("SELECT action FROM native_file_changes WHERE id=$1 AND action<>$2")
+            .bind(id)
+            .bind(follow::FOLLOW)
+            .fetch_optional(&deps.pool)
+            .await?
+            .ok_or_else(missing)?;
     deps.access.refresh_actions(&deps.pool, PLACEMENT).await?;
     if deps.socket.is_none() || !deps.access.allows(PLACEMENT, switch(&action)) {
         return Err(no_access(&action));
     }
     let mut tx = deps.journal.begin(&deps.pool).await?;
+    ask_back(deps, &mut tx, id, actor).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn missing() -> AppError {
+    AppError::not_found("This change does not exist.")
+}
+
+/// Queue the way back of one change.
+async fn ask_back(deps: &ImportDeps, tx: &mut JournalTx, id: &str, actor: &str) -> AppResult<()> {
     let (done, undone, purged, asked): (Option<DateTime<Utc>>, bool, bool, Option<String>) =
         sqlx::query_as(
             "SELECT c.done_at,c.undone_at IS NOT NULL,c.purged_at IS NOT NULL,
@@ -1572,7 +1596,7 @@ pub async fn restore(deps: &ImportDeps, id: &str, actor: &str) -> AppResult<()> 
     let of = row.of();
     let stood = stood(&row.change);
     let kept = match folder::in_the_way(tx.conn(), of, &stood, done).await? {
-        None if action == MOVE => folder::busy(tx.conn(), of, &stood).await?,
+        None if row.action == MOVE => folder::busy(tx.conn(), of, &stood).await?,
         kept => kept,
     };
     if let Some(why) = kept {
@@ -1593,14 +1617,14 @@ pub async fn restore(deps: &ImportDeps, id: &str, actor: &str) -> AppResult<()> 
         open_key: None,
         request: json!({
             "change": row.change, "of": row.action, "library": row.library_id, "kind": row.kind,
-            "tmdb_id": row.tmdb_id, "title": row.title,
+            "tmdb_id": row.tmdb_id, "title": row.title, "processed": row.processed,
             "files": row.files.iter().map(|f| &f.name).collect::<Vec<_>>(),
         }),
         subject: Some((SUBJECT.to_string(), id.to_string())),
         actor: actor.into(),
         caused_by: None,
     };
-    let asked = match deps.outbox.enqueue(&mut tx, act).await {
+    let asked = match deps.outbox.enqueue(tx, act).await {
         Ok(Enqueued::New(a) | Enqueued::Same(a) | Enqueued::Open(a)) => a.id,
         Err(EnqueueError::Mismatch(_)) => return Err(AppError::bad_request(UNDER_WAY)),
         Err(EnqueueError::Db(e)) => return Err(e.into()),
@@ -1610,15 +1634,15 @@ pub async fn restore(deps: &ImportDeps, id: &str, actor: &str) -> AppResult<()> 
         .bind(asked)
         .execute(tx.conn())
         .await?;
-    tx.commit().await?;
     Ok(())
 }
 
 // After a change -----------------------------------------------------------------------------------
 
-/// What the worker finished since, the moves flows asked for, and the deleted files whose days
-/// have passed.
+/// What the worker finished since, the moves flows asked for, what stands beside a replaced file,
+/// and the files set aside whose days have passed.
 pub(super) async fn pass(deps: &ImportDeps) -> Result<(), sqlx::Error> {
+    let mut touched = Touched::new();
     for (undo, due) in [
         (false, "c.done_at IS NULL AND a.id=c.act_id"),
         (true, "c.undone_at IS NULL AND a.id=c.undo_act_id"),
@@ -1630,17 +1654,47 @@ pub(super) async fn pass(deps: &ImportDeps) -> Result<(), sqlx::Error> {
         .fetch_all(&deps.pool)
         .await?;
         for row in rows {
+            let of_library = touched.entry(row.library_id.clone()).or_default();
+            of_library.extend(paths(&row.change));
             finish(deps, row, undo).await?;
         }
     }
     folder::wanted(deps).await?;
-    if crate::core::hold::held(&deps.pool).await?.is_some()
-        || deps.socket.is_none()
-        || !deps.access.allows(PLACEMENT, DELETE_FILES)
-    {
-        return Ok(());
+    let still = crate::core::hold::held(&deps.pool).await?.is_some() || deps.socket.is_none();
+    if !still {
+        follow::pass(deps, &mut touched).await?;
     }
-    purge(deps).await
+    read_again(deps, touched).await;
+    if still { Ok(()) } else { purge(deps).await }
+}
+
+/// The paths of each library a pass found changed: where a file was, and where it is now.
+type Touched = BTreeMap<String, Vec<String>>;
+
+fn paths(change: &FileChange) -> Vec<String> {
+    let files = change
+        .files
+        .iter()
+        .flat_map(|f| [Some(&f.from), f.to.as_ref()]);
+    let folders = change.folder.iter().flat_map(|f| [&f.from, &f.to]);
+    files
+        .flatten()
+        .chain(folders)
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
+/// Read the folders of what just changed, so no page shows a name that is gone until the library's
+/// next reading. What cannot be read now waits for that one.
+async fn read_again(deps: &ImportDeps, touched: Touched) {
+    let Some(reader) = deps.reader() else {
+        return;
+    };
+    for (library, files) in touched {
+        if let Err(e) = reading::read_files(&reader, &library, &files).await {
+            tracing::warn!(error = %e, library, "changed files were not read again");
+        }
+    }
 }
 
 /// The folders to look at: each file's own, or the nearest above it that is still there. Of a
@@ -1700,6 +1754,10 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
         return Ok(());
     }
     subtitles::moved(tx.conn(), &row.id, &row.change, undo).await?;
+    let follows = row.action == follow::FOLLOW;
+    if follows && !undo {
+        follow::done(tx.conn(), &row.change).await?;
+    }
     let ids = catalog::titles_by_tmdb(tx.conn(), &row.kind, row.tmdb_id).await?;
     let title_id = ids.first().copied().filter(|_| ids.len() == 1);
     let subject = title_id.map_or_else(
@@ -1753,18 +1811,21 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
         let key = format!("files:{}{}", row.id, if undo { ":undo" } else { "" });
         server::look_in(deps, &mut tx, library, (&key, &row.title, title_id), &look).await?;
     }
-    let kind = match (undo, row.action.as_str()) {
-        (true, _) => "library_files_restored",
-        (false, DELETE) => "library_files_deleted",
-        (false, _) => "library_files_renamed",
-    };
-    events.push(event(
-        kind,
-        "title",
-        &subject,
-        &row.asked_by,
-        body(&row, title_id, library_name.as_deref()),
-    ));
+    // What followed a replacement is part of it: nobody asked for it by itself.
+    if !follows {
+        let kind = match (undo, row.action.as_str()) {
+            (true, _) => "library_files_restored",
+            (false, DELETE) => "library_files_deleted",
+            (false, _) => "library_files_renamed",
+        };
+        events.push(event(
+            kind,
+            "title",
+            &subject,
+            &row.asked_by,
+            body(&row, title_id, library_name.as_deref()),
+        ));
+    }
     tx.append(events).await?;
     tx.commit().await?;
     // A better file that waits was decided against the names before.
@@ -1864,8 +1925,17 @@ pub const GOES_AT: &str = "greatest(c.done_at,s.keep_since)+make_interval(days=>
 const NOT_ASKED_BACK: &str = "(c.undo_act_id IS NULL
     OR EXISTS (SELECT FROM acts a WHERE a.id=c.undo_act_id AND a.state IN ('failed','cancelled')))";
 
-/// Remove the deleted files whose days have passed. Those the worker refuses stay, with why.
+/// Remove the deleted files whose days have passed, and what was kept with a replaced file once
+/// that is removed. Those the worker refuses stay, with why.
 async fn purge(deps: &ImportDeps) -> Result<(), sqlx::Error> {
+    let deletes = deps.access.allows(PLACEMENT, DELETE_FILES);
+    let (imports, processed) = (
+        replacements::may(&deps.access, false),
+        replacements::may(&deps.access, true),
+    );
+    if !(deletes || imports || processed) {
+        return Ok(());
+    }
     for _ in 0..10 {
         // One at a time, each read just before it goes: a setting changed meanwhile counts.
         let due: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -1874,13 +1944,21 @@ async fn purge(deps: &ImportDeps) -> Result<(), sqlx::Error> {
                 JOIN native_search_schedules s ON s.library_id=c.library_id
                 JOIN defined_libraries d ON d.id=c.library_id AND NOT d.archived
                      AND d.definition->'choices'->>'mode'='native'
-                WHERE c.action='delete' AND c.done_at IS NOT NULL AND c.undone_at IS NULL
-                  AND c.purged_at IS NULL AND c.kept_why IS NULL AND s.keep_days IS NOT NULL
-                  AND {GOES_AT}<=now() AND {NOT_ASKED_BACK}
+                LEFT JOIN native_replacements r ON r.act_id=c.replacement
+                WHERE c.done_at IS NOT NULL AND c.undone_at IS NULL
+                  AND c.purged_at IS NULL AND c.kept_why IS NULL AND {NOT_ASKED_BACK}
+                  AND CASE WHEN {kept} THEN r.released_at IS NOT NULL
+                        AND CASE WHEN r.import_id IS NULL THEN $3 ELSE $2 END
+                      ELSE c.action='delete' AND $1 AND s.keep_days IS NOT NULL
+                        AND {GOES_AT}<=now() END
                   AND (c.tried_at IS NULL OR c.tried_at<now()-interval '1 hour')
                 ORDER BY c.done_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED)
-             RETURNING id"
+             RETURNING id",
+            kept = follow::KEPT
         )))
+        .bind(deletes)
+        .bind(imports)
+        .bind(processed)
         .fetch_optional(&deps.pool)
         .await?;
         let Some(id) = due else {
@@ -1919,6 +1997,10 @@ async fn purge(deps: &ImportDeps) -> Result<(), sqlx::Error> {
         .bind(&why)
         .execute(tx.conn())
         .await?;
+        if row.action == follow::FOLLOW {
+            tx.commit().await?;
+            continue;
+        }
         let ids = catalog::titles_by_tmdb(tx.conn(), &row.kind, row.tmdb_id).await?;
         let title_id = ids.first().copied().filter(|_| ids.len() == 1);
         let mut said = body(&row, title_id, None);
@@ -1980,6 +2062,18 @@ fn asked(act: &Act) -> Option<FileChange> {
 
 fn of(act: &Act) -> &str {
     act.request["of"].as_str().unwrap_or(DELETE)
+}
+
+impl Changing {
+    /// Whether the worker may make this change now. What follows a replacement goes with the switch
+    /// that allowed the replacement.
+    fn may(&self, act: &Act) -> bool {
+        if of(act) == follow::FOLLOW {
+            let processed = act.request["processed"].as_bool().unwrap_or(false);
+            return replacements::may(&self.access, processed);
+        }
+        self.access.allows(PLACEMENT, switch(of(act)))
+    }
 }
 
 #[async_trait]
@@ -2046,7 +2140,7 @@ impl Deliver for Changing {
         let Ok((_held, protected)) = locked.await else {
             return no("Cannot verify the placement settings", REFUSED);
         };
-        if !self.access.allows(PLACEMENT, switch(of(act))) {
+        if !self.may(act) {
             return no(super::READ_ONLY, ACCESS);
         }
         if protected {
@@ -2104,6 +2198,7 @@ impl Deliver for Changing {
         let label = match (act.action.as_str(), of(act)) {
             (UNDO_FILES, MOVE) => "Return of a folder".to_string(),
             (_, MOVE) => "Move of a folder".to_string(),
+            (_, follow::FOLLOW) => "Files that go with a replaced one".to_string(),
             (UNDO_FILES, _) => format!("Restore of {files}"),
             (_, DELETE) => format!("Deletion of {files}"),
             _ => format!("Rename of {files}"),

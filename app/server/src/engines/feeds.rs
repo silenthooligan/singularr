@@ -64,6 +64,16 @@ pub struct Saved {
     connector_indexer: Option<i64>,
 }
 
+impl Saved {
+    /// Its own address, or the indexer manager it is read through.
+    pub(crate) fn answers_at(&self) -> Result<reqwest::Url, Option<String>> {
+        match &self.connector {
+            Some(manager) => Err(Some(manager.clone())),
+            None => reqwest::Url::parse(&self.endpoint).map_err(|_| None),
+        }
+    }
+}
+
 fn key_error() -> AppError {
     AppError::Internal("Could not use the indexer credential store.".into())
 }
@@ -491,6 +501,8 @@ pub struct ManagedSource {
     pub coverage: String,
     pub last_success: Option<DateTime<Utc>>,
     pub next_check: Option<DateTime<Utc>>,
+    /// Since when it has brought nothing new though it answers: a day at least.
+    pub quiet_since: Option<DateTime<Utc>>,
     /// Releases kept from it.
     pub releases: i64,
 }
@@ -510,15 +522,17 @@ pub struct ManagedChoice {
 const EVERY: i32 = 15;
 
 pub async fn managed(pool: &PgPool, connector: &str) -> AppResult<ManagedCollection> {
-    let indexers: Vec<ManagedSource> = sqlx::query_as(
+    let indexers: Vec<ManagedSource> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT n.connector_indexer AS indexer,n.name,
                 coalesce(c.coverage,'Collection off') AS coverage,c.last_ok AS last_success,
                 CASE WHEN c.mode<>'off' THEN greatest(c.next_at,d.until_at) END AS next_check,
+                {} AS quiet_since,
                 (SELECT count(*) FROM release_observations o WHERE o.source_id=n.id) AS releases
          FROM native_indexers n LEFT JOIN release_collectors c ON c.source_id=n.id
          LEFT JOIN release_cooldowns d ON d.account_key=c.account_key AND d.until_at>now()
          WHERE n.connector=$1 ORDER BY lower(n.name),n.connector_indexer",
-    )
+        crate::acquire::inbox::QUIET
+    )))
     .bind(connector)
     .fetch_all(pool)
     .await?;

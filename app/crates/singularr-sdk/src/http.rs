@@ -1312,6 +1312,28 @@ impl Calls {
         });
         self
     }
+
+    /// [`Calls::act_file`] with its choices in the query: each of `keys` once with a value of its
+    /// kind, and no other. Without `keys` the query is empty.
+    pub fn act_file_with(
+        self,
+        action: &'static str,
+        method: Method,
+        path: &str,
+        file: &str,
+        fields: &[&str],
+        keys: &[(&str, QueryValue)],
+    ) -> Calls {
+        let mut calls = self.act_file(action, method, path, file, fields);
+        if let Some(act) = calls.acts.last_mut() {
+            act.query = Some(
+                keys.iter()
+                    .map(|(key, value)| QueryRule::of(key, *value))
+                    .collect(),
+            );
+        }
+        calls
+    }
 }
 
 /// What an act checks once more right before it goes out, after its turn and its slot of the
@@ -1939,7 +1961,8 @@ pub const TARGET_ADDRESS: &str = "(channel address)";
 
 /// One address a notification channel posts to: the exact URL, with its scheme, host, port,
 /// path and query. POST to it passes; nothing else passes because of it. A target of
-/// [`Target::numbered`] takes a PUT of one name below its address instead, and no POST.
+/// [`Target::numbered`] takes a PUT of one name below its address instead, and no POST; one of
+/// [`Target::read`] a GET of its address alone.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Target {
     /// Who posts there, for logs and metrics: `notify:slack`.
@@ -1950,6 +1973,8 @@ pub struct Target {
     waits: Option<String>,
     /// Each message is a PUT of its own name below the address (Matrix).
     numbered: bool,
+    /// The address is read, and nothing is sent to it ([`Target::read`]).
+    read: bool,
 }
 
 impl Target {
@@ -1966,7 +1991,23 @@ impl Target {
             url: parsed,
             waits: None,
             numbered: false,
+            read: false,
         })
+    }
+
+    /// An address read once: the file behind a release's link, which an indexer names and no
+    /// connection lists. Only a call made under the target's own key passes as it, at the
+    /// addresses its caller judged ([`Targets::taking`]).
+    pub fn read(label: &str, url: &str) -> Result<Target, OutboundError> {
+        Ok(Target {
+            read: true,
+            ..Target::new(label, url)?
+        })
+    }
+
+    /// Whether the target is an address that is read.
+    pub fn is_read(&self) -> bool {
+        self.read
     }
 
     /// The same address, for a service that takes each message under a name of its own: a PUT of
@@ -1994,6 +2035,9 @@ impl Target {
     }
 
     fn takes(&self, method: Method, url: &Url) -> bool {
+        if self.read {
+            return method == Method::Get && self.url == *url;
+        }
         if !self.numbered {
             return method == Method::Post && self.url == *url;
         }
@@ -2068,7 +2112,7 @@ impl Targets {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .find(|target| target.takes(method, url))
+            .find(|target| !target.read && target.takes(method, url))
             .cloned()
     }
 }

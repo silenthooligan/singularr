@@ -1654,6 +1654,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "upgrade",
+            "in": "query",
+            "description": "Only searches for a better file than the one held (true), or for what was missing (false).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -15366,7 +15375,7 @@
         "tags": [
           "processing"
         ],
-        "summary": "Remove the files of a closed trial: its run folder with the output, and the worker's record of\nthe queued file. The run stays, with what was measured. The library's file is never touched.",
+        "summary": "Remove the files of a closed trial, or of a run that failed, was refused or was canceled: its run\nfolder with the output, and the worker's record of the queued file. The run stays, with what was\nmeasured, and cannot be retried. The library's file is never touched.",
         "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run. A key with `full` counts as the owner.",
         "operationId": "processing_remove_files",
         "parameters": [
@@ -15419,7 +15428,7 @@
             }
           },
           "409": {
-            "description": "No trial, still running, or removed before",
+            "description": "Still running or placing, or removed before",
             "content": {
               "application/json": {
                 "schema": {
@@ -24341,6 +24350,103 @@
         }
       }
     },
+    "/api/v1/takeovers/{id}/profiles": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Take quality profiles of a connected Radarr or Sonarr over: qualities, upgrade limits, language,\ncustom formats with their exact points, and the words its release profiles refuse or need. The\nservice is read, not changed. A profile taken over before stays as it is here.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "operationId": "service_import",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service's integration id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TakeoverProfiles"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverProfilesResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The service does not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/takeovers/{id}/resume": {
       "post": {
         "tags": [
@@ -29914,7 +30020,8 @@
         "required": [
           "id",
           "name",
-          "protocol"
+          "protocol",
+          "makes"
         ],
         "properties": {
           "categories": {
@@ -29929,6 +30036,10 @@
           },
           "id": {
             "type": "string"
+          },
+          "makes": {
+            "type": "boolean",
+            "description": "Whether the client makes a category it does not have with the first download."
           },
           "name": {
             "type": "string"
@@ -44246,6 +44357,14 @@
             ],
             "format": "date-time"
           },
+          "quietSince": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when it has brought nothing new though it answers: a day at least."
+          },
           "releases": {
             "type": "integer",
             "format": "int64",
@@ -57404,6 +57523,7 @@
           "missing",
           "waiting",
           "trial",
+          "replacing",
           "taken",
           "live",
           "upgrades",
@@ -57462,6 +57582,10 @@
             "format": "int64",
             "description": "Files replaced without asking in the last 24 hours."
           },
+          "replacing": {
+            "type": "integer",
+            "format": "int64"
+          },
           "taken": {
             "type": "integer",
             "format": "int64",
@@ -57470,7 +57594,7 @@
           "trial": {
             "type": "integer",
             "format": "int64",
-            "description": "What a trial would have taken."
+            "description": "What a trial would have taken, and how much of it in place of a file the library has."
           },
           "unread": {
             "type": "integer",
@@ -57562,6 +57686,7 @@
           "tmdb",
           "wanted",
           "upgrade",
+          "files",
           "checkedAt",
           "outcome"
         ],
@@ -57590,6 +57715,13 @@
               "null"
             ],
             "format": "int32"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files the library has of it, for such a search: what a better one takes the place of."
           },
           "liveAgain": {
             "type": [
@@ -58992,7 +59124,7 @@
               "string",
               "null"
             ],
-            "description": "The integration id of the service to send through. Left out: the installation's\nbridge. The worker the processing controller writes to starts a run of the controller's:\n`flow` is then a flow's key, applied to that worker."
+            "description": "The integration id of the service to send through. Left out: the worker the processing\ncontroller writes to, or the installation's bridge when the flow is one of the bridge's.\nOn the controller's worker, `flow` is the key of a flow applied to it."
           },
           "settings": {
             "type": [
@@ -62346,6 +62478,27 @@
           }
         }
       },
+      "TakeoverLeft": {
+        "type": "object",
+        "description": "A rule with points in one of the service's quality profiles that cannot come over.",
+        "required": [
+          "name",
+          "points",
+          "reason"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "points": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
       "TakeoverOutline": {
         "type": "object",
         "description": "What a connected Radarr or Sonarr holds, its titles as last read and the rest read from it now.",
@@ -62566,14 +62719,47 @@
       },
       "TakeoverProfile": {
         "type": "object",
-        "description": "One of the service's quality profiles, with the titles Singularr last read under it.",
+        "description": "One of the service's quality profiles, with the titles Singularr last read under it, and what\nof it can come over.",
         "required": [
           "name",
-          "titles"
+          "titles",
+          "brought",
+          "rules",
+          "left",
+          "qualitiesLeft"
         ],
         "properties": {
+          "brought": {
+            "type": "boolean",
+            "description": "That one came from the service, with its rules."
+          },
+          "left": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverLeft"
+            }
+          },
           "name": {
             "type": "string"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it cannot come over as a whole."
+          },
+          "qualitiesLeft": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Qualities it allows that Singularr does not have."
+          },
+          "rules": {
+            "type": "integer",
+            "description": "Its custom formats with points and the words it refuses or needs, as far as Singularr has\nthe like.",
+            "minimum": 0
           },
           "suggested": {
             "type": [
@@ -62583,6 +62769,72 @@
             "description": "The quality profile of Singularr that stands for it. Absent: none does."
           },
           "titles": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "TakeoverProfileResult": {
+        "type": "object",
+        "required": [
+          "name",
+          "id",
+          "label",
+          "changed",
+          "rules"
+        ],
+        "properties": {
+          "changed": {
+            "type": "boolean",
+            "description": "False: it was here already and stays as it is."
+          },
+          "id": {
+            "type": "string",
+            "description": "The quality profile it is here, and that one's name."
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name in the service."
+          },
+          "rules": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "TakeoverProfiles": {
+        "type": "object",
+        "required": [
+          "profiles"
+        ],
+        "properties": {
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the service's quality profiles."
+          }
+        },
+        "additionalProperties": false
+      },
+      "TakeoverProfilesResult": {
+        "type": "object",
+        "required": [
+          "version",
+          "profiles"
+        ],
+        "properties": {
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverProfileResult"
+            }
+          },
+          "version": {
             "type": "integer",
             "format": "int64"
           }

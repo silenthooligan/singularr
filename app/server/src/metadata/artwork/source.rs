@@ -59,6 +59,11 @@ impl Reference {
         format!("https://{TMDB_IMAGE_HOST}/t/p/{size}/{}", self.name)
     }
 
+    /// The address of the size a letter shows, whatever size was recorded.
+    pub fn for_letter(&self) -> String {
+        format!("https://{TMDB_IMAGE_HOST}/t/p/w342/{}", self.name)
+    }
+
     /// One bounded read without the metadata API token. A missing image
     /// should leave the current page's normal plain fallback.
     pub async fn fetch(

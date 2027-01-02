@@ -2,10 +2,11 @@
 //!
 //! Reads torrents, the categories, the default save path, and the free space reported in the
 //! main-data snapshot. One act, `grab`, in two calls, each passed only while the action's
-//! access is `act`: a release added by its link (`POST /api/v2/torrents/add`, a multipart body
-//! of `urls`, `category` and `tags` alone), and its grab's mark deleted once a read named the
-//! torrent (`POST /api/v2/torrents/deleteTags`, `tags` alone). qBittorrent fetches the link
-//! itself. The act `remove-download` deletes one torrent, by its whole hash, with its files
+//! access is `act`: a release added by its torrent file or by its link (`POST
+//! /api/v2/torrents/add`, a multipart body of `torrents` or `urls`, `category` and `tags` alone),
+//! and its grab's mark deleted once a read named the torrent (`POST
+//! /api/v2/torrents/deleteTags`, `tags` alone). qBittorrent fetches a link itself.
+//! The act `remove-download` deletes one torrent, by its whole hash, with its files
 //! (`POST /api/v2/torrents/delete`, `hashes` and `deleteFiles` alone). Every torrent of a grab carries its mark, `singularr-` and 16 hexadecimal digits: the
 //! mark alone names the torrent, whatever its hash.
 
@@ -41,6 +42,8 @@ pub const MAIN_DATA: &str = "/api/v2/sync/maindata";
 /// client's layout: qBittorrent 4.3.2 and later read `contentLayout` alone, earlier versions
 /// `root_folder` alone.
 pub const ADD_PARTS: [&str; 5] = ["urls", "category", "tags", "contentLayout", "root_folder"];
+/// The part a torrent file goes in, in the place of `urls`.
+pub const FILE_PART: &str = "torrents";
 
 pub use crate::{MARK_PREFIX, REMOVE, TORRENT_ACTIONS as ACTIONS, is_hash, is_mark};
 
@@ -55,6 +58,14 @@ pub fn calls() -> Calls {
         .get(MAIN_DATA)
         .get(TRANSFER_PATH)
         .act_parts("grab", Method::Post, ADD_PATH, &ADD_PARTS)
+        .act_file_with(
+            "grab",
+            Method::Post,
+            ADD_PATH,
+            FILE_PART,
+            &ADD_PARTS[1..],
+            &[],
+        )
         .act_parts("grab", Method::Post, DELETE_TAGS_PATH, &["tags"])
         .act_parts(REMOVE, Method::Post, DELETE_PATH, &DELETE_PARTS)
 }
@@ -263,6 +274,12 @@ impl DownloadClient for Qbit {
         Ok(Some(listed.keys().cloned().collect()))
     }
 
+    /// qBittorrent adds the category of a torrent that comes with one it does not have
+    /// (`SessionImpl::initLoadTorrentParams`, 4.1 and later).
+    fn makes_categories(&self) -> bool {
+        true
+    }
+
     /// The `grab` act. A read first: it signs in when the session ended, and it finds a torrent
     /// of the release's hash that qBittorrent holds already, which is not added again. A read
     /// that fails sends nothing. The add goes once, with a session, once `check` allows it.
@@ -289,8 +306,17 @@ impl DownloadClient for Qbit {
                     .map_err(not_sent)?;
             }
         }
+        let source = match crate::file_of(release, crate::TORRENT) {
+            Some(bytes) => Part {
+                name: FILE_PART.to_string(),
+                file_name: Some(format!("{}.torrent", release.mark)),
+                content_type: Some("application/x-bittorrent".to_string()),
+                bytes: bytes.to_vec(),
+            },
+            None => field("urls", &release.url),
+        };
         let body = Body::Multipart(vec![
-            field("urls", &release.url),
+            source,
             field("category", release.category.as_deref().unwrap_or_default()),
             field("tags", &release.tags.join(",")),
             field("contentLayout", "Subfolder"),

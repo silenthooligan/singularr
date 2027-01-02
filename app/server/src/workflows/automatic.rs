@@ -44,7 +44,7 @@ use utoipa::ToSchema;
 /// Why a release taken was not sent: the same grab went through within the last day.
 const SENT_RECENTLY: &str = "Sent within the last day";
 /// Why a release taken was not sent: the search kept no link of it.
-const NO_LINK: &str = "Link expired";
+const LINK_EXPIRED: &str = "Link expired";
 /// Why a scope is held: a grab of it is open.
 const GRAB_OPEN: &str = "Grab open";
 /// Why an episode is not searched: it has not aired yet ([`aired`]).
@@ -1287,6 +1287,7 @@ async fn search_one(
             ask.tmdb,
             episode,
             planned.upgrade,
+            &held_at_search,
         )
         .await?;
     }
@@ -1350,6 +1351,7 @@ async fn search_one(
         &mut results,
     )
     .await?;
+    native::without_link(&mut results);
     let unfiltered = results.offers.len();
     if let Some(only) = ask
         .retry
@@ -1482,7 +1484,7 @@ async fn whole_of(
 /// `client`: the name of the client the release would go to.
 fn refusal(p: &Rejection, client: Option<&str>) -> String {
     match (p.kind, p.title.as_str()) {
-        (Reason::Missing, _) => NO_LINK.to_string(),
+        (Reason::Missing, _) => LINK_EXPIRED.to_string(),
         (Reason::ReadOnly, _) => client.map_or_else(
             || p.title.clone(),
             |name| format!("Needs write access to {name}"),
@@ -1518,7 +1520,7 @@ async fn send(
     };
     // Where it goes, in the search answer's words.
     let Some(protocol) = offer.protocol.as_deref() else {
-        return not(NO_LINK);
+        return not(native::NO_LINK);
     };
     let route = options.of(protocol);
     if let Some(why) = route.and_then(|r| r.unavailable.as_deref()) {
@@ -2487,7 +2489,10 @@ mod tests {
             refusal(&p(Reason::Conflict, "Search again"), None),
             "Verdict out of date"
         );
-        assert_eq!(refusal(&p(Reason::Missing, "Not found"), None), NO_LINK);
+        assert_eq!(
+            refusal(&p(Reason::Missing, "Not found"), None),
+            LINK_EXPIRED
+        );
         assert_eq!(
             refusal(&p(Reason::ReadOnly, "Not allowed"), Some("qBittorrent")),
             "Needs write access to qBittorrent"

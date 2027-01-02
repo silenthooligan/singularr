@@ -1913,14 +1913,15 @@ pub async fn close(deps: &RunsDeps, run: &Run) -> Result<(), String> {
                 run.state.as_str(),
                 FAILED | CANCELLED | super::model::REFUSED
             );
-            // The owner gave up a trial's files, its output with them.
-            let given_up = run.trial && run.files_unwanted_at.is_some();
+            // The owner gave up the run's files, its output with them. A placement half done still
+            // keeps them, and a trial places nothing.
+            let (given_up, trial) = (run.files_unwanted_at.is_some(), run.trial);
             let removed = tokio::task::spawn_blocking(move || {
                 singularr_platform::queue_directory::remove_unless(&root, &flow, &job, |dir| {
-                    if given_up {
+                    if given_up && trial {
                         return Ok(None);
                     }
-                    recovery_evidence(dir, incomplete)
+                    recovery_evidence(dir, incomplete && !given_up)
                 })
             })
             .await
@@ -2038,23 +2039,27 @@ async fn sweep(deps: &RunsDeps) -> Result<usize, sqlx::Error> {
     Ok(left.len())
 }
 
-/// Remove the files of a closed trial: its run folder with the output, and Tdarr's record of the
-/// queued file. The run stays, with what was measured. What cannot be removed now the sweep tries
-/// again.
-pub async fn remove_trial_files(deps: &RunsDeps, id: &str, actor: &str) -> Result<Run, RetryError> {
+/// Remove the files of a closed trial, or of a run that failed, was refused or was canceled: its run
+/// folder with the output, and Tdarr's record of the queued file. The run stays, with what was
+/// measured. What cannot be removed now the sweep tries again.
+pub async fn remove_files(deps: &RunsDeps, id: &str, actor: &str) -> Result<Run, RetryError> {
     let run = store::one(&deps.pool, id)
         .await?
         .filter(|r| r.controller)
         .ok_or_else(|| Refused::NotFound(id.to_string()))?;
     let mut tx = deps.journal.begin(&deps.pool).await?;
-    let Some(given) = store::give_up_trial_files(tx.conn(), id).await? else {
+    let Some(given) = store::give_up_files(tx.conn(), id).await? else {
         return Err(Refused::NotNow(
-            if !run.trial {
-                "Only the files of a trial can be removed"
-            } else if run.is_open() {
-                "The trial is still running"
-            } else {
+            if run.is_open() {
+                "The run is still going"
+            } else if run.files_unwanted_at.is_some() || run.folder_removed_at.is_some() {
                 "The files were removed before"
+            } else if run.act_id.is_some() {
+                "An action of this run is still on its way"
+            } else if run.failure.as_deref() == Some(PLACE) {
+                "This run did not finish placing its file. Look at both files first"
+            } else {
+                "This run cleans up after itself"
             }
             .into(),
         )
@@ -2069,7 +2074,7 @@ pub async fn remove_trial_files(deps: &RunsDeps, id: &str, actor: &str) -> Resul
     .await?;
     tx.commit().await?;
     if let Err(e) = close(deps, &given).await {
-        tracing::warn!(run = %run.id, error = %e, "a trial's files are not removed, tried again later");
+        tracing::warn!(run = %run.id, error = %e, "a run's files are not removed, tried again later");
     }
     Ok(store::one(&deps.pool, id).await?.unwrap_or(given))
 }
@@ -2137,6 +2142,9 @@ pub async fn retry(
         .ok_or_else(|| Refused::NotFound(id.to_string()))?;
     if run.state != FAILED {
         return Err(Refused::NotNow("Only a failed run can be retried".to_string()).into());
+    }
+    if run.files_unwanted_at.is_some() {
+        return Err(Refused::NotNow("The files of this run were removed".to_string()).into());
     }
     check_retry(&mut *deps.pool.acquire().await?, deps, &run).await?;
     if run.trial {

@@ -2,7 +2,9 @@
 
 use crate::core::config::DownloadClientConfig;
 use crate::core::outbound::Class;
-use crate::core::outbound::{OutRequest, Outbound, SendCheck, encode_component, expect_ok};
+use crate::core::outbound::{
+    Body, OutRequest, Outbound, Part, SendCheck, encode_component, expect_ok,
+};
 use crate::engines::clients::own_words;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -59,8 +61,18 @@ impl Configured {
         }
     }
 
-    fn authorized(&self, path: String, class: Class) -> Result<OutRequest, EngineError> {
-        let mut req = OutRequest::get(format!("{path}&apikey=reserved"));
+    /// A call with the key in its query: a GET, or a POST of this body.
+    fn authorized(
+        &self,
+        path: String,
+        class: Class,
+        body: Body,
+    ) -> Result<OutRequest, EngineError> {
+        let reserved = format!("{path}&apikey=reserved");
+        let mut req = match body {
+            Body::None => OutRequest::get(reserved),
+            body => OutRequest::post(reserved, body),
+        };
         self.out
             .admit_integration(&req, &self.id, &self.base, Some(class))?;
         req.url = format!("{path}&apikey={}", encode_component(&self.key));
@@ -72,7 +84,7 @@ impl Configured {
 impl Endpoint for Configured {
     async fn get(&self, mode: &str, extra: &str) -> Result<Value, EngineError> {
         let path = format!("{}{API_PATH}?mode={mode}&output=json{extra}", self.base);
-        let req = self.authorized(path, Class::Read)?;
+        let req = self.authorized(path, Class::Read, Body::None)?;
         let url = req.url.clone();
         let res = self
             .out
@@ -106,14 +118,34 @@ impl Endpoint for Configured {
         Ok(value)
     }
     async fn add(&self, release: &AddRelease, check: &dyn SendCheck) -> Result<Added, EngineError> {
-        let url = format!(
-            "{}{API_PATH}?mode=addurl&name={}&cat={}&nzbname={}&output=json",
-            self.base,
-            encode_component(&release.url),
+        let file = release.file.as_ref().filter(|f| f.starts_with(b"<"));
+        let named = format!(
+            "&cat={}&nzbname={}&output=json",
             encode_component(release.category.as_deref().unwrap_or(DEFAULT_CATEGORY)),
             encode_component(&release.name),
         );
-        let req = self.authorized(url, Class::Act("grab"))?;
+        let api = format!("{}{API_PATH}", self.base);
+        let req = match file {
+            Some(nzb) => {
+                let part = Part {
+                    name: FILE_PART.to_string(),
+                    file_name: Some(format!("{}.nzb", release.mark)),
+                    content_type: Some("application/x-nzb".to_string()),
+                    bytes: nzb.clone(),
+                };
+                let body = Body::Multipart(vec![part]);
+                self.authorized(
+                    format!("{api}?mode=addfile{named}"),
+                    Class::Act("grab"),
+                    body,
+                )?
+            }
+            None => {
+                let link = encode_component(&release.url);
+                let url = format!("{api}?mode=addurl&name={link}{named}");
+                self.authorized(url, Class::Act("grab"), Body::None)?
+            }
+        };
         let res = self
             .out
             .send_checked(req, check)
@@ -488,6 +520,7 @@ mod tests {
         let link = "https://indexer.example/api?t=get&id=7&apikey=L1NK";
         let release = AddRelease {
             url: link.to_string(),
+            file: None,
             name: "Some.Release.2020.1080p".to_string(),
             category: Some("movies".to_string()),
             tags: vec!["singularr".to_string()],
@@ -513,6 +546,33 @@ mod tests {
             .find(|u| u.contains("mode=addurl"))
             .unwrap();
         assert!(url.contains("cat=movies") && url.contains("nzbname=Some.Release.2020.1080p"));
+        // An NZB goes in the link's place: a POST of the file alone, its choices in the query.
+        recorded.answer(
+            Method::Post,
+            "mode=addfile",
+            200,
+            r#"{"status": true, "nzo_ids": ["SABnzbd_nzo_x2"]}"#,
+        );
+        let with_file = AddRelease {
+            file: Some(b"<?xml?><nzb/>".to_vec()),
+            ..release.clone()
+        };
+        assert_eq!(
+            s.add(&with_file, &Go).await.unwrap(),
+            Added::Taken {
+                id: Some("SABnzbd_nzo_x2".to_string())
+            }
+        );
+        let sent = recorded.calls_sent().pop().unwrap();
+        assert!(sent.url.contains("cat=movies") && !sent.url.contains("L1NK"));
+        let Body::Multipart(parts) = &sent.body else {
+            panic!("{:?}", sent.body);
+        };
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            (parts[0].name.as_str(), &parts[0].bytes),
+            (FILE_PART, with_file.file.as_ref().unwrap())
+        );
         // A refusal in SABnzbd's words keeps neither the key nor the link.
         let res = |body: &str, status: u16| crate::core::outbound::OutResponse {
             status,
