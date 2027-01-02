@@ -1,6 +1,6 @@
 """Automatic search on Wanted: the schedule of each library Singularr manages, in Chromium against fixtures.
 
-The owner turns a trial on, a stale save is refused and read again, the results are filtered and paged, a source not
+Each library takes one row; its settings open on request and when the mode is changed. The owner turns a trial on, a stale save is refused and read again, the results are filtered and paged, a source not
 set up cannot be picked, and an installation without such a library shows nothing. At 390, 1440 and 1920 pixels
 (`WIDTHS` to choose), light and dark; with `SHOTS_DIR` set, a picture of each goes to that folder.
 """
@@ -145,6 +145,14 @@ def schedule(browser, base, width, name):
     page, errors, section = opened(browser, base, width, fx)
     films, series = (section.get_by_role("form", name=n) for n in ("Movies", "TV"))
     expect(films.get_by_role("button", name="Off")).to_have_attribute("aria-pressed", "true")
+    # One row per library, the one without a monitored title last; the settings open on request.
+    assert section.get_by_role("form").evaluate_all("forms => forms.map(f => f.getAttribute('aria-label'))") == ["TV", "Movies"]
+    expect(films).to_contain_text("No monitored titles")
+    expect(films.get_by_role("button", name="Save")).to_have_count(0)
+    expect(films.get_by_label("Live source")).to_be_hidden()
+    settings = films.get_by_role("button", name="Settings")
+    settings.click()
+    expect(settings).to_have_attribute("aria-expanded", "true")
     expect(films.get_by_role("button", name="Save")).to_be_disabled()
     expect(films.get_by_role("button", name="Results")).to_have_count(0)
     expect(series).to_contain_text("1,412 missing")
@@ -155,7 +163,10 @@ def schedule(browser, base, width, name):
         expect(films.get_by_role("option", name=manager)).to_be_disabled()
     shot(section, f"schedule-{name}")
 
-    # A trial, with the source set up: one save, over the revision read.
+    settings.click()
+    expect(films.get_by_label("Live source")).to_be_hidden()
+
+    # A trial, with the source set up: one save, over the revision read. The change opens the settings.
     films.get_by_role("button", name="Trial").press("Enter")
     expect(films).to_contain_text("sends nothing")
     films.get_by_label("Live source").select_option("direct")

@@ -5,24 +5,21 @@
   const { $, html, fmt } = MQ;
   const one = rows => rows.length === 1 ? rows[0] : null;
   const read = url => MQ.send('GET', url, undefined, AbortSignal.timeout(25000), {cache:'no-store'});
-  const stamp = value => new Date(value).toLocaleString();
+  const stamp = fmt.datetime;
   const link = (text, hash) => html`<a class="mq-link" href="#${new URLSearchParams(hash).toString()}">${text}</a>`;
   const service = (id, name, context = {}) => link(name, {tab:'integrations', ...context, open:id});
   function guide(d, choices) {
-    const managed = d.editable === false;
     const connected = d.integrations.some(i => i.group === 'downloads' && i.configured !== false);
+    const managers = d.integrations.filter(i => ['radarr', 'sonarr'].includes(i.type) && i.configured !== false).map(i => i.name);
     return html`<section class="ar-install" aria-labelledby="ar-guide">
-      <div class="ar-install-title"><h3 id="ar-guide">Installation guide</h3>
-        <span>${managed ? 'Server setup' : 'In-app setup'}</span></div>
+      <div class="ar-install-title"><h3 id="ar-guide">${connected ? 'Add another download client' : 'Connect a download client'}</h3></div>
       <ol class="ar-steps">
         <li><b>Run a download client</b><p>Use qBittorrent, Transmission or Deluge for torrents, SABnzbd or NZBGet for Usenet. Run it separately and enable its web interface.</p></li>
-        <li><b>${managed ? 'Configure on the server' : 'Connect to Singularr'}</b><p>${managed ?
-          'Choose a client below for its configuration. Apply it to the workspace, then return here and run Test.' :
-          'Choose a client below. Enter its address and credentials, save the connection and run Test.'}</p></li>
+        <li><b>Connect it to Singularr</b><p>Choose a client below. Enter its address and sign-in, test it and save.</p></li>
         <li><b>Check the library</b><p>Check send access, the download category and the completed folder. Usenet requires a category. <span data-ar-folders></span></p></li>
       </ol>
       ${choices}
-      <p class="ar-hint">${connected ? 'Use the existing connection to keep its queue history.' : html`<b>No download client</b> connected directly to Singularr.`} For Radarr or Sonarr, configure the client in that app.</p>
+      ${managers.length ? html`<p class="ar-hint">${managers.join(' and ')} ${managers.length > 1 ? 'keep their' : 'keeps its'} own download client settings.</p>` : ''}
     </section>`;
   }
 
@@ -39,7 +36,7 @@
       return html`<section><b>${row.name}</b>
         <small>${s.protocol === 'torznab' ? 'Torznab · Torrents' : 'Newznab · Usenet'} · ${media} ${s.acceptsKind ? 'included' : 'excluded'}</small>
         <span>${live}</span>
-        ${s.configuredForSearch ? html`<small>Capabilities and a free slot are checked at search time. Up to ${s.searchJobLimit} sources per search.</small>` : ''}
+        ${s.configuredForSearch ? html`<small>What it can search is checked at search time.</small>` : ''}
         <span>Recent collection · ${s.collection === 'off' ? 'Off' : !s.enabled ? 'Paused · source disabled' : s.collection === 'recent' ? 'On' : fmt.cap(s.collection)}</span>
         ${s.lastCollection ? html`<small>Last collected ${stamp(s.lastCollection)}</small>` : ''}
         ${s.collectionGap ? html`<small class="tone-warn">Coverage gap since ${stamp(s.collectionGap)}</small>` : ''}

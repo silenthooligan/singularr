@@ -447,7 +447,10 @@
         btn.removeAttribute('aria-disabled');
         const guide = result.ok && scoreGuide(result.data, r, data);
         if (!guide) {
-          out.textContent = 'Saved rules unavailable. Try again or run a new search.';
+          const kept = result.data?.historical?.offers?.length;
+          out.textContent = kept && r.id >= kept
+            ? `Only the best ${fmt.num(kept)} releases of a search keep their explanation.`
+            : 'Saved rules unavailable. Try again or run a new search.';
           return;
         }
         out.innerHTML = String(guide);
@@ -575,10 +578,11 @@
         const chosen = data.decision?.action === 'take' ? data.decision.offer : null;
         shown = { data, offers, library: lib };
         const answered = sources.filter(s => s.status === 'Answered');
-        const omitted = sources.reduce((n, s) => n + s.omitted, 0);
+        // An indexer with more than one search can read says so. What it sent is all in the list.
+        const more = sources.filter(s => s.more).length;
         out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${MQ.choiceName(lib)} · ${data.profile}${Number.isSafeInteger(data.revision) ? ` · Revision ${data.revision}` : ''}</span></div>
-          ${local ? html`<p>Stored releases scored with this library’s current profile. ${omitted ? MQ.plural(omitted, 'offer') + ' omitted. ' : ''}${offers.length?'':'Choose a live source to check upstream.'}</p>` : sources.length ? html`<details class="mq-native-sources"><summary>${answered.length} of ${sources.length} sources answered${omitted ? ' · ' + MQ.plural(omitted, 'offer') + ' omitted' : ''}</summary>
-          <ul>${sources.map(s => html`<li><b>${s.name}</b> · ${s.status}${s.status === 'Answered' ? ' · ' + MQ.plural(s.returned, 'offer') : ''}${s.omitted ? ' · ' + s.omitted + ' omitted' : ''}</li>`)}</ul></details>`
+          ${local ? html`<p>Every stored release, scored with this library’s current profile. ${offers.length?'':'Choose a live source to check upstream.'}</p>` : sources.length ? html`<details class="mq-native-sources"><summary>${answered.length} of ${MQ.plural(sources.length, 'source')} answered${more ? ` · ${more} ${more === 1 ? 'has' : 'have'} more` : ''}</summary>
+          <ul>${sources.map(s => html`<li><b>${s.name}</b> · ${s.status !== 'Answered' ? s.status : `${MQ.plural(s.returned, 'release')}${s.more ? ', and more than one search can read' : ''}`}</li>`)}</ul></details>`
           : html`<p>No enabled indexers answered for this source. <a class="mq-link" href="${MQ.to('settings')}#tab=indexers">Manage indexers</a></p>`}
           ${(sources.length || offers.length) && data.decision ? nativeDecision(data, offers) : MQ.kv([['Library folders', nativeFolders(data)]])}
           ${openElsewhere ? html`<p class="mq-native-open"><span class="mq-badge" data-tone="${openLabel(openElsewhere.state)[1]}">${openLabel(openElsewhere.state)[0]}</span> <code>${openElsewhere.release}</code></p>` : ''}

@@ -207,8 +207,17 @@ pub async fn home(state: &AppState, caller: &crate::core::auth::Caller) -> AppRe
         stats.push(Stat {
             id: "wanted".to_string(),
             label: "Wanted".to_string(),
-            value: w,
-            detail: "Missing or below cutoff".to_string(),
+            value: w.all(),
+            detail: match (w.missing, w.upgrades) {
+                (0, 0) => "Nothing missing".to_string(),
+                (missing, 0) => format!("{} missing", num(missing)),
+                (0, upgrades) => format!("{} can be upgraded", num(upgrades)),
+                (missing, upgrades) => format!(
+                    "{} missing, {} can be upgraded",
+                    num(missing),
+                    num(upgrades)
+                ),
+            },
         });
     }
     if let Some(list) = sessions.as_ref() {

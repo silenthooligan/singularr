@@ -218,10 +218,15 @@
   const KEY = 'mq:takeover:later';
   const later = () => { try { return JSON.parse(localStorage.getItem(KEY) || '[]'); } catch { return []; } };
   const notNow = id => { try { localStorage.setItem(KEY, JSON.stringify([...new Set([...later(), id])])); } catch { /* the notice comes again */ } };
-  /* The services that do a job Singularr could do: each with its job in a word and where the guide starts. */
+  /* The services that do a job Singularr could do, and those that do one beside it: each with its job in a word and
+     where the guide starts. */
   function offers(model) {
     if (!may() || !model) return [];
-    return model.jobs.flatMap(j => (j.takeover ? [{ id: j.takeover.id, name: j.takeover.name, job: j.label.toLowerCase(), plays: j.id === 'plays', href: j.takeover.href }] : []));
+    return model.jobs.flatMap(j => {
+      const job = j.label.toLowerCase();
+      if (j.takeover) return [{ id: j.takeover.id, name: j.takeover.name, job, plays: j.id === 'plays', href: j.takeover.href }];
+      return (j.doers || []).filter(d => d.guide && d.attention).map(d => ({ id: d.by, name: d.name, job, both: true, href: d.guide }));
+    });
   }
   /* What stands here was seen: no page says it again in passing. */
   const remember = ids => {
@@ -235,6 +240,7 @@
     const rows = offers(model).filter(o => !later().includes(o.id));
     if (rows.length) remember(rows.map(o => o.id));
     const one = o => html`<div data-offer="${o.id}"><span>${o.plays ? html`<b>${o.name}</b> keeps your play history, and so does Singularr. Once Singularr has copied it, ${o.name} can go.`
+      : o.both ? html`<b>${o.name}</b> does your ${o.job}, and so does Singularr. One is enough: the guide turns it off in ${o.name}, with a way back.`
       : html`<b>${o.name}</b> does your ${o.job}. Singularr can take that over step by step, with a way back.`}</span>
       <a class="mq-btn mq-btn--sm" href="${o.href}">See how</a><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-later="${o.id}" aria-label="Not now: ${o.name}">Not now</button></div>`;
     /* Several share one line: the page that says who does what has the way in to each. */

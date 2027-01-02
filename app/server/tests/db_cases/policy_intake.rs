@@ -83,10 +83,13 @@ async fn ready(name: &str) -> Option<(monitoring::Fx, super::super::Folder)> {
         .await
         .unwrap();
     }
-    let _ = get_ok(&fx.app, "/api/v1/storage/preflight").await;
+    // The list measures the folders and the download client itself. Nobody opened the storage check.
     let list = get_ok(&fx.app, "/api/v1/requests/targets").await;
     assert!(
-        list.as_array().unwrap().iter().all(|t| t["ready"] == true),
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["ready"] == true && t["automatic"] == (t["quality"] == "hd")),
         "{list}"
     );
     Some((fx, dir))

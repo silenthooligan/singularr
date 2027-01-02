@@ -12,6 +12,8 @@ fn query(movie: bool) -> IndexerQuery {
         tvdb: Some(35),
         imdb: Some(123),
         movie,
+        by: SearchBy::Words,
+        offset: 0,
         limit: 60,
     }
 }
@@ -156,4 +158,74 @@ fn a_missing_scope_is_distinct_from_an_explicit_refusal() {
     .unwrap();
     assert_eq!(caps.supports(true), Some(true));
     assert_eq!(caps.supports(false), Some(true));
+}
+
+/// A feed is asked one way at a time, by number or by words, and says whether more follows.
+#[tokio::test]
+async fn a_feed_answers_a_page_by_number_or_by_words() {
+    struct Site(&'static str, std::sync::Mutex<Vec<String>>);
+    #[singularr_sdk::async_trait]
+    impl QueryEndpoint for Site {
+        async fn get(
+            &self,
+            query: &[(&str, String)],
+        ) -> Result<singularr_sdk::http::OutResponse, singularr_sdk::error::OutboundError> {
+            let caps = query.iter().any(|(k, v)| *k == "t" && v == "caps");
+            let body = if caps {
+                format!(
+                    r#"<caps><limits max="2"/><searching><movie-search available="yes" supportedParams="{}"/></searching></caps>"#,
+                    self.0
+                )
+            } else {
+                let asked: Vec<_> = query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                self.1.lock().unwrap().push(asked.join("&"));
+                "<rss><channel><item><title>A</title><guid>1</guid></item><item><title>B</title><guid>2</guid></item></channel></rss>".into()
+            };
+            Ok(singularr_sdk::http::OutResponse {
+                status: 200,
+                body: body.into_bytes(),
+                headers: Vec::new(),
+            })
+        }
+    }
+    let feed = |takes| {
+        let site = Arc::new(Site(takes, std::sync::Mutex::default()));
+        (
+            Feed::new("feed".into(), "Feed".into(), true, site.clone()),
+            site,
+        )
+    };
+    let ids = IndexerQuery {
+        by: SearchBy::Ids,
+        offset: 2,
+        ..query(true)
+    };
+    let (both, site) = feed("q,imdbid");
+    let takes = both.inventory().await.unwrap().indexers[0].takes;
+    assert!(takes.movie.imdb && !takes.movie.tmdb);
+    assert_eq!(takes.page, Some(2));
+    // A full page: more follows.
+    assert_eq!(both.search(&ids).await.unwrap().has_more, Some(true));
+    both.search(&query(true)).await.unwrap();
+    assert_eq!(
+        *site.1.lock().unwrap(),
+        [
+            "limit=2&t=movie&imdbid=0000123&offset=2",
+            "limit=2&t=movie&q=North Road"
+        ]
+    );
+    // One way alone: the other is answered with nothing, and the feed is not asked.
+    let (by_number, site) = feed("imdbid");
+    assert!(
+        by_number
+            .search(&query(true))
+            .await
+            .unwrap()
+            .offers
+            .is_empty()
+    );
+    assert!(site.1.lock().unwrap().is_empty());
+    let (by_words, site) = feed("q");
+    assert!(by_words.search(&ids).await.unwrap().offers.is_empty());
+    assert!(site.1.lock().unwrap().is_empty());
 }

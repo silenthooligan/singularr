@@ -6,6 +6,7 @@ use super::{
     Runtime,
     routes::{self, Checked, PassState, RootObservation, RouteEvidence},
 };
+use crate::engines::storage::Preflight;
 use crate::{
     acquire::readiness::{ReadinessState, SectionLink},
     catalog::{
@@ -16,6 +17,7 @@ use crate::{
     requests::policy::RequestQuality,
 };
 use serde::Serialize;
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -81,6 +83,9 @@ pub struct RequestTarget {
     pub quality: Option<RequestQuality>,
     /// All recorded prerequisites passed. The worker repeats the checks before acting.
     pub ready: bool,
+    /// Requests without a chosen destination go here: it is the only library of its kind that
+    /// can take them.
+    pub automatic: bool,
     pub problems: Vec<TargetProblem>,
 }
 
@@ -181,11 +186,11 @@ fn check_route(evidence: &RouteEvidence, problems: &mut Vec<TargetBlock>) {
     }
 }
 
-// Manual setup uses the owner storage check. A verified route must continue to
-// work after that page closes and its five minute observations expire. Refresh
+// The owner's storage check holds for five minutes. A route must continue to work,
+// and a request can be approved, after that page closes and its result expires. Refresh
 // only local roots and selected download clients already granted submission.
 // Keep worker reads separate from the owner's broader storage report.
-async fn storage(s: &impl Runtime) -> Option<std::sync::Arc<crate::engines::storage::Preflight>> {
+async fn storage(s: &impl Runtime) -> Option<Arc<Preflight>> {
     use crate::acquire::grabs;
     let engines = s.engines();
     let at = chrono::Utc::now();
@@ -229,7 +234,7 @@ async fn inspect(
     s: &impl Runtime,
     caller: &Caller,
     library: &DefinedLibrary,
-    bound: bool,
+    readings: Option<Arc<Preflight>>,
 ) -> AppResult<Vec<RequestTarget>> {
     use crate::requests::targets;
     let policy = s.policy().current();
@@ -259,7 +264,6 @@ async fn inspect(
             processing: false,
             required_bytes: None,
         };
-        let readings = if bound { storage(s).await } else { None };
         match routes::check_with(s, caller, request, readings).await? {
             Checked::Report(report) if s.policy().current().hash == policy.hash => {
                 check_route(&report, &mut blocks)
@@ -279,6 +283,7 @@ async fn inspect(
         profile_hash: policy.hash.clone(),
         quality,
         ready: blocks.is_empty(),
+        automatic: false,
         problems: blocks
             .iter()
             .map(|code| TargetProblem {
@@ -303,7 +308,7 @@ pub(crate) async fn ready(
     library: &DefinedLibrary,
     four_k: bool,
 ) -> AppResult<bool> {
-    let rows = inspect(s, caller, library, true).await?;
+    let rows = inspect(s, caller, library, storage(s).await).await?;
     Ok(rows
         .iter()
         .any(|t| t.ready && t.quality == Some(quality_of(four_k))))
@@ -320,12 +325,22 @@ fn quality_of(four_k: bool) -> RequestQuality {
 pub(crate) async fn list(s: &impl Runtime, caller: &Caller) -> AppResult<Vec<RequestTarget>> {
     let data = defined::inventory(s.pool()).await?;
     let mut rows = Vec::new();
+    // Measured once for all, as a request itself is checked: an observation that expired with
+    // the page that made it says nothing about a library.
+    let readings = storage(s).await;
     for library in data.definitions.iter().filter(|d| {
         !d.archived
             && matches!(d.definition.kind.as_str(), "movie" | "show")
             && d.definition.choices.mode == Mode::Native
     }) {
-        rows.extend(inspect(s, caller, library, false).await?);
+        let automatic =
+            crate::requests::targets::automatic(&data.definitions, &library.definition.kind)
+                .is_ok_and(|only| only.id == library.id);
+        let found = inspect(s, caller, library, readings.clone()).await?;
+        rows.extend(found.into_iter().map(|t| RequestTarget {
+            automatic: automatic && t.quality == Some(RequestQuality::Hd),
+            ..t
+        }));
     }
     rows.sort_by(|a, b| (&a.kind, &a.name, &a.library).cmp(&(&b.kind, &b.name, &b.library)));
     Ok(rows)
@@ -346,7 +361,6 @@ pub(crate) async fn approval(
         .outcome
         .as_ref()
         .is_some_and(|o| o.get("policy_revision").is_some());
-    let bound = pin.is_some() || household;
     let (id, revision) = if let Some(pin) = pin {
         if !pin.current
             || pin.profile_hash != s.policy().current().hash
@@ -365,17 +379,10 @@ pub(crate) async fn approval(
         // An older workspace with one HD library can keep its existing route.
         // A 4K or mixed profile is never an implicit destination for an HD request.
         let data = defined::inventory(s.pool()).await?;
-        let mut possible = data.definitions.iter().filter(|d| {
-            !d.archived
-                && d.definition.kind == intent.kind
-                && d.definition.choices.mode == Mode::Native
-        });
-        let Some(single) = possible.next() else {
-            return Ok(Err("Choose an active Singularr library before approving."));
+        let single = match targets::automatic(&data.definitions, &intent.kind) {
+            Ok(single) => single,
+            Err(why) => return Ok(Err(why)),
         };
-        if possible.next().is_some() {
-            return Ok(Err("Select one checked library for this request."));
-        }
         let policy = s.policy().current();
         if !targets::legacy_hd(single, &policy) {
             return Ok(Err("Select a library with an HD quality profile."));
@@ -400,7 +407,7 @@ pub(crate) async fn approval(
     else {
         return Ok(Err(refresh));
     };
-    let Some(target) = inspect(s, caller, library, bound)
+    let Some(target) = inspect(s, caller, library, storage(s).await)
         .await?
         .into_iter()
         .find(|t| t.quality == Some(quality))

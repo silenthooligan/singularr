@@ -2,8 +2,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use singularr_sdk::{
     http::QueryEndpoint,
-    indexers::{IndexerOffer, IndexerPage, IndexerQuery, ReleaseLink},
+    indexers::{IndexerOffer, IndexerPage, IndexerQuery, ReleaseLink, SearchBy},
     kinds::EngineError,
+    numbers::at_tmdb,
 };
 use std::collections::HashSet;
 
@@ -28,14 +29,18 @@ struct WireOffer {
     publish_date: Option<String>,
 }
 
-fn decode(body: &[u8], indexer: i64, limit: usize) -> Result<IndexerPage, EngineError> {
+/// Every release the indexer gave. `page`: how many were asked for; as many say that more follow.
+fn decode(body: &[u8], indexer: i64, page: usize) -> Result<IndexerPage, EngineError> {
     let rows: Vec<WireOffer> = serde_json::from_slice(body).map_err(|_| EngineError::Decode {
         engine: "Prowlarr".into(),
         what: "release search",
         message: "Unexpected search response".into(),
     })?;
     let mut seen = HashSet::new();
-    let mut page = IndexerPage::default();
+    let mut page = IndexerPage {
+        has_more: Some(rows.len() >= page),
+        ..IndexerPage::default()
+    };
     for row in rows {
         let Some(name) = row.title.filter(|n| {
             !n.trim().is_empty() && n.len() <= 1000 && !n.chars().any(char::is_control)
@@ -48,10 +53,6 @@ fn decode(body: &[u8], indexer: i64, limit: usize) -> Result<IndexerPage, Engine
         // The guid can be an address with a key in it: the offer is named by its hash.
         let item_key = hex::encode(Sha256::digest(guid.as_bytes()));
         if row.indexer_id != indexer || !seen.insert(guid) {
-            continue;
-        }
-        if page.offers.len() == limit {
-            page.omitted += 1;
             continue;
         }
         // The link a download client fetches: a torrent's magnet first (it names its hash),
@@ -92,20 +93,52 @@ fn decode(body: &[u8], indexer: i64, limit: usize) -> Result<IndexerPage, Engine
     Ok(page)
 }
 
+/// The title's numbers as Prowlarr's own search page writes them. None: the query has none.
+fn by_ids(query: &IndexerQuery) -> Option<String> {
+    let mut text = String::new();
+    if let Some(id) = query.imdb {
+        text.push_str(&format!("{{ImdbId:tt{id:07}}}"));
+    }
+    if let Some(id) = at_tmdb(query.tmdb) {
+        text.push_str(&format!("{{TmdbId:{id}}}"));
+    }
+    if let Some(id) = query.tvdb {
+        text.push_str(&format!("{{TvdbId:{id}}}"));
+    }
+    if text.is_empty() {
+        return None;
+    }
+    if let Some((season, episode)) = query.episode {
+        text.push_str(&format!("{{Season:{season}}}"));
+        if !query.season {
+            text.push_str(&format!("{{Episode:{episode}}}"));
+        }
+    }
+    Some(text)
+}
+
 pub(super) async fn lookup(
     endpoint: &dyn QueryEndpoint,
     query: &IndexerQuery,
 ) -> Result<IndexerPage, EngineError> {
+    let (kind, text) = match query.by {
+        SearchBy::Words => ("search", query.text.clone()),
+        SearchBy::Ids => match by_ids(query) {
+            Some(text) => (if query.movie { "movie" } else { "tvsearch" }, text),
+            None => return Ok(IndexerPage::default()),
+        },
+    };
     let reply = endpoint
         .get(&[
-            ("type", "search".into()),
-            ("query", query.text.clone()),
+            ("type", kind.into()),
+            ("query", text),
             (
                 "categories",
                 if query.movie { "2000" } else { "5000" }.into(),
             ),
             ("indexerIds", query.indexer.to_string()),
             ("limit", query.limit.to_string()),
+            ("offset", query.offset.to_string()),
         ])
         .await?;
     decode(&reply.body, query.indexer, query.limit)
@@ -142,14 +175,17 @@ pub(super) async fn newest(
 mod tests {
     use super::*;
     #[test]
-    fn enforces_limit_and_source_and_deduplicates_before_counting() {
+    fn every_release_of_the_indexer_is_kept_once_and_a_full_page_says_more_follow() {
         let mut rows = Vec::new();
         for (source, id) in [(2, 0), (1, 1), (1, 1), (1, 2), (1, 3)] {
             rows.push(serde_json::json!({"indexerId":source,"guid":format!("private/{id}"),"title":format!("Example {id}"),"tmdbId":0,"indexerFlags":["FreeLeech"],"downloadUrl":"unused"}));
         }
-        let page = decode(&serde_json::to_vec(&rows).unwrap(), 1, 2).unwrap();
-        assert_eq!(page.offers.len(), 2);
-        assert_eq!(page.omitted, 1);
+        let body = serde_json::to_vec(&rows).unwrap();
+        let page = decode(&body, 1, 2).unwrap();
+        // Three were sent where two were asked for.
+        assert_eq!((page.offers.len(), page.omitted), (3, 0));
+        assert_eq!(page.has_more, Some(true));
+        assert_eq!(decode(&body, 1, 100).unwrap().has_more, Some(false));
         assert_eq!(page.offers[0].tmdb, None);
         assert_eq!(page.offers[0].flags.as_ref().unwrap(), &["FreeLeech"]);
         assert_eq!(page.offers[1].name, "Example 2");
@@ -157,6 +193,78 @@ mod tests {
         assert!(page.offers[0].link.is_none());
         assert_eq!(page.offers[0].item_key.len(), 64);
         assert!(!page.offers[0].item_key.contains("private"));
+    }
+
+    /// An indexer is asked by number as Prowlarr's own page asks it, and page after page.
+    #[tokio::test]
+    async fn a_title_is_asked_for_by_its_numbers_and_by_page() {
+        struct Empty(std::sync::Mutex<Vec<String>>);
+        #[singularr_sdk::async_trait]
+        impl QueryEndpoint for Empty {
+            async fn get(
+                &self,
+                query: &[(&str, String)],
+            ) -> Result<singularr_sdk::http::OutResponse, singularr_sdk::error::OutboundError>
+            {
+                let of = |key| query.iter().find(|(k, _)| *k == key).unwrap().1.clone();
+                let asked = ["type", "query", "limit", "offset"].map(of).join("|");
+                self.0.lock().unwrap().push(asked);
+                Ok(singularr_sdk::http::OutResponse {
+                    status: 200,
+                    body: b"[]".to_vec(),
+                    headers: Vec::new(),
+                })
+            }
+        }
+        let endpoint = Empty(std::sync::Mutex::default());
+        let movie = IndexerQuery {
+            indexer: 4,
+            text: "north road 2020".into(),
+            title: "north road".into(),
+            year: Some(2020),
+            episode: None,
+            season: false,
+            tmdb: 42,
+            tvdb: None,
+            imdb: Some(123),
+            movie: true,
+            by: SearchBy::Ids,
+            offset: 100,
+            limit: 100,
+        };
+        let episode = IndexerQuery {
+            episode: Some((1, 2)),
+            tmdb: 0,
+            tvdb: Some(35),
+            imdb: None,
+            movie: false,
+            offset: 0,
+            ..movie.clone()
+        };
+        let season = IndexerQuery {
+            season: true,
+            ..episode.clone()
+        };
+        let words = IndexerQuery {
+            by: SearchBy::Words,
+            ..movie.clone()
+        };
+        let none = IndexerQuery {
+            tvdb: None,
+            ..episode.clone()
+        };
+        for query in [&movie, &episode, &season, &words, &none] {
+            lookup(&endpoint, query).await.unwrap();
+        }
+        assert_eq!(
+            *endpoint.0.lock().unwrap(),
+            [
+                "movie|{ImdbId:tt0000123}{TmdbId:42}|100|100",
+                "tvsearch|{TvdbId:35}{Season:1}{Episode:2}|100|0",
+                "tvsearch|{TvdbId:35}{Season:1}|100|0",
+                "search|north road 2020|100|100",
+            ]
+        );
     }
 
     /// The newest come first whatever order the indexer answered in, and none is left out for

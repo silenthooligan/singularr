@@ -20,7 +20,7 @@ use singularr::engines::EngineError;
 use singularr::engines::feeds::Sealer;
 use singularr::policy::{ActivePolicy, PolicySource};
 use singularr_sdk::indexers::{
-    IndexerInventory, IndexerOffer, IndexerPage, IndexerQuery, IndexerSource, ReleaseLink,
+    IndexerInventory, IndexerOffer, IndexerPage, IndexerQuery, IndexerSource, ReleaseLink, SearchBy,
 };
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
@@ -189,6 +189,7 @@ impl IndexerSource for Offers {
                 unavailable_until: None,
                 interactive: Some(true),
                 automatic: None,
+                takes: Default::default(),
             }],
         })
     }
@@ -492,6 +493,8 @@ pub(super) async fn found(fx: &Fx, offers: Vec<IndexerOffer>) {
         tvdb: None,
         imdb: None,
         movie: true,
+        by: SearchBy::Words,
+        offset: 0,
         limit: 50,
     };
     assert!(!remember.search(&query).await.unwrap().offers.is_empty());

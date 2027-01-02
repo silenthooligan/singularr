@@ -97,7 +97,7 @@ pub(super) async fn calendar(
         ));
     }
     let lib = match q.library.as_deref() {
-        None => libs.first(),
+        None => backlog::fullest(&s.pool, kind, &libs).await?,
         Some(id) => Some(
             libs.iter()
                 .find(|l| l.id == id)

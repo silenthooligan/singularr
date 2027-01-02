@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use singularr_sdk::async_trait;
 use singularr_sdk::http::{Calls, HttpProfile, QueryEndpoint};
 use singularr_sdk::indexers::{
-    Indexer, IndexerInventory, IndexerPage, IndexerQuery, IndexerSource,
+    Indexer, IndexerInventory, IndexerPage, IndexerQuery, IndexerSource, SearchBy, SearchShape,
 };
 use singularr_sdk::kinds::EngineError;
 use singularr_sdk::manifest::{CountWords, Group, Kind, Manifest, Maturity, SecretSpec};
@@ -207,6 +207,8 @@ fn listed(body: &[u8]) -> Result<Vec<Listed>, EngineError> {
                 unavailable_until: None,
                 interactive: Some(true),
                 automatic: Some(true),
+                // Jackett's own search takes words alone, and answers with everything at once.
+                takes: SearchShape::default(),
             },
         });
     }
@@ -258,6 +260,9 @@ impl IndexerSource for Jackett {
     }
 
     async fn search(&self, query: &IndexerQuery) -> Result<IndexerPage, EngineError> {
+        if query.by == SearchBy::Ids || query.offset > 0 {
+            return Ok(IndexerPage::default());
+        }
         let word = self.word(query.indexer).await?;
         search::lookup(self.results.as_ref(), &word, query).await
     }

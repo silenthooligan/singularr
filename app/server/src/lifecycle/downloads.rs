@@ -28,7 +28,8 @@ pub struct Claims {
     /// Every configured arr has a queue read and a loaded grab history. Until then a download
     /// nobody claims cannot be called an orphan.
     pub complete: bool,
-    /// The downloads of this client a native grab names, by id.
+    /// The downloads of this client a native grab names, or whose files a person imported from
+    /// their folder, by id.
     pub grabbed: HashMap<String, GrabClaim>,
     /// A grab of this client is not named yet: no download of it can be called an orphan.
     pub unnamed_grab: bool,
@@ -49,6 +50,19 @@ impl GrabClaim {
         rows.into_iter()
             .map(|(id, title_id, release)| (id, GrabClaim { title_id, release }))
             .collect()
+    }
+}
+
+impl Claims {
+    /// Whether a manager or a native grab claims the download.
+    pub fn named(&self, hash: &str) -> bool {
+        self.grabbed.contains_key(hash)
+            || self.history.values().any(|ids| ids.contains(hash))
+            || self
+                .queues
+                .values()
+                .flatten()
+                .any(|i| i.download_id.as_deref() == Some(hash))
     }
 }
 

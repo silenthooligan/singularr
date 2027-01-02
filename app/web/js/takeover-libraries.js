@@ -320,7 +320,7 @@
       { id: 'switch', title: live ? `Singularr does the ${n}` : 'Switch to Singularr', state: !copied ? 'later' : live ? (o.searches ? 'open' : 'done') : trial || half ? 'now' : 'later',
         short: live ? `It searches${f.plan.upgrades ? ', downloads and upgrades' : ' and downloads'} by itself` : copied && !trial && !half ? 'After the trial' : copied ? '' : `${f.name} stops searching and Singularr starts`,
         body: () => (live ? html`<p>${f.name} still searches by itself, so both could bring the same title. What ${f.name} is set to do with a find is its own setting.</p>` : html`
-          ${half ? html`<p class="tk-note">${f.name}'s own searching is off since ${new Date(o.pausedAt).toLocaleString()}, and Singularr's is not on yet. Finish the switch, or turn it on again.</p>` : ''}
+          ${half ? html`<p class="tk-note">${f.name}'s own searching is off since ${MQ.fmt.datetime(o.pausedAt)}, and Singularr's is not on yet. Finish the switch, or turn it on again.</p>` : ''}
           <ul class="tk-checks">${tests.map(check)}
             ${o.queue ? html`<li data-check="queue">${icon('download', 'mq-icon--sm')}<span>${f.name} finishes its ${many(o.queue, 'download')} by itself. ${o.queue === 1 ? 'That title comes' : 'Those titles come'} over when you copy again.</span></li>` : ''}
             ${f.left ? html`<li data-check="left">${icon('info', 'mq-icon--sm')}<span>${many(f.left, f.k.one, n)} not copied yet. The switch tries again.</span><button type="button" class="mq-link" data-act="why">See why</button></li>` : ''}

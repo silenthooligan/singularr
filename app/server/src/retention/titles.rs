@@ -76,7 +76,7 @@ WITH files AS MATERIALIZED (
     FROM requests r
     CROSS JOIN LATERAL unnest(CASE WHEN r.kind='movie' THEN ARRAY[-1] ELSE r.seasons END) s(n)
     LEFT JOIN seerr_users u ON u.site=r.site AND u.seerr_user_id=r.requested_by_id
-    WHERE r.tmdb_id IS NOT NULL AND r.request_status NOT IN ('pending','declined','failed')
+    WHERE r.tmdb_id IS NOT NULL AND r.request_status NOT IN ('pending','declined','failed','withdrawn')
 ), asked AS (
     SELECT kind,tmdb_id,season,array_agg(DISTINCT name) AS names,bool_or(own) AS own
     FROM asks GROUP BY 1,2,3

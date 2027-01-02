@@ -298,9 +298,6 @@ pub(super) async fn discover(
     let cut = crate::acquire::grabs::cut_of(&editions, wanted.edition.as_deref());
     let part = Part::of(&library.id, kind.as_str(), tmdb, episode, cut.as_deref());
     crate::acquire::failed::refuse(s.pool(), &mut results, &part).await?;
-    if source != "collected" {
-        native::limit_live(&mut results);
-    }
     Ok(Found {
         wanted,
         title_id,

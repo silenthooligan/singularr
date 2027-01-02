@@ -207,6 +207,15 @@ async fn the_owner_connects_a_service_that_does_one_of_the_jobs() {
     t.drop_db().await;
 }
 
+/// Whether an integration is recorded as up. `None`: nothing is recorded of it.
+async fn recorded_state(pool: &sqlx::PgPool, id: &str) -> Option<bool> {
+    sqlx::query_scalar("SELECT ok FROM engine_state WHERE engine = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
 /// The programs an installation works with, each under its own name and in its own manner of signing
 /// in: a cookie, basic, a session, a password alone, a key in a header or in the query. Tdarr asks for
 /// none. `named` stands for a Radarr that knows its own name only.
@@ -510,6 +519,11 @@ async fn the_owner_connects_the_programs_an_installation_works_with() {
         assert_eq!(saved["user"], given["user"]);
         assert_eq!(saved["keySet"], given["key"].is_string(), "{id}");
         assert_eq!(saved["passwordSet"], given["password"].is_string(), "{id}");
+        // It has just answered: nobody is told that it was never contacted. What is read through an
+        // indexer manager speaks for it.
+        let up = recorded_state(&t.pool, id).await;
+        let manager = ["prowlarr", "jackett"].contains(id);
+        assert_eq!(up, (!manager).then_some(true), "{id}");
     }
     // A password stays with its address and its user.
     let here = format!("{base}/qbittorrent");
@@ -572,6 +586,7 @@ async fn the_owner_connects_the_programs_an_installation_works_with() {
             (&gone["connected"], &gone["user"]),
             (&json!(false), &json!(null))
         );
+        assert_eq!(recorded_state(&t.pool, id).await, None, "{id}");
     }
     let (_, none) = apply(&t.pool, st.config.clone()).await.unwrap();
     assert!(none.integrations.is_empty() && none.downloads.is_empty());

@@ -33,11 +33,7 @@ pub async fn requested(pool: &PgPool, tmdb_ids: &[i64]) -> AppResult<HashSet<(St
     let mut ids = tmdb_ids.to_vec();
     ids.sort_unstable();
     ids.dedup();
-    Ok(requests_store::open_requests(pool, &ids)
-        .await?
-        .into_iter()
-        .map(|(kind, tmdb, _)| (kind, tmdb))
-        .collect())
+    Ok(requests_store::asked_for(pool, &ids).await?)
 }
 
 /// Catalog titles as cards, by title id, and the engine ids that lead to them.

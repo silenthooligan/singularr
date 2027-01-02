@@ -330,11 +330,11 @@
           const desc=s.mode==='off'?(capability?.supportsAnnounce?'IRC available':capability?.supportsRecent?'Recent feed available':'Search only'):s.coverage;
           return html`<div class="mq-cell-two">${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-action="Collection" data-feed="${r.id}" aria-label="Collection settings for ${title(r)}">${desc}</button>` : desc}
             ${s.revision?html`<small>${s.used}/${s.dailyLimit} daily${s.hourlyLimit?' · '+s.hourlyUsed+'/'+s.hourlyLimit+' hourly':''}</small>`:''}
-            ${s.liveRemaining!=null?html`<small>${s.cooldownUntil?'Rate limited until '+new Date(s.cooldownUntil).toLocaleString():
+            ${s.liveRemaining!=null?html`<small>${s.cooldownUntil?'Rate limited until '+MQ.fmt.datetime(s.cooldownUntil):
               s.liveRemaining+(s.liveRemaining===1?' query':' queries')+' left now'+(s.mode!=='off'?', up to '+s.collectionRemaining+' for polling':'')}</small>`:''}
             ${s.downloads===false?html`<small>No download links, shows what is out</small>`:''}
             ${s.quietSince?html`<small class="tone-warn">Nothing new since ${MQ.fmt.datetime(s.quietSince)}</small>`:''}
-            ${s.mode!=='off'?html`<small>${s.lastSuccess?'Checked '+new Date(s.lastSuccess).toLocaleTimeString():'Awaiting first check'}</small><small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
+            ${s.mode!=='off'?html`<small>${s.lastSuccess?'Checked '+MQ.fmt.datetime(s.lastSuccess):'Awaiting first check'}</small><small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
         }},
         {key:'priority',label:'Priority',m:'sub',value:r=>r.preferences?.priority??25},
         {key:'enabled',label:'Live search',m:'side',render:r=>!r.enabled?'Paused':r.preferences?.interactive===false?'Off':'Enabled'},

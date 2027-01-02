@@ -19,7 +19,7 @@ Read the screen with a single item, with several similar items, and with informa
 7. **Status is one or two words** from a fixed set: Available, Missing, Partial, Downloading, Importing, Processing, Queued, Working, Waiting, Stuck, Failed, Refused, Unconfirmed, Sent, Grabbed, Imported, Completed, Canceled, Requested, Approved, Declined, Healthy, Degraded, Offline; for a role of the product stack also Built in, Not configured, Read-only, Paused and Off; for what a library wants of a title also Monitored, Unmonitored, Not released, Not aired, In the library, Unverified and the glossary's Can be upgraded. A count is no status: it goes in the line beside it.
 8. **Tooltips name the control** in six words or fewer: Row height, Columns, API request.
 9. **Confirmations**: the title is the action as a question (Remove this request?), one line of consequence at most, buttons Cancel and the verb.
-10. **A control that cannot act** is disabled and its tooltip says what it needs in a few words: Needs write access to Radarr. It does not open a toast that explains.
+10. **A control that cannot act now** is disabled and its tooltip says what it needs in a few words: Needs write access to Radarr. It does not open a toast that explains. A control for something Singularr does not do is not drawn.
 11. **Numbers and units**: 4.30 GB, 24%, 20 min, 3 d. Dates and times follow the workspace setting.
 12. **One term per thing**, on every page. The glossary below is the list.
 

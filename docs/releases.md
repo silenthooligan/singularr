@@ -14,14 +14,13 @@ If a scan refuses a package that only an older layer still holds, delete the cac
 
 ## Release notes
 
-The changelog's section is the release text, 300 words at most (`.github/scripts/test_changelog.py`).
-Each line under **Your files and data**, **Security**, **New** and **Fixed** ends with links to the pull
-requests it comes from, which do not count as words.
-Use these headings, and only those that apply:
+The changelog's section is the release text: headings, bullets under them, and at the end of each
+bullet links to the pull requests it comes from (`.github/scripts/test_changelog.py`). Only the lines
+under **Before upgrading** need no link. Use these headings, and only those that apply:
 
 - **Before upgrading**: what to do first, such as a backup, and what stops working without it.
 - **Your files and data**: what Singularr can now change, store, send or show, and what is off by default.
-- **Security**, **New** and **Fixed**: one short line each. Group small fixes.
+- **Security**, **New**, **Fixed** and **Removed**: one plain line for each change people notice.
 
 Settings, routes and internal changes belong in the documentation.
 

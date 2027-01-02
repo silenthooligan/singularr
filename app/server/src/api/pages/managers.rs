@@ -7,9 +7,10 @@ use super::cache::{
     SESSIONS_KEEP, WANTED_KEEP,
 };
 use crate::api::state::AppState;
-use crate::engines::{HistoryEntry, ServerSession};
+use crate::engines::{HistoryEntry, ServerSession, WantedEntry, WantedPage};
 use chrono::NaiveDate;
 use futures::future::join_all;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -87,10 +88,62 @@ pub async fn wanted(state: &AppState) -> Arc<Vec<ManagerWanted>> {
         .await
 }
 
+/// A wanted list without the titles Singularr looks for itself. The manager's total counts
+/// entries it did not send as well: they stay counted while it has titles of its own on the list.
+fn theirs(engine: &str, page: &WantedPage, here: &HashSet<(String, i64)>) -> WantedPage {
+    let entries: Vec<WantedEntry> = page
+        .entries
+        .iter()
+        .filter(|e| !here.contains(&(engine.to_string(), e.engine_title_id)))
+        .cloned()
+        .collect();
+    let total = if entries.is_empty() && !page.entries.is_empty() {
+        0
+    } else {
+        page.total - (page.entries.len() - entries.len()) as i64
+    };
+    WantedPage { entries, total }
+}
+
+/// Every manager's two wanted lists, for the titles it looks for. A title a library of Singularr's
+/// searches for is on that library's list, and no second time on the list of a manager that is
+/// still connected.
+pub async fn wanted_theirs(state: &AppState) -> Result<Vec<ManagerWanted>, sqlx::Error> {
+    let lists = wanted(state).await;
+    if lists.is_empty() {
+        return Ok(Vec::new());
+    }
+    let here = super::own::searched_here(&state.pool).await?;
+    Ok(lists
+        .iter()
+        .map(|w| ManagerWanted {
+            engine: w.engine.clone(),
+            kind: w.kind,
+            missing: theirs(&w.engine, &w.missing, &here),
+            cutoff: theirs(&w.engine, &w.cutoff, &here),
+        })
+        .collect())
+}
+
+/// How many titles and episodes are wanted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WantedTotal {
+    /// Out, and not here.
+    pub missing: i64,
+    /// Here, in a lower quality than the profile wants.
+    pub upgrades: i64,
+}
+
+impl WantedTotal {
+    pub fn all(self) -> i64 {
+        self.missing + self.upgrades
+    }
+}
+
 /// How much is wanted: by the libraries Singularr manages, and on the managers' lists when they
 /// answer within `wait`. `None` when nothing looks for titles, or a manager is slower: the lists
 /// are read to the end in the background either way, so the next page has them.
-pub async fn wanted_total(state: &AppState, wait: Duration) -> Option<i64> {
+pub async fn wanted_total(state: &AppState, wait: Duration) -> Option<WantedTotal> {
     let own = match super::own::wanted_total(&state.pool).await {
         Ok(own) => own,
         Err(err) => {
@@ -102,10 +155,19 @@ pub async fn wanted_total(state: &AppState, wait: Duration) -> Option<i64> {
         return own;
     }
     let s = state.clone();
-    let task = tokio::spawn(async move { wanted(&s).await });
-    let lists = tokio::time::timeout(wait, task).await.ok()?.ok()?;
-    let managed: i64 = lists.iter().map(|w| w.missing.total + w.cutoff.total).sum();
-    Some(managed + own.unwrap_or(0))
+    let task = tokio::spawn(async move { wanted_theirs(&s).await });
+    let lists = match tokio::time::timeout(wait, task).await.ok()?.ok()? {
+        Ok(lists) => lists,
+        Err(err) => {
+            tracing::warn!(error = %err, "the managers' wanted titles could not be counted");
+            return None;
+        }
+    };
+    let own = own.unwrap_or_default();
+    Some(WantedTotal {
+        missing: own.missing + lists.iter().map(|w| w.missing.total).sum::<i64>(),
+        upgrades: own.upgrades + lists.iter().map(|w| w.cutoff.total).sum::<i64>(),
+    })
 }
 
 /// Every manager's calendar over these days.

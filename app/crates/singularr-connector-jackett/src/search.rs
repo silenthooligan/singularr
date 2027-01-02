@@ -69,7 +69,8 @@ fn published(text: &str) -> Option<String> {
     (at.timestamp() > 0).then(|| at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-fn decode(body: &[u8], word: &str, limit: usize) -> Result<IndexerPage, EngineError> {
+/// Every release the indexer gave.
+fn decode(body: &[u8], word: &str) -> Result<IndexerPage, EngineError> {
     let answer: Answer = serde_json::from_slice(body)
         .map_err(|_| unreadable("release search", "Unexpected search response"))?;
     // The words of the failure stay in Jackett: they can hold the indexer's address.
@@ -120,10 +121,6 @@ fn decode(body: &[u8], word: &str, limit: usize) -> Result<IndexerPage, EngineEr
         if !seen.insert(guid) {
             continue;
         }
-        if page.offers.len() == limit {
-            page.omitted += 1;
-            continue;
-        }
         // The magnet first: it names the torrent's hash. Never part of the evidence.
         let link = [&row.magnet_uri, &row.link]
             .into_iter()
@@ -166,7 +163,7 @@ pub(super) async fn lookup(
             ("query", query.text.clone()),
         ])
         .await?;
-    decode(&reply.body, word, query.limit)
+    decode(&reply.body, word)
 }
 
 /// The most releases one read of an indexer's newest keeps.
@@ -187,7 +184,7 @@ pub(super) async fn newest(
             ("query", String::new()),
         ])
         .await?;
-    let mut page = decode(&reply.body, word, usize::MAX)?;
+    let mut page = decode(&reply.body, word)?;
     page.offers.sort_by(|a, b| b.published.cmp(&a.published));
     page.offers.truncate(limit.clamp(1, MOST));
     Ok(page)

@@ -199,7 +199,7 @@ impl Show {
                 .added
                 .is_some_and(|date| date >= now - TimeDelta::days(30)),
             "continuing" | "ended" => self.first("status") == Some(view),
-            "wanted" => monitored == Some(true) && (below || missing),
+            "wanted" => monitored == Some(true) && missing,
             "monitored" => monitored == Some(true),
             "unmonitored" => monitored == Some(false),
             _ => true,

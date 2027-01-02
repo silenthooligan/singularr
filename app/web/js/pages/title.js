@@ -37,7 +37,7 @@
   /* "HEVC · 10-bit · DV HDR10+", as the Video column of the library tables. */
   const video = f => MQ.media.video(mediaOf(f));
   const audio = f => MQ.media.audio(mediaOf(f));
-  const stateOf = t => t.library?.state || t.state || (t.requests?.some(r => !['declined', 'available'].includes(r.status)) ? 'requested' : null);
+  const stateOf = t => t.library?.state || t.state || (t.requests?.some(r => !['declined', 'withdrawn', 'removed', 'available'].includes(r.status)) ? 'requested' : null);
   const inLibrary = t => MQ.heldState(stateOf(t));
   /* A title no manager holds, that Plex's sections hold: what they hold of it is all the library knows. */
   const plexOnly = t => t.library?.nativeHoldings?.length > 0 && !t.library.manager;
@@ -1215,7 +1215,7 @@
     const table = $('[data-copies]', host);
     if (table) {
       const many = copies.length > 3;
-      const showProfile = !t.library?.manager && matchMedia('(min-width: 901px)').matches;
+      const showProfile = (!t.library?.manager || own(t)) && matchMedia('(min-width: 901px)').matches;
       const desktop = matchMedia('(min-width: 901px)').matches;
       const severalEditions = new Set(copies.map(f => f.editionKey)).size > 1;
       const uniqueLibraries = new Set(copies.map(f => f.library)).size > 1;
@@ -1366,7 +1366,7 @@
     /* The mark of an episode that a flow ran on, or is running on: the tip says what it did. */
     const procMark = (tt, season, number) => {
       if (!tt.processing || !MQ.proc) return '';
-      const r = episodeRuns(tt, season, number).find(x => MQ.proc.isOpen(x) || x.state === 'imported' || ['failed', 'refused'].includes(x.state));
+      const r = episodeRuns(tt, season, number).find(x => MQ.proc.isOpen(x) || MQ.proc.isDone(x) || ['failed', 'refused'].includes(x.state));
       if (!r) return '';
       const tip = String(MQ.proc.sentence(r)).replace(/<[^>]+>/g, '');
       return html` <span class="mq-ep-proc" data-tone="${r.stuck ? 'warn' : (MQ.proc.STATES[r.state] || ['', 'mute'])[1]}" data-tip="${MQ.esc(tip)}">${icon('refresh', 'mq-icon--sm')}</span>`;
@@ -1698,13 +1698,13 @@
     const events = t.history?.length ? t.history : (act?.history || []).filter(h => h.title.id === id);
     const asked = t.requests || [];
     const rows = events.map((h, i) => ({ id: 'e' + i, at: h.at, event: h.event, episode: h.episode, quality: fmt.quality(h.quality), from: fmt.quality(h.from), source: h.source, detail: h.detail, group: h.group, native: h.native }));
-    /* What processing did to the title's files stands in the same table: a run that was imported, one that is open, one that failed or was refused. */
-    const procEvent = r => (r.state === 'imported' ? 'processed' : MQ.proc.isOpen(r) ? 'processing' : ['failed', 'refused'].includes(r.state) ? 'processing_' + r.state : null);
+    /* What processing did to the title's files stands in the same table: a run whose result is in the library, one that is open, one that failed or was refused. */
+    const procEvent = r => (MQ.proc.isDone(r) ? 'processed' : MQ.proc.isOpen(r) ? 'processing' : ['failed', 'refused'].includes(r.state) ? 'processing_' + r.state : null);
     if (t.processing && MQ.proc) {
       for (const r of t.processing.runs || []) {
         const ev = procEvent(r); if (!ev) continue;
         rows.push({ id: 'p' + r.id, at: r.finished || r.at, event: ev, episode: r.episode, quality: '', from: '', group: '', run: r,
-          detail: MQ.join([r.flowLabel || r.flow, String(MQ.proc.change(r)).replace(/<[^>]+>/g, ''), r.state !== 'imported' ? r.detail : '', r.trigger?.label], ', ') });
+          detail: MQ.join([r.flowLabel || r.flow, String(MQ.proc.change(r)).replace(/<[^>]+>/g, ''), MQ.proc.isDone(r) ? '' : r.detail, r.trigger?.label], ', ') });
       }
     }
     const side = $('#histside', root);
@@ -1870,8 +1870,8 @@
         const more = e.target.closest('[data-more]');
         if (more) {
           MQ.menu(more, [
-            plexOnly(t) ? null : { label: 'Refresh metadata', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', kind) },
-            inLibrary(t) && !plexOnly(t) ? { label: 'Edit quality profile and monitoring', icon: 'edit', disabled: true, tip: MQ.needTip('manager', kind) } : null,
+            plexOnly(t) ? null : { label: 'Refresh metadata', icon: 'refresh', never: true, disabled: true, tip: MQ.needTip('manager', kind) },
+            inLibrary(t) && !plexOnly(t) ? { label: 'Edit quality profile and monitoring', icon: 'edit', never: true, disabled: true, tip: MQ.needTip('manager', kind) } : null,
             MQ.live && inLibrary(t) && m ? { label: 'Edit tags', icon: 'tag', onClick: () => editTags(t) } : null,
             t.processing && MQ.live ? (t.processing.protection
               ? { label: 'Clear processing protection', icon: 'shield', onClick: () => unprotect() }
@@ -1880,7 +1880,7 @@
             { label: 'Open in Journal', icon: 'journal', href: MQ.to('journal', null, { q: t.title }) },
             MQ.live && m ? { label: 'Open API record', icon: 'api', href: `/api/v1/metadata/titles/${m[1]}/${m[2]}` } : null,
             '-',
-            inLibrary(t) && !plexOnly(t) ? { label: 'Remove from library', icon: 'trash', tone: 'bad', disabled: true, tip: MQ.needTip('manager', kind) } : null,
+            inLibrary(t) && !plexOnly(t) ? { label: 'Remove from library', icon: 'trash', tone: 'bad', never: true, disabled: true, tip: MQ.needTip('manager', kind) } : null,
           ].filter(Boolean), { align: 'start' });
         }
       });

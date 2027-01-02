@@ -446,6 +446,13 @@ def parts(browser, base, width, theme):
     # Each button's name says which job it changes: the page has several that read "Change".
     names = page.locator(".jb-change a").evaluate_all("all => all.map(a => a.getAttribute('aria-label'))")
     assert "Change: Subtitles" in names and len(names) == len(set(names)), names
+    # The line above the services names it too: one of the two is enough.
+    page.evaluate("localStorage.setItem('mq:takeover:later', JSON.stringify(['cleanuparr', 'maintainerr', 'tautulli']))")
+    page.goto("about:blank")
+    page.goto(base + SERVICES)
+    expect(offers).to_have_attribute("data-offer", "bazarr")
+    expect(offers).to_contain_text("Bazarr does your subtitles, and so does Singularr. One is enough")
+    expect(offers.get_by_role("link", name="See how")).to_have_attribute("href", "#tab=integrations&view=takeover&from=bazarr")
     assert not errors, errors
     page.close()
 

@@ -115,7 +115,7 @@ fn source_of(settings: &Settings, setting: &str) -> Source {
 /// The passes of the sync, by the names their loops had: what each reads, its job's kind, the
 /// setting of its interval and whether the Jobs page lists it. The accounts and the discover
 /// lists of a Seerr site were read by its requests loop: their schedules are not listed.
-const SYNC_PASSES: [(&str, &str, &str, bool); 11] = [
+const SYNC_PASSES: [(&str, &str, &str, bool); 12] = [
     ("titles", sync::TITLES, "jobs.titles", true),
     ("queue", sync::QUEUE, "jobs.queue", true),
     ("history", sync::HISTORY, "jobs.history", true),
@@ -125,6 +125,7 @@ const SYNC_PASSES: [(&str, &str, &str, bool); 11] = [
     ("accounts", sync::ACCOUNTS, "jobs.requests", false),
     ("discover", sync::DISCOVER, "", false),
     ("ratings", sync::RATINGS, "", true),
+    ("check", sync::CHECK, "", true),
     (
         "processing",
         processing::PROCESSING,
@@ -296,6 +297,10 @@ fn sync_keys(engines: &EngineSet) -> Vec<(String, String, &'static str)> {
     for processor in &engines.processors {
         let id = processor.id();
         out.push((format!("{id}:processing"), id.to_string(), "processing"));
+    }
+    for service in &engines.upkeeps {
+        let id = service.id();
+        out.push((format!("{id}:check"), id.to_string(), "check"));
     }
     // The discover lists come from the first site (the Plex one when it is), as the owner's
     // Discover page asks it.
@@ -559,6 +564,7 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
                 (every, every.as_secs())
             }
             "processing" => (s.processing, 15),
+            "check" => (sync::CHECK_EVERY, sync::CHECK_EVERY.as_secs()),
             plays::HISTORY => (plays::history_every(settings), 300),
             _ => (s.downloads, 10),
         };
@@ -839,6 +845,7 @@ pub async fn start_with(
             .handle(sync::ACCOUNTS, Arc::new(sync::AccountsJob(jobs.clone())))
             .handle(sync::DISCOVER, Arc::new(sync::DiscoverJob(jobs.clone())))
             .handle(sync::RATINGS, Arc::new(sync::RatingsJob(jobs.clone())))
+            .handle(sync::CHECK, Arc::new(sync::CheckJob(jobs.clone())))
             .handle(
                 reading::KIND,
                 Arc::new(ReadingJob(ReadingDeps {

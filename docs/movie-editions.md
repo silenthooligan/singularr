@@ -31,21 +31,21 @@ Before Singularr replaces a file by itself, it compares both running times. If t
 
 A file named `Movie (2010) {edition-Unrated Extended} [1080p].mkv` carries its cut through a library rebuild. Use one marker per file. A numbered anniversary or a combined cut belongs in that marker. Leave an ordinary, unmarked release unlabelled.
 
-## Review the Native movie backlog
+## Review the monitored movies
 
-On desktop, open **Wanted** and choose a Native movie library. Filter saved choices by title or TMDB ID. Two libraries can make different choices for the same film. A movie can be monitored before Plex lists it. Turning monitoring off keeps the title in the library.
+On desktop, open **All monitored titles** at the end of **Downloads → Wanted**. With more than one movie library, choose the library. Filter saved choices by title or TMDB ID. Two libraries can make different choices for the same film. A movie can be monitored before Plex lists it. Turning monitoring off keeps the title in the library.
 
 | Task | Evidence in Singularr | Owner follow-up |
 | --- | --- | --- |
 | Check release dates | Digital and disc dates take priority. Without either date, allow 90 days from the theatrical or general release. | Refresh stale metadata before relying on release dates. |
 | Find outside imports | A successful Plex read can detect arrivals, changes and disappearances. | Check access and section mapping for unreadable files. |
 | Compare a list | **Check a movie list** compares up to 100 TMDB IDs, removes duplicates and respects off choices. | Apply choices individually. List synchronization and persistent do-not-add rules remain manual. |
-| Recover a feed gap | The backlog shows collection gaps and the last automatic search outcome. | Check limits, search the missing interval and verify download and import separately. |
+| Recover a feed gap | The list shows collection gaps and the last automatic search outcome. | Check limits, search the missing interval and verify download and import separately. |
 | Review an upgrade | Each file has a score and protections. The movie status uses the highest score. The candidate still needs the right cut, quality, required formats and improvement. | Check naming, free space for both files and destination conflicts. A score alone cannot authorize replacement. |
 | Reorganize files | The title page can preview names. | Bulk moves, renames and replacements are outside this workflow. |
 | Recover an original | Same-cut replacement requires both placement permissions and owner confirmation, or a library set to [replace automatically](profiles.md#replace-files-automatically). **Downloads → Wanted → Replaced files** lists each original and can bring it back. | Without Singularr, restore by hand. Pause changes, preserve both files, verify identities, restore to an empty slot, rescan and check the exact Plex movie, cut and file. Leave the seeding source intact. |
 
-The backlog does not schedule searches, subscribe to lists, change permissions or start replacements.
+This list does not schedule searches, subscribe to lists, change permissions or start replacements.
 
 ## Singularr
 

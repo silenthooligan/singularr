@@ -365,7 +365,8 @@ pub struct IntentQuery {
     /// One request by its stable intent id, within the selected scope.
     pub id: Option<i64>,
     /// Limit the page and total to individual episodes with `scope=episode`, or to the requests
-    /// fulfilled by Singularr Native with `scope=native`.
+    /// fulfilled by Singularr Native with `scope=native`, of which `scope=waiting` are the ones
+    /// the owner has to decide.
     pub scope: Option<String>,
     /// `new`, `shadow` or `failed`.
     pub state: Option<String>,

@@ -74,4 +74,11 @@ WITH intake AS (
                    WHEN '4' THEN 'failed' WHEN '5' THEN 'completed' END)
         HAVING bool_or((i.receipt -> 'seasons' ->> n::text) IS DISTINCT FROM (i.receipt ->> 'status'))
     ) split ON true
+), moved AS (
+    -- A request of Seerr that went on as Singularr's own is that one from then on. Given back, it
+    -- is Seerr's again.
+    SELECT h.request_id FROM seerr_transfer_history h
+    JOIN seerr_transfers x ON x.id=h.transfer_id
+    JOIN native_requests n ON n.intent_id=h.intent_id
+    WHERE x.reverted_revision IS NULL OR n.state<>'declined'
 )

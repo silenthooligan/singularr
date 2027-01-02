@@ -83,8 +83,8 @@
         ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'monitored', label: 'Monitored', filter: r => r.monitored === true }] : []),
         { id: 'missing', label: 'Missing', tone: 'warn', filter: r => r.files != null && !hasFile(r) && r.state !== 'unreleased' && !r.nativeLibraries?.length },
         ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'wanted', label: 'Wanted', filter: r => r.monitored === true &&
-          (r.cutoffMet === false || (r.files === 0 && r.state !== 'unreleased' && !r.nativeLibraries?.length)) }] : []),
-        { id: 'below', label: matchMedia('(min-width: 901px)').matches ? 'Cutoff unmet' : 'Can be upgraded', filter: r => r.cutoffMet === false },
+          r.files === 0 && r.state !== 'unreleased' && !r.nativeLibraries?.length }] : []),
+        { id: 'below', label: 'Can be upgraded', filter: r => r.cutoffMet === false },
         { id: 'editions', label: 'Multiple editions', filter: r => (r.editions || []).length > 1 || r.files > 1 },
         { id: 'check', label: 'Check edition', filter: r => Boolean(r.offBy) },
         { id: 'recent', label: 'Recently added', filter: r => r.added && r.added >= since, sort: { key: 'added', dir: 'desc' } },
@@ -115,7 +115,7 @@
       const remote = MQ.live && MQ.libraryBrowse('movie', selectedLibrary, reply => {
         $('.mq-head-meta', root).textContent = [MQ.plural(reply.libraryTotal, 'movie'), fmt.size(reply.libraryBytes)].filter(Boolean).join(' · ');
       });
-      /* Bulk actions need write access to the movie manager: without onClick the table draws them as controls that cannot act. */
+      /* None of these acts exists yet: only the demo draws them, and an installation's list has no checkboxes. */
       const bulk = label => ({ label, needs: 'manager', kind: 'movie' });
       MQ.table(host, {
         id: '', rows, columns, views, facets, noun: 'movie', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true, keepPlace: true,
@@ -155,9 +155,9 @@
         if (q) { e.preventDefault(); MQ.hash.set({ q: q.dataset.q, page: null, view: null }); scrollTo({ top: 0 }); }
       });
       $('[data-more]', root).addEventListener('click', e => MQ.menu(e.currentTarget, [
-        { label: 'Scan library', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', 'movie') },
-        { label: 'Refresh metadata', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', 'movie') },
-        { label: 'Search missing', icon: 'search', disabled: true, tip: MQ.needTip('manager', 'movie') },
+        { label: 'Scan library', icon: 'refresh', never: true, disabled: true, tip: MQ.needTip('manager', 'movie') },
+        { label: 'Refresh metadata', icon: 'refresh', never: true, disabled: true, tip: MQ.needTip('manager', 'movie') },
+        { label: 'Search missing', icon: 'search', never: true, disabled: true, tip: MQ.needTip('manager', 'movie') },
         '-',
         { label: 'Wanted movies', icon: 'search', href: MQ.to('activity', null, { tab: 'wanted', kind: 'movie' }) },
         { label: 'Quality profiles', icon: 'rules', href: MQ.to('rules') },

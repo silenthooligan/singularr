@@ -608,7 +608,7 @@ def settings_native_empty(browser, base, width):
     no_sideways(page)
     capture(page, "settings-native-empty", width)
     nav.locator("[data-role-nav=downloads]").press("Enter")
-    expect(main.get_by_text("No download client", exact=True)).to_be_visible()
+    expect(main.get_by_role("heading", name="Connect a download client")).to_be_visible()
     nav.locator("[data-role-nav=processing]").press("Enter")
     expect(main.locator(".st-addable").get_by_role("heading", name="Optional integrations")).to_be_visible()
     expect(main.get_by_text("No connected services")).to_have_count(0)

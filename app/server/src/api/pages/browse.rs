@@ -571,14 +571,12 @@ fn view_predicate(
     since: DateTime<Utc>,
     choices: Option<&scope::Scope>,
 ) {
-    // A catalog shortlist. The title still checks the target scope and release rules.
+    // What is searched for because nothing of it is here. A file that could score higher is under
+    // "below": a library of good files would be wanted as a whole otherwise (#860).
     if view == "wanted" {
         view_predicate(b, "monitored", since, choices);
-        b.push(" AND (");
+        b.push(" AND ");
         view_predicate(b, "missing", since, choices);
-        b.push(" OR ");
-        view_predicate(b, "below", since, choices);
-        b.push(")");
         return;
     }
     if let Some(c) = choices {

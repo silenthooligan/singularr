@@ -205,9 +205,9 @@ API clients can manage sources at `/api/v1/indexers` and test a saved source at 
 
 ## Search for missing titles automatically
 
-Open **Downloads → Wanted**. **Automatic search** lists each library Singularr manages. Every library starts at **Off**.
+Open **Downloads → Wanted**. **Automatic search** has one row per library Singularr manages: its mode, what it did lately, and buttons for its results, its files and its **Settings**. Every library starts at **Off**. Below it stands every title that is wanted, from Singularr's own libraries and from a connected Radarr or Sonarr.
 
-1. Choose **Trial**. Singularr looks for monitored movies that are out and monitored episodes that have aired, with no file in the library. It makes the full decision and records the release it would take. Nothing goes to a download client.
+1. Choose **Trial**, which opens the library's settings. Singularr looks for monitored movies that are out and monitored episodes that have aired, with no file in the library. It makes the full decision and records the release it would take. Nothing goes to a download client.
 2. Pick a **Live source** if one is set up: your direct indexers, Prowlarr or Jackett. Set **Live searches per day** and **Hours between repeats**, then **Save**.
 3. Open **Results** after a day. **Trial choice** shows the release for each title. **No match** and **Held** give the reason.
 4. Choose **On** and **Save** when the choices are right. Later choices go to the library's download client.
@@ -229,7 +229,7 @@ Scripts can read `GET /api/v1/acquire/schedules` and `GET /api/v1/acquire/schedu
 
 A better file for a movie or episode you already hold waits as **Upgrade held** until you confirm it in the import's details. A library can also do this itself. Both ways need **place** and **replace-import** switched on for the placement worker, in **Settings → Integrations**.
 
-1. In **Downloads → Wanted**, find the library under **Automatic search**.
+1. In **Downloads → Wanted**, find the library under **Automatic search** and open its **Settings**.
 2. Set **Better files** to **Replace automatically** and choose **Replacements per day**.
 3. Choose how long to **Keep replaced and deleted files**, then **Save** and confirm.
 
@@ -320,7 +320,7 @@ A download that holds only archives waits ten minutes for another tool to unpack
 
 ## Following a series without Sonarr
 
-On desktop, open **Downloads → Wanted → Shows**. Pick the Singularr library, series and season. A series choice covers later regular seasons. Specials start off. A season choice overrides the series and an episode choice overrides both. Changing a broader choice replaces the narrower choices beneath it, so review exceptions before changing a whole season.
+On desktop, open **All monitored titles** at the end of **Downloads → Wanted**. Under **Shows** pick the series and season, and the library when there is more than one. A series choice covers later regular seasons. Specials start off. A season choice overrides the series and an episode choice overrides both. Changing a broader choice replaces the narrower choices beneath it, so review exceptions before changing a whole season.
 
 **Open series** shows the Singularr monitoring controls for the selected library. A Radarr or Sonarr badge summarizes monitoring by that service. Use the season on the series page to refresh episode details, then refresh Wanted. Wanted reads saved observations only. If the schedule is stale or the episode count changed, check the series page before searching.
 

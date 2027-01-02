@@ -932,8 +932,9 @@ fn scan_changed(kind: &str, refused: &ScanRefusal) -> Response {
 pub(super) struct Revision {
     revision: i64,
 }
-/// Archive a library. Its Native monitoring choices hold nothing from then on: the titles only
-/// they held are set aside and leave the catalog in the same transaction (`title_removed` with
+/// Archive a library. Its Native monitoring choices and the files Singularr found in its folders
+/// hold nothing from then on: the titles only they held are set aside and leave the catalog in the
+/// same transaction (`title_removed` with
 /// `source: "monitoring"` and `archived`), and the choices stay with the archived library.
 /// `POST /libraries/{id}/restore` brings all of it back.
 #[utoipa::path(delete,path="/api/v1/libraries/{id}",tag="catalog",params(("id"=String,Path),Revision),responses((status=204,description="Archived"),(status=409,description="Library changed")))]
@@ -968,9 +969,10 @@ pub(super) async fn archive_library(
         json!({"revision":rec.revision}),
     ))
     .await?;
-    let chosen = crate::catalog::store::titles_chosen_in(tx.conn(), &id).await?;
-    crate::catalog::shelf::shelve(tx.conn(), &id, &chosen).await?;
-    let gone = crate::catalog::store::remove_unheld_titles(tx.conn(), &chosen).await?;
+    let held = crate::catalog::store::titles_in_library(tx.conn(), &id).await?;
+    crate::catalog::shelf::release(tx.conn(), &id, &held).await?;
+    crate::catalog::shelf::shelve(tx.conn(), &id, &held).await?;
+    let gone = crate::catalog::store::remove_unheld_titles(tx.conn(), &held).await?;
     for chunk in gone.chunks(300) {
         let events = chunk
             .iter()

@@ -305,7 +305,8 @@ pub fn queue_done(stage: &str) -> bool {
 pub fn request_status(request: &str, media: &str, motion: Motion) -> &'static str {
     match request {
         "pending" => return "requested",
-        "declined" => return "declined",
+        // Seerr went while it was open there: nobody works on it.
+        "declined" | "withdrawn" => return "declined",
         "failed" => return "failed",
         "approved" | "completed" => {}
         _ => return "pending",
@@ -547,6 +548,7 @@ mod tests {
         );
         assert_eq!(request_status("completed", "deleted", none), "missing");
         assert_eq!(request_status("declined", "unknown", none), "declined");
+        assert_eq!(request_status("withdrawn", "processing", none), "declined");
         assert_eq!(request_status("failed", "unknown", none), "failed");
         assert_eq!(request_status("unknown", "unknown", none), "pending");
         assert_eq!(gate_result("approve"), "pass");

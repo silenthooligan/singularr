@@ -76,7 +76,7 @@ def check(browser, base, width, theme):
     page.go_back()
     expect(activity.locator("[aria-current=true]")).to_have_text("Queue")
     no_sideways(page)
-    for name, key in (("movies:films", "Wanted"), ("shows", "Cutoff unmet")):
+    for name, key in (("movies:films", "Wanted"), ("shows", "Can be upgraded")):
         group = nav.locator(f'[data-nav="{name}"]')
         group.get_by_role("button").press("Enter")
         link = group.get_by_text(key, exact=True)

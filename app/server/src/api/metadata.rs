@@ -131,13 +131,13 @@ async fn card_states(pool: &sqlx::PgPool, keys: &[(String, i64)]) -> AppResult<C
         .collect();
     let ids: Vec<i64> = links.iter().map(|l| l.id).collect();
     let downloading = downloads_store::downloading_titles(pool, &ids).await?;
-    let open = requests_store::open_requests(pool, &tmdb_ids).await?;
+    let asked = requests_store::asked_for(pool, &tmdb_ids).await?;
     let episodes = catalog_store::episode_counts(pool, &ids).await?;
     for (kind, tmdb) in keys {
         let link = links
             .iter()
             .find(|l| l.kind == *kind && l.tmdb_id == Some(*tmdb));
-        let requested = open.iter().any(|(k, t, _)| k == kind && t == tmdb);
+        let requested = asked.contains(&(kind.clone(), *tmdb));
         let state = match link {
             Some(l) if l.copies > 0 => {
                 let (have, wanted) = episodes.get(&l.id).copied().unwrap_or_default();
@@ -999,7 +999,7 @@ fn title_request(r: &requests_store::TitleRequestRow, kind: TitleKind) -> TitleR
         TitleKind::Show => "seasons",
     };
     TitleRequest {
-        id: format!("r-{}", r.id),
+        id: r.id.clone(),
         by: Requester {
             id: r.requested_by_id.map(|i| format!("user-{i}")),
             name: r.requested_by.clone(),
@@ -1169,7 +1169,15 @@ async fn title_record(
             )
             .await?;
         }
-        let detail = catalog::title(pool, &state.lane_slots(), id).await?;
+        let mut detail = catalog::title(pool, &state.lane_slots(), id).await?;
+        // A connected manager lists the files of a title it gave up as well: each file is shown once.
+        let shown = catalog_store::shown_copies(pool, id).await?;
+        detail.copies.retain(|c| shown.contains(&c.id));
+        for edition in &mut detail.editions {
+            edition
+                .held
+                .retain(|h| h.copy_id.is_none_or(|c| shown.contains(&c)));
+        }
         let libs = Libraries::load(pool).await?;
         let server = catalog_store::title_server(pool, id).await?;
         let word = held_state(&detail, card_state);
@@ -1380,6 +1388,8 @@ async fn season_record(
             }
             query.page = Some(current + 1);
         }
+        let shown = catalog_store::shown_copies(&state.pool, id).await?;
+        copies.retain(|c| shown.contains(&c.id));
         let mut by_episode = HashMap::new();
         for copy in &copies {
             for number in &copy.episode_numbers {

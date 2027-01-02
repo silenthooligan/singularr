@@ -26,10 +26,11 @@ class Prowlarr(BaseHTTPRequestHandler):
         elif urlparse(self.path).path == PREFIX + "search":
             query = parse_qs(urlparse(self.path).query)
             source = int(query["indexerIds"][0])
+            # These indexers take words alone. A page is as long as the indexer allows.
             assert query["type"] == ["search"]
             # The scheduled read of an indexer's newest releases asks without words.
             newest = "query" not in query
-            assert newest or query["limit"] == ["15"]
+            assert newest or query["limit"] == ["100"] and query["offset"] == ["0"]
             if newest:
                 assert query["categories"] == ["2000", "5000"]
                 titles = []
@@ -101,7 +102,8 @@ def exercise_search(api):
             offers=view["results"]["offers"]; sources=view["results"]["sources"]
             assert "private-guid" not in json.dumps(view) and "private-provider-config" not in json.dumps(view)
             if kind=="movie":
-                assert len(offers)==60 and sum(s["omitted"] for s in sources)==30, sources
+                # Every release of every source: nothing is left out.
+                assert len(offers)==90 and not any(s["more"] for s in sources), sources
                 assert {o["indexer"] for o in offers}=={1,3,4,5,6}
                 assert any(s["indexer"]==7 and s["status"]=="Answered" and not s["returned"] for s in sources)
                 assert any(s["indexer"]==2 and s["status"]=="Unsupported" for s in sources)

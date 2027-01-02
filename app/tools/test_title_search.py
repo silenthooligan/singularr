@@ -336,7 +336,7 @@ NATIVE_TAKE = {
     "current": {"state": "none", "files": []},
     "decision": {"action": "take", "offer": 0,
                  "reason": {"kind": "current", "code": "no_file", "label": "No file held"}},
-    "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": 6, "omitted": 3}], "offers": [
+    "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": 6, "more": True}], "offers": [
         native_offer("Test.Show.S02E02.1080p.WEB-DL.x265-GRP", accepted=True,
                      parts=[PART_WEB, {"label": "HEVC", "points": 30, "why": "Codec", "evidence": "H265",
                                        "counted": True, "unknown": []}],
@@ -361,7 +361,7 @@ NATIVE_HOLD = {
     "current": {"state": "none", "files": []},
     "decision": {"action": "hold", "offer": 0,
                  "reason": {"kind": "identity", "code": "unconfirmed_episode", "label": "Episode unconfirmed"}},
-    "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": 3, "omitted": 1}], "offers": [
+    "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": 3, "more": True}], "offers": [
         native_offer("Test.Show.2026.11.20.1080p.BluRay.x265-GRP", quality="Bluray-1080p", identity="Episode unconfirmed",
                      season=None, episodes=[], score=90, matchedBy="id",
                      reasons=[{"kind": "identity", "code": "unconfirmed_episode", "label": "Episode unconfirmed"}]),
@@ -370,12 +370,26 @@ NATIVE_HOLD = {
 }
 
 
+# Everything three indexers sent. One of them has still more than a search can read.
+LONG = 133
+NATIVE_LONG = {
+    **NATIVE_TAKE, "episode": 4,
+    "results": {"sources": [{"name": "Site A", "status": "Answered", "returned": 99, "more": False},
+                            {"name": "Site B", "status": "Answered", "returned": 34, "more": True},
+                            {"name": "Site C", "status": "Timed out", "returned": 0, "more": False}],
+                "offers": [native_offer(f"Test.Show.S02E04.1080p.WEB-DL.x265-GRP{n:03}", episodes=[4], accepted=n == 0,
+                                        source="Site A" if n < 99 else "Site B", score=200 - n,
+                                        outcome={"kind": "current", "code": "no_file", "label": "No file held"} if not n else None,
+                                        reasons=[] if not n else [{"kind": "current", "code": "not_better",
+                                                                   "label": "Not better than the file"}])
+                           for n in range(LONG)]},
+}
 # A release matched by name without the show's year ranks first: the automatic search holds on it.
 YEAR = {"kind": "identity", "code": "unconfirmed_year", "label": "Release year unconfirmed"}
 NATIVE_YEAR = {
     **NATIVE_TAKE, "episode": 3,
     "decision": {"action": "hold", "offer": 0, "reason": YEAR},
-    "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": 2, "omitted": 0}], "offers": [
+    "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": 2, "more": False}], "offers": [
         native_offer("Test.Show.S02E03.1080p.BluRay.x265-GRP", quality="Bluray-1080p", episodes=[3], score=90,
                      source="Text fixture", matchedBy="name", identity="Release year unconfirmed", reasons=[YEAR]),
         native_offer("Test.Show.S02E03.1080p.WEB-DL.x265-GRP", episodes=[3], accepted=True,
@@ -402,7 +416,7 @@ def check_native_search(page):
     def releases(route):
         query = parse_qs(urlparse(route.request.url).query)
         calls.append(query)
-        result = NATIVE_YEAR if query.get("episode") == ["3"] else (
+        result = {"3": NATIVE_YEAR, "4": NATIVE_LONG}.get(query.get("episode", [""])[0]) or (
             NATIVE_HOLD if query.get("source") == ["direct"] else NATIVE_TAKE)
         folders = [] if query["library"] == ["no-folder"] else ["/media/a/Series & Specials", "/media/b"]
         route.fulfill(json={**result, "revision": int(query["revision"][0]), "destinations": folders})
@@ -414,7 +428,7 @@ def check_native_search(page):
     drawer.get_by_label("Season", exact=True).select_option("2")
     drawer.get_by_label("Episode", exact=True).select_option("2")
     expect(drawer.get_by_label("Search with")).to_have_value("collected")
-    expect(drawer).to_contain_text("3 offers omitted")
+    expect(drawer).to_contain_text("Every stored release, scored with this library’s current profile.")
     # The collected releases: the automatic choice is named and its row marked, each row has its verdict.
     decision = drawer.locator(".mq-native-decision")
     expect(decision).to_have_attribute("data-action", "take")
@@ -457,7 +471,9 @@ def check_native_search(page):
     expect(decision).to_contain_text("Episode unconfirmed")
     expect(decision).to_contain_text("Test.Show.2026.11.20.1080p.BluRay.x265-GRP")
     expect(drawer.locator('tr[data-choice="take"]')).to_have_count(0)
-    expect(drawer.locator("summary")).to_contain_text("1 offer omitted")
+    expect(drawer.locator("summary")).to_have_text("1 of 1 source answered · 1 has more")
+    expect(drawer.locator(".mq-native-sources li")).to_have_text(
+        "Fixture · 3 releases, and more than one search can read")
     dated = rows.filter(has_text="2026.11.20").locator(".mq-native-verdict")
     expect(dated.locator(".mq-badge")).to_have_text("Unconfirmed")
     expect(dated.locator("small")).to_have_text("Episode unconfirmed")
@@ -479,8 +495,25 @@ def check_native_search(page):
     expect(by_name.locator("small")).to_have_text("Release year unconfirmed")
     expect(rows.filter(has_text="S02E03.1080p.WEB-DL")).to_contain_text("Matched by provider ID")
     shot(page, "year")
+    # A long answer is listed in full: every release is on a page, and the filters see all of them.
+    drawer.get_by_label("Episode", exact=True).select_option("4")
+    drawer.get_by_role("button", name="Search indexers").press("Enter")
+    expect(drawer.locator(".mq-release-head h3")).to_have_text(f"{LONG} releases")
+    expect(drawer.locator("summary")).to_have_text("2 of 3 sources answered · 1 has more")
+    shot(page, "long")
+    foot = drawer.locator("[data-foot]")
+    expect(foot).to_contain_text(f"1 to 25 of {LONG}")
+    seen = set()
+    for n in range(1, LONG // 25 + 2):
+        expect(foot).to_contain_text(f"Page {n} of {LONG // 25 + 1}")
+        seen.update(rows.locator("[data-native-detail]").evaluate_all("b => b.map(x => x.textContent)"))
+        if n <= LONG // 25:
+            foot.get_by_role("button", name="Next page").press("Enter")
+    assert len(seen) == LONG, len(seen)
+    drawer.get_by_placeholder("Filter releases or sources").fill("GRP132")
+    expect(rows).to_have_count(1)
     live = [{"source": ["direct"], "library": ["home-shows"], "revision": ["7"], "season": ["2"], "episode": [e]}
-            for e in ("2", "3")]
+            for e in ("2", "3", "4")]
     assert [call for call in calls if call.get("source")!=["collected"]] == live
     assert drawer.get_by_role("button", name="Grab", exact=True).count()==0
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -530,7 +563,7 @@ def check_movie_edition_preview(page):
         body = {"profile": "Movies", "revision": target["nativeSearchRevision"], "library": key,
                 "episode": None, "season": None, "current": {"state": "files", "files": files},
                 "decision": {"action": "take", "offer": 0, "reason": choice},
-                "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": len(offers), "omitted": 0}],
+                "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": len(offers), "more": False}],
                             "offers": offers}}
         if key == "films":
             body["destinations"] = ["/media/Films & More", "/media/Archive"]

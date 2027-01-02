@@ -118,6 +118,7 @@ pub async fn library_status(pool: &PgPool, keys: &[(String, i64)]) -> Result<Mar
     let ids: Vec<i64> = links.iter().map(|l| l.id).collect();
     let downloading = downloads_store::downloading_titles(pool, &ids).await?;
     let open = store::open_requests(pool, &tmdb_ids).await?;
+    let asked = store::asked_for(pool, &tmdb_ids).await?;
     let mut marks = Marks::new();
     for (kind, tmdb) in keys {
         let link = links
@@ -131,7 +132,7 @@ pub async fn library_status(pool: &PgPool, keys: &[(String, i64)]) -> Result<Mar
             Some(l) if l.copies > 0 || l.native_holding => "in_library",
             Some(l) if downloading.contains(&l.id) => "downloading",
             Some(_) => "requested",
-            None if request.is_some() => "requested",
+            None if asked.contains(&(kind.clone(), *tmdb)) => "requested",
             None => "none",
         };
         marks.insert((kind.clone(), *tmdb), (status, link.map(|l| l.id), request));

@@ -590,6 +590,22 @@ fn the_ledger_s_runs_read_in_the_product_s_words() {
         ("HEVC", "other")
     );
     assert_eq!(record.trigger.label, "An earlier service");
+    // Singularr's own run says what started it and how its flow was called, connected or not.
+    orphan.controller = true;
+    orphan.flow_name = Some("Convert to HEVC".to_string());
+    for (raw, kind, label) in [
+        ("hand", "manual", "By hand"),
+        ("rule", "rule", "Rule"),
+        ("batch", "backlog", "Batch"),
+    ] {
+        orphan.trigger = raw.to_string();
+        let record = reading.record(&orphan);
+        assert_eq!(record.flow_label, "Convert to HEVC");
+        assert_eq!(
+            (record.trigger.kind.as_str(), record.trigger.label.as_str()),
+            (kind, label)
+        );
+    }
 }
 
 #[test]

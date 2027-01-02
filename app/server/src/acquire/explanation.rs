@@ -19,6 +19,10 @@ use utoipa::ToSchema;
 
 const VERSION: u8 = 1;
 const MAX_BYTES: usize = 524_288;
+/// The most releases one explanation keeps: a search lists every one, its explanation the best.
+const MAX_OFFERS: usize = 500;
+/// The most work of one replay: the size of the policy for each release and file.
+const MAX_WORK: usize = 8 * 1024 * 1024;
 
 /// A small reference for the interactive list, background run and journal.
 #[derive(Clone, Debug, Serialize, ToSchema)]
@@ -54,6 +58,7 @@ pub struct DecisionSource {
     name: String,
     status: String,
     returned: usize,
+    /// Its releases after the best ones, which the explanation does not keep.
     omitted: usize,
 }
 
@@ -75,7 +80,7 @@ impl From<&native::SourceResult> for DecisionSource {
             name: source.name.clone(),
             status: status.into(),
             returned: source.returned,
-            omitted: source.omitted,
+            omitted: 0,
         }
     }
 }
@@ -168,6 +173,14 @@ pub(crate) fn assessment(
     results: &Results,
     decision: DecisionView,
 ) -> DecisionAssessment {
+    assessed(judge, &results.offers, decision)
+}
+
+fn assessed(
+    judge: &Judge<'_>,
+    offers: &[native::Found],
+    decision: DecisionView,
+) -> DecisionAssessment {
     let lane = judge.lane;
     let (holding, files) = match judge.holding {
         Holding::Nothing => ("none", vec![]),
@@ -198,8 +211,7 @@ pub(crate) fn assessment(
         holding: holding.into(),
         files,
         decision,
-        offers: results
-            .offers
+        offers: offers
             .iter()
             .map(|f| {
                 let v = native::offer_view(f);
@@ -306,25 +318,66 @@ fn digest(a: &DecisionAssessment) -> Option<String> {
 // A short input can repeat long rule descriptions for every candidate. Bound
 // that product before evaluating a preview or copying parts into history.
 fn within_budget(policy: &Policy, offers: usize, holding: &Holding) -> bool {
+    affordable(policy, holding).is_some_and(|most| offers <= most)
+}
+
+/// How many releases a replay of this policy can judge. None: not even the files it holds.
+fn affordable(policy: &Policy, holding: &Holding) -> Option<usize> {
     let files = match holding {
         Holding::Files(f) => f.len(),
         _ => 0,
     };
-    let rows = offers.saturating_add(files).max(1);
-    serde_json::to_vec(policy).is_ok_and(|p| rows.saturating_mul(p.len()) <= 8 * 1024 * 1024)
+    let size = serde_json::to_vec(policy).ok()?.len().max(1);
+    let rows = MAX_WORK / size;
+    (rows > 0).then(|| rows.checked_sub(files))?
 }
 
+/// The best releases, as many as an explanation can hold. None: the chosen one would not be there.
+fn kept<'a>(s: &Search<'a>) -> Option<&'a [native::Found]> {
+    let offers = &s.results.offers;
+    let most = affordable(s.judge.policy, s.judge.holding)?.min(MAX_OFFERS);
+    let kept = &offers[..offers.len().min(most)];
+    s.decision
+        .offer
+        .is_none_or(|chosen| chosen < kept.len())
+        .then_some(kept)
+}
+
+/// The search as it is stored: with the best releases that fit, always the chosen one.
 fn encode(s: &Search<'_>) -> Result<String, &'static str> {
-    let judge = &s.judge;
-    if !within_budget(judge.policy, s.results.offers.len(), judge.holding) {
-        return Err("sizeLimit");
+    let mut kept = kept(s).ok_or("sizeLimit")?;
+    loop {
+        let text = written(s, kept)?;
+        if text.len() <= MAX_BYTES {
+            return Ok(text);
+        }
+        // Long names, or a long policy beside them: as many as the size allows, and a few less.
+        let fewer = kept.len() * MAX_BYTES / text.len() * 9 / 10;
+        if fewer == 0 || s.decision.offer.is_some_and(|chosen| chosen >= fewer) {
+            return Err("sizeLimit");
+        }
+        kept = &kept[..fewer];
     }
-    let original = assessment(judge, s.results, s.decision.clone());
+}
+
+fn written(s: &Search<'_>, kept: &[native::Found]) -> Result<String, &'static str> {
+    let judge = &s.judge;
+    let original = assessed(judge, kept, s.decision.clone());
+    let mut sources: Vec<DecisionSource> =
+        s.results.sources.iter().map(DecisionSource::from).collect();
+    for left in &s.results.offers[kept.len()..] {
+        let of = |r: &native::SourceResult| {
+            r.connector == left.connector && r.indexer == Some(left.indexer)
+        };
+        if let Some(n) = s.results.sources.iter().position(of) {
+            sources[n].omitted += 1;
+        }
+    }
     let snapshot = Snapshot {
         version: VERSION,
         trigger: s.trigger.into(),
         source: s.source.into(),
-        sources: s.results.sources.iter().map(DecisionSource::from).collect(),
+        sources,
         excluded_by_client: s.excluded_by_client,
         library: s.library.into(),
         revision: s.revision,
@@ -338,9 +391,7 @@ fn encode(s: &Search<'_>) -> Result<String, &'static str> {
         editions: judge.editions.clone(),
         held: judge.holding.clone(),
         checked: s.checked.clone(),
-        inputs: s
-            .results
-            .offers
+        inputs: kept
             .iter()
             .map(|f| Input {
                 offer: f.candidate.offer.clone(),
@@ -356,9 +407,6 @@ fn encode(s: &Search<'_>) -> Result<String, &'static str> {
         expected: digest(&original).ok_or("unreadable")?,
     };
     let text = serde_json::to_string(&snapshot).map_err(|_| "unreadable")?;
-    if text.len() > MAX_BYTES {
-        return Err("sizeLimit");
-    }
     if !safe(&serde_json::from_str(&text).map_err(|_| "unreadable")?) {
         return Err("unsafeText");
     }
@@ -522,7 +570,7 @@ mod tests {
             indexer: Some(77),
             status: native::NOT_AUTOMATIC.into(),
             returned: 0,
-            omitted: 0,
+            more: false,
         };
         let automatic = serde_json::to_value(DecisionSource::from(&source)).unwrap();
         assert_eq!(automatic["status"], native::NOT_AUTOMATIC);
@@ -566,6 +614,102 @@ mod tests {
             protect_journal(&mut journal);
             assert!(journal["offers"][0]["name"].is_null());
             assert_eq!(journal["request"], 7);
+        }
+    }
+
+    /// A search lists every release. Its explanation keeps the best that fit, says how many of
+    /// each source it left out, and can be judged again.
+    #[test]
+    fn a_long_list_keeps_an_explanation_of_its_best_releases() {
+        let active = ActivePolicy::builtin();
+        let wanted = Wanted {
+            title: "Night Harbor".into(),
+            tmdb: Some(4242),
+            year: Some(2019),
+            ..Wanted::default()
+        };
+        let held = Holding::Nothing;
+        let judge = || Judge {
+            wanted: &wanted,
+            policy: &active.policy,
+            policy_hash: &active.hash,
+            lane: active.policy.lane("movies-hd").unwrap(),
+            editions: EditionList::shipped(),
+            holding: &held,
+        };
+        let listed = |count: usize, words: &str| {
+            let mut results = Results::default();
+            for n in 0..count {
+                let offer = decision::Offer {
+                    name: format!("Night.Harbor.2019.{words}1080p.BluRay.x265-G{n}"),
+                    size: Some(10 << 30),
+                    source: "Recorded".into(),
+                    priority: 10,
+                    tmdb: Some(4242),
+                    ..Default::default()
+                };
+                results.offers.push(native::Found {
+                    source: offer.source.clone(),
+                    connector: "feed".into(),
+                    indexer: 1,
+                    release: format!("{n}"),
+                    protocol: None,
+                    automatic: true,
+                    candidate: decision::assess(&judge(), &offer),
+                });
+            }
+            results.sources.push(native::SourceResult {
+                name: "Recorded".into(),
+                connector: "feed".into(),
+                indexer: Some(1),
+                status: "Answered".into(),
+                returned: count,
+                more: false,
+            });
+            native::order(&mut results);
+            results
+        };
+        let stored = |results: &Results, chosen: Option<usize>| {
+            let mut choice = native::decide(
+                results,
+                Some(Profile {
+                    lane: judge().lane,
+                    policy: &active.hash,
+                }),
+                &held,
+                1,
+                1,
+            );
+            choice.offer = chosen;
+            encode(&Search {
+                trigger: "interactive",
+                excluded_by_client: 0,
+                source: "prowlarr",
+                library: "films",
+                revision: 1,
+                checked_revision: 1,
+                judge: judge(),
+                checked_profile: None,
+                checked: &held,
+                results,
+                decision: &choice,
+            })
+        };
+        // Short names: as many as a replay may judge. Long ones: as many as the store takes.
+        for words in [String::new(), "Word.".repeat(190)] {
+            let results = listed(700, &words);
+            let text = stored(&results, Some(0)).unwrap();
+            assert!(text.len() <= MAX_BYTES);
+            let snapshot: Snapshot = serde_json::from_str(&text).unwrap();
+            let kept = snapshot.inputs.len();
+            assert!((50..=MAX_OFFERS).contains(&kept), "{kept}");
+            assert_eq!(snapshot.sources[0].returned, 700);
+            assert_eq!(snapshot.sources[0].omitted, 700 - kept);
+            for (input, found) in snapshot.inputs.iter().zip(&results.offers) {
+                assert_eq!(input.offer.name, found.candidate.offer.name);
+            }
+            // Without the release that was chosen there is nothing to explain.
+            assert_eq!(stored(&results, Some(699)), Err("sizeLimit"));
         }
     }
 

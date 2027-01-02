@@ -1609,6 +1609,35 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         questions += 1;
     }
     assert!(questions > 0);
+
+    // What Singularr's own flow converted and put in the library counts like a manager's import.
+    sqlx::query(
+        "INSERT INTO processing_runs (id, integration, job_id, flow, flow_key, flow_name, flow_version,
+                                      class, trigger_text, state, created_at, finished_at, source_size,
+                                      output_size, controller, raw)
+         VALUES ('own:placed', 'own', 'placed', 'own-hevc', 'own-hevc', 'Own HEVC', 1, 'rule', 'rule', 'placed',
+                 '2026-11-22T10:00:00Z', '2026-11-22T10:10:00Z', 1000, 700, true, '{}'),
+                ('own:failed', 'own', 'failed', 'own-hevc', 'own-hevc', 'Own HEVC', 1, 'rule', 'rule', 'failed',
+                 '2026-11-22T11:00:00Z', '2026-11-22T11:10:00Z', 1000, 400, true, '{}')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let page = get_ok(&quiet, "/api/v1/processing").await;
+    assert_eq!(
+        (&page["counts"]["imported"], &page["counts"]["savedBytes"]),
+        (&json!(7), &json!(38_408_951_848_i64))
+    );
+    let own = singularr::processing::store::flow_stats(&t.pool, &[], &[], &[])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.integration == "own")
+        .unwrap();
+    assert_eq!(
+        (own.runs, own.imported, own.saved_percent()),
+        (2, 1, Some(30.0))
+    );
     t.drop_db().await;
 }
 

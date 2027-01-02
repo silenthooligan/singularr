@@ -53,9 +53,12 @@
       const sections = (st.sections || []).filter(s => s && s.id && (s.id !== 'portal' || !MQ.requestSiteHome()));
       /* The color scheme is this browser's own choice (Dark, Light or System, drawn on Appearance). The themes are
          retired, so a server that still sends its theme field has it left off the page, and a group it leaves empty goes. */
+      /* These services connect on the page. What the server's environment does not set says nothing here about them. */
+      const onPage = (s, f) => s.id === 'integrations' && MQ.live && f.editable === false && f.source === 'default'
+        && /^integrations\.(tmdb|tvdb|opensubtitles|whisper|ai)[A-Z]/.test(f.key || '');
       for (const s of sections) {
         s.groups = (s.groups || []).flatMap(g => {
-          const fields = (g.fields || []).filter(f => f.key !== 'appearance.theme');
+          const fields = (g.fields || []).filter(f => f.key !== 'appearance.theme' && !onPage(s, f));
           return fields.length || !(g.fields || []).length ? [{ ...g, fields }] : [];
         });
       }
@@ -368,7 +371,7 @@
           const disabled = t.available === false || full;
           const kind = ['sabnzbd','nzbget'].includes(t.type) ? 'Usenet' : 'Torrents';
           const status = t.available === false ? 'Unavailable' : full ? 'Already connected' :
-            added ? 'Add another' : d.editable === false ? 'Setup instructions' : 'Connect';
+            added ? 'Add another' : d.editable === false && !MQ.serviceConnection.adds(t.type, d.integrations) ? 'Setup instructions' : 'Connect';
           return html`<button type="button" class="ar-client" data-type="${t.type}"${raw(disabled ? ' disabled' : '')}>
             <b>${t.label}</b><small>${kind} · ${t.writes?.length ? 'Supports sending' : 'Queue only'}</small>
             <span>${status}${disabled ? '' : icon('right','mq-icon--sm')}</span></button>`;
@@ -685,7 +688,7 @@
           media: pair(row.movies, 'Movies', row.shows, 'TV'),
           episodeDetail: row.shows ? row.episodes === true ? 'Season and episode search' : row.episodes === false ? 'No episode parameters' : 'Episode parameters unknown' : '',
           modes: pair(row.interactive, 'Interactive', row.automatic, 'Automatic'),
-          availability: row.gone ? `Not in ${manager}` : !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
+          availability: row.gone ? `Not in ${manager}` : !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + fmt.datetime(row.unavailableUntil) : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
         }));
         list.replaceChildren();
         const chosen = new Set(reads.keys());
@@ -952,16 +955,9 @@
         $('[data-test]', dr.el).addEventListener('click', e => runCheck(e.currentTarget, i, 'test', dr.el));
         $('[data-sync]', dr.el)?.addEventListener('click', e => runCheck(e.currentTarget, i, 'sync', dr.el));
       }
-      /* The service's own screen, where its address is one a browser can open: a name without a dot (http://radarr:7878)
-         is known to the server alone, and Tdarr's address is that of its API. */
       function opensAt(i) {
-        if (i.configured === false || !['radarr', 'sonarr', 'seerr', 'bazarr', 'maintainerr', 'cleanuparr', 'tautulli', 'prowlarr', 'jackett', 'jellyfin', 'emby',
-          'qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'].includes(i.type)) return '';
-        let at;
-        try { at = new URL(i.address); } catch { return ''; }
-        if (!/^https?:$/.test(at.protocol) || !/[.:]/.test(at.hostname) || /^127\.|\.internal$/.test(at.hostname)) return '';
-        at.username = at.password = at.search = at.hash = '';
-        return html`<a class="mq-link st-opens" href="${at.href}" target="_blank" rel="noopener noreferrer">Open ${i.name || i.typeLabel}${icon('external', 'mq-icon--sm')}</a>`;
+        const href = MQ.opens(i);
+        return href ? html`<a class="mq-link st-opens" href="${href}" target="_blank" rel="noopener noreferrer">Open ${i.name || i.typeLabel}${icon('external', 'mq-icon--sm')}</a>` : '';
       }
       /* Test and Sync now: real calls when live; in the demo both buttons are drawn as controls that cannot act. */
       const busyCheck = (btn, busy) => {
@@ -1059,7 +1055,7 @@
           const switches = path === 'native' && types.some(t => t.group === g.id && t.selectsConnected);
           return r?.adds ? html`<p class="st-cat-note">Optional · ${r.adds}${switches ? html`<br>Adds an external manager` : ''}</p>` : '';
         };
-        const pinnedNote = d.editable === false
+        const pinnedNote = d.editable === false && !types.some(t => MQ.serviceConnection.adds(t.type, d.integrations))
           ? MQ.callout('Connect a service', 'Choose a connector for its configuration and restart instructions.', 'info') : '';
         const dlg = MQ.dialog({
           title: MQ.librarySetup.desktop() && role?.id === 'downloads' ? 'Add download client' : 'Add integration', wide: true,
@@ -1981,7 +1977,7 @@
           columns: [
             { key: 'name', label: 'Name', always: true, m: 'main', width: '24%', render: k => html`<span class="mq-cell-two"><b>${k.name}</b><small class="mono">${k.prefix}${'•'.repeat(8)}</small></span>` },
             { key: 'grants', label: 'Grants', m: 'sub', sort: false, value: k => (k.grants || []).map(grantWords).join(' '), render: grantTags },
-            { key: 'created_at', label: 'Created', m: 'hide', cls: 'c-dim', render: k => html`<span class="mq-cell-two"><span>${fmt.date(k.created_at)}</span><small>${k.created_by || ''}</small></span>` },
+            { key: 'created_at', label: 'Created', m: 'hide', cls: 'c-dim', render: k => html`<span class="mq-cell-two"><span>${fmt.date(k.created_at)}</span><small>${String(k.created_by || '').replace(/^user:/, '')}</small></span>` },
             { key: 'last_used', label: 'Last used', m: 'side', value: k => k.last_used || '', render: k => (k.revoked_at ? html`<span class="tone-bad">Revoked ${fmt.rel(k.revoked_at)}</span>` : ago(k.last_used)) },
             { key: 'act', label: '', sort: false, always: true, td: 'c-actions', m: 'hide', render: k => (k.revoked_at || d.denied ? '' : html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost mq-btn--danger" data-revoke="${k.id}">Revoke</button>`) },
           ],

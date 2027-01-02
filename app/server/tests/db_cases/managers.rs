@@ -200,6 +200,91 @@ fn page_calls(recorded: &Recorded, page: u32) -> usize {
         .count()
 }
 
+/// A service that does one of Singularr's jobs is asked regularly whether it answers, so its state
+/// is never a guess: online with its version, or down.
+#[tokio::test]
+async fn a_service_beside_singularr_is_checked_regularly() {
+    let Some(t) = TestDb::new("service_check").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let status = "http://subtitles.test:6767/api/system/status";
+    recorded.answer(
+        Method::Get,
+        status,
+        200,
+        r#"{"data": {"bazarr_version": "1.6"}}"#,
+    );
+    let env = [
+        ("RADARR_URL", ""),
+        ("SONARR_URL", ""),
+        ("QBIT_USER", ""),
+        ("BAZARR_URL", "http://subtitles.test:6767"),
+        ("BAZARR_API_KEY", "k"),
+        ("SINGULARR_SYNC_JITTER_SECS", "0"),
+    ];
+    let out = super::takeover::reaching(&env, recorded.clone());
+    let st = state_with_instance(&t.pool, Journal::new(), &env, &out, None);
+    let schedules = runtime_jobs::schedules(&st.config, &st.settings, Some(&st.engines));
+    let check = schedules.iter().find(|s| s.key == "bazarr:check").unwrap();
+    assert_eq!(
+        (
+            check.integration.as_deref(),
+            runtime_jobs::listed(&check.key)
+        ),
+        (Some("bazarr"), Some("check"))
+    );
+    assert!(
+        st.engines
+            .passes(true)
+            .contains(&("bazarr".into(), "check"))
+    );
+
+    let app = routes::router(st.clone());
+    let owner = Caller::Owner {
+        email: "owner@example.com".into(),
+    };
+    let token = auth::create_key(
+        &t.pool,
+        &st.journal,
+        &owner,
+        &NewApiKey {
+            name: "reader".into(),
+            grants: Vec::new(),
+        },
+        &[],
+    )
+    .await
+    .unwrap();
+    let read = format!("Bearer {}", token.secret);
+    assert_eq!(
+        listed_integration(&app, &read, "bazarr").await["detail"],
+        "Not contacted"
+    );
+    let (jobs, sync) = start_sync_jobs(&st).await;
+    let run = async || {
+        runtime::run_and_wait(&t.pool, "bazarr:check", serde_json::json!({}))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let ended = run().await;
+    assert!(ended.ok(), "{ended:?}");
+    let shown = listed_integration(&app, &read, "bazarr").await;
+    assert_eq!(
+        (&shown["state"], &shown["version"]),
+        (&serde_json::json!("ok"), &serde_json::json!("1.6")),
+        "{shown}"
+    );
+    recorded.answer(Method::Get, status, 503, "");
+    assert!(!run().await.ok());
+    let shown = listed_integration(&app, &read, "bazarr").await;
+    assert_eq!(shown["state"], "down", "{shown}");
+    jobs.stop().await;
+    sync.stop();
+    t.drop_db().await;
+}
+
 /// The passes of the managers and the download clients are jobs of the runtime (B9b). Each run
 /// writes its pass row, the claims and its markers. It ends its job in the same commit. The
 /// downloads job judges each download by the claims of its id. A download nobody claims is an

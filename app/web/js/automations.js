@@ -21,7 +21,7 @@
         { name: 'Missing titles', library: l.name, when: 'New releases, then a search', does: 'Downloads the best release',
           state: l.mode, last: l.passedAt, result: some([missing, l.mode === 'trial' && c.trial ? `${fmt.num(c.trial)} chosen` : '', c.taken ? `${fmt.num(c.taken)} sent in 7 days` : '', share(c.live, l.dailyLimit)]), problem: l.problem || none, href },
         { name: 'Better files', library: l.name, when: 'New releases, then a search', does: l.replaceMode === 'auto' ? 'Replaces the file, keeps the original' : 'Asks before replacing',
-          state: l.upgrades ? l.mode : 'off', last: l.upgrades ? l.passedAt : null, result: some([`${fmt.num(c.upgrades)} below target`, c.held ? `${fmt.num(c.held)} waiting` : '', l.replaceMode === 'auto' ? share(c.replaced, l.replaceLimit) : '']),
+          state: l.upgrades ? l.mode : 'off', last: l.upgrades ? l.passedAt : null, result: some([l.upgrades ? `${fmt.num(c.upgrades)} below target` : '', c.held ? `${fmt.num(c.held)} waiting` : '', l.replaceMode === 'auto' ? share(c.replaced, l.replaceLimit) : '']),
           problem: l.replaceMode === 'auto' && l.upgrades && l.mode === 'on' && !d.canReplace ? 'The placement worker may not replace files' : '', href },
       ];
     }) },

@@ -300,7 +300,7 @@
           manager?'No titles found. Sync this manager first.':''}
         ${receipts.length ? html`<section><h4>Recovery</h4><p>Restore a whole batch while its saved choices are unchanged.</p>
           ${receipts.filter(r=>r.manager===manager).length>1?html`<div class="mq-row"><button type="button" class="mq-btn" data-undo-all>Restore every batch</button></div>`:''}
-          ${receipts.map(r=>html`<div class="mt-receipt"><span>${r.manager} · ${r.count} titles · ${new Date(r.createdAt).toLocaleString()}</span>
+          ${receipts.map(r=>html`<div class="mt-receipt"><span>${r.manager} · ${r.count} titles · ${MQ.fmt.datetime(r.createdAt)}</span>
           <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm" data-restore="${r.id}">Review recovery</button>
           <button type="button" class="mq-btn mq-btn--sm" data-finalize="${r.id}">End recovery</button></div></div>`)}</section>` : ''}
       `);

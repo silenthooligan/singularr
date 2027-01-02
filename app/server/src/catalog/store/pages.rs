@@ -285,7 +285,8 @@ pub async fn library_rows_for(
                     c.media_info ->> 'audioCodec' AS probe_audio,
                     c.media_info ->> 'audioChannels' AS probe_channels,
                     c.mq_score AS score, c.lane, c.date_added AS copy_added
-             FROM copies c WHERE c.title_id = t.id AND t.kind = 'movie'
+             FROM copies c JOIN counted_copies k ON k.id = c.id
+             WHERE c.title_id = t.id AND t.kind = 'movie'
              ORDER BY c.mq_score DESC NULLS LAST, c.date_added DESC NULLS LAST, c.id
              LIMIT 1
          ) lead ON true
@@ -304,7 +305,8 @@ pub async fn library_rows_for(
                  FROM (SELECT c.media_info,
                               row_number() OVER (ORDER BY c.mq_score DESC NULLS LAST,
                                                  c.date_added DESC NULLS LAST, c.id) AS rank
-                       FROM copies c WHERE c.title_id = t.id) r
+                       FROM copies c JOIN counted_copies k ON k.id = c.id
+                       WHERE c.title_id = t.id) r
                  WHERE r.media_info IS NOT NULL
                  GROUP BY 1
              ) p
@@ -408,7 +410,7 @@ pub async fn recent_movies(
 ) -> Result<Vec<(i64, DateTime<Utc>)>, sqlx::Error> {
     sqlx::query_as::<_, (i64, DateTime<Utc>)>(
         "SELECT c.title_id, max(c.date_added) AS added
-         FROM copies c JOIN titles t ON t.id = c.title_id AND t.kind = 'movie'
+         FROM counted_copies c JOIN titles t ON t.id = c.title_id AND t.kind = 'movie'
          WHERE c.date_added IS NOT NULL
          GROUP BY c.title_id ORDER BY added DESC, c.title_id DESC LIMIT $1",
     )
@@ -433,7 +435,7 @@ pub async fn recent_episodes(pool: &PgPool, limit: i64) -> Result<Vec<RecentEpis
     sqlx::query_as::<_, RecentEpisode>(
         "SELECT c.title_id, c.season_number, c.episode_numbers[1] AS episode_number, e.name,
                 c.date_added AS added
-         FROM copies c
+         FROM copies c JOIN counted_copies k ON k.id = c.id
          JOIN titles t ON t.id = c.title_id AND t.kind = 'show'
          LEFT JOIN episodes e ON e.title_id = c.title_id AND e.season_number = c.season_number
                              AND e.episode_number = c.episode_numbers[1]
@@ -873,7 +875,7 @@ pub async fn release_tags(pool: &PgPool) -> Result<Vec<ReleaseTags>, sqlx::Error
     sqlx::query_as::<_, ReleaseTags>(
         "SELECT held->>'group' AS release_group, held->>'collective' AS collective,
                 held->>'service' AS service, count(*)::bigint AS files
-         FROM copies
+         FROM copies JOIN counted_copies USING (id)
          GROUP BY 1, 2, 3
          ORDER BY 4 DESC",
     )
@@ -1054,7 +1056,7 @@ pub async fn held_files_sample(
          LEFT JOIN episodes e
                 ON e.title_id = c.title_id AND e.season_number = c.season_number
                AND e.episode_number = c.episode_numbers[1]
-         WHERE t.kind = $1
+         WHERE t.kind = $1 AND c.id IN (SELECT id FROM counted_copies)
          ORDER BY (c.lane = $2) DESC NULLS LAST, c.date_added DESC NULLS LAST, c.id DESC
          LIMIT $3",
     )
@@ -1082,7 +1084,7 @@ pub(super) fn named_files_of(scope: NameScope, filter: &str) -> String {
     match scope {
         NameScope::File => format!(
             "SELECT c.id, t.sort_title, c.season_number, c.episode_numbers
-             FROM copies c JOIN titles t ON t.id = c.title_id
+             FROM copies c JOIN counted_copies k ON k.id = c.id JOIN titles t ON t.id = c.title_id
              WHERE t.kind = $1{filter}"
         ),
         NameScope::Title => format!(
@@ -1095,7 +1097,7 @@ pub(super) fn named_files_of(scope: NameScope, filter: &str) -> String {
         NameScope::Season => format!(
             "SELECT DISTINCT ON (c.title_id, c.season_number) c.id, t.sort_title, c.season_number,
                     c.episode_numbers
-             FROM copies c JOIN titles t ON t.id = c.title_id
+             FROM copies c JOIN counted_copies k ON k.id = c.id JOIN titles t ON t.id = c.title_id
              WHERE t.kind = $1
                AND (strpos(c.relative_path, '/') > 0 OR strpos(c.relative_path, chr(92)) > 0){filter}
              ORDER BY c.title_id, c.season_number, c.episode_numbers, c.id"

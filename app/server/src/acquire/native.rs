@@ -2,9 +2,13 @@
 //!
 //! Every offer, from a live source or from the collected releases, becomes one candidate through
 //! [`score_offer`] (`singularr_core::decision::assess`): its identity first, then the library's
-//! quality profile and the current file. [`rank`] settles the title of a release name across the
+//! quality profile and the current file. [`order`] settles the title of a release name across the
 //! sources that offer it and orders the candidates. [`decide`] reads the same candidates for the
 //! automatic choice, so the interactive list and the automatic search agree.
+//!
+//! No release an indexer sends is left out (the owner, 2 January 2027): every one is judged, listed
+//! and open to the automatic choice. Each indexer is asked by the title's words and, where it takes
+//! them, by its numbers, page after page ([`PAGES`]).
 //!
 //! Prowlarr sets each of its indexers for interactive search, automatic search, or both. The
 //! interactive list asks those set for interactive search ([`Asked::Interactive`]); the automatic
@@ -12,27 +16,35 @@
 //! choice takes only their offers. A direct feed's inventory sets interactive search alone: both
 //! ask it as the list does, and its offers count for the automatic choice.
 
-use futures::future::join_all;
+use futures::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, join},
+    stream,
+};
 use serde::Serialize;
 use singularr_core::decision::{
     self, Candidate, Choice, Holding, Kind, MatchedBy, Profile, Reason, Wanted,
 };
 use singularr_sdk::{
     error::OutboundError,
-    indexers::{IndexerOffer, IndexerPreferences, IndexerQuery, IndexerSource},
+    indexers::{
+        IndexerOffer, IndexerPreferences, IndexerQuery, IndexerSource, SearchBy, SearchShape,
+    },
     kinds::EngineError,
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use utoipa::ToSchema;
 
-const PER_SOURCE: usize = 50;
-/// The offers asked of one of a manager's indexers: for a movie or an episode, and for a season,
-/// whose answer also lists the releases of its single episodes.
-const OF_ONE: usize = 15;
-const OF_SEASON: usize = 100;
-const OVERALL: usize = 60;
-pub(crate) const SOURCE_LIMIT: usize = 24;
+/// The releases asked for at once.
+const PAGE: usize = 100;
+/// The pages read of one indexer for one way of asking. An indexer with still more says so
+/// ([`SourceResult::more`]).
+const PAGES: usize = 10;
+/// The indexers asked at the same time.
+const AT_ONCE: usize = 12;
+/// How long one search may take. The page waits 90 seconds for its answer.
+const SEARCH_TIME: Duration = Duration::from_secs(60);
 /// Why the automatic search does not ask an indexer, and why its choice holds when every offer
 /// is of such an indexer: Prowlarr does not set it for automatic search.
 pub const NOT_AUTOMATIC: &str = "Not for automatic search";
@@ -76,8 +88,10 @@ pub struct SourceResult {
     pub indexer: Option<i64>,
     pub name: String,
     pub status: String,
+    /// The releases it gave, all of them in the list.
     pub returned: usize,
-    pub omitted: usize,
+    /// It has more than it gave in the time of a search.
+    pub more: bool,
 }
 
 /// What one search found: the sources' answers and the candidates, best first.
@@ -316,9 +330,15 @@ pub(super) fn offer_view(f: &Found) -> Offer {
     }
 }
 
-/// One indexer to ask: its source, its id and name, and whether the automatic choice may take
-/// its offers.
-type SourceJob = (Arc<dyn IndexerSource>, i64, String, bool);
+/// One indexer to ask.
+struct SourceJob {
+    source: Arc<dyn IndexerSource>,
+    indexer: i64,
+    name: String,
+    /// The automatic choice may take its offers.
+    automatic: bool,
+    takes: SearchShape,
+}
 impl Results {
     pub(crate) fn report(
         &mut self,
@@ -333,7 +353,7 @@ impl Results {
             name,
             status: status.into(),
             returned: 0,
-            omitted: 0,
+            more: false,
         });
     }
 
@@ -502,22 +522,18 @@ pub async fn lookup(
     season: bool,
 ) -> Results {
     let target = judge.wanted;
-    let deadline = Instant::now() + Duration::from_secs(45);
-    let mut inventories = Vec::new();
-    for group in sources.chunks(4) {
-        let mut reads = Vec::new();
-        for source in group {
-            reads.push(async move {
-                let inventory = timeout_at(
-                    deadline.min(Instant::now() + Duration::from_secs(10)),
-                    source.inventory(),
-                )
-                .await;
-                (source, inventory)
-            });
-        }
-        inventories.extend(join_all(reads).await);
-    }
+    let deadline = Instant::now() + SEARCH_TIME;
+    let reads: Vec<BoxFuture<'_, _>> = sources
+        .iter()
+        .map(|source| {
+            async move {
+                let until = deadline.min(Instant::now() + Duration::from_secs(10));
+                (source, timeout_at(until, source.inventory()).await)
+            }
+            .boxed()
+        })
+        .collect();
+    let inventories: Vec<_> = stream::iter(reads).buffered(AT_ONCE).collect().await;
     let mut result = Results::default();
     let mut jobs: Vec<SourceJob> = Vec::new();
     for (source, inventory) in inventories {
@@ -560,86 +576,49 @@ pub async fn lookup(
                 (_, Some(false)) => Some("Unavailable"),
                 (Some(true), Some(true)) => None,
             };
-            let skip = skip.or((jobs.len() >= SOURCE_LIMIT).then_some("Source limit reached"));
             if let Some(status) = skip {
                 result.report(source.id(), Some(indexer.id), indexer.name, status)
             } else {
-                jobs.push((source.clone(), indexer.id, indexer.name, automatic))
+                jobs.push(SourceJob {
+                    source: source.clone(),
+                    indexer: indexer.id,
+                    name: indexer.name,
+                    automatic,
+                    takes: indexer.takes,
+                })
             }
         }
     }
-    let mut answers = Vec::new();
-    for batch in jobs.chunks(4) {
-        let mut reads = Vec::new();
-        for (source, indexer, name, automatic) in batch {
-            if Instant::now() >= deadline {
-                result.report(
-                    source.id(),
-                    Some(*indexer),
-                    name.clone(),
-                    "Search deadline reached",
-                );
-                continue;
+    let asks: Vec<BoxFuture<'_, (SourceJob, Read)>> = jobs
+        .into_iter()
+        .map(|job| {
+            async move {
+                let read = ask(&job, target, season, asked, deadline).await;
+                (job, read)
             }
-            reads.push(async move {
-                let q = IndexerQuery {
-                    indexer: *indexer,
-                    text: query(target, season),
-                    title: asked_title(&target.title),
-                    year: target.year,
-                    episode: target.episode,
-                    season,
-                    tmdb: target.tmdb.unwrap_or_default(),
-                    tvdb: target.tvdb,
-                    imdb: target.imdb,
-                    movie: target.episode.is_none(),
-                    limit: match (source.manager(), season) {
-                        (Some(_), true) => OF_SEASON,
-                        (Some(_), false) => OF_ONE,
-                        (None, _) => PER_SOURCE,
-                    },
-                };
-                let answer = timeout_at(
-                    deadline.min(
-                        Instant::now()
-                            + Duration::from_secs(
-                                source.preferences().timeout_seconds.unwrap_or(18).into(),
-                            ),
-                    ),
-                    source.search(&q),
-                )
-                .await;
-                (source, *indexer, name.clone(), *automatic, answer)
-            });
+            .boxed()
+        })
+        .collect();
+    let answers: Vec<_> = stream::iter(asks).buffered(AT_ONCE).collect().await;
+    for (job, read) in answers {
+        let SourceJob {
+            source,
+            indexer,
+            name,
+            automatic,
+            ..
+        } = job;
+        if let (true, Some(failed)) = (read.offers.is_empty(), read.failure) {
+            result.report(source.id(), Some(indexer), name, failed);
+            continue;
         }
-        answers.extend(join_all(reads).await);
-    }
-    for (source, indexer, name, automatic, answer) in answers {
-        let page = match answer {
-            Ok(Ok(p)) => p,
-            other => {
-                result.report(
-                    source.id(),
-                    Some(indexer),
-                    name,
-                    other
-                        .ok()
-                        .and_then(Result::err)
-                        .as_ref()
-                        .map_or("Timed out", failure),
-                );
-                continue;
-            }
-        };
-        let returned = page.offers.len();
-        let omitted = page.omitted;
         result.sources.push(SourceResult {
             connector: source.id().into(),
             name: name.clone(),
             indexer: Some(indexer),
             status: "Answered".into(),
-            returned: returned + page.omitted,
-            omitted,
+            returned: read.offers.len(),
+            more: read.more,
         });
         let prefs = source.preferences();
         // A manager's indexers have no minimum of their own here. A torrent nobody shares would
@@ -648,7 +627,11 @@ pub async fn lookup(
             minimum_seeders: prefs.minimum_seeders.max(1),
             ..prefs.clone()
         };
-        for offer in page.offers {
+        for (n, offer) in read.offers.into_iter().enumerate() {
+            // A popular title has some thousand releases: others get their turn in between.
+            if n % 64 == 63 {
+                tokio::task::yield_now().await;
+            }
             let counted = source.manager().is_some() && offer.attributes.contains_key("seeders");
             let prefs = if counted { &shared } else { &prefs };
             let mut found = score_offer(offer, (&name, source.id(), indexer, prefs), judge);
@@ -656,20 +639,139 @@ pub async fn lookup(
             result.offers.push(found);
         }
     }
-    // Keep alternatives until prior client failures have been applied.
     order(&mut result);
     result
 }
 
-/// The candidates best first (`singularr_core::decision::prefer`), cut to `limit`: each offer
-/// left out counts as omitted on its source. The title of a release name is settled first across
-/// the sources that offer it (`singularr_core::decision::settle`).
-pub(super) fn rank(result: &mut Results, limit: usize) {
-    order(result);
-    trim(result, limit, false);
+/// What one indexer gave for one search.
+#[derive(Default)]
+struct Read {
+    offers: Vec<IndexerOffer>,
+    /// There is more than this: it stopped at the last page a search reads, or a later page failed.
+    more: bool,
+    /// Why it did not answer in full.
+    failure: Option<&'static str>,
 }
 
-fn order(result: &mut Results) {
+impl Read {
+    /// Both ways of asking in one: a release either found is there once.
+    fn with(mut self, other: Read) -> Read {
+        let seen: HashSet<String> = self.offers.iter().map(|o| o.item_key.clone()).collect();
+        self.offers.extend(
+            other
+                .offers
+                .into_iter()
+                .filter(|o| !seen.contains(&o.item_key)),
+        );
+        let failure = self.failure.or(other.failure);
+        let part = failure.is_some() && !self.offers.is_empty();
+        Read {
+            more: self.more || other.more || part,
+            failure,
+            offers: self.offers,
+        }
+    }
+}
+
+/// One indexer asked by the title's words and, where it takes them, by its numbers. What one way
+/// found stays when the other fails.
+async fn ask(
+    job: &SourceJob,
+    target: &Wanted,
+    season: bool,
+    asked: Asked,
+    deadline: Instant,
+) -> Read {
+    if Instant::now() >= deadline {
+        return Read {
+            failure: Some("Search deadline reached"),
+            ..Read::default()
+        };
+    }
+    let source = &job.source;
+    let words = IndexerQuery {
+        indexer: job.indexer,
+        text: query(target, season),
+        title: asked_title(&target.title),
+        year: target.year,
+        episode: target.episode,
+        season,
+        tmdb: target.tmdb.unwrap_or_default(),
+        tvdb: target.tvdb,
+        imdb: target.imdb,
+        movie: target.episode.is_none(),
+        by: SearchBy::Words,
+        offset: 0,
+        limit: job.takes.page.map_or(PAGE, |n| n.clamp(1, PAGE)),
+    };
+    let takes = if words.movie {
+        job.takes.movie
+    } else {
+        job.takes.episode
+    };
+    let ids = IndexerQuery {
+        by: SearchBy::Ids,
+        imdb: words.imdb.filter(|_| takes.imdb),
+        tmdb: if takes.tmdb { words.tmdb } else { 0 },
+        tvdb: words.tvdb.filter(|_| takes.tvdb),
+        ..words.clone()
+    };
+    let time = source.preferences().timeout_seconds.unwrap_or(18);
+    let until = deadline.min(Instant::now() + Duration::from_secs(time.into()));
+    if ids.imdb.is_none() && ids.tmdb == 0 && ids.tvdb.is_none() {
+        return pages(source, words, until).await;
+    }
+    let (ids, words) = if source.manager().is_some() {
+        join(pages(source, ids, until), pages(source, words, until)).await
+    } else {
+        // A direct feed's account counts its queries: one after the other, the numbers first, and
+        // the automatic search asks by words only where the numbers found nothing.
+        let first = pages(source, ids, until).await;
+        if asked == Asked::Automatic && !first.offers.is_empty() {
+            return first;
+        }
+        (first, pages(source, words, until).await)
+    };
+    ids.with(words)
+}
+
+/// Every release of one query, page after page. What came before a failure is kept.
+async fn pages(source: &Arc<dyn IndexerSource>, mut q: IndexerQuery, until: Instant) -> Read {
+    let mut read = Read::default();
+    let mut seen = HashSet::new();
+    for _ in 0..PAGES {
+        let page = match timeout_at(until, source.search(&q)).await {
+            Ok(Ok(page)) => page,
+            other => {
+                let error = other.ok().and_then(Result::err);
+                read.failure = Some(error.as_ref().map_or("Timed out", failure));
+                read.more = !read.offers.is_empty();
+                return read;
+            }
+        };
+        let (known, sent) = (
+            seen.len(),
+            page.offers.len() + page.malformed + page.omitted,
+        );
+        for offer in page.offers {
+            if seen.insert(offer.item_key.clone()) {
+                read.offers.push(offer);
+            }
+        }
+        // An indexer that does not know pages sends the same one again.
+        if page.has_more != Some(true) || seen.len() == known {
+            read.more |= page.omitted > 0;
+            return read;
+        }
+        q.offset += sent;
+    }
+    read.more = true;
+    read
+}
+
+/// The candidates best first (`singularr_core::decision::prefer`). The title of a release name is
+/// settled first across the sources that offer it (`singularr_core::decision::settle`).
+pub(super) fn order(result: &mut Results) {
     decision::settle(result.offers.iter_mut().map(|f| &mut f.candidate));
     result
         .offers
@@ -684,39 +786,6 @@ pub(crate) fn judge_again(result: &mut Results, judge: &Judge<'_>) {
         }
     }
     order(result);
-}
-
-/// A direct source may ignore the requested page size. Apply both live
-/// budgets only after the final refusal ordering. Collected releases have
-/// their own budget and do not go through this step.
-pub(crate) fn limit_live(result: &mut Results) {
-    trim(result, OVERALL, true);
-}
-
-fn trim(result: &mut Results, limit: usize, live: bool) {
-    let mut kept = 0;
-    let mut direct = std::collections::HashMap::new();
-    result.offers.retain(|offer| {
-        let mut within_source = || {
-            let count = direct
-                .entry((offer.connector.clone(), offer.indexer))
-                .or_insert(0);
-            *count += 1;
-            *count <= PER_SOURCE
-        };
-        if kept < limit && (!live || within_source()) {
-            kept += 1;
-            return true;
-        }
-        if let Some(s) = result
-            .sources
-            .iter_mut()
-            .find(|s| s.connector == offer.connector && s.indexer == Some(offer.indexer))
-        {
-            s.omitted += 1;
-        }
-        false
-    });
 }
 
 /// One offer as a candidate: the same for a live source and for the collected releases.
@@ -760,6 +829,7 @@ mod tests {
     use super::*;
     use crate::policy::ActivePolicy;
     use singularr_core::edition::EditionList;
+    use singularr_sdk::indexers::SearchIds;
 
     fn offer(name: &str) -> IndexerOffer {
         IndexerOffer {
@@ -791,6 +861,23 @@ mod tests {
 
     struct Feed(&'static str, usize);
 
+    fn indexer(id: i64, name: String) -> singularr_sdk::indexers::Indexer {
+        singularr_sdk::indexers::Indexer {
+            id,
+            name,
+            protocol: None,
+            enabled: true,
+            profile_known: true,
+            movies: Some(true),
+            shows: None,
+            episodes: None,
+            unavailable_until: None,
+            interactive: Some(true),
+            automatic: None,
+            takes: SearchShape::default(),
+        }
+    }
+
     #[singularr_sdk::async_trait]
     impl IndexerSource for Feed {
         fn id(&self) -> &str {
@@ -807,28 +894,21 @@ mod tests {
             use singularr_sdk::indexers::{Indexer, IndexerInventory};
             let yes = Some(true);
             let no = Some(false);
-            let indexer = |id, movies, interactive, automatic| Indexer {
-                id,
-                name: format!("{}-{id}", self.0),
-                protocol: None,
-                enabled: true,
-                profile_known: true,
+            let set = |id, movies, interactive, automatic| Indexer {
                 movies,
-                shows: None,
-                episodes: None,
-                unavailable_until: None,
                 interactive,
                 automatic,
+                ..indexer(id, format!("{}-{id}", self.0))
             };
             let indexers = if self.manager().is_some() {
                 vec![
-                    indexer(1, None, yes, yes),
-                    indexer(2, no, yes, yes),
-                    indexer(3, yes, None, None),
-                    indexer(4, yes, no, no),
+                    set(1, None, yes, yes),
+                    set(2, no, yes, yes),
+                    set(3, yes, None, None),
+                    set(4, yes, no, no),
                 ]
             } else {
-                vec![indexer(1, yes, yes, None)]
+                vec![set(1, yes, yes, None)]
             };
             Ok(IndexerInventory {
                 connector_id: self.0.into(),
@@ -843,10 +923,11 @@ mod tests {
             q: &IndexerQuery,
         ) -> Result<singularr_sdk::indexers::IndexerPage, EngineError> {
             assert!(self.manager().is_none(), "ineligible indexer was queried");
-            assert_eq!(q.limit, PER_SOURCE);
+            assert_eq!((q.limit, q.offset, q.by), (PAGE, 0, SearchBy::Words));
             let offers = (0..self.1)
-                .map(|i| {
-                    if i == 89 {
+                .map(|i| IndexerOffer {
+                    item_key: format!("{i}"),
+                    ..if i == 89 {
                         offer("North.Road.2020.1080p.BluRay.x265-GRP")
                     } else {
                         offer(&format!(
@@ -858,14 +939,13 @@ mod tests {
                 .collect();
             Ok(singularr_sdk::indexers::IndexerPage {
                 offers,
-                omitted: 2,
                 ..Default::default()
             })
         }
     }
 
     #[tokio::test]
-    async fn live_limits_follow_scoring_and_keep_unknown_eligibility_separate() {
+    async fn a_search_lists_every_release_and_keeps_unknown_eligibility_separate() {
         let active = ActivePolicy::builtin();
         let judge = Judge {
             wanted: &wanted(),
@@ -876,17 +956,15 @@ mod tests {
             holding: &Holding::Nothing,
         };
         let feed: Arc<dyn IndexerSource> = Arc::new(Feed("feed-a", 90));
-        let mut one = lookup(
+        let one = lookup(
             std::slice::from_ref(&feed),
             &judge,
             Asked::Interactive,
             false,
         )
         .await;
-        limit_live(&mut one);
-        assert_eq!(one.offers.len(), 50);
-        assert_eq!(one.sources[0].returned, 92);
-        assert_eq!(one.sources[0].omitted, 42);
+        assert_eq!(one.offers.len(), 90);
+        assert_eq!((one.sources[0].returned, one.sources[0].more), (90, false));
         assert!(one.offers[0].candidate.accepted);
         let sources: Vec<Arc<dyn IndexerSource>> = vec![
             Arc::new(Feed(PROWLARR, 0)),
@@ -904,8 +982,7 @@ mod tests {
         .await;
         assert_eq!(one.sources[3].status, NOT_AUTOMATIC);
         for asked in [Asked::Interactive, Asked::Automatic] {
-            let mut both = lookup(&sources, &judge, asked, false).await;
-            limit_live(&mut both);
+            let both = lookup(&sources, &judge, asked, false).await;
             assert_eq!(both.sources[0].status, "Unverified");
             assert_eq!(both.sources[1].status, "Unsupported");
             assert_eq!(both.sources[2].status, "Unverified");
@@ -917,23 +994,311 @@ mod tests {
                     NOT_AUTOMATIC
                 }
             );
-            assert_eq!(both.offers.len(), 60);
+            assert_eq!(both.offers.len(), 133);
             assert!(both.offers[0].candidate.accepted);
-            assert_eq!(both.sources.iter().map(|s| s.omitted).sum::<usize>(), 77);
             for source in &both.sources[4..] {
                 let count = both
                     .offers
                     .iter()
                     .filter(|o| o.connector == source.connector)
                     .count();
-                assert!(count <= PER_SOURCE);
-                assert_eq!(source.returned, count + source.omitted);
+                assert_eq!(source.returned, count);
             }
         }
     }
 
+    /// What an indexer of [`Site`] gives for one way of asking: pages of release keys, and
+    /// whether it fails after them.
+    #[derive(Clone, Default)]
+    struct Ways {
+        words: Vec<Vec<&'static str>>,
+        ids: Vec<Vec<&'static str>>,
+        words_fail: bool,
+        ids_fail: bool,
+        /// It sends its first page whatever page is asked for.
+        repeats: bool,
+    }
+
+    /// Indexers that differ in what they take and how much they have, behind a manager or as a
+    /// direct feed.
+    struct Site {
+        managed: bool,
+        indexers: Vec<(SearchShape, Ways)>,
+        asked: std::sync::Mutex<Vec<IndexerQuery>>,
+    }
+
+    impl Site {
+        fn of(indexers: Vec<(SearchShape, Ways)>) -> Arc<Site> {
+            Arc::new(Site {
+                managed: true,
+                indexers,
+                asked: Default::default(),
+            })
+        }
+
+        async fn find(self: &Arc<Self>) -> Results {
+            self.find_as(Asked::Interactive).await
+        }
+
+        async fn find_as(self: &Arc<Self>, asked: Asked) -> Results {
+            let active = ActivePolicy::builtin();
+            let judge = Judge {
+                wanted: &Wanted {
+                    imdb: Some(77),
+                    ..wanted()
+                },
+                policy: &active.policy,
+                policy_hash: &active.hash,
+                lane: active.policy.lane("movies-hd").unwrap(),
+                editions: EditionList::shipped(),
+                holding: &Holding::Nothing,
+            };
+            let source: Arc<dyn IndexerSource> = self.clone();
+            lookup(&[source], &judge, asked, false).await
+        }
+    }
+
+    #[singularr_sdk::async_trait]
+    impl IndexerSource for Site {
+        fn id(&self) -> &str {
+            PROWLARR
+        }
+
+        fn manager(&self) -> Option<&'static str> {
+            self.managed.then_some(PROWLARR)
+        }
+
+        async fn inventory(
+            &self,
+        ) -> Result<singularr_sdk::indexers::IndexerInventory, EngineError> {
+            Ok(singularr_sdk::indexers::IndexerInventory {
+                connector_id: PROWLARR.into(),
+                profiles_available: true,
+                status_available: true,
+                indexers: (1..)
+                    .zip(&self.indexers)
+                    .map(|(id, (takes, _))| singularr_sdk::indexers::Indexer {
+                        takes: *takes,
+                        ..indexer(id, format!("site-{id}"))
+                    })
+                    .collect(),
+            })
+        }
+
+        async fn search(
+            &self,
+            q: &IndexerQuery,
+        ) -> Result<singularr_sdk::indexers::IndexerPage, EngineError> {
+            self.asked.lock().unwrap().push(q.clone());
+            let ways = &self.indexers[q.indexer as usize - 1].1;
+            let (pages, fails) = match q.by {
+                SearchBy::Words => (&ways.words, ways.words_fail),
+                SearchBy::Ids => (&ways.ids, ways.ids_fail),
+            };
+            // The pages of a site are all of the size it was asked for, but the last.
+            let n = if ways.repeats { 0 } else { q.offset / q.limit };
+            let Some(page) = pages.get(n) else {
+                return if fails {
+                    Err(EngineError::RateLimited { seconds: 60 })
+                } else {
+                    Ok(Default::default())
+                };
+            };
+            Ok(singularr_sdk::indexers::IndexerPage {
+                offers: page
+                    .iter()
+                    .map(|key| IndexerOffer {
+                        item_key: (*key).into(),
+                        ..offer(&format!("North.Road.2020.1080p.BluRay.x265-{key}"))
+                    })
+                    .collect(),
+                has_more: Some(ways.repeats || fails || n + 1 < pages.len()),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn by_page(page: usize) -> SearchShape {
+        SearchShape {
+            page: Some(page),
+            ..SearchShape::default()
+        }
+    }
+
+    /// An indexer that takes these numbers of a movie.
+    fn by_number(imdb: bool, tmdb: bool) -> SearchShape {
+        SearchShape {
+            movie: SearchIds {
+                imdb,
+                tmdb,
+                tvdb: false,
+            },
+            ..by_page(2)
+        }
+    }
+
+    fn keys(r: &Results) -> Vec<&str> {
+        let mut keys: Vec<_> = r.offers.iter().map(|o| o.release.as_str()).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[tokio::test]
+    async fn an_indexer_is_read_to_its_last_page() {
+        let three = Ways {
+            words: vec![vec!["a", "b"], vec!["c", "d"], vec!["e"]],
+            ..Ways::default()
+        };
+        let site = Site::of(vec![(by_page(2), three)]);
+        let found = site.find().await;
+        assert_eq!(keys(&found), ["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            (found.sources[0].returned, found.sources[0].more),
+            (5, false)
+        );
+        let offsets: Vec<_> = site
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|q| q.offset)
+            .collect();
+        assert_eq!(offsets, [0, 2, 4]);
+
+        // One that does not know pages sends the first one again: it ends there.
+        let again = Ways {
+            words: vec![vec!["a", "b"]],
+            repeats: true,
+            ..Ways::default()
+        };
+        let site = Site::of(vec![(by_page(2), again)]);
+        let found = site.find().await;
+        assert_eq!(keys(&found), ["a", "b"]);
+        assert!(!found.sources[0].more);
+        assert_eq!(site.asked.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_indexer_with_more_than_a_search_reads_says_so() {
+        // Two names a page, eleven pages: the last one is not read.
+        const NAMES: [&str; 22] = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+            "r", "s", "t", "u", "v",
+        ];
+        let long = Ways {
+            words: NAMES.chunks(2).map(<[_]>::to_vec).collect(),
+            ..Ways::default()
+        };
+        let found = Site::of(vec![(by_page(2), long)]).find().await;
+        assert_eq!(
+            (found.sources[0].returned, found.sources[0].more),
+            (2 * PAGES, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_indexer_is_asked_by_the_numbers_it_takes_and_by_words() {
+        let ways = Ways {
+            words: vec![vec!["a", "b"]],
+            ids: vec![vec!["b", "c"]],
+            ..Ways::default()
+        };
+        let site = Site::of(vec![
+            (by_number(true, false), ways.clone()),
+            (by_page(2), ways),
+        ]);
+        let found = site.find().await;
+        // A release both ways found is there once.
+        assert_eq!(found.sources[0].returned, 3);
+        assert_eq!(found.sources[1].returned, 2);
+        let asked = site.asked.lock().unwrap();
+        let ids: Vec<_> = asked.iter().filter(|q| q.by == SearchBy::Ids).collect();
+        // An indexer that gets a number it does not take finds nothing at all.
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            (ids[0].indexer, ids[0].imdb, ids[0].tmdb, ids[0].tvdb),
+            (1, Some(77), 0, None)
+        );
+        assert_eq!(asked.iter().filter(|q| q.by == SearchBy::Words).count(), 2);
+    }
+
+    /// The account of a direct feed counts its queries.
+    #[tokio::test]
+    async fn the_automatic_search_asks_a_direct_feed_by_words_only_where_numbers_find_nothing() {
+        let both = Ways {
+            words: vec![vec!["a"]],
+            ids: vec![vec!["b"]],
+            ..Ways::default()
+        };
+        let unlinked = Ways {
+            ids: Vec::new(),
+            ..both.clone()
+        };
+        for (ways, asked, found, queries) in [
+            (both.clone(), Asked::Interactive, vec!["a", "b"], 2),
+            (both, Asked::Automatic, vec!["b"], 1),
+            (unlinked, Asked::Automatic, vec!["a"], 2),
+        ] {
+            let site = Arc::new(Site {
+                managed: false,
+                indexers: vec![(by_number(true, true), ways)],
+                asked: Default::default(),
+            });
+            assert_eq!(keys(&site.find_as(asked).await), found);
+            assert_eq!(site.asked.lock().unwrap().len(), queries);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_came_before_a_failure_is_listed() {
+        let numbers_fail = Ways {
+            words: vec![vec!["a", "b"]],
+            ids_fail: true,
+            ..Ways::default()
+        };
+        let second_page_fails = Ways {
+            words: vec![vec!["c", "d"]],
+            words_fail: true,
+            ..Ways::default()
+        };
+        let all_fails = Ways {
+            words_fail: true,
+            ..Ways::default()
+        };
+        let found = Site::of(vec![
+            (by_number(true, true), numbers_fail),
+            (by_page(2), second_page_fails),
+            (by_page(2), all_fails),
+        ])
+        .find()
+        .await;
+        assert_eq!(keys(&found), ["a", "b", "c", "d"]);
+        let told: Vec<_> = found
+            .sources
+            .iter()
+            .map(|s| (s.status.as_str(), s.returned, s.more))
+            .collect();
+        assert_eq!(told[0], ("Answered", 2, true));
+        assert_eq!(told[1], ("Answered", 2, true));
+        assert_ne!(told[2].0, "Answered");
+        assert_eq!((told[2].1, told[2].2), (0, false));
+    }
+
+    #[tokio::test]
+    async fn every_indexer_is_asked_however_many_there_are() {
+        let one = Ways {
+            words: vec![vec!["a"]],
+            ..Ways::default()
+        };
+        let site = Site::of(vec![(by_page(100), one); 40]);
+        let found = site.find().await;
+        assert_eq!(found.sources.len(), 40);
+        assert!(found.sources.iter().all(|s| s.status == "Answered"));
+        assert_eq!(found.offers.len(), 40);
+    }
+
     #[test]
-    fn a_qualifying_offer_after_the_display_cut_survives() {
+    fn the_best_of_a_long_list_comes_first() {
         let active = ActivePolicy::builtin();
         let lane = active.policy.lane("movies-hd").unwrap();
         let w = wanted();
@@ -960,14 +1325,13 @@ mod tests {
             ));
         }
         result.report("feed-test", Some(1), "feed".into(), "Answered");
-        rank(&mut result, 60);
+        order(&mut result);
         assert_eq!(
             result.offers[0].candidate.offer.name,
             "North.Road.2020.1080p.BluRay.x265-GRP"
         );
         assert!(result.offers[0].candidate.accepted);
-        assert_eq!(result.offers.len(), 60);
-        assert_eq!(result.sources[0].omitted, 30);
+        assert_eq!(result.offers.len(), 90);
         let profile = Profile {
             lane,
             policy: &active.hash,
@@ -1031,7 +1395,7 @@ mod tests {
         assert!(result.offers[0].candidate.contends());
         // The other source's provider ID confirms the copy of the preferred source, which is
         // then taken.
-        rank(&mut result, 60);
+        order(&mut result);
         let first = &result.offers[0];
         assert_eq!(first.source, "Text");
         assert!(first.candidate.accepted, "{:?}", first.candidate.reasons);
@@ -1100,7 +1464,7 @@ mod tests {
                 &judge,
             ));
         }
-        rank(&mut result, 60);
+        order(&mut result);
         let profile = || Profile {
             lane,
             policy: &active.hash,

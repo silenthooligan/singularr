@@ -194,7 +194,7 @@ pub async fn record_error(
     .map(|_| ())
 }
 
-/// Remove the state of engines outside `keep`, their passes with it. The count is the engines'.
+/// Remove what is recorded of one integration: its state and its passes.
 pub async fn forget_server(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM integration_health WHERE integration = $1")
         .bind(id)
@@ -207,6 +207,21 @@ pub async fn forget_server(conn: &mut PgConnection, id: &str) -> Result<(), sqlx
     Ok(())
 }
 
+/// An integration that answered the owner's test and was never read: up until its first pass says
+/// more. What is recorded already stays.
+pub async fn answered(conn: &mut PgConnection, id: &str, kind: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO engine_state (engine, kind, ok) VALUES ($1, $2, true)
+         ON CONFLICT (engine) DO NOTHING",
+    )
+    .bind(id)
+    .bind(kind)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Remove the state of engines outside `keep`, their passes with it. The count is the engines'.
 pub async fn prune(conn: &mut PgConnection, keep: &[String]) -> Result<u64, sqlx::Error> {
     sqlx::query("DELETE FROM integration_health WHERE NOT (integration = ANY($1))")
         .bind(keep)

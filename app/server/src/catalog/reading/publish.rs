@@ -187,6 +187,17 @@ pub async fn publish(
         touched.extend(take_over(tx.conn(), &library.id, &taken).await?);
     }
 
+    // A library that is Singularr's no more gives its titles up: what Plex lists stays, held
+    // through Plex.
+    let given_up: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT title_id FROM title_server WHERE server = $1 AND NOT (library_id = ANY($2))",
+    )
+    .bind(SINGULARR)
+    .bind(&ids)
+    .fetch_all(tx.conn())
+    .await?;
+    store::hand_to_plex(tx.conn(), &given_up).await?;
+
     // The items' titles. One that stands as it did is only seen again.
     let same = unchanged(tx.conn(), &writes).await?;
     let inventory =

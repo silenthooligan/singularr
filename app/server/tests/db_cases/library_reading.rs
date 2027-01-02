@@ -761,6 +761,114 @@ async fn a_linked_section_hands_its_files_over_and_keeps_the_plays() {
     fx.db.drop_db().await;
 }
 
+/// The titles by TMDB id, with their tags.
+async fn tagged(fx: &Fx) -> Vec<(i64, i64, Vec<String>)> {
+    sqlx::query_as(
+        "SELECT t.id, t.tmdb_id, coalesce(array_agg(g.tag ORDER BY g.tag)
+                                          FILTER (WHERE g.tag IS NOT NULL), '{}')
+         FROM titles t LEFT JOIN title_tags g ON g.title_id = t.id GROUP BY t.id ORDER BY t.tmdb_id",
+    )
+    .fetch_all(fx.pool())
+    .await
+    .unwrap()
+}
+
+/// Nobody follows these two films: the library holds them by their files alone. Plex lists one.
+#[tokio::test]
+async fn an_archived_library_sets_aside_what_its_files_alone_held() {
+    let Some(fx) = two_films("read_archive").await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO title_tags (title_id, tag, set_by) SELECT id, 'keep', 'owner' FROM titles;
+         INSERT INTO engine_state (engine, kind) VALUES ('plex', 'plex');
+         INSERT INTO libraries (id, name, kind, integration, machine_id, section_key, locations)
+         VALUES ('plex-films', 'Films', 'movie', 'plex', 'm1', 'films', '{}');
+         INSERT INTO title_server (server, server_kind, rating_key, library_id, title_id, native_holding)
+         SELECT 'plex', 'plex', '77', 'plex-films', id, false FROM titles WHERE tmdb_id = 4244;",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    let whole = tagged(&fx).await;
+    let files = copies(&fx, "films").await;
+    assert_eq!((whole.len(), files.len()), (2, 2));
+    let app = routes::router(fx.st.clone());
+    let effect = "/api/v1/libraries/films/archive";
+    let (status, _, told) = call(&app, "GET", effect, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+    assert_eq!(
+        (&told["titles"], &told["leaving"], &told["beside"]),
+        (&json!(2), &json!(1), &json!(["plex"])),
+        "{told}"
+    );
+
+    let archive = format!("/api/v1/libraries/films?revision={}", told["revision"]);
+    let (status, _, said) = call(&app, "DELETE", &archive, OWNER, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+    // What Plex lists stays as it is, before and after the folders are read again.
+    for _ in 0..2 {
+        assert_eq!(tagged(&fx).await, whole[1..]);
+        let aside: i64 = sqlx::query_scalar("SELECT count(*) FROM shelved_titles")
+            .fetch_one(fx.pool())
+            .await
+            .unwrap();
+        assert_eq!(aside, 1);
+        read(&fx).await;
+    }
+    assert_eq!(copies(&fx, "films").await, []);
+
+    let revision = told["revision"].as_i64().unwrap() + 1;
+    let (status, _, back) = call(
+        &app,
+        "POST",
+        "/api/v1/libraries/films/restore",
+        OWNER,
+        Some(&json!({"revision": revision}).to_string()),
+    )
+    .await;
+    assert_eq!(
+        (status, &back["titles"]),
+        (StatusCode::OK, &json!(1)),
+        "{back}"
+    );
+    assert_eq!(tagged(&fx).await, whole);
+    read(&fx).await;
+    assert_eq!(tagged(&fx).await, whole);
+    let again: Vec<(Option<i64>, String)> = copies(&fx, "films")
+        .await
+        .into_iter()
+        .map(|c| (c.1, c.2))
+        .collect();
+    let before: Vec<(Option<i64>, String)> = files.into_iter().map(|c| (c.1, c.2)).collect();
+    assert_eq!(again, before);
+    fx.db.drop_db().await;
+}
+
+/// A library that becomes another manager's gives its titles up as well.
+#[tokio::test]
+async fn a_library_singularr_gives_up_leaves_what_plex_lists() {
+    let Some(fx) = two_films("read_give_up").await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO engine_state (engine, kind) VALUES ('plex', 'plex');
+         INSERT INTO libraries (id, name, kind, integration, machine_id, section_key, locations)
+         VALUES ('plex-films', 'Films', 'movie', 'plex', 'm1', 'films', '{}');
+         INSERT INTO title_server (server, server_kind, rating_key, library_id, title_id, native_holding)
+         SELECT 'plex', 'plex', '77', 'plex-films', id, false FROM titles WHERE tmdb_id = 4244;
+         UPDATE defined_libraries SET revision = revision + 1, definition = jsonb_set(jsonb_set(
+             definition, '{choices,mode}', '\"catalog\"'), '{choices,profile}', 'null');",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    let whole = tagged(&fx).await;
+    read(&fx).await;
+    assert_eq!(tagged(&fx).await, whole[1..]);
+    fx.db.drop_db().await;
+}
+
 /// What the readings found that others did: the kind of change and the number of files.
 pub(super) async fn outside(fx: &Fx) -> Vec<(String, i32)> {
     sqlx::query_as("SELECT what, count FROM library_outside_changes ORDER BY id")

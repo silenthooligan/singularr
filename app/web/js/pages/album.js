@@ -121,9 +121,9 @@
         const b = e.target.closest('[data-more]'); if (!b) return;
         MQ.menu(b, [
           a.artistId ? { label: 'Open artist', icon: 'person', href: MQ.link(a.artistId) } : null,
-          { label: 'Refresh metadata', icon: 'refresh', disabled: true, tip: MQ.needTip('server') }, '-',
+          { label: 'Refresh metadata', icon: 'refresh', never: true, disabled: true, tip: MQ.needTip('server') }, '-',
           { label: 'API request', icon: 'api', onClick: () => MQ.toast(html`<span class="mono">GET /api/v1/music/albums/${id}</span>`) }, '-',
-          { label: 'Delete album', icon: 'trash', tone: 'bad', disabled: true, tip: MQ.needTip('server') },
+          { label: 'Delete album', icon: 'trash', tone: 'bad', never: true, disabled: true, tip: MQ.needTip('server') },
         ].filter(Boolean));
       });
     },

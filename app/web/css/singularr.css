@@ -1642,6 +1642,8 @@
   .mq-release-name small, .mq-release-current { display: block; }
   .mq-release-current { color: var(--accent); margin-block-end: var(--s1); }
   .mq-release-chips { flex-wrap: wrap; }
+  .mq-monitored { margin-block: var(--s4); }
+  .mq-monitored > summary { inline-size: fit-content; padding-block: var(--s2); font-weight: 600; cursor: pointer; }
   :is([data-movie-backlog], [data-series-backlog]) { margin-block: var(--s3); padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); }
   :is([data-movie-backlog], [data-series-backlog]) select { inline-size: min(26rem, 45%); }
   :is([data-movie-backlog], [data-series-backlog]) table { table-layout: fixed; width: 100%; border-collapse: collapse; }

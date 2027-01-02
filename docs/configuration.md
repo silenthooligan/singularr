@@ -20,7 +20,7 @@ Start with a single library and a title you know. Keep a [verified backup](backu
 | Task | Singularr | Radarr or Sonarr |
 |---|---|---|
 | Choose a profile | Open **Settings → Libraries** and select **Edit library** or **Use Singularr**. Choose a destination and a default quality profile. | Choose **Edit assignment**, the exact manager and its profile. Review the manager's own cutoff and permissions before sending work. |
-| Find a missing episode | Open **Shows → Wanted**. Open the show and check the season, episode and monitoring state. | Open **Downloads → Wanted** for the manager's list. Check the same episode in the mapped library. |
+| Find a missing episode | Open **Downloads → Wanted**. Open the show and check the season, episode and monitoring state. | Open **Downloads → Wanted**, which lists the manager's titles too. Check the same episode in the mapped library. |
 | Inspect subtitles | Open the file details. Check embedded tracks and separate subtitle files independently. | Check the same details. Missing track information can mean the file has not been inspected. |
 | Understand a rejection | In interactive search open the release details. Check the failed condition, then **Rules → How scoring works**. A high score cannot override a failed requirement. | Compare the manager's verdict with the Singularr score. Changing a local rule does not change the manager's rules. |
 | Find a failed delivery | Open **Requests → Needs attention** and select **Manage**. Follow the attempt into **History**. | Open the receipt under **Requests → Needs attention**. Check the decision in Seerr and the job in the responsible manager before attempting another request. |

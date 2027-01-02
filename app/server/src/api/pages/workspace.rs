@@ -436,7 +436,9 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
             attention: bell.len() as i64,
             queue: queue.iter().filter(|q| q.in_motion()).count() as i64,
             requests_pending: requests::pending(pool).await?,
-            wanted: managers::wanted_total(state, WANTED_WAIT).await,
+            wanted: managers::wanted_total(state, WANTED_WAIT)
+                .await
+                .map(managers::WantedTotal::all),
             moved: Some(super::compared::total(state).await?).filter(|n| *n > 0),
         },
         integrations,

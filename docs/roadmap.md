@@ -95,17 +95,17 @@ The milestone also includes the existing processing, metadata and platform work.
 Singularr takes over each job separately. Run Singularr beside an existing setup and retire one app at
 a time.
 
-| Job | Available in 0.4.5 | Next checks |
+| Job | Available in 0.4.6 | Next checks |
 |---|---|---|
 | Catalog and playback | Libraries, episode files, sessions and play history of Plex, Jellyfin and Emby. Editions with a profile and upgrades of their own. Shows TMDB does not list | A match corrected by hand, more layouts, a real Emby server, notifications on playback |
-| Quality | Profile editor, a profile for one title, format and list weights, release comparison, automatic upgrades within a daily limit | Verify more release names against owner expectations |
+| Quality | Profile editor, a profile for one title, format and list weights, release comparison, automatic upgrades within a daily limit. Profiles taken over from Radarr or Sonarr with their exact points | Verify more release names against owner expectations |
 | Search and download | Search on request, by schedule and as releases appear, through Prowlarr, Jackett or direct indexers, also for several editions of a movie, and import lists. qBittorrent, Transmission, Deluge, SABnzbd and NZBGet. Another release after a failed or refused download | A delay before a download |
 | Import | Checked imports of movies and episodes by copy, hard link, symbolic link or move, from a download client or any folder. Rename, move and delete, each with a way back | Duplicate editions |
 | Requests | Plex sign-in, household rules, HD and 4K destinations, updates by email or on a person's own device, a move from Seerr and optional Seerr | Watchlist checks between sign-ins, help from a second person with reports |
 | Subtitles | From the download, OpenSubtitles.com, Whisper or an AI service, timed to the sound, replaced when better | More providers, files other tools wrote |
-| Cleanup | Rules for watched and unplayed titles, and for stuck, failed and finished torrents | Rules by rating, a collection of what leaves, usenet downloads |
+| Cleanup | Rules for watched and unplayed titles, and for stuck, failed and finished torrents. Rules taken over from Maintainerr and Cleanuparr | Rules by rating, a collection of what leaves, usenet downloads |
 | Processing | Flows on a separate Tdarr server and node, started on import, through a library, on request or from another tool. The step runner, trials, and a track's language confirmed by its speech | Encoders other than NVENC and software, more worker environments |
-| Manager access | Library switching, moving a whole library's monitoring with a way back, limited Radarr folder changes | Expand supported edits with review and verification |
+| Other services | Each can keep its job. A guide for each of the seven to take it over, with a way back. Connected on the page, found on your own network | Change their settings from Singularr |
 
 ## Services
 

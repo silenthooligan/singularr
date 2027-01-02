@@ -11,9 +11,10 @@
   const stageOf = q => (q.attention ? 'attention' : q.import?.expected ? 'waiting' : q.stage);
   const TONE = { searching: 'info', grabbed: 'info', downloading: 'info', importing: 'info', processing: 'proc', seeding: 'ok', completed: 'ok', attention: 'bad', failed: 'bad', unassigned: 'warn',
     examined: 'info', decided: 'info', named: 'info', placing: 'info', placed: 'ok', waiting: 'mute', refused: 'bad', canceled: 'mute', declined: 'mute' };
-  /* No longer in motion: a torrent that seeds, a usenet download its client is done with, a download whose import
-     was refused. */
-  const done = q => ['seeding', 'completed', 'failed', 'refused'].includes(q.stage);
+  /* No longer in motion: what failed or was refused. A download whose import is over is not in the queue: History has
+     it, also while it seeds. */
+  const done = q => ['failed', 'refused'].includes(q.stage);
+  const over = q => ['seeding', 'completed'].includes(q.stage) && !q.attention;
   const epLine = x => (x.episode ? html`<span class="mq-cell-two"><b class="mq-coord">${fmt.ep(x.episode.season, x.episode.number)}</b><small>${x.episode.title || ''}</small></span>` : x.pack ? html`<span class="mq-cell-two"><b style="font-weight:550">Season ${x.pack.season}</b><small>Full season</small></span>` : '');
   const epText = x => (x.episode ? `${fmt.ep(x.episode.season, x.episode.number)} ${x.episode.title || ''}` : x.pack ? `Season ${x.pack.season}` : '');
   /* A removal is about one copy of a download. Keep the normal stage and any import reason intact. */
@@ -430,7 +431,7 @@
     const removeTip = canRemove ? undefined : MQ.needTip('manager', kind, 'remove');
     return MQ.menu(btn, [
       { label: 'Open details', icon: 'panel', onClick: () => queueDrawer(q) }, { label: 'Open title', icon: kind, href: MQ.link(q.title.id) }, '-',
-      { label: 'Pause', icon: 'pause', disabled: true, tip: MQ.needTip('downloads') }, { label: 'Search again', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', kind) },
+      { label: 'Pause', icon: 'pause', never: true, disabled: true, tip: MQ.needTip('downloads') }, { label: 'Search again', icon: 'refresh', never: true, disabled: true, tip: MQ.needTip('manager', kind) },
       q.refusal ? { label: 'Import anyway', icon: 'download', disabled: !canImport, tip: canImport ? undefined : MQ.needTip('manager', kind, 'import'), onClick: () => importAnyway(q) } : null,
       q.refusal && held && !matching ? null : { label: matching ? 'Match files' : 'Import manually', icon: 'folder', disabled: !matching && !!held, tip: matching ? undefined : held || undefined, onClick: () => manualImport(q) }, '-',
       { label: 'Remove', icon: 'x', tone: 'bad', disabled: !canRemove, tip: removeTip, onClick: () => removeDownload(q, false) }, { label: 'Remove and blocklist', icon: 'shield', tone: 'bad', disabled: !canRemove, tip: removeTip, onClick: () => removeDownload(q, true) },
@@ -511,6 +512,11 @@
   let refreshHistory = () => {};
 
   /* ------------------------------------------------------------------ wanted */
+  /* A library by its name; the ID follows only where two share a name. One library alone needs no choice. */
+  const libraryName = (l, all) => (all.some(o => o !== l && o.name === l.name) ? `${l.name} · ${l.id}` : l.name);
+  const libraryChoice = (all, label, attr) => (all.length > 1 ? html`<select class="mq-input" aria-label="${label}"${raw(attr)}>${all.map(l =>
+    html`<option value="${l.id}">${libraryName(l, all)}</option>`)}</select>` : all.length ? html`<span class="muted">${all[0].name}</span>` : '');
+  const profileLink = l => (l.profile ? html`<a class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles', profile: l.profile })}">Quality profile</a>` : 'No quality profile');
   function movieBacklog(host) {
     let generation = 0, timer = null;
     const labels = { unmonitored: 'Monitoring off', missing: 'Missing', unreleased: 'Release pending',
@@ -547,10 +553,8 @@
         const result = await MQ.fetchJson('/acquire/backlog?' + query, { tries: 1 });
         if (seq !== generation || host.hidden) return;
         const current = result.libraries.find(l => l.id === result.library);
-        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Movies managed by Singularr</h2>
-          ${current ? html`<select class="mq-input" aria-label="Singularr movie library">${result.libraries.map(l =>
-            html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}</select>
-            ${current.profile ? html`<a class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles', profile: current.profile })}">${current.profile}</a>` : 'No profile'}` : ''}
+        host.innerHTML = String(html`<div class="mq-toolbar"><h3>Movies</h3>
+          ${current ? html`${libraryChoice(result.libraries, 'Singularr movie library', ' data-b-library')}${profileLink(current)}` : ''}
           <button type="button" class="mq-btn mq-btn--sm" data-repeat>Refresh</button></div>
           ${current ? html`<p>Open a title to review monitoring or search for a cut. A saved choice tracks the movie.</p>
             <details><summary>Check a movie list</summary>
@@ -597,9 +601,11 @@
               output.textContent = 'Cannot check this list. Check the library and enter up to 100 numeric IDs.';
             } finally { submit.disabled = false; }
           };
-          const picker = $('select', host);
-          picker.value = current.id;
-          picker.onchange = () => MQ.hash.set({ backlogLibrary: picker.value, backlogPage: null });
+          const picker = $('[data-b-library]', host);
+          if (picker) {
+            picker.value = current.id;
+            picker.onchange = () => MQ.hash.set({ backlogLibrary: picker.value, backlogPage: null });
+          }
         }
       } catch {
         if (seq === generation) host.innerHTML = String(html`<p>Movie backlog unavailable. Check the library and retry.</p><button type="button" class="mq-btn" data-repeat>Retry</button>`);
@@ -612,7 +618,7 @@
       if (!btn) return;
       if (btn.dataset.bpage) MQ.hash.set({ backlogPage: btn.dataset.bpage });
       if ('repeat' in btn.dataset) {
-        if (!$('select', host) && MQ.hash.get('backlogLibrary')) MQ.hash.set({ backlogPage: null, backlogLibrary: null });
+        if (!$('[data-preview-list]', host) && MQ.hash.get('backlogLibrary')) MQ.hash.set({ backlogPage: null, backlogLibrary: null });
         else load();
       }
     };
@@ -625,7 +631,7 @@
       clearTimeout(timer);
       generation++;
       if (!visible) return;
-      host.textContent = 'Reading movies managed by Singularr…';
+      host.innerHTML = '<div class="mq-loading" role="status">Loading</div>';
       timer = setTimeout(load, 160);
     };
   }
@@ -645,10 +651,8 @@
         const active = r.shows.find(t => t.tmdb === r.show);
         const chosen = r.seasons.find(s => s.number === r.season);
         const title = active && MQ.to('title', { id: 'show-' + active.tmdb, library: r.library }, { at: 'library', season: r.season == null ? null : String(r.season) });
-        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Series managed by Singularr</h2>
-          ${lib ? html`<select class="mq-input" aria-label="Singularr series library" data-s-library>${r.libraries.map(l =>
-            html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}</select>
-            ${lib.profile ? html`<a class="mq-link" href="${MQ.to('rules',null,{tab:'profiles',profile:lib.profile})}">${lib.profile}</a>` : 'No profile'}` : ''}
+        host.innerHTML = String(html`<div class="mq-toolbar"><h3>Shows</h3>
+          ${lib ? html`${libraryChoice(r.libraries, 'Singularr series library', ' data-s-library')}${profileLink(lib)}` : ''}
           <button class="mq-btn mq-btn--sm" data-s-refresh>Refresh</button></div>
           ${!lib ? html`<p>Choose a series library in <a class="mq-link" href="${MQ.to('settings', null, { tab: 'libraries' })}">Settings → Libraries</a> to start monitoring.</p>` : html`
           <div class="mq-toolbar">
@@ -707,7 +711,7 @@
       clearTimeout(timer);
       const seq = ++generation;
       if (!visible) return;
-      host.textContent = 'Reading series managed by Singularr…';
+      host.innerHTML = '<div class="mq-loading" role="status">Loading</div>';
       host.setAttribute('aria-busy', 'true');
       timer = setTimeout(() => load(params, seq), 160);
     }
@@ -786,7 +790,9 @@
          wanted): the shown tab's first, the others after it, so a slow or failed part stays inside its tab with its
          own Retry. The history pages and searches at the server ([`MQ.history`]). The demo reads its sample at once. */
       const live = MQ.live;
-      const data = live ? { queue: [], wanted: [] } : await MQ.data('activity.json');
+      const sample = live ? { queue: [], wanted: [] } : await MQ.data('activity.json');
+      /* The demo's sample holds rows that requests name after their import. */
+      const data = live ? sample : { ...sample, queue: sample.queue.filter(q => !over(q)) };
       /* What the processing services did and are doing: read when the installation has one. */
       const proc = MQ.proc ? await MQ.proc.summary() : null;
       /* Runs are read when their tab opens: the page does not wait for them. */
@@ -804,17 +810,21 @@
         <div class="mq-kindbar" id="kind"></div>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title, release, indexer" aria-label="Filter"></div></div>
         <section data-search-schedule aria-label="Automatic search" hidden></section>
-        <section data-series-backlog aria-label="Singularr series backlog" hidden></section>
-        <section data-movie-backlog aria-label="Singularr movie backlog" hidden></section>
         <div id="view"></div>
+        <details class="mq-monitored" data-monitored hidden><summary>All monitored titles</summary>
+          <section data-movie-backlog aria-label="Singularr movie backlog" hidden></section>
+          <section data-series-backlog aria-label="Singularr series backlog" hidden></section></details>
         <section class="ep-activity" data-viewer-requests aria-label="Viewer requests" hidden></section>
         <section class="ep-activity" data-episode-activity hidden></section></div>`);
       const view = $('#view', root);
       const nativeDesktop = live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches;
-      const hasManagers = MQ.workspace?.integrations?.some(i => ['radarr','sonarr'].includes(i.type) && i.configured !== false);
       const showSchedule = live && MQ.caller?.kind === 'owner' ? MQ.searchSchedule($('[data-search-schedule]', root)) : () => {};
       const showSeries = seriesBacklog($('[data-series-backlog]', root));
       const showMovies = movieBacklog($('[data-movie-backlog]', root));
+      const monitored = $('[data-monitored]', root);
+      /* A link to a library's or a show's monitored titles opens them. */
+      const MONITORED = ['backlogLibrary', 'backlogPage', 'seriesLibrary', 'seriesPage', 'seriesChoice', 'seriesSeason'];
+      let linked = '';
       const receipts = $('[data-viewer-requests]', root);
       const jump = $('[data-jump-requests]', root);
       jump.onclick = () => {
@@ -939,19 +949,20 @@
       const SETS = {
         queue: {
           part: 'queue', rows: data.queue, dflt: 'motion', api: 'GET /api/v1/activity/queue',
-          /* A chip with a fifth entry is shown only while it counts something: the done usenet downloads. */
+          /* A chip with a fifth entry is shown only while it counts something. */
           chips: [['motion', 'Active', q => !done(q)], ['downloading', 'Downloading', q => !q.attention && ['grabbed', 'downloading', 'searching'].includes(q.stage)], ['importing', 'Importing', q => !q.attention && q.stage === 'importing'],
-            ['processing', 'Processing', q => !q.attention && q.stage === 'processing'], ['attention', 'Needs attention', q => !!q.attention, 'bad'], ['seeding', 'Seeding', q => q.stage === 'seeding'],
-            ['completed', 'Completed', q => q.stage === 'completed', '', true], ['failed', 'Failed', q => q.stage === 'failed', 'bad', true]],
+            ['processing', 'Processing', q => !q.attention && q.stage === 'processing'], ['attention', 'Needs attention', q => !!q.attention, 'bad'], ['failed', 'Failed', done, 'bad', true]],
           columns: queueColumns, sort: { key: 'added', dir: 'desc' }, onRow: queueDrawer, search: q => `${q.title.title} ${q.release} ${epText(q)} ${q.indexer} ${q.client} ${q.group}`,
           summary: rows => { const sp = rows.reduce((n, q) => n + (q.speed || 0), 0); return [count(rows.filter(q => !q.attention && q.stage === 'downloading').length, 'downloading', 'downloading'), count(rows.filter(q => q.attention).length, 'needs attention', 'need attention'), sp ? fmt.speed(sp) : '']; },
-          empty: { title: 'Queue is empty' },
+          empty: { title: 'Nothing is downloading', text: html`Finished imports are in <a class="mq-link" href="${MQ.to('activity', null, { tab: 'history', state: 'imported' })}">History</a>` },
         },
         wanted: {
           part: 'wanted', rows: data.wanted, dflt: 'all', api: 'GET /api/v1/activity/wanted',
-          chips: [['all', 'Wanted now', w => !notOut(w)], ['missing', 'Missing', w => w.why === 'missing' && !notOut(w)], ['upgrade', 'Can be upgraded', w => w.why === 'upgrade'], ['later', 'Not released', notOut]],
-          columns: wantedColumns, sort: { key: 'released', dir: 'desc' }, search: w => `${w.title.title} ${epText(w)} ${w.profile}`, pageSize: 50, selectable: true,
-          bulk: k => [{ label: 'Search', icon: 'search', needs: 'manager', kind: k, action: 'search', onClick: MQ.mayAct('manager', k, 'search') ? searchWanted : undefined }, { label: 'Unmonitor', icon: 'eyeoff', needs: 'manager', kind: k }],
+          chips: [['all', 'Wanted now', w => !notOut(w)], ['missing', 'Missing', w => w.why === 'missing' && !notOut(w)], ['upgrade', 'Can be upgraded', w => w.why === 'upgrade', '', true], ['later', 'Not released', notOut]],
+          columns: wantedColumns, sort: { key: 'released', dir: 'desc' }, search: w => `${w.title.title} ${epText(w)} ${w.profile}`, pageSize: 50,
+          /* Rows are picked to have their manager search for them. Singularr's own are searched by their schedule. */
+          selectable: () => data.wanted.some(w => !ownRow(w)),
+          bulk: k => [{ label: 'Search', icon: 'search', gated: true, needs: 'manager', kind: k, action: 'search', onClick: MQ.mayAct('manager', k, 'search') ? searchWanted : undefined }, { label: 'Unmonitor', icon: 'eyeoff', needs: 'manager', kind: k }],
           summary: rows => [count(rows.filter(w => w.why === 'missing' && !notOut(w)).length, 'missing', 'missing'), count(rows.filter(w => w.why === 'upgrade').length, 'can be upgraded', 'can be upgraded'), count(rows.filter(notOut).length, 'not released', 'not released')],
           empty: { title: 'Nothing wanted' },
         },
@@ -976,8 +987,6 @@
           empty: { title: 'Nothing to compare yet' },
         };
       }
-      // The owner's desktop lists what these libraries miss above the managers' entries.
-      if (nativeDesktop) SETS.wanted.elsewhere = /^w-singularr-/;
       if (proc) {
         const P = MQ.proc;
         const problem = r => ['failed', 'refused'].includes(r.state);
@@ -985,8 +994,8 @@
         /* The page opens with the newest runs. The chips count what the server holds, and the rest of a view, or a
            search over every run, is asked of the server when the person wants it. */
         const have = new Map(runs.map(r => [r.id, r]));
-        const STATES = { open: ['open'], stuck: ['stuck'], imported: ['imported'], problem: ['failed', 'refused'], all: [''] };
-        const TEST = { open: P.isOpen, stuck: r => !!r.stuck, imported: r => r.state === 'imported', problem, all: () => true };
+        const STATES = { open: ['open'], stuck: ['stuck'], imported: ['imported', 'placed'], problem: ['failed', 'refused'], all: [''] };
+        const TEST = { open: P.isOpen, stuck: r => !!r.stuck, imported: P.isDone, problem, all: () => true };
         const totals = { open: c.open || 0, stuck: c.stuck || 0, imported: c.imported || 0, problem: (c.failed || 0) + (c.refused || 0), all: c.total || 0 };
         const asked = new Set(); let loading = ''; let unanswered = '';
         const flowsByUse = (proc.flows || []).filter(f => f.runs > 0).sort((a, b) => b.runs - a.runs);
@@ -1024,7 +1033,7 @@
             loading = ''; if (ok) asked.add(key); else unanswered = key;
             draw.pick?.();
           },
-          chips: [['open', 'Open', P.isOpen], ['stuck', 'Stuck', r => !!r.stuck, 'warn'], ['imported', 'Imported', r => r.state === 'imported'], ['problem', 'Failed or refused', problem, 'bad'], ['all', 'All', () => true]],
+          chips: [['open', 'Open', P.isOpen], ['stuck', 'Stuck', r => !!r.stuck, 'warn'], ['imported', 'Completed', P.isDone], ['problem', 'Failed or refused', problem, 'bad'], ['all', 'All', () => true]],
           columns: P.columns, sort: { key: 'at', dir: 'desc' }, pageSize: 50,
           onRow: r => P.drawer(r, { onClose: MQ.table.unmark }),
           search: r => `${r.title.title} ${r.source?.file || ''} ${r.result?.file || ''} ${r.flowLabel || r.flow} ${r.trigger?.label || ''} ${P.word(r)}`,
@@ -1034,7 +1043,7 @@
           head: html`<div class="mq-row mb-3"><a class="mq-link" href="${MQ.to('processing')}">Open Processing</a></div><div class="mq-proc-services">${(proc.services || []).map(s => html`<span>${MQ.stateDot(s.state === 'ok' ? 'available' : s.state === 'warn' ? 'requested' : 'failed', s.name)}<span>${MQ.join([s.version, s.detail], ' · ')}</span>${(s.flows || s.libraries || []).length ? html`<button type="button" class="mq-link" data-worker="${s.id}">${MQ.join([(s.libraries || []).length ? MQ.plural(s.libraries.length, 'library', 'libraries') : '', (s.flows || []).length ? MQ.plural(s.flows.length, 'flow') : ''], ', ')}</button>` : ''}</span>`)}</div>
             <div class="mq-stats mb-5">
               <div class="mq-stat"${raw(c.stuck ? ' data-tone="warn"' : '')}><span class="mq-stat-label">Open</span><span class="mq-stat-value">${fmt.num(c.open || 0)}</span><span class="mq-stat-sub">${MQ.join([c.working ? `${c.working} working` : '', c.waiting ? `${c.waiting} waiting` : '', c.verifying ? `${c.verifying} verifying` : '', c.stuck ? `${c.stuck} stuck` : ''], ', ')}</span></div>
-              <div class="mq-stat"><span class="mq-stat-label">Imported</span><span class="mq-stat-value">${fmt.num(c.imported || 0)}</span><span class="mq-stat-sub">${c.since ? `since ${fmt.date(c.since)}` : ''}</span></div>
+              <div class="mq-stat"><span class="mq-stat-label">Completed</span><span class="mq-stat-value">${fmt.num(c.imported || 0)}</span><span class="mq-stat-sub">${c.since ? `since ${fmt.date(c.since)}` : ''}</span></div>
               <div class="mq-stat"><span class="mq-stat-label">Saved</span><span class="mq-stat-value">${fmt.size(c.savedBytes || 0)}</span><span class="mq-stat-sub"></span></div>
               <div class="mq-stat"${raw((c.failed || 0) + (c.refused || 0) ? ' data-tone="bad"' : '')}><span class="mq-stat-label">Failed or refused</span><span class="mq-stat-value">${fmt.num((c.failed || 0) + (c.refused || 0))}</span><span class="mq-stat-sub">${MQ.join([c.failed ? `${c.failed} failed` : '', c.refused ? `${c.refused} refused` : ''], ', ')}</span></div>
               ${flowsByUse.slice(0, 2).map(f => html`<div class="mq-stat"><span class="mq-stat-label">${f.label || f.id}</span><span class="mq-stat-value">${fmt.num(f.runs || 0)}<small>runs</small></span><span class="mq-stat-sub">${MQ.join([f.savedPercent != null ? `${Math.abs(Math.round(f.savedPercent))}% ${f.savedPercent >= 0 ? 'smaller' : 'larger'}` : '', f.medianSeconds != null ? `about ${P.span(f.medianSeconds)} each` : ''], ', ')}</span></div>`)}
@@ -1051,7 +1060,7 @@
       const countTabs = () => {
         if (!tabsCtl) return;
         if (SETS.queue.state === 'ready') tabsCtl.setCount('queue', data.queue.filter(q => !done(q)).length, data.queue.some(q => q.attention) ? 'bad' : '');
-        if (SETS.wanted.state === 'ready' && !nativeDesktop) tabsCtl.setCount('wanted', data.wanted.filter(w => !notOut(w)).length);
+        if (SETS.wanted.state === 'ready') tabsCtl.setCount('wanted', data.wanted.filter(w => !notOut(w)).length);
       };
       currentDownload = q => data.queue.find(row => row.id === q.id && downloadKey(row) === downloadKey(q));
       function repaintQueue() {
@@ -1078,7 +1087,6 @@
             const answer = await MQ.fetchJson(`/activity/${set.part}`);
             let rows = answer?.[set.part];
             if (!Array.isArray(rows)) throw Object.assign(new Error('Incomplete answer'), { kind: 'parse', url: `/api/v1/activity/${set.part}` });
-            if (set.elsewhere) rows = rows.filter(r => !set.elsewhere.test(r.id));
             set.take?.(answer);
             // An import can start a reread before a simultaneous removal finishes.
             // Its older answer cannot restore a confirmed row or clear a pending one.
@@ -1133,20 +1141,18 @@
         const backlog = nativeDesktop && tab === 'wanted';
         showSchedule(tab === 'wanted' ? kind : null);
         const showBacklogs = () => {
-          showMovies(backlog && kind !== 'show');
-          showSeries(backlog && kind !== 'movie');
+          const now = backlog ? MONITORED.map(k => MQ.hash.get(k) || '').join('|') : '';
+          if (now !== linked && now.replaceAll('|', '')) monitored.open = true;
+          linked = now;
+          monitored.hidden = !backlog;
+          showMovies(backlog && monitored.open && kind !== 'show');
+          showSeries(backlog && monitored.open && kind !== 'movie');
         };
+        monitored.ontoggle = showBacklogs;
         showBacklogs();
-        view.hidden = backlog && !hasManagers;
         const apart = ['storage', 'history', 'import'].includes(tab);
         q.parentElement.hidden = apart;
         $('#kind', root).hidden = apart;
-        if (view.hidden) {
-          draw.tables = null; draw.kind = kind;
-          draw.pick = () => { syncSearch(); showBacklogs(); };
-          kinds(kind);
-          return;
-        }
         const storage = tab === 'storage';
         if (storage) {
           draw.tables = null; draw.pick = null; draw.kind = kind;
@@ -1169,7 +1175,7 @@
         /* A part not read yet is asked for now; while it is on its way, or when it failed, the tab says so. */
         if (set.part && set.state !== 'ready') {
           draw.tables = null; draw.pick = null; draw.kind = kind;
-          if (nativeDesktop && tab === 'wanted') {
+          if (backlog) {
             kinds(kind);
             draw.pick = () => { syncSearch(); showBacklogs(); };
           }
@@ -1185,6 +1191,7 @@
         view.innerHTML = String(html`${set.head || ''}<div class="mq-toolbar"><span id="chips" class="mq-row" style="gap:6px"></span><button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" id="clear" hidden>${icon('x', 'mq-icon--sm')}Clear filters</button></div><div id="tables"></div><div class="mq-more" id="more" hidden></div>`);
         if (set.open && !set.opened) { set.opened = true; set.open().then(() => draw.pick?.()); }
         const tables = {};
+        const selectable = typeof set.selectable === 'function' ? set.selectable() : set.selectable;
         for (const [k, label] of KINDS) {
           if (kind !== 'all' && kind !== k) continue;
           /* One kind alone is one long list, drawn as it scrolls; a list whose rows are picked (Wanted) keeps its pages,
@@ -1194,8 +1201,8 @@
             transitionId: tab === 'queue' ? downloadKey : undefined,
             title: html`<span class="mq-kind-icon">${icon(k)}</span>${label}`,
             extra: html`<span class="mq-kind-meta" data-meta></span>${kind === 'all' ? html`<a class="mq-link mq-kind-only" href="#kind=${k}" data-only="${k}">View all</a>` : ''}`,
-            pageSize: kind === 'all' ? SHARED_ROWS : set.pageSize ?? 0, virtual: kind !== 'all' && !set.selectable,
-            onRow: set.onRow, selectable: set.selectable, bulk: typeof set.bulk === 'function' ? set.bulk(k) : set.bulk, sticky: 'tabs', api: set.api, empty: set.empty,
+            pageSize: kind === 'all' ? SHARED_ROWS : set.pageSize ?? 0, virtual: kind !== 'all' && !selectable,
+            onRow: set.onRow, selectable, bulk: typeof set.bulk === 'function' ? set.bulk(k) : set.bulk, sticky: 'tabs', api: set.api, empty: set.empty,
           });
           tables[k].el.classList.add('mq-kind');
           tables[k].el.dataset.kind = k;
@@ -1207,7 +1214,7 @@
           const base = set.rows.filter(r => !words.length || words.every(w => set.search(r).toLowerCase().includes(w)));
           const by = k => base.filter(r => r.kind === k);
           /* The kind switch and the chips, with counts for the current search. */
-          kinds(kind, nativeDesktop && tab === 'wanted' ? undefined : k => (k === 'all' ? base : by(k)).filter(chip[2]).length);
+          kinds(kind, k => (k === 'all' ? base : by(k)).filter(chip[2]).length);
           const inKind = kind === 'all' ? base : by(kind);
           /* A set that knows the server's totals shows them, as long as nothing narrows the view to what is loaded. */
           const whole = set.counts && !words.length && kind === 'all';

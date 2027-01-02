@@ -72,13 +72,15 @@ async fn movie_browse_pages_filters_counts_and_selection() {
     assert_eq!(first["libraryBytes"], 52);
     assert_eq!(
         first["views"],
-        json!({"all":4,"missing":1,"below":1,"recent":1,"unreleased":0,"monitored":1,"wanted":1,"unmonitored":1,"editions":1,"check":0})
+        json!({"all":4,"missing":1,"below":1,"recent":1,"unreleased":0,"monitored":1,"wanted":0,"unmonitored":1,"editions":1,"check":0})
     );
     assert_eq!(rows(&first), ["local-movie-2"]);
     let watching = get_ok(&app, &query("view=monitored")).await;
     assert_eq!(rows(&watching), ["local-movie-1"]);
-    let wanted = get_ok(&app, &query("view=wanted")).await;
-    assert_eq!(rows(&wanted), ["local-movie-1"]);
+    // Its file could score higher, and it is here: not wanted.
+    assert!(rows(&get_ok(&app, &query("view=wanted")).await).is_empty());
+    let better = get_ok(&app, &query("view=below")).await;
+    assert_eq!(rows(&better), ["local-movie-1"]);
     assert!(first.get("ids").is_none());
     let second = get_ok(&app, &query("size=1&page=2&select=ids")).await;
     assert_eq!(rows(&second), ["local-movie-1"]);

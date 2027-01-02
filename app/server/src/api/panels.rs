@@ -944,6 +944,7 @@ fn job_words(pass: &str, of: &str) -> (String, String) {
             format!("{of} processing runs"),
             "Status, runs, files and events",
         ),
+        "check" => (format!("{of} check"), "Whether it answers, and its version"),
         "processing-rules" => ("Processing rules".to_string(), "New imports and rule sends"),
         "sessions" => (
             format!("{of} sessions"),
@@ -959,6 +960,10 @@ fn job_words(pass: &str, of: &str) -> (String, String) {
             "Home videos and other videos",
         ),
         "movie-folders" => ("Movie folder scan".to_string(), "Files no manager tracks"),
+        "library-files" => (
+            "Library folder scan".to_string(),
+            "Movie and show files, and what each one holds",
+        ),
         "locations" => (
             "Location database".to_string(),
             "DB-IP City Lite, monthly while the download is on",

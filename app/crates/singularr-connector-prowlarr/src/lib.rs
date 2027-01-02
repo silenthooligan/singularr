@@ -5,7 +5,7 @@ mod search;
 use serde::Deserialize;
 use singularr_sdk::http::{Calls, HttpProfile, QueryEndpoint};
 use singularr_sdk::indexers::{
-    Indexer, IndexerInventory, IndexerPage, IndexerQuery, IndexerSource,
+    Indexer, IndexerInventory, IndexerPage, IndexerQuery, IndexerSource, SearchIds, SearchShape,
 };
 use singularr_sdk::kinds::EngineError;
 use singularr_sdk::manifest::{CountWords, Group, Kind, Manifest, Maturity, SecretSpec};
@@ -65,8 +65,8 @@ pub fn calls() -> Calls {
         .get_only(
             SEARCH,
             "type",
-            &["search"],
-            &["query", "indexerIds", "limit", "categories"],
+            &["search", "movie", "tvsearch"],
+            &["query", "indexerIds", "limit", "offset", "categories"],
         )
 }
 
@@ -140,6 +140,17 @@ struct Resource {
 struct Capabilities {
     movie_search_params: Option<Vec<String>>,
     tv_search_params: Option<Vec<String>>,
+    limits_max: Option<i64>,
+}
+
+/// The numbers a search mode takes: `imdbId`, `tmdbId`, `tvdbId` in Prowlarr's words.
+fn numbers(params: Option<&Vec<String>>) -> SearchIds {
+    let has = |name: &str| params.is_some_and(|p| p.iter().any(|s| s.eq_ignore_ascii_case(name)));
+    SearchIds {
+        imdb: has("imdbId"),
+        tmdb: has("tmdbId"),
+        tvdb: has("tvdbId"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -259,6 +270,14 @@ impl IndexerSource for Prowlarr {
                     unavailable_until,
                     interactive: flag(profile.and_then(|p| p.enable_interactive_search)),
                     automatic: flag(profile.and_then(|p| p.enable_automatic_search)),
+                    takes: SearchShape {
+                        movie: numbers(movie),
+                        episode: numbers(tv),
+                        page: caps
+                            .and_then(|c| c.limits_max)
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|n| *n > 0),
+                    },
                 }
             })
             .collect();

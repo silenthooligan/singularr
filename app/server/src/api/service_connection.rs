@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use singularr_sdk::ai::{AI_NAME, AiError};
 use singularr_sdk::kinds::{EngineError, EngineInfo};
+use singularr_sdk::manifest::Kind;
 use singularr_sdk::metadata::{TMDB, TVDB};
 use singularr_sdk::subtitles::{Allowance, OPENSUBTITLES, OPENSUBTITLES_NAME, SubtitleError};
 use singularr_sdk::whisper::{WHISPER, WHISPER_NAME, WhisperError};
@@ -696,6 +697,16 @@ async fn write(
         if let Some((Some(allowance), _)) = &tested {
             schedule::allowance(tx.conn(), allowance).await?;
         }
+    }
+    if !connects {
+        crate::engines::store::forget_server(tx.conn(), id).await?;
+    } else if config.sync.enabled
+        && let Some(kind) = services::integration(id)
+        && !matches!(kind.manifest().kinds, [Kind::Indexer])
+    {
+        // It has just answered. An indexer manager has no pass of its own: what is read through
+        // it speaks for it.
+        crate::engines::store::answered(tx.conn(), id, kind.as_str()).await?;
     }
     let all = services::revision(&mut *tx.conn()).await?;
     tx.append_one(event(
