@@ -237,7 +237,7 @@ pub fn attention(
 
 /// Since when each integration has been down: its last sync after its last success.
 pub async fn down_since(state: &AppState) -> AppResult<Vec<(String, Option<DateTime<Utc>>)>> {
-    Ok(engine_store::list(&state.pool)
+    Ok(crate::engines::service::states(&state.pool)
         .await?
         .into_iter()
         .filter(|r| !r.ok)
@@ -293,6 +293,14 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
     // instance file, or what was saved in the interface.
     let w = &state.config.workspace;
     let settings = &state.settings;
+    let requests_by = if requests::taken_here(pool).await? {
+        Some(crate::core::model::SINGULARR.to_string())
+    } else {
+        integrations
+            .iter()
+            .find(|i| i.kind == "seerr")
+            .map(|i| i.id.clone())
+    };
     Ok(Workspace {
         name: settings
             .text("general.name")
@@ -431,6 +439,7 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                 .unwrap_or_else(|| w.portal.clone()),
             url,
         }),
+        requests_by,
         sign_out: settings.text("general.signOutUrl"),
         attention: bell.into_iter().take(BELL).collect(),
         profiles: profiles(&state.policy.current().policy, &state.config),

@@ -233,7 +233,39 @@ impl RequestRuleset {
     }
 }
 
+/// Who may ask for a 4K copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FourKReach {
+    Everyone,
+    /// Only a group or a person with rules of their own.
+    Some,
+    Nobody,
+}
+
+impl RequestRuleset {
+    fn offers_4k(&self) -> bool {
+        [self.movies_4k, self.seasons_4k, self.episodes_4k]
+            .into_iter()
+            .flatten()
+            .any(|a| a != RequestAction::Deny)
+    }
+}
+
 impl RequestPolicy {
+    /// Who may ask for 4K. A choice nobody made denies it.
+    pub fn four_k(&self) -> FourKReach {
+        if self.defaults.offers_4k() {
+            return FourKReach::Everyone;
+        }
+        let some = self.groups.iter().any(|g| g.rules.offers_4k())
+            || self.viewers.iter().any(|v| v.rules.offers_4k());
+        if some {
+            FourKReach::Some
+        } else {
+            FourKReach::Nobody
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.groups.len() > 100 || self.viewers.len() > 10_000 {
             return Err("A policy supports up to 100 groups and 10,000 viewer settings.");
@@ -585,6 +617,26 @@ mod tests {
         let d = p.decide(&s).unwrap();
         assert_eq!(d.verdict, RequestVerdict::Review);
         assert_eq!(d.kept_seasons, [1]);
+    }
+
+    #[test]
+    fn who_may_ask_for_4k_counts_everyone_then_people_with_their_own_rules() {
+        let mut p = policy();
+        p.defaults.movies = Some(RequestAction::Automatic);
+        assert_eq!(p.four_k(), FourKReach::Nobody);
+        p.defaults.movies_4k = Some(RequestAction::Deny);
+        assert_eq!(p.four_k(), FourKReach::Nobody);
+        p.viewers.push(ViewerRules {
+            plex_account_id: "77".into(),
+            group_id: None,
+            rules: RequestRuleset {
+                movies_4k: Some(RequestAction::Automatic),
+                ..Default::default()
+            },
+        });
+        assert_eq!(p.four_k(), FourKReach::Some);
+        p.defaults.episodes_4k = Some(RequestAction::Review);
+        assert_eq!(p.four_k(), FourKReach::Everyone);
     }
 
     #[test]

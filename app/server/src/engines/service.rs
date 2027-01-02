@@ -28,6 +28,7 @@ use crate::policy::{ActivePolicy, first_lane_of_arr};
 use crate::releases::service::{differences, reading_of};
 use serde_json::json;
 use singularr_connector_servers::{self as servers, LibraryServer};
+use singularr_sdk::upkeep::Upkeep;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -42,6 +43,16 @@ pub struct EngineSlot {
     pub kind: String,
     pub library: Option<String>,
     pub configured: bool,
+}
+
+/// The connector of a type that does one of Singularr's own jobs beside it.
+fn upkeep(kind: IntegrationType) -> Option<&'static singularr_connector_upkeep::Registration> {
+    match kind {
+        IntegrationType::Bazarr => Some(&singularr_connector_upkeep::BAZARR),
+        IntegrationType::Maintainerr => Some(&singularr_connector_upkeep::MAINTAINERR),
+        IntegrationType::Cleanuparr => Some(&singularr_connector_upkeep::CLEANUPARR),
+        _ => None,
+    }
 }
 
 /// True for the kinds of engine that are arrs.
@@ -77,6 +88,8 @@ pub struct EngineSet {
     pub indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>>,
     /// Where missing subtitles are looked for and made, when either is set.
     pub subtitles: Option<crate::subtitles::Subtitles>,
+    /// The services that do one of Singularr's own jobs beside it. They are read, never changed.
+    pub upkeeps: Vec<Arc<dyn Upkeep>>,
     /// The way out they all take. A service is tried over it before it is saved.
     pub(crate) out: Option<Outbound>,
     pub slots: Vec<EngineSlot>,
@@ -299,6 +312,11 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
             allow.allow_integration(&i.id, url, calls())?;
         }
     }
+    for i in config.integrations.iter().filter(|i| i.configured()) {
+        if let (Some(service), Some(url)) = (upkeep(i.kind), &i.url) {
+            allow.allow_integration(&i.id, url, service.calls())?;
+        }
+    }
     for site in config.seerr.iter().filter(|s| s.configured()) {
         allow.allow_integration(&site.id, &site.url, (seerr::REGISTRATION.calls)())?;
     }
@@ -497,6 +515,26 @@ impl EngineSet {
                 });
             }
         }
+        let mut upkeeps: Vec<Arc<dyn Upkeep>> = Vec::new();
+        for i in &config.integrations {
+            let Some(service) = upkeep(i.kind) else {
+                continue;
+            };
+            let configured = i.configured();
+            slots.push(EngineSlot {
+                id: i.id.clone(),
+                kind: i.kind.as_str().to_owned(),
+                library: None,
+                configured,
+            });
+            if let Some(base) = i.url.clone().filter(|_| configured) {
+                let (out, id, key) = (out.clone(), i.id.clone(), i.secret.clone());
+                upkeeps.push(service.connect(i.id.clone(), move |path| match &key {
+                    Some(key) => out.api_key_endpoint(&id, &base, path, key),
+                    None => out.feed_endpoint(format!("{base}{path}"), None),
+                }));
+            }
+        }
         let mut set = EngineSet::new(arrs, download_clients, slots)
             .with_request_sites(request_sites)
             .with_processors(processors);
@@ -516,6 +554,7 @@ impl EngineSet {
         set.play_history = play_history;
         set.feeds = super::feeds::Sources::beside(indexers.clone());
         set.indexers = indexers;
+        set.upkeeps = upkeeps;
         set.subtitles = crate::subtitles::Subtitles::connect(config, out);
         set.out = Some(out.clone());
         set.sealer = super::feeds::Sealer::of(config);
@@ -542,6 +581,7 @@ impl EngineSet {
             processors: Vec::new(),
             play_history: None,
             indexers: Vec::new(),
+            upkeeps: Vec::new(),
             subtitles: None,
             out: None,
             feeds: Default::default(),
@@ -569,6 +609,11 @@ impl EngineSet {
     pub fn with_processors(mut self, processors: Vec<Arc<dyn Processor>>) -> EngineSet {
         self.processors = processors;
         self
+    }
+
+    /// The service beside Singularr of an integration, when it is configured.
+    pub fn upkeep(&self, id: &str) -> Option<&Arc<dyn Upkeep>> {
+        self.upkeeps.iter().find(|u| u.id() == id)
     }
 
     /// The processing service of an integration, when it is configured.
@@ -787,9 +832,21 @@ pub fn pass_result(outcome: &Result<PassOk, String>) -> Result<String, String> {
     outcome.as_ref().map(PassOk::summary).map_err(Clone::clone)
 }
 
+/// Every integration's recorded state: what its passes left and, for an indexer manager, what the
+/// reads of its indexers say (`feeds::manager_states`). A row of its own comes first.
+pub async fn states(pool: &PgPool) -> Result<Vec<store::EngineStateRow>, sqlx::Error> {
+    let mut rows = store::list(pool).await?;
+    for row in super::feeds::manager_states(pool).await? {
+        if !rows.iter().any(|r| r.engine == row.engine) {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
 /// Every engine in the configuration with its recorded state.
 pub async fn statuses(pool: &PgPool, set: &EngineSet) -> AppResult<Vec<EngineStatus>> {
-    let rows = store::list(pool).await?;
+    let rows = states(pool).await?;
     Ok(set
         .slots
         .iter()
@@ -849,7 +906,7 @@ pub async fn integrations(
     access: &AccessBook,
 ) -> AppResult<Vec<IntegrationView>> {
     refresh_panel_access(pool, config, access).await?;
-    let rows = store::list(pool).await?;
+    let rows = states(pool).await?;
     Ok(config
         .integrations
         .iter()
@@ -1227,6 +1284,7 @@ mod tests {
                         (Method::Post, "/api/v3/command"),
                         (Method::Post, "/api/v3/command"),
                         (Method::Post, "/api/v3/command"), // title-scoped rescan after placement
+                        (Method::Put, "/api/v3/indexer/bulk"), // its own searching, off and on
                         (Method::Delete, "/api/v3/queue/{id}"),
                         (Method::Post, "/api/v3/rootfolder"),
                         (Method::Put, "/api/v3/movie/{id}"),
@@ -1240,6 +1298,7 @@ mod tests {
                 assert!(!rule.access.allows("manage-folders"));
                 assert!(!rule.access.allows("delete-file"));
                 assert!(!rule.access.allows("mark-failed"));
+                assert!(!rule.access.allows("pause-search"));
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
             } else if rule.label == "qbittorrent" {
                 // qBittorrent adds a release, deletes its grab's mark and removes a download,
@@ -1538,6 +1597,25 @@ mod tests {
             "Unauthorized"
         );
         assert_eq!(down_reason(Some("connection refused")), "Last call failed");
+        // An indexer manager, by the reads of its indexers (`feeds::manager_states`).
+        let read = |lately: i64| store::EngineStateRow {
+            kind: "indexers".to_string(),
+            library_id: None,
+            ok: lately > 0,
+            counts: serde_json::json!({ "indexersRead": lately }),
+            last_error: (lately == 0).then(|| "no indexer was read through it lately".to_string()),
+            ..row(true)
+        };
+        let manager = |lately| {
+            let v = view("radarr", Some(&read(lately)));
+            (v.state, v.detail)
+        };
+        assert_eq!(
+            manager(9),
+            ("ok".to_string(), "9 indexers read".to_string())
+        );
+        assert_eq!(manager(1), ("ok".to_string(), "1 indexer read".to_string()));
+        assert_eq!(manager(0).0, "down");
         assert_eq!(down_reason(None), "Last call failed");
         let json = serde_json::to_value(&up).unwrap();
         assert_eq!(json["type"], "radarr");
@@ -2255,7 +2333,9 @@ mod tests {
                         let edits: Vec<_> = rule
                             .acts
                             .iter()
-                            .filter(|a| a.method == Method::Put)
+                            .filter(|a| {
+                                a.method == Method::Put && a.path.starts_with("/api/v3/movie")
+                            })
                             .collect();
                         assert_eq!(edits.len(), 1);
                         assert_eq!(edits[0].action, arr::EDIT);

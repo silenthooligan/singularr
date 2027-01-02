@@ -258,6 +258,8 @@ mod show_browse;
 mod subtitle_library;
 #[path = "db_cases/support.rs"]
 mod support;
+#[path = "db_cases/takeover.rs"]
+mod takeover;
 #[path = "db_cases/title_facts.rs"]
 mod title_facts;
 #[path = "db_cases/title_history.rs"]

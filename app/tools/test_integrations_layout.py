@@ -98,7 +98,7 @@ def check(browser, base, width):
     # One row per role of the stack (web/js/stack.js), in its order, each filled by the integrations of its groups.
     expect(main.locator("tbody tr a.mq-link")).to_have_text(
         ["Media server", "Download clients", "Indexers", "Catalog", "Search", "Import", "Request sources",
-         "Playback history", "Ratings", "Processing", "Subtitles", "Speech recognition", "AI", "Metadata providers"])
+         "Playback history", "Ratings", "Subtitles and cleanup", "Processing", "Subtitles", "Speech recognition", "AI", "Metadata providers"])
     listed = answers["integrations"]["integrations"]
     for role, group, own in (("Media server", "server", False), ("Download clients", "downloads", False),
                              ("Request sources", "requests", True), ("Playback history", "playback", True),
@@ -112,12 +112,12 @@ def check(browser, base, width):
     capture("overview")
     if width > 900:
         main.get_by_role("link", name="Request sources", exact=True).press("Enter")
-        setup = main.get_by_role("link", name="Set up Plex viewer access")
+        setup = main.get_by_role("link", name="Request site")
         expect(setup).to_be_visible()
         assert setup.get_attribute("href").endswith("/requests#tab=portal")
-        move = main.get_by_role("link", name="Move from Seerr")
+        move = main.get_by_role("link", name="Take requests over from Seerr")
         expect(move).to_be_in_viewport()
-        assert move.get_attribute("href").endswith("/requests#tab=migration")
+        assert "view=takeover&from=seerr" in move.get_attribute("href")
         page.locator('.sv-views [data-view="roles"]').press("Enter")
         expect(main.get_by_role("heading", name="Overview")).to_be_visible()
         expect(page.locator("[data-add-integration]")).to_have_count(1)

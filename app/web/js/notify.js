@@ -216,7 +216,14 @@
 
   function draw(slot) {
     const channels = data.channels || [];
-    slot.innerHTML = String(html`<div data-nt-device></div><div data-nt-channels></div><div data-nt-people></div><div class="nt-log" data-nt-log></div>`);
+    /* On the owner's desktop this is the one home of every notice: what you hear first, then what the people who ask hear. */
+    const whole = MQ.requestSiteHome() && MQ.requestAdmin;
+    slot.innerHTML = String(whole ? html`<section class="nt-part"><h2>You</h2><p>What Singularr tells you about downloads, files and problems.</p>
+        <div data-nt-device></div><div data-nt-channels></div><div class="nt-log" data-nt-log></div></section>
+      <section class="nt-part"><h2>People who request</h2><p>What someone hears about a request made in Singularr.${MQ.workspace?.requestsBy && MQ.workspace.requestsBy !== 'singularr' ? ` ${MQ.requestsOwner()} tells people about requests made there.` : ''}</p>
+        <div data-nt-people></div><div data-nt-told></div></section>` :
+      html`<div data-nt-device></div><div data-nt-channels></div><div data-nt-people></div><div class="nt-log" data-nt-log></div>`);
+    if (whole) MQ.requestAdmin.people($('[data-nt-told]', slot));
     drawDevice($('[data-nt-device]', slot));
     $('[data-nt-device]', slot).addEventListener('click', onDevice);
     MQ.table($('[data-nt-channels]', slot), {

@@ -256,11 +256,18 @@ fn the_types_and_groups_are_data() {
             "Edit movies from import rules (also requires movie editing)",
             "Recycle a movie file from import rules",
             "Mark a movie grab as failed from import rules",
-            "Add root folders and assign folders to missing movies"
+            "Add root folders and assign folders to missing movies",
+            "Turn its own searching off and on"
         ]
     );
     let sonarr = kinds.iter().find(|k| k.kind == "sonarr").unwrap();
-    assert_eq!(sonarr.writes.last().unwrap(), "Import a processed file");
+    assert_eq!(
+        sonarr.writes[sonarr.writes.len() - 2..],
+        [
+            "Import a processed file",
+            "Turn its own searching off and on"
+        ]
+    );
     let plex = kinds.iter().find(|k| k.kind == "plex").unwrap();
     assert_eq!(plex.max, Some(1));
     let tmdb = provider_panel(

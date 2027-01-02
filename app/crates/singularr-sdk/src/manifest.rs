@@ -13,6 +13,8 @@ pub enum Kind {
     Processor,
     RequestSource,
     PlayHistory,
+    /// It does one of Singularr's own jobs beside it: subtitles, library or download cleanup.
+    Upkeep,
     Metadata,
     Subtitles,
     Sink,
@@ -24,6 +26,8 @@ pub enum Group {
     Server,
     Playback,
     Managers,
+    /// Subtitles, library and download cleanup, done beside Singularr.
+    Upkeep,
     Downloads,
     Indexers,
     Processing,
@@ -37,10 +41,11 @@ pub enum Group {
 
 impl Group {
     /// Every group, in the order Settings lists them.
-    pub const ALL: [Group; 11] = [
+    pub const ALL: [Group; 12] = [
         Group::Server,
         Group::Playback,
         Group::Managers,
+        Group::Upkeep,
         Group::Downloads,
         Group::Indexers,
         Group::Processing,
@@ -57,6 +62,7 @@ impl Group {
             Group::Server => "server",
             Group::Playback => "playback",
             Group::Managers => "managers",
+            Group::Upkeep => "upkeep",
             Group::Downloads => "downloads",
             Group::Indexers => "indexers",
             Group::Processing => "processing",
@@ -74,6 +80,7 @@ impl Group {
             Group::Server => "Media server",
             Group::Playback => "Playback history",
             Group::Managers => "Managers",
+            Group::Upkeep => "Subtitles and cleanup",
             Group::Downloads => "Download clients",
             Group::Indexers => "Indexers",
             Group::Processing => "Processing",
@@ -91,6 +98,7 @@ impl Group {
             Group::Server => "Libraries, sessions and music",
             Group::Playback => "Earlier plays, devices and delivery details",
             Group::Managers => "Managers that search, grab and import for their own libraries",
+            Group::Upkeep => "Services that fetch subtitles or clean up instead of Singularr",
             Group::Downloads => "Torrent and Usenet clients",
             Group::Indexers => "Indexer managers and the indexers they keep",
             Group::Processing => "Workers that process files after import",

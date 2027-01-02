@@ -469,6 +469,40 @@ pub struct NativeChoice {
     pub monitored: Option<bool>,
     pub profile: Option<String>,
     pub added: Option<DateTime<Utc>>,
+    /// The library that decides for the title (`native_home`); the caller that asked sets it.
+    #[sqlx(default)]
+    pub home: Option<String>,
+}
+
+/// The active Native library that decides for a title, as its id: it holds a choice for the
+/// title, and each manager that still lists the title gave its titles of that kind to it
+/// (`monitoring_transfers`, not brought back). A title a manager holds and never gave up stays
+/// its manager's, whatever a Native library chooses for it. Where several libraries qualify (a
+/// trial library beside the real one), the library with the most choices.
+pub async fn native_home(
+    pool: &PgPool,
+    kind: &str,
+    tmdb: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT d.id FROM defined_libraries d
+         WHERE NOT d.archived AND d.definition->>'kind' = $1
+           AND d.definition->'choices'->>'mode' = 'native'
+           AND EXISTS (SELECT 1 FROM native_monitoring m
+                       WHERE m.library_id = d.id AND m.kind = $1 AND m.tmdb_id = $2)
+           AND NOT EXISTS (
+                SELECT 1 FROM title_engines e JOIN titles t ON t.id = e.title_id
+                 WHERE t.kind = $1 AND t.tmdb_id = $2
+                   AND NOT EXISTS (SELECT 1 FROM monitoring_transfers x
+                                    WHERE x.manager = e.engine AND x.target = d.id
+                                      AND x.kind = $1 AND x.restored_at IS NULL))
+         ORDER BY (SELECT count(*) FROM native_monitoring m WHERE m.library_id = d.id) DESC, d.id
+         LIMIT 1",
+    )
+    .bind(kind)
+    .bind(tmdb)
+    .fetch_optional(pool)
+    .await
 }
 
 pub async fn native_choice(

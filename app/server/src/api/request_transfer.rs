@@ -1,5 +1,6 @@
-//! Owner-only migration. No route here calls a site, changes a viewer grant,
-//! switches a manager or schedules work against an earlier request.
+//! Owner-only migration. Only `source` calls the site, and it reads alone: what the accounts of
+//! a connected Seerr may do. No route changes a viewer grant, switches a manager or schedules
+//! work against an earlier request.
 use super::{
     routes::{ApiJson, ApiPath, ApiQuery},
     state::AppState,
@@ -10,9 +11,12 @@ use crate::{
         error::{AppError, AppResult},
         schema::ProblemDoc,
     },
-    requests::store::transfer::{
-        self, ApplySeerr, ImportedRequest, SeerrPreviewInput, TransferError, TransferGuard,
-        TransferPreview, TransferReceipt,
+    requests::{
+        migration::{SeerrDefaults, SeerrExport, SeerrMember, SeerrQuota},
+        store::transfer::{
+            self, ApplySeerr, Ending, ImportedRequest, OpenRequestsMoved, SeerrPreviewInput,
+            TransferBack, TransferError, TransferGuard, TransferPreview, TransferReceipt,
+        },
     },
 };
 use axum::{
@@ -23,7 +27,8 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use utoipa::{IntoParams, OpenApi};
+use singularr_sdk::kinds::{SiteHousehold, SiteQuota};
+use utoipa::{IntoParams, OpenApi, ToSchema};
 
 fn answer<T: Serialize>(result: Result<T, TransferError>) -> AppResult<Response> {
     match result {
@@ -34,6 +39,110 @@ fn answer<T: Serialize>(result: Result<T, TransferError>) -> AppResult<Response>
         }
         Err(TransferError::Store(e)) => Err(e.into()),
     }
+}
+
+/// Someone with an account on the connected Seerr, by the name it shows.
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+struct SeerrPerson {
+    /// Seerr's own number, as in the export.
+    user: i64,
+    name: String,
+}
+
+/// The requests Singularr has read from it.
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+struct SeerrRequests {
+    total: i64,
+    /// Not filled yet: waiting, approved or on their way.
+    open: i64,
+}
+
+/// What a connected Seerr works by, ready for a preview.
+#[derive(Serialize, ToSchema)]
+struct SeerrSource {
+    export: SeerrExport,
+    people: Vec<SeerrPerson>,
+    requests: SeerrRequests,
+}
+
+fn limit(q: SiteQuota) -> SeerrQuota {
+    SeerrQuota {
+        quota_limit: q.limit,
+        quota_days: q.days,
+    }
+}
+
+fn export(site: SiteHousehold) -> SeerrExport {
+    SeerrExport {
+        version: 1,
+        default_permissions: site.default_permissions,
+        default_quotas: SeerrDefaults {
+            movie: limit(site.movies),
+            tv: limit(site.shows),
+        },
+        users: site
+            .members
+            .into_iter()
+            .map(|m| SeerrMember {
+                id: m.seerr_user_id,
+                plex_id: m.plex_id,
+                permissions: m.permissions,
+                movie_quota_limit: m.movie_limit,
+                movie_quota_days: m.movie_days,
+                tv_quota_limit: m.tv_limit,
+                tv_quota_days: m.tv_days,
+                blocked: false,
+                notifications: m.notifications,
+                watchlist: m.watchlist,
+            })
+            .collect(),
+        bridge: None,
+        use_defaults: false,
+        replace: Vec::new(),
+        approve_admins: false,
+    }
+}
+
+/// What the connected Seerr works by: what a new account may do, what each account may do and
+/// how many requests it holds. Read from it now and never saved; the preview takes `export`.
+#[utoipa::path(get,path="/api/v1/requests/migrations/seerr/source",tag="requests",
+    responses((status=200,body=SeerrSource),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc),
+        (status=404,description="No Seerr is connected",body=ProblemDoc),
+        (status=502,description="Seerr does not answer",body=ProblemDoc)))]
+async fn source(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Response> {
+    caller.owner_only("Seerr transfer")?;
+    let site = s
+        .engines
+        .request_site("plex")
+        .ok_or_else(|| AppError::not_found("Connect Seerr first."))?;
+    let household = site.household().await.map_err(|_| {
+        AppError::Upstream(
+            "Seerr did not say what its accounts may do. Check its connection and try again."
+                .into(),
+        )
+    })?;
+    let people = sqlx::query_as(
+        "SELECT seerr_user_id AS \"user\", display_name AS name FROM seerr_users
+         WHERE site = 'plex' ORDER BY lower(display_name), seerr_user_id",
+    )
+    .fetch_all(&s.pool)
+    .await?;
+    let requests = sqlx::query_as(
+        "SELECT count(*) AS total,
+            count(*) FILTER (WHERE status IN ('pending','approved','processing')) AS open
+         FROM requests WHERE site = 'plex'",
+    )
+    .fetch_one(&s.pool)
+    .await?;
+    let view = SeerrSource {
+        export: export(household),
+        people,
+        requests,
+    };
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(view)).into_response())
 }
 
 /// Compare a version 1 offline export with the current rules and the last synced Plex site.
@@ -113,18 +222,42 @@ async fn release(
     answer(transfer::release(&s.pool, &s.journal, &caller.actor(), id, request, &guard).await)
 }
 
-/// Restore the previous policy in a new revision. Conflicts if a later policy edit would be lost.
-#[utoipa::path(post,path="/api/v1/requests/migrations/seerr/{id}/rollback",tag="requests",request_body=TransferGuard,
+/// Make the requests Seerr had not filled Singularr's own, for the people who asked, once it takes
+/// new requests. Only what a Singularr library follows goes on. Nothing is added or downloaded.
+#[utoipa::path(post,path="/api/v1/requests/migrations/seerr/{id}/open",tag="requests",request_body=TransferGuard,
     params(("id"=i64,Path,description="Transfer number")),
-    responses((status=200,body=TransferReceipt),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=409,body=ProblemDoc)))]
-async fn rollback(
+    responses((status=200,body=OpenRequestsMoved),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=409,body=ProblemDoc)))]
+async fn go_on(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
     ApiJson(guard): ApiJson<TransferGuard>,
 ) -> AppResult<Response> {
     caller.owner_only("Seerr transfer")?;
-    answer(transfer::close(&s.pool, &s.journal, &caller.actor(), id, &guard, false).await)
+    answer(transfer::go_on(&s.pool, &s.journal, &caller.actor(), id, &guard).await)
+}
+
+/// Give the requests back to Seerr: the ones that moved and are not filled yet are Seerr's again, and
+/// the rules from before the transfer come back in a new revision. That conflicts if a later policy
+/// edit would be lost; `keepRules` leaves the rules as they are now.
+#[utoipa::path(post,path="/api/v1/requests/migrations/seerr/{id}/rollback",tag="requests",request_body=TransferBack,
+    params(("id"=i64,Path,description="Transfer number")),
+    responses((status=200,body=TransferReceipt),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=409,body=ProblemDoc)))]
+async fn rollback(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(back): ApiJson<TransferBack>,
+) -> AppResult<Response> {
+    caller.owner_only("Seerr transfer")?;
+    let guard = TransferGuard {
+        revision: back.revision,
+        confirm: back.confirm,
+    };
+    let ending = Ending::Back {
+        keep_rules: back.keep_rules,
+    };
+    answer(transfer::close(&s.pool, &s.journal, &caller.actor(), id, &guard, ending).await)
 }
 
 /// Stop reserving imported work for future requests while preserving the current policy.
@@ -138,11 +271,22 @@ async fn retire(
     ApiJson(guard): ApiJson<TransferGuard>,
 ) -> AppResult<Response> {
     caller.owner_only("Seerr transfer")?;
-    answer(transfer::close(&s.pool, &s.journal, &caller.actor(), id, &guard, true).await)
+    answer(
+        transfer::close(
+            &s.pool,
+            &s.journal,
+            &caller.actor(),
+            id,
+            &guard,
+            Ending::Keep,
+        )
+        .await,
+    )
 }
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/requests/migrations/seerr/source", get(source))
         .route("/requests/migrations/seerr/preview", post(preview))
         .route("/requests/migrations/seerr/apply", post(apply))
         .route("/requests/migrations/seerr/{id}", get(receipt))
@@ -151,19 +295,25 @@ pub fn router() -> Router<AppState> {
             "/requests/migrations/seerr/{id}/history/{request}/release",
             post(release),
         )
+        .route("/requests/migrations/seerr/{id}/open", post(go_on))
         .route("/requests/migrations/seerr/{id}/rollback", post(rollback))
         .route("/requests/migrations/seerr/{id}/retire", post(retire))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(preview, apply, receipt, history, release, rollback, retire),
+    paths(
+        source, preview, apply, receipt, history, release, go_on, rollback, retire
+    ),
     components(schemas(
+        SeerrSource,
         SeerrPreviewInput,
         ApplySeerr,
         TransferPreview,
         TransferReceipt,
         ImportedRequest,
+        OpenRequestsMoved,
+        TransferBack,
         TransferGuard
     ))
 )]

@@ -1175,6 +1175,83 @@ async fn a_connected_title_keeps_its_managers_monitoring() {
     fx.t.drop_db().await;
 }
 
+/// A title its manager gave to a Native library is that library's: its page names the library and
+/// reads the library's monitoring, whatever the manager still lists. Before the move, and once it
+/// is brought back, the title is its manager's.
+#[tokio::test]
+async fn a_moved_title_reads_its_library_not_its_old_manager() {
+    let Some(fx) = setup("monitoring_moved").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    sqlx::raw_sql(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year)
+           VALUES ('movie:603', 'movie', 603, 'Fixture Film', 'fixture film', 1999);
+         INSERT INTO libraries (id, name) VALUES ('managed', 'Managed films');
+         INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, monitored)
+           SELECT 'radarr', 7, id, 'managed', false FROM titles WHERE tmdb_id = 603;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    put_ok(
+        &fx,
+        "movie-603",
+        json!({"library": "films", "changes": [{"monitored": true}]}),
+    )
+    .await;
+    let facts = |page: &Value| {
+        (
+            page["library"]["ownLibrary"].as_str().map(str::to_string),
+            page["library"]["monitored"].as_bool(),
+        )
+    };
+    let held = get_ok(&fx.app, "/api/v1/metadata/titles/movie/603").await;
+    assert_eq!(facts(&held), (None, Some(false)), "{held}");
+    // Another manager's move, or a move to another kind, changes nothing for this title.
+    sqlx::raw_sql(
+        "INSERT INTO monitoring_transfers (target, manager, kind, titles, before_rows, after_rows)
+           VALUES ('films', 'sonarr', 'movie', '{603}', '[]', '[]'),
+                  ('films', 'radarr', 'show', '{603}', '[]', '[]');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let other = get_ok(&fx.app, "/api/v1/metadata/titles/movie/603").await;
+    assert_eq!(facts(&other), (None, Some(false)), "{other}");
+    // Radarr gives its movies to Films.
+    sqlx::raw_sql(
+        "INSERT INTO monitoring_transfers (target, manager, kind, titles, before_rows, after_rows)
+           VALUES ('films', 'radarr', 'movie', '{603}', '[]', '[]');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let moved = get_ok(&fx.app, "/api/v1/metadata/titles/movie/603").await;
+    assert_eq!(
+        facts(&moved),
+        (Some("films".to_string()), Some(true)),
+        "{moved}"
+    );
+    // The manager's record is only read.
+    let engine: bool =
+        sqlx::query_scalar("SELECT monitored FROM title_engines WHERE engine = 'radarr'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!engine);
+    // Brought back, the title is its manager's again.
+    sqlx::raw_sql(
+        "UPDATE monitoring_transfers SET restored_at = now() WHERE manager = 'radarr' AND kind = 'movie';",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let back = get_ok(&fx.app, "/api/v1/metadata/titles/movie/603").await;
+    assert_eq!(facts(&back), (None, Some(false)), "{back}");
+    fx.t.drop_db().await;
+}
+
 /// Movies and Shows read the Native choice: a Native title nobody monitors is in the Unmonitored
 /// view, and a monitored title the library does not hold names its library and reads Missing. The
 /// movie index learns of a choice without anything else changing.

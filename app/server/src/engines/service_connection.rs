@@ -1,14 +1,17 @@
 //! The services the owner brings and connects on the page (#757): OpenSubtitles.com, a Whisper
-//! service and an AI service.
+//! service, an AI service, and those that do one of Singularr's own jobs (Radarr, Sonarr, Seerr,
+//! Tautulli, Bazarr, Maintainerr, Cleanuparr), one of each (#834).
 //!
 //! - What the environment names is the environment's: nothing saved is read over it.
 //! - A key and a password are sealed for the address and the account they were given with, so neither
 //!   follows a changed one.
 //! - [`apply`] lays what is saved over the environment's configuration when the server's set of
 //!   connections starts. A row that no longer opens, or whose address another connection has, is left
-//!   out with a word in the log: the start goes on.
+//!   out with a word in the log: the start goes on, and what came from it stays.
 use crate::core::config::{
-    AiService, Config, SubtitleAccount, WHISPER_MODEL, WhisperService, given_service_url,
+    AiService, ArrConfig, ArrKind, Config, Integration, IntegrationType, SeerrConfig,
+    SubtitleAccount, TautulliConfig, WHISPER_MODEL, WhisperService, given_service_url,
+    integration_warnings,
 };
 use crate::core::error::AppResult;
 use crate::engines::connection::ConnectionSource;
@@ -20,11 +23,29 @@ use singularr_sdk::whisper::WHISPER;
 use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 
+/// The services that do one of Singularr's own jobs. Each is listed as an integration of its type,
+/// under the type's own name.
+pub const MANAGERS: [IntegrationType; 7] = [
+    IntegrationType::Radarr,
+    IntegrationType::Sonarr,
+    IntegrationType::Seerr,
+    IntegrationType::Tautulli,
+    IntegrationType::Bazarr,
+    IntegrationType::Maintainerr,
+    IntegrationType::Cleanuparr,
+];
+
 /// The services that can be connected, by the id they are listed under.
 pub fn known(service: &str) -> Option<&'static str> {
     [OPENSUBTITLES, WHISPER, AI]
         .into_iter()
+        .chain(MANAGERS.map(IntegrationType::as_str))
         .find(|id| *id == service)
+}
+
+/// The type of a service that does one of Singularr's own jobs.
+pub fn manager(id: &str) -> Option<IntegrationType> {
+    MANAGERS.into_iter().find(|kind| kind.as_str() == id)
 }
 
 /// What a service is called with besides its address and names. Never printed.
@@ -103,7 +124,12 @@ pub fn pinned(config: &Config, id: &str) -> bool {
             OPENSUBTITLES => config.opensubtitles != SubtitleAccount::default(),
             WHISPER => config.whisper.is_some(),
             AI => config.ai.is_some(),
-            _ => true,
+            _ => manager(id).is_none_or(|kind| {
+                config
+                    .integrations
+                    .iter()
+                    .any(|i| i.kind == kind || i.id == id)
+            }),
         }
 }
 
@@ -114,7 +140,12 @@ pub fn without(config: &Config, id: &str) -> Config {
         OPENSUBTITLES => config.opensubtitles = SubtitleAccount::default(),
         WHISPER => config.whisper = None,
         AI => config.ai = None,
-        _ => {}
+        _ => {
+            config.integrations.retain(|i| i.id != id);
+            config.arrs.retain(|a| a.id != id);
+            config.seerr.retain(|s| s.id != id);
+            config.tautulli.take_if(|t| t.id == id);
+        }
     }
     config.saved_services.retain(|saved| *saved != id);
     config
@@ -157,11 +188,77 @@ pub fn lay(config: &mut Config, id: &'static str, row: &Saved, secrets: Secrets)
                 model: row.model.clone(),
             })
         }
+        (_, Some(url)) => match manager(id) {
+            Some(kind) => integrate(config, kind, url, secrets.key),
+            None => return,
+        },
         _ => return,
     }
     if !config.saved_services.contains(&id) {
         config.saved_services.push(id);
     }
+}
+
+/// List a service that does one of Singularr's own jobs, as the environment would have: the
+/// integration, and what each part of the server takes from it.
+fn integrate(config: &mut Config, kind: IntegrationType, url: String, key: Option<String>) {
+    let id = kind.as_str().to_string();
+    *config = without(config, kind.as_str());
+    let arr = match kind {
+        IntegrationType::Radarr => Some(ArrKind::Radarr),
+        IntegrationType::Sonarr => Some(ArrKind::Sonarr),
+        _ => None,
+    };
+    let said = integration_warnings(config.management_path, &config.integrations);
+    if let Some(kind) = arr {
+        if !config.management_path_fixed {
+            config.management_path = "connected";
+        }
+        config.arrs.push(ArrConfig {
+            id: id.clone(),
+            kind,
+            library: id.clone(),
+            url: Some(url.clone()),
+            api_key: key.clone(),
+        });
+    }
+    match kind {
+        IntegrationType::Seerr => config.seerr.push(SeerrConfig {
+            id: id.clone(),
+            url: url.clone(),
+            api_key: key.clone(),
+        }),
+        IntegrationType::Tautulli => {
+            config.tautulli = Some(TautulliConfig {
+                id: id.clone(),
+                url: Some(url.clone()),
+                api_key: key.clone(),
+            })
+        }
+        _ => {}
+    }
+    config.integrations.push(Integration {
+        id,
+        kind,
+        name: kind.label().into(),
+        role: kind.default_role().into(),
+        url: Some(url),
+        web_url: None,
+        user: None,
+        secret: key,
+        secret_var: String::new(),
+        url_var: String::new(),
+        access: None,
+        access_var: String::new(),
+        source: "saved",
+        secret_optional: kind.secret_optional(),
+        workspace_key: None,
+    });
+    config.warnings.retain(|w| !said.contains(w));
+    config.warnings.extend(integration_warnings(
+        config.management_path,
+        &config.integrations,
+    ));
 }
 
 /// The configuration with what is saved, and the revision of all of it.
@@ -181,6 +278,7 @@ pub async fn apply(pool: &PgPool, mut config: Config) -> AppResult<(i64, Config)
         }
         let Some(secrets) = row.open(&sealer) else {
             tracing::warn!(service = id, "What is saved for it does not open");
+            config.resting_services.push(id);
             continue;
         };
         // Checked again as it was when it was saved: a restored row passes the same gate.
@@ -189,6 +287,7 @@ pub async fn apply(pool: &PgPool, mut config: Config) -> AppResult<(i64, Config)
         });
         if !usable {
             tracing::warn!(service = id, "Its saved address cannot be used here");
+            config.resting_services.push(id);
             continue;
         }
         lay(&mut config, id, row, secrets);
@@ -200,11 +299,11 @@ pub async fn apply(pool: &PgPool, mut config: Config) -> AppResult<(i64, Config)
 #[derive(Clone, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceConnection {
-    /// `opensubtitles`, `whisper` or `ai`.
+    /// `opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`,
+    /// `maintainerr` or `cleanuparr`.
     pub id: String,
     pub source: ConnectionSource,
-    /// Where a Whisper or an AI service is. Credentials in an address of the environment are
-    /// withheld.
+    /// Where the service is. Credentials in an address of the environment are withheld.
     pub address: Option<String>,
     /// The user name saved for OpenSubtitles.com.
     pub user: Option<String>,
@@ -253,6 +352,15 @@ pub fn view(config: &Config, id: &'static str, row: Option<&Saved>) -> ServiceCo
                     shown.address = Some(crate::core::config::redact_url(&a.url));
                     shown.model = a.model.clone();
                     shown.key_set = a.key.is_some();
+                }
+            }
+            _ if manager(id).is_some() => {
+                let kind = manager(id);
+                let of = |i: &&Integration| Some(i.kind) == kind || i.id == id;
+                if let Some(i) = config.integrations.iter().find(of) {
+                    shown.address = i.url.as_deref().map(crate::core::config::redact_url);
+                    shown.key_set = i.secret.is_some();
+                    shown.connected = i.configured();
                 }
             }
             _ => {
@@ -367,6 +475,97 @@ mod tests {
             allow.listed(&format!("{base}/v1/audio/transcriptions")),
             Some(WHISPER.to_string())
         );
+    }
+
+    #[test]
+    fn a_saved_manager_is_what_the_environment_would_have_made_of_it() {
+        let plain = |c: &Config| {
+            let i = |i: &Integration| {
+                (
+                    i.id.clone(),
+                    i.kind,
+                    i.name.clone(),
+                    i.role.clone(),
+                    i.url.clone(),
+                    i.secret.clone(),
+                    i.secret_optional,
+                )
+            };
+            (
+                c.integrations.iter().map(i).collect::<Vec<_>>(),
+                c.arrs.clone(),
+                c.seerr.clone(),
+                c.tautulli.clone(),
+                c.management_path,
+                c.warnings.clone(),
+            )
+        };
+        let named: [(&str, &str, &str); 7] = [
+            ("radarr", "RADARR_URL", "RADARR_API_KEY"),
+            ("sonarr", "SONARR_URL", "SONARR_API_KEY"),
+            ("seerr", "SEERR_URL", "SEERR_API_KEY"),
+            ("tautulli", "TAUTULLI_URL", "TAUTULLI_API_KEY"),
+            ("bazarr", "BAZARR_URL", "BAZARR_API_KEY"),
+            ("maintainerr", "MAINTAINERR_URL", "MAINTAINERR_API_KEY"),
+            ("cleanuparr", "CLEANUPARR_URL", "CLEANUPARR_API_KEY"),
+        ];
+        for (id, url, key) in named {
+            let id = known(id).unwrap();
+            let given = config(&[(url, "http://there:7000"), (key, "k")]);
+            let mut saved = config(&[]);
+            assert!(!pinned(&saved, id) && pinned(&given, id));
+            assert!(free(&saved, id, "http://there:7000"));
+            let secrets = Secrets {
+                key: Some("k".into()),
+                password: None,
+            };
+            let row = at(id, Some("http://there:7000"));
+            lay(&mut saved, id, &row, secrets.clone());
+            assert!(plain(&saved) == plain(&given), "{id}");
+            assert!(!pinned(&saved, id) && !free(&saved, "ai", "http://there:7000"));
+            // Given again it is still one, and without it nothing of it is left.
+            lay(&mut saved, id, &row, secrets);
+            assert!(plain(&saved) == plain(&given), "{id}");
+            let none = without(&saved, id);
+            assert!(none.integrations.is_empty() && none.arrs.is_empty());
+            assert!(none.seerr.is_empty() && none.tautulli.is_none());
+            // It is reached, and nothing in it can be changed by what only reads it.
+            let allow = super::super::service::allowlist(&saved).unwrap();
+            assert_eq!(
+                allow.hosts().filter(|(at, _)| at.contains("there")).count(),
+                1,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manager_connected_on_the_page_leaves_a_fixed_path_alone() {
+        for (fixed, then) in [(None, "connected"), (Some("native"), "native")] {
+            let mut c = match fixed {
+                Some(path) => config(&[("SINGULARR_MANAGEMENT_PATH", path)]),
+                None => config(&[]),
+            };
+            let row = at("radarr", Some("http://there:7000"));
+            let secrets = Secrets {
+                key: Some("k".into()),
+                password: None,
+            };
+            lay(&mut c, "radarr", &row, secrets);
+            assert_eq!(c.management_path, then);
+            assert_eq!(c.arrs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_saved_source_that_rests_keeps_what_came_from_it() {
+        let mut c = config(&[("QBIT_URL", "http://q:8080"), ("QBIT_PASS", "p")]);
+        assert_eq!(c.catalog_keep(None).unwrap(), ["qbittorrent"]);
+        c.resting_services.push("radarr");
+        assert_eq!(c.catalog_keep(None).unwrap(), ["qbittorrent", "radarr"]);
+        // Subtitles and cleanup hold no catalog of their own.
+        let c = config(&[("BAZARR_URL", "http://b:6767"), ("BAZARR_API_KEY", "k")]);
+        assert_eq!(c.catalog_keep(None), None);
     }
 
     #[test]

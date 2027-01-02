@@ -309,3 +309,63 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
     assert_eq!(counter.0.load(Ordering::SeqCst), 5);
     t.drop_db().await;
 }
+
+/// An indexer manager has no pass of its own: what the reads of its indexers say is its state (#834).
+#[tokio::test]
+async fn an_indexer_manager_is_up_while_its_indexers_are_read() {
+    let Some(t) = TestDb::new("manager_states").await else {
+        return;
+    };
+    let of_manager = || async {
+        let mut rows = singularr::engines::service::states(&t.pool).await.unwrap();
+        rows.retain(|r| r.engine == "prowlarr");
+        rows
+    };
+    for (n, mode) in [(1_i64, "recent"), (2, "recent"), (3, "off")] {
+        sqlx::query(
+            "WITH i AS (INSERT INTO native_indexers(name,protocol,endpoint,connector,connector_indexer)
+                        VALUES($1,'torznab',$2,'prowlarr',$3) RETURNING id)
+             INSERT INTO release_collectors(source_id,mode,account_key,daily_limit,manual_reserve,interval_minutes)
+             SELECT id,$4,id::text,100,0,30 FROM i",
+        )
+        .bind(format!("Indexer {n}"))
+        .bind(format!("prowlarr#{n}"))
+        .bind(n)
+        .bind(mode)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    }
+    // Never read: nothing is known of the manager.
+    assert!(of_manager().await.is_empty());
+    // One read lately, one long ago, one that is off: up, by the one.
+    sqlx::query(
+        "UPDATE release_collectors c SET last_ok = now() - CASE n.connector_indexer
+             WHEN 1 THEN interval '20 minutes' ELSE interval '5 hours' END
+         FROM native_indexers n WHERE n.id = c.source_id",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let rows = of_manager().await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ok);
+    assert_eq!(rows[0].counts["indexersRead"], 1);
+    assert_eq!(rows[0].last_error, None);
+    // None lately: down, and since when is kept.
+    sqlx::query("UPDATE release_collectors SET last_ok = now() - interval '5 hours'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let rows = of_manager().await;
+    assert!(!rows[0].ok);
+    assert_eq!(rows[0].counts["indexersRead"], 0);
+    assert!(rows[0].last_ok_at.is_some() && rows[0].last_error.is_some());
+    // A row its own pass left comes first.
+    sqlx::query("INSERT INTO engine_state(engine,kind,ok) VALUES('prowlarr','prowlarr',true)")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let rows = of_manager().await;
+    assert_eq!((rows.len(), rows[0].kind.as_str()), (1, "prowlarr"));
+}

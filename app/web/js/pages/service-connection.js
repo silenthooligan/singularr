@@ -1,6 +1,7 @@
-/* The services an installation brings: OpenSubtitles.com, a Whisper service and an AI service. Each is
-   tried before it is saved. A saved key or password never comes back to the page, and connecting one
-   allows nothing: the permissions stay where they were. */
+/* The services the owner connects on the page. Those an installation brings (OpenSubtitles.com, Whisper, AI),
+   and those that do one of Singularr's own jobs (Radarr, Sonarr, Seerr, Tautulli, Bazarr, Maintainerr,
+   Cleanuparr). Each is tried before it is saved. A saved key or password never comes back to the page, and
+   connecting one allows nothing: the permissions stay where they were. */
 (() => {
   'use strict';
   const { html, raw, icon, $, $$, fmt } = MQ;
@@ -9,7 +10,25 @@
     ai: "Ollama, LM Studio, llama.cpp, vLLM, LiteLLM, LocalAI, OpenRouter, OpenAI's own",
   };
   const ownKey = small => ({ name: 'key', label: 'API key', type: 'password', saved: 'keySet', max: 1024, small });
+  /* A service that does one of Singularr's jobs: it goes on working, and the job can be taken over from it. */
+  const keeps = (name, { shows, job, port, key, optional = false, idle = '' }) => ({
+    name, adds: [shows, `Singularr can take ${job} over from it later, with a way back`], idle, manages: true,
+    lead: `${name} goes on working as it does now. Connecting it only lets Singularr read it.`,
+    gone: `The saved key is removed here. ${name} itself is not changed.`,
+    fields: [
+      { name: 'address', label: 'Address', type: 'url', max: 2048, required: true, example: `http://${name.toLowerCase()}:${port}`, small: 'As the server reaches it' },
+      { ...ownKey(key), required: !optional },
+    ],
+  });
+  const IDLE = 'Singularr only reads it until Write access is on below.';
   const KINDS = {
+    radarr: keeps('Radarr', { shows: 'Lists its movies and its downloads', job: 'the movies', port: 7878, key: 'In Radarr: Settings, General', idle: IDLE }),
+    sonarr: keeps('Sonarr', { shows: 'Lists its shows and its downloads', job: 'the shows', port: 8989, key: 'In Sonarr: Settings, General', idle: IDLE }),
+    seerr: keeps('Seerr', { shows: 'Lists its requests and who asked', job: 'the requests', port: 5055, key: 'In Seerr: Settings, General', idle: IDLE }),
+    bazarr: keeps('Bazarr', { shows: 'Shows how it is set and what it fetched', job: 'the subtitles', port: 6767, key: 'In Bazarr: Settings, General, Security' }),
+    maintainerr: keeps('Maintainerr', { shows: 'Shows its rules and what they removed', job: 'the cleanup', port: 6246, key: 'Optional. Only when Maintainerr asks for one', optional: true }),
+    cleanuparr: keeps('Cleanuparr', { shows: 'Shows its rules and what they cleared', job: 'the download cleanup', port: 11011, key: 'In Cleanuparr: Settings, Account' }),
+    tautulli: keeps('Tautulli', { shows: 'Copies its play history into the statistics', job: 'the play history', port: 8181, key: 'In Tautulli: Settings, Web Interface' }),
     opensubtitles: {
       name: 'OpenSubtitles.com', adds: ['Finds subtitles that videos are missing', 'Downloads them on a schedule or by hand'],
       idle: 'Nothing is downloaded until Write access is on below.',
@@ -43,12 +62,18 @@
     },
   };
   const VARIABLES = {
+    ...Object.fromEntries(Object.keys(KINDS).filter(id => KINDS[id].manages).map(id => [id, [`${id.toUpperCase()}_URL`, `${id.toUpperCase()}_API_KEY`]])),
     opensubtitles: ['SINGULARR_OPENSUBTITLES_USER', 'SINGULARR_OPENSUBTITLES_PASSWORD', 'SINGULARR_OPENSUBTITLES_API_KEY'],
     whisper: ['SINGULARR_WHISPER_URL', 'SINGULARR_WHISPER_API_KEY', 'SINGULARR_WHISPER_MODEL'],
     ai: ['SINGULARR_AI_URL', 'SINGULARR_AI_API_KEY', 'SINGULARR_AI_MODEL'],
   };
   const transport = { redirect: 'error', cache: 'no-store', credentials: 'same-origin' };
   const handles = type => Object.hasOwn(KINDS, type);
+  /* Whether a listed service is the one this form changes. Radarr, Sonarr and the others like them can also be listed
+     in the environment or the instance file, which keep their own page. */
+  const owns = i => !!i && handles(i.type) && (!KINDS[i.type].manages || i.source === 'saved');
+  /* Whether the form is the way to add one. It keeps one of each; another Radarr is added in the instance file. */
+  const adds = (type, services) => handles(type) && !(KINDS[type].manages && (services || []).some(i => i.type === type && i.configured !== false));
   /* Where a page that needs a service sends the owner. */
   const href = type => MQ.to('settings', null, { tab: 'integrations', configure: type });
 
@@ -61,7 +86,7 @@
         autocomplete="${f.type === 'password' ? 'new-password' : 'off'}" autocapitalize="off" spellcheck="false" aria-describedby="${about}-help ${about}-why"
         ${raw(f.example ? `placeholder="${f.example}"` : '')}${raw(f.required ? ' required' : '')}>
       <small id="${about}-help">${small}</small>
-      ${f.name === 'key' && saved ? html`<label class="se-clear"><input type="checkbox" name="clear"> Remove the saved key</label>` : ''}
+      ${f.name === 'key' && saved && !f.required ? html`<label class="se-clear"><input type="checkbox" name="clear"> Remove the saved key</label>` : ''}
       <span class="se-why" id="${about}-why" role="alert"></span></div>`;
   }
   const about = (id, k) => html`<p>${k.lead}${k.link ? html` <a class="mq-link" href="${k.link[1]}" target="_blank" rel="noopener noreferrer">${k.link[0]}</a>` : ''}</p>
@@ -146,7 +171,9 @@
       e.preventDefault();
       if (busy || !info?.editable) return;
       const value = name => form.elements[name]?.value.trim() || '';
-      if (id !== 'opensubtitles' && !value('address')) { why({ address: 'Enter an address.' }); return; }
+      const lacking = Object.fromEntries(k.fields.filter(f => f.required && !value(f.name) && !(f.saved && info[f.saved] && !form.elements.clear?.checked))
+        .map(f => [f.name, f.name === 'key' ? 'Enter its API key.' : 'Enter an address.']));
+      if (Object.keys(lacking).length) { why(lacking); return; }
       const body = { revision: info.revision };
       for (const f of k.fields) {
         const given = f.name === 'password' ? form.elements.password.value : value(f.name);
@@ -162,7 +189,11 @@
       tell('');
       changed(reply, view => {
         dialog.close();
-        MQ.toast(html`<b>${k.name}</b> connected`, 'ok');
+        /* Where the job can move to Singularr, that is the next thing to say; it is done only when asked for. */
+        const guide = k.manages && info.source !== 'saved' && MQ.takeover?.may() ? MQ.takeover.href(view.id) : '';
+        if (guide) MQ.takeover.remember([view.id]);
+        if (guide) MQ.toast(html`<b>${k.name}</b> is connected and goes on working. Singularr can take its job over step by step.`, 'ok', { href: MQ.to('settings') + guide, label: 'See how' });
+        else MQ.toast(html`<b>${k.name}</b> connected`, 'ok');
         onSaved(view);
       });
     });
@@ -171,7 +202,7 @@
       if (!drop.dataset.sure) {
         drop.dataset.sure = '1';
         drop.textContent = 'Disconnect now';
-        tell('The saved key and password are removed. Finished subtitles stay.');
+        tell(k.gone || 'The saved key and password are removed. Finished subtitles stay.');
         return;
       }
       work(true);
@@ -191,7 +222,7 @@
   const section = (i, owner) => html`<section class="se-part"><h3>Connection</h3>${about(i.type, KINDS[i.type])}
     ${owner ? html`<button type="button" class="mq-btn${i.configured === false ? ' mq-btn--primary' : ''}" data-service-connect>${i.configured === false ? 'Connect' : i.editable === false ? 'View connection' : 'Edit connection'}</button>`
       : html`<p>Only the owner can connect this service.</p>`}
-    ${i.configured !== false && (i.actions || []).some(a => a.access !== 'act') ? html`<p class="se-idle">${KINDS[i.type].idle}</p>` : ''}</section>`;
+    ${KINDS[i.type].idle && i.configured !== false && (i.actions || []).some(a => a.access !== 'act') ? html`<p class="se-idle">${KINDS[i.type].idle}</p>` : ''}</section>`;
 
-  MQ.serviceConnection = { handles, open, section, href, note: type => KINDS[type]?.adds.join('. ') };
+  MQ.serviceConnection = { handles, owns, adds, open, section, href, note: type => KINDS[type]?.adds.join('. ') };
 })();

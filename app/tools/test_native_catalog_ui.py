@@ -3,14 +3,13 @@ import json
 import os
 from collections import Counter
 from functools import partial
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from test_management_paths import QuietFiles
+from test_management_paths import QuietFiles, QuietServer
 
 
 SECTIONS = [
@@ -371,8 +370,10 @@ def check(browser, base, width):
                 expect(link).to_be_hidden()
                 dialog.locator("[data-pick=first]").press("Enter")
                 expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
+                # The request site takes 4K where the request rules allow it, and the note says so.
                 dialog.get_by_text("4K", exact=True).click()
-                expect(link).to_be_hidden()
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42?format=4k")
+                expect(page.locator("#rq-handoff-note")).to_contain_text("must allow 4K")
                 dialog.get_by_text("HD", exact=True).click()
                 expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
                 dialog.locator("[data-s='2'] [data-season]").press("Space")
@@ -429,7 +430,7 @@ def check(browser, base, width):
 
 if __name__ == "__main__":
     web = Path(__file__).resolve().parents[1] / "web"
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
+    with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             with sync_playwright() as pw:

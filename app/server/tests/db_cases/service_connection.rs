@@ -39,6 +39,170 @@ async fn services() -> (String, tokio::task::JoinHandle<()>) {
     (base, server)
 }
 
+/// The seven services that do one of Singularr's own jobs, each under its own name. Each wants the
+/// key `the-key-there`, but Maintainerr, which asks for none.
+async fn managers() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(|req: axum::extract::Request| async move {
+        let header = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
+        let query = req.uri().query().unwrap_or_default();
+        let known = header == Some("the-key-there") || query.contains("apikey=the-key-there");
+        let (said, open) = match req.uri().path() {
+            "/radarr/api/v3/system/status" => (json!({"appName": "Radarr", "version": "6"}), false),
+            "/sonarr/api/v3/system/status" => (json!({"appName": "Sonarr", "version": "4"}), false),
+            // Seerr tells its version to everyone.
+            "/seerr/api/v1/status" => (json!({"version": "3"}), true),
+            "/seerr/api/v1/request/count" => (json!({"total": 4}), false),
+            "/tautulli/api/v2" => (
+                json!({"response": {"result": "success", "data": {"tautulli_version": "2"}}}),
+                false,
+            ),
+            "/bazarr/api/system/status" => (json!({"data": {"bazarr_version": "1.6"}}), false),
+            "/maintainerr/api/app/status" => (json!({"status": 1, "version": "3.36"}), true),
+            "/cleanuparr/api/status" => (json!({"application": {"version": "2.11"}}), false),
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        if known || open {
+            axum::Json(said).into_response()
+        } else {
+            (StatusCode::UNAUTHORIZED, "the-key-there").into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, server)
+}
+
+#[tokio::test]
+async fn the_owner_connects_a_service_that_does_one_of_the_jobs() {
+    let Some(t) = TestDb::new("manager_services").await else {
+        return;
+    };
+    let (base, server) = managers().await;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    // Nothing of them is in the environment.
+    let place = [
+        ("SINGULARR_DATA_DIR", dir.to_str().unwrap()),
+        ("RADARR_URL", ""),
+        ("SONARR_URL", ""),
+        ("SEERR_URL", ""),
+        ("QBIT_USER", ""),
+    ];
+    let out = outbound(Recorded::new());
+    let st = state_with_instance(&t.pool, Journal::new(), &place, &out, None);
+    let app = routes::router(st.clone());
+    let at = |id: &str| format!("/api/v1/service-connections/{id}");
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let ask = async |method: &str, id: &str, body: Value| {
+        let (status, text, answer) =
+            call(&app, method, &at(id), &owner, Some(&body.to_string())).await;
+        assert!(!text.contains("the-key-there"), "{text}");
+        (status, answer)
+    };
+    let refused = async |id: &str, body: Value| {
+        let (status, answer) = ask("PUT", id, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {answer}");
+        answer["errors"].clone()
+    };
+    let services = [
+        "radarr",
+        "sonarr",
+        "seerr",
+        "tautulli",
+        "bazarr",
+        "maintainerr",
+        "cleanuparr",
+    ];
+    for id in services {
+        let there = format!("{base}/{id}");
+        let with =
+            |address: &str, key: &str| json!({"revision": 0, "address": address, "key": key});
+        if id != "maintainerr" {
+            let none = refused(id, json!({"revision": 0, "address": there})).await;
+            assert_eq!(none, json!({"key": "Enter its API key."}), "{id}");
+            let wrong = refused(id, with(&there, "another")).await;
+            assert_eq!(
+                wrong,
+                json!({"key": "The service refused this key."}),
+                "{id}"
+            );
+        }
+        let silent = refused(id, with("http://127.0.0.1:1", "the-key-there")).await;
+        assert_eq!(
+            silent,
+            json!({"address": "Nothing answers at this address."}),
+            "{id}"
+        );
+        let model = json!({"revision": 0, "address": there, "key": "the-key-there", "model": "m"});
+        assert_eq!(
+            refused(id, model).await,
+            json!({"model": "This service has no model."})
+        );
+        assert_eq!(get_ok(&app, &at(id)).await["revision"], 0);
+
+        let given = if id == "maintainerr" {
+            json!({"revision": 0, "address": there})
+        } else {
+            with(&there, "the-key-there")
+        };
+        let (status, saved) = ask("PUT", id, given).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {saved}");
+        assert_eq!(
+            (&saved["address"], &saved["connected"], &saved["source"]),
+            (&json!(there), &json!(true), &json!("saved"))
+        );
+        assert_eq!(saved["keySet"], id != "maintainerr");
+    }
+    // Another service's address answers, but not as the one that was asked for.
+    let other =
+        json!({"revision": 1, "address": format!("{base}/sonarr/"), "key": "the-key-there"});
+    assert_eq!(
+        refused("radarr", other).await,
+        json!({"address": "Another service answers at this address."})
+    );
+
+    // What a start of the connections reads: one of each, as the environment would have named it.
+    let (_, config) = apply(&t.pool, st.config.clone()).await.unwrap();
+    assert_eq!(config.integrations.len(), services.len());
+    let engines = EngineSet::from_config(&config, &out);
+    assert!(engines.arr("radarr").is_some() && engines.arr("sonarr").is_some());
+    assert!(engines.request_sites.len() == 1 && engines.play_history.is_some());
+    for id in ["bazarr", "maintainerr", "cleanuparr"] {
+        assert!(engines.upkeep(id).is_some(), "{id}");
+    }
+
+    // The migration's way back keeps what is connected.
+    let down = include_str!("../../rollback/0172_manager_service_connections.sql");
+    let mut db = t.pool.acquire().await.unwrap();
+    let error = sqlx::raw_sql(down).execute(&mut *db).await.unwrap_err();
+    assert!(error.to_string().contains("discard a connected service"));
+    sqlx::raw_sql("ROLLBACK").execute(&mut *db).await.unwrap();
+
+    // Without the installation's key they rest: nothing that came from them is taken away.
+    std::fs::rename(dir.join("connection.key"), dir.join("held")).unwrap();
+    let (_, resting) = apply(&t.pool, st.config.clone()).await.unwrap();
+    assert!(resting.integrations.is_empty());
+    assert_eq!(resting.resting_services.len(), services.len());
+    std::fs::rename(dir.join("held"), dir.join("connection.key")).unwrap();
+
+    for id in services {
+        let (status, gone) = ask("DELETE", id, json!({"revision": 1})).await;
+        assert_eq!(status, StatusCode::OK, "{gone}");
+        assert_eq!(
+            (&gone["connected"], &gone["address"], &gone["keySet"]),
+            (&json!(false), &json!(null), &json!(false))
+        );
+    }
+    let (_, none) = apply(&t.pool, st.config.clone()).await.unwrap();
+    assert!(none.integrations.is_empty() && none.resting_services.is_empty());
+    sqlx::raw_sql(down).execute(&mut *db).await.unwrap();
+    drop(db);
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+    t.drop_db().await;
+}
+
 #[tokio::test]
 async fn the_owner_connects_the_services_on_the_page() {
     let Some(t) = TestDb::new("service_connections").await else {
@@ -93,7 +257,7 @@ async fn the_owner_connects_the_services_on_the_page() {
             assert_eq!(asked.0, StatusCode::FORBIDDEN, "{method} {id}");
         }
     }
-    let other = ask("PUT", "radarr", json!({"revision": 0})).await;
+    let other = ask("PUT", "plex", json!({"revision": 0})).await;
     assert_eq!(other.0, StatusCode::NOT_FOUND);
 
     // A Whisper service: tried first, and a wrong address is not saved.

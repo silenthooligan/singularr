@@ -90,7 +90,8 @@ struct CardStates {
 }
 
 /// What the library holds of titles, by (kind, TMDB id), in the status vocabulary:
-/// `available` (a copy is held), `downloading`, `requested` (an open request), `missing` (a
+/// `available` (a copy is held; a show with every wanted episode), `partial` (a show with some of
+/// them, as its own page says: #834), `downloading`, `requested` (an open request), `missing` (a
 /// manager lists the title and holds no copy). Absent: nothing.
 async fn card_states(pool: &sqlx::PgPool, keys: &[(String, i64)]) -> AppResult<CardStates> {
     let mut tmdb_ids: Vec<i64> = keys.iter().map(|(_, id)| *id).collect();
@@ -128,13 +129,24 @@ async fn card_states(pool: &sqlx::PgPool, keys: &[(String, i64)]) -> AppResult<C
     let ids: Vec<i64> = links.iter().map(|l| l.id).collect();
     let downloading = downloads_store::downloading_titles(pool, &ids).await?;
     let open = requests_store::open_requests(pool, &tmdb_ids).await?;
+    let episodes = catalog_store::episode_counts(pool, &ids).await?;
     for (kind, tmdb) in keys {
         let link = links
             .iter()
             .find(|l| l.kind == *kind && l.tmdb_id == Some(*tmdb));
         let requested = open.iter().any(|(k, t, _)| k == kind && t == tmdb);
         let state = match link {
-            Some(l) if l.copies > 0 => Some("available"),
+            Some(l) if l.copies > 0 => {
+                let (have, wanted) = episodes.get(&l.id).copied().unwrap_or_default();
+                Some(super::pages::labels::card_state(
+                    &l.kind,
+                    l.copies,
+                    have,
+                    wanted,
+                    Default::default(),
+                    false,
+                ))
+            }
             Some(l) if l.native_holding => Some("inPlex"),
             Some(l) if downloading.contains(&l.id) => Some("downloading"),
             _ if requested => Some("requested"),
@@ -667,6 +679,8 @@ fn library_facts(
     native: catalog_store::NativeChoice,
 ) -> LibraryFacts {
     let engine = detail.engines.first();
+    // The manager's own monitoring and profile stand only where no library of ours decides.
+    let deciding = engine.filter(|_| native.home.is_none());
     let is_movie = detail.kind == TitleKind::Movie.as_str();
     let first_server = server.first();
     let (library_id, library) = match engine {
@@ -764,14 +778,15 @@ fn library_facts(
             .iter()
             .find(|e| engines.arr(&e.engine).is_some())
             .map(|e| e.engine.clone()),
+        own_library: native.home.clone(),
         state: state.to_string(),
-        monitored: match engine {
+        monitored: match deciding {
             Some(_) => Some(detail.engines.iter().any(|e| e.monitored)),
             None => native.monitored,
         },
         library,
         library_id,
-        profile: match engine {
+        profile: match deciding {
             Some(e) => e.profile.clone(),
             None => native.profile.map(|id| {
                 policy
@@ -1155,12 +1170,15 @@ async fn title_record(
         let libs = Libraries::load(pool).await?;
         let server = catalog_store::title_server(pool, id).await?;
         let word = held_state(&detail, card_state);
-        // A title no manager holds is monitored as its Native libraries choose.
-        let native = if detail.engines.is_empty() {
+        // A title its manager gave to a Native library is that library's, whatever the manager
+        // still lists; a title no manager holds is monitored as its Native libraries choose.
+        let home = catalog_store::native_home(pool, kind.as_str(), tmdb).await?;
+        let mut native = if detail.engines.is_empty() || home.is_some() {
             catalog_store::native_choice(pool, kind.as_str(), tmdb).await?
         } else {
             Default::default()
         };
+        native.home = home;
         let mut library = library_facts(
             &detail,
             &word,

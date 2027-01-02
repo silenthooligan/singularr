@@ -1,7 +1,6 @@
 """Exercise folder checks on both owner surfaces without touching media or services."""
 from copy import deepcopy
 from functools import partial
-from http.server import ThreadingHTTPServer
 import os
 import re
 from pathlib import Path
@@ -10,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from test_management_paths import QuietFiles
+from test_management_paths import QuietFiles, QuietServer
 
 
 def observation(library, purpose, observer, path, status, detail, action=None, free=None,
@@ -195,7 +194,7 @@ def check(browser, base, width):
 
 if __name__ == "__main__":
     web = Path(__file__).resolve().parents[1] / "web"
-    with ThreadingHTTPServer(("127.0.0.1",0), partial(QuietFiles,directory=str(web))) as server:
+    with QuietServer(("127.0.0.1",0), partial(QuietFiles,directory=str(web))) as server:
         Thread(target=server.serve_forever,daemon=True).start()
         try:
             with sync_playwright() as pw:

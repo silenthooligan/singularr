@@ -30,6 +30,8 @@
       adds: 'Earlier plays and devices, nothing written' },
     { id: 'ratings', note: 'Publisher scores on titles', groups: ['requests'], types: ['seerr'],
       adds: 'IMDb and Rotten Tomatoes scores, nothing written' },
+    { id: 'upkeep', note: 'Missing subtitles, watched titles and finished downloads', groups: ['upkeep'],
+      adds: 'A service that does one of these instead of Singularr' },
     { id: 'processing', note: 'Files processed after import', groups: ['processing'],
       adds: 'A worker rewrites files after import' },
     { id: 'subtitles', note: 'Subtitles that videos are missing', groups: ['subtitles'],
@@ -43,9 +45,9 @@
   /* What each path requires from outside, and what Singularr fills itself on it. Import is Singularr's own on Native
      only where the server imports (nativeImport). */
   const REQUIRED = { native: ['server', 'downloads', 'indexers'], connected: ['server', 'catalog', 'search', 'import'] };
-  const BUILT_IN = { native: ['catalog', 'search', 'import', 'requests', 'playback', 'ratings'], connected: ['requests', 'playback', 'ratings'] };
+  const BUILT_IN = { native: ['catalog', 'search', 'import', 'requests', 'playback', 'ratings', 'upkeep'], connected: ['requests', 'playback', 'ratings', 'upkeep'] };
   /* The role an integration of a group is listed under once (Home, the add dialog's order). */
-  const PRIMARY = { server: 'server', downloads: 'downloads', indexers: 'indexers', managers: 'catalog', requests: 'requests', playback: 'playback', processing: 'processing', subtitles: 'subtitles', speech: 'speech', ai: 'ai', metadata: 'metadata' };
+  const PRIMARY = { server: 'server', downloads: 'downloads', indexers: 'indexers', managers: 'catalog', requests: 'requests', playback: 'playback', upkeep: 'upkeep', processing: 'processing', subtitles: 'subtitles', speech: 'speech', ai: 'ai', metadata: 'metadata' };
   /* What an installation works without: Home counts these apart while they are off. */
   const OPTIONAL = ['metadata', 'subtitles', 'speech', 'ai'];
   /* Earlier addresses of a role: the managers' group was a role of its own. */
@@ -61,8 +63,12 @@
   const hostOf = url => { try { return new URL(url).host; } catch { return ''; } };
   const grab = i => (i.actions || []).find(a => a.id === 'grab');
 
-  /** The path of an integrations answer: Native while the managers' group is Singularr's own. */
+  /** The path of an integrations answer: Native while the managers' group is Singularr's own. It is the default a new
+      library starts with, not who manages the libraries there are. */
   const pathOf = d => ((d?.groups || []).some(g => g.id === 'managers' && g.native) ? 'native' : 'connected');
+  /** The path the roles of an installation are read by: Native where a movie or show library that holds titles is
+      Singularr's own, whatever the default for a new library says; else the default's. */
+  const pathIn = (d, libraries) => ((libraries || []).some(l => l.management === 'native' && ['movie', 'show'].includes(l.kind) && (l.titles || 0) > 0) ? 'native' : pathOf(d));
 
   /** Each instance has its own status. A required capability with no configured instance is a role gap. */
   function stateOf(_role, i) {
@@ -80,7 +86,7 @@
         return parts.length ? `Release search across ${listWords(parts)}` : ctx.feedsKnown ? 'Needs an indexer' : '';
       }
       case 'import': return f.placementWorker ? 'Read-only' : 'Read-only until the placement worker is set up';
-      case 'requests': return hostOf(f.portal?.url || '') ? `Requests portal at ${hostOf(f.portal.url)}` : 'Requests portal';
+      case 'requests': return hostOf(f.portal?.url || '') ? `Request site at ${hostOf(f.portal.url)}` : 'Request site';
       case 'playback': return ctx.server ? 'Plays from the media server' : 'Needs a media server';
       case 'ratings': {
         const from = [ctx.tmdb ? 'TMDB' : '', ctx.server ? 'the media server' : '', ctx.managers ? 'the managers' : ''].filter(Boolean);
@@ -193,7 +199,7 @@
     if (!valid(d)) return null;
     const types = new Map((d.types || []).map(t => [t.type, t]));
     const integrations = d.integrations.map(i => ({ ...i, group: i.group || types.get(i.type)?.group || 'other', typeLabel: types.get(i.type)?.label || i.type }));
-    return { path: pathOf(d), integrations, types: d.types || [], feeds, placementWorker: !!d.placementWorker, nativeImport: !!d.nativeImport, portal: ws?.portal || null, answer: d };
+    return { path: pathIn(d, ws?.libraries), integrations, types: d.types || [], feeds, placementWorker: !!d.placementWorker, nativeImport: !!d.nativeImport, portal: ws?.portal || null, answer: d };
   }
 
   /* A change of management path. The External managers needs a configured manager, as the server says; a switch is
@@ -225,5 +231,5 @@
   const valid = d => Array.isArray(d?.integrations) && d.integrations.every(i => typeof i?.id === 'string' && i.id)
     && Array.isArray(d.groups) && d.groups.every(g => g?.id);
 
-  MQ.stack = { valid, ROLES, PRIMARY, OPTIONAL, NEEDS_MANAGER, build, facts, inventory, lacking, pathOf, status, stateOf, listWords, managersOf, managerLinks, places, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
+  MQ.stack = { valid, ROLES, PRIMARY, OPTIONAL, NEEDS_MANAGER, build, facts, inventory, lacking, pathOf, pathIn, status, stateOf, listWords, managersOf, managerLinks, places, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
 })();

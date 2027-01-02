@@ -211,6 +211,54 @@ async fn a_key_with_full_control_moves_titles_and_brings_them_back() {
     );
 }
 
+/// The guide copies the choices while the manager still works, and takes them back: only as long as
+/// Singularr's own search of the library downloads nothing (#834).
+#[tokio::test]
+async fn titles_are_copied_beside_a_working_manager_while_the_search_downloads_nothing() {
+    let Some(db) = TestDb::new("watch_beside").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    transport.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/movie"),
+        200,
+        &json!([{"id":10,"tmdbId":510,"monitored":true},{"id":20,"tmdbId":511,"monitored":false}])
+            .to_string(),
+    );
+    let search = async |mode: &str| {
+        sqlx::query(
+            "INSERT INTO native_search_schedules(library_id,mode,live_source,daily_limit,repeat_hours,changed_by)
+             VALUES('films',$1,'none',1,72,'owner')
+             ON CONFLICT(library_id) DO UPDATE SET mode=EXCLUDED.mode",
+        )
+        .bind(mode)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    };
+    let mut body = json!({"target":"films","manager":"radarr","titles":[10,20]});
+    let plan = submit(&app, &body, StatusCode::OK).await;
+    body["confirm"] = plan["revision"].clone();
+    submit(&app, &body, StatusCode::CONFLICT).await;
+    body["beside"] = json!(true);
+    search("on").await;
+    let said = submit(&app, &body, StatusCode::BAD_REQUEST).await;
+    assert!(said["detail"].as_str().unwrap().contains("Trial"), "{said}");
+    search("trial").await;
+    let received = submit(&app, &body, StatusCode::OK).await;
+    assert_eq!(received["titles"], 2);
+
+    let mut undo = json!({"target":"films","restore":received["receipt"]});
+    undo["confirm"] = submit(&app, &undo, StatusCode::OK).await["revision"].clone();
+    undo["beside"] = json!(true);
+    search("on").await;
+    submit(&app, &undo, StatusCode::BAD_REQUEST).await;
+    search("off").await;
+    assert_eq!(submit(&app, &undo, StatusCode::OK).await["restored"], true);
+    db.drop_db().await;
+}
+
 #[tokio::test]
 async fn episodes_require_complete_identity_and_later_changes_block_recovery() {
     let Some(db) = TestDb::new("watch_episode").await else {

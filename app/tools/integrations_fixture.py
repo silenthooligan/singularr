@@ -10,6 +10,7 @@ GROUPS = [
     ("server", "Media server", "Libraries, sessions and music"),
     ("playback", "Playback history", "Earlier plays, devices and delivery details"),
     ("managers", "Managers", "Managers that search, grab and import for their own libraries"),
+    ("upkeep", "Subtitles and cleanup", "Services that fetch subtitles or clean up instead of Singularr"),
     ("downloads", "Download clients", "Torrent and Usenet clients"),
     ("indexers", "Indexers", "Indexer managers and the indexers they keep"),
     ("processing", "Processing", "Workers that process files after import"),
@@ -36,6 +37,9 @@ TYPES = [
     ("tautulli", "Tautulli", "playback", "Play history with durations, devices and delivery", 1, True, "http://tautulli:8181", "apiKey", "API key", []),
     ("radarr", "Radarr", "managers", "Movies, files, editions, queue and history", None, True, "http://radarr:7878", "apiKey", "API key", MOVIE_ACTIONS),
     ("sonarr", "Sonarr", "managers", "Shows, episodes, files, queue and history", None, True, "http://sonarr:8989", "apiKey", "API key", MANAGER_ACTIONS),
+    ("bazarr", "Bazarr", "upkeep", "How it fetches subtitles, and what it did last", 1, True, "http://bazarr:6767", "apiKey", "API key", []),
+    ("maintainerr", "Maintainerr", "upkeep", "By which rules it removes titles, and what it did last", 1, True, "http://maintainerr:6246", "apiKey", "API key", []),
+    ("cleanuparr", "Cleanuparr", "upkeep", "How it clears the download client, and what it did last", 1, True, "http://cleanuparr:11011", "apiKey", "API key", []),
     ("qbittorrent", "qBittorrent", "downloads", "Torrents, progress and unassigned downloads", None, True, "http://qbittorrent:8080", "password", "Password", GRAB),
     ("transmission", "Transmission", "downloads", "Torrents, progress and unassigned downloads", None, True, "http://transmission:9091", "password", "Password", []),
     ("deluge", "Deluge", "downloads", "Torrents, progress and unassigned downloads", None, True, "http://deluge:8112", "password", "Password", []),
@@ -200,6 +204,23 @@ def home_answer(attention=()):
             "nowPlaying": []}
 
 
+def job_answers(libraries=()):
+    """What "Who does what" reads beside the integrations, in the server's shapes, with every job off."""
+    def rows(**more):
+        return [dict(library=l["id"], name=l["name"], kind=l["kind"], linked=True, mode="off", **more) for l in libraries]
+    return {
+        "acquire/schedules": {"libraries": rows(upgrades=False), "canReplace": False, "canDelete": False},
+        "acquire/subtitles/schedules": {"libraries": rows(), "canDownload": False, "canWrite": False, "canMake": False,
+                                        "canTranslate": False},
+        "acquire/retention": {"libraries": rows(), "canDelete": False},
+        "requests/cutover": {"portal": {"revision": 1, "singularrOnly": False, "autoEnroll": False, "householdRules": True,
+                                        "active": False}, "routes": [], "impact": {"mirroredOpen": 0}},
+        "requests/letters": {"rules": {"revision": 1, "server": None}, "servers": []},
+        "notifications": {"types": [], "groups": [], "events": [], "channels": [], "deliveries": []},
+        "processing/rules": {"rules": []},
+    }
+
+
 def replies(now=None, native=False):
     """Every answer a Settings page asks for, by the route's path after `/api/v1/`."""
     now = now or datetime.now(timezone.utc)
@@ -214,6 +235,7 @@ def replies(now=None, native=False):
         "jobs": jobs(rows, now),
         "libraries": {"libraries": [], "total": 0}, "people": {"people": [], "roles": [], "permissions": []}, "rules": {"profiles": []},
     }
+    out.update(job_answers())
     for row in rows:
         out[f"integrations/{row['id']}"] = detail(row, now)
     return out

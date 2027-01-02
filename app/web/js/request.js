@@ -63,14 +63,16 @@
       const count = () => seasons.reduce((n, s) => n + picked.get(s.number).size, 0);
       function handoff() {
         if (opts.edit) return { note: 'Existing requests cannot be edited here.' };
-        if (target !== 'HD') return { note: 'The Requests portal accepts HD. Your 4K selection remains here.' };
+        /* The site offers 4K only to accounts the request policies allow, so the note says what it needs. */
+        const uhd = target === '4K';
+        const format = uhd ? '?format=4k' : '';
         if (!Number.isSafeInteger(rec.tmdb) || rec.tmdb < 1) return { note: 'This title needs a verified TMDB ID before you can open it in Requests.' };
         let path = `movie/${rec.tmdb}`;
         let anchor = '';
         let subject = rec.title;
         if (show) {
           if (blind) return { note: 'Choose a listed season or episode to review in Requests.' };
-          const choose = 'Choose one HD season or one HD episode to review in Requests.';
+          const choose = `Choose one ${target} season or one ${target} episode to review in Requests.`;
           if (seasonSelection.size) {
             const [number] = seasonSelection;
             const season = seasons.find(s => s.number === number);
@@ -81,7 +83,7 @@
               return { note: choose };
             }
             path = `show/${rec.tmdb}`;
-            anchor = `?season=${number}`;
+            anchor = uhd ? format : `?season=${number}`;
             subject = `${rec.title} Season ${number}`;
           } else {
             if (count() !== 1) return { note: choose };
@@ -90,19 +92,19 @@
             if (!season.known) return { note: 'Open the season to verify this episode and its availability.' };
             if (!Number.isSafeInteger(season.number) || season.number < 0 || !Number.isSafeInteger(episode) || episode < 1
                 || !season.episodes.some(e => e.number === episode && open(e))) {
-              return { note: 'This episode is unavailable to request in HD. Choose another listed episode.' };
+              return { note: `This episode is unavailable to request in ${target}. Choose another listed episode.` };
             }
             path = `show/${rec.tmdb}/season/${season.number}`;
             subject = `${rec.title} ${fmt.ep(season.number, episode)}`;
-            anchor = `#episode-${episode}`;
+            anchor = `${format}#episode-${episode}`;
           }
         } else if (rec.kind !== 'movie') {
           return { note: 'Requests supports movies, seasons and individual episodes here.' };
-        }
+        } else anchor = format;
         const base = portalPage(MQ.workspace?.portal?.url, path);
-        if (!base) return { note: 'Set a valid Requests portal address in Settings → Portal to continue.' };
+        if (!base) return { note: 'The request site needs an address first: Requests → Request site.' };
         const signIn = 'If prompted to sign in with Plex, return here and open the link again.';
-        const note = `Review ${subject} in HD and confirm in the new tab. ${signIn}`;
+        const note = `Review ${subject} in ${target} and confirm in the new tab. ${uhd ? 'Your request policies must allow 4K for your account. ' : ''}${signIn}`;
         return { url: base + anchor, note };
       }
       /* The send button names the action and its scope. */

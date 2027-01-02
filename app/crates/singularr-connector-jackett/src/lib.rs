@@ -22,7 +22,7 @@ use singularr_sdk::indexers::{
     Indexer, IndexerInventory, IndexerPage, IndexerQuery, IndexerSource,
 };
 use singularr_sdk::kinds::EngineError;
-use singularr_sdk::manifest::{Group, Kind, Manifest, Maturity, SecretSpec};
+use singularr_sdk::manifest::{CountWords, Group, Kind, Manifest, Maturity, SecretSpec};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -55,7 +55,11 @@ pub const MANIFEST: Manifest = Manifest {
     max_instances: None,
     actions: &[],
     passes: &[],
-    counts: &[],
+    counts: &[CountWords {
+        key: "indexersRead",
+        one: "indexer read",
+        many: "indexers read",
+    }],
     maturity: Maturity::Stable,
     http: HttpProfile::DEFAULT,
 };

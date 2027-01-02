@@ -41,6 +41,10 @@
   const inLibrary = t => MQ.heldState(stateOf(t));
   /* A title no manager holds, that Plex's sections hold: what they hold of it is all the library knows. */
   const plexOnly = t => t.library?.nativeHoldings?.length > 0 && !t.library.manager;
+  /* A title a library of Singularr's own decides for (`ownLibrary`): Singularr manages it. A manager that still
+     lists it is read for comparison and offers no control here. */
+  const own = t => !!t.library?.ownLibrary;
+  const sourceWord = (t, f) => (own(t) ? 'Singularr' : fileSource(f));
   const plexLibraries = lib => lib.nativeHoldings.map(h => h.edition ? `${h.library} (${h.edition})` : h.library).join(', ');
   const departmentOf = p => p.dept || p.department || 'Crew';
   const resolutionWord = f => (f.resolution ? (f.resolution >= 2160 ? '4K' : f.resolution + 'p') : '');
@@ -186,12 +190,14 @@
 
   /* Automatic search with Singularr: the search of a Native library, its quality profile's choice sent to the download
      client. A movie, one episode, or a season's wanted episodes; never a whole show at once, nor an episode not aired. */
-  const AUTO = 'Automatic search with Singularr';
+  const AUTO = 'Automatic search with Singularr', AUTO_NATIVE = AUTO;
   function nativeAutoButton(t, scope, compact = false) {
     if (!MQ.releases.nativeLibraries(t).length) return '';
     const why = scope.waiting || (scope.unaired ? 'Not aired' : MQ.releases.autoUnavailable());
     const detail = scope.season != null && scope.episode == null
       ? 'Searches each wanted episode, sends what the quality profile takes' : 'Sends the release the quality profile takes';
+    /* Where Singularr alone manages the title its searches need no second name. */
+    const AUTO = own(t) ? 'Automatic search' : AUTO_NATIVE;
     const name = compact ? `${AUTO} for ${scope.label}` : AUTO;
     return html`<button type="button" class="mq-btn${compact ? ' mq-btn--sm mq-btn--icon' : ''}" data-native-auto${raw(scope.season != null ? ` data-season="${Number(scope.season)}"` : '')}${raw(scope.episode != null ? ` data-episode="${Number(scope.episode)}"` : '')} aria-label="${name}" data-tip="${why || `${AUTO} · ${detail}`}" aria-description="${why || detail}"${raw(why ? ' aria-disabled="true"' : '')}>${icon('search', 'mq-icon--sm')}${compact ? '' : AUTO}</button>`;
   }
@@ -218,7 +224,7 @@
      kind is; a Connected title keeps its manager's monitoring unless a Native library was selected. A change sends nothing. */
   const monitorLibraries = () => MQ.releases.nativeLibraries({kind});
   const selectedNative = () => !!chosen && monitorLibraries().some(l => l.id === chosen);
-  const monitors = t => selectedNative() || (!t.library?.manager && monitorLibraries().length > 0);
+  const monitors = t => selectedNative() || own(t) || (!t.library?.manager && monitorLibraries().length > 0);
   /* The manager's own search controls, for a title a manager may hold: none where the Native libraries decide. */
   const managerControls = t => !!t.library && !plexOnly(t) && !monitors(t);
   /* view: the route's answer. library: the one the season and episode switches change. episodes: by library, each
@@ -393,6 +399,9 @@
       if (!mon.view.libraries.length) mon.failed = true;
     }
     const libraries = mon.view?.libraries || [];
+    // The library that decides for the title comes first, then those that keep or want it.
+    const rank = l => (l.id === t.library?.ownLibrary ? 0 : l.inLibrary || l.monitored ? 1 : 2);
+    libraries.sort((a, b) => rank(a) - rank(b));
     if (!mon.library && libraries.some(l => l.id === chosen)) mon.library = chosen;
     if (!libraries.some(l => l.id === mon.library)) mon.library = (libraries.find(l => l.monitored) || libraries[0])?.id || null;
     monitorPaint();
@@ -633,7 +642,7 @@
       chosen && managerControls(t) && lib.manager && !managerFor(t,{}) ?
         html`<span class="mq-section-note">Title managed by ${fileSource(lib)} · Search unavailable in this library</span>` : '',
       show ? '' : nativeAutoButton(t, { label: t.title }),
-      MQ.releases.nativeLibraries(t).length ? html`<button class="mq-btn" data-native-search>${icon('table')}Search with Singularr</button>` : '',
+      MQ.releases.nativeLibraries(t).length ? html`<button class="mq-btn" data-native-search>${icon('table')}${own(t) ? 'Interactive search' : 'Search with Singularr'}</button>` : '',
       trailer ? html`<a class="mq-btn" href="https://www.youtube.com/watch?v=${trailer.key}" target="_blank" rel="noopener noreferrer">${icon('play')}Trailer</a>` : '',
       html`<button class="mq-btn mq-btn--icon" data-more aria-label="More actions">${icon('more')}</button>`,
     ];
@@ -1245,7 +1254,7 @@
         },
         columns: [
           column('filename', 'File name', f => html`<span class="mq-copy-name"><code class="mq-copy-filename" title="${f.fileName || ''}">${f.fileName ? filenameText(f.fileName) : 'Filename unavailable'}</code>${f.fileName ? copyBtn(f.fileName, 'File name', 'Copy file name') : ''}</span>
-            ${desktop || copies.length > 1 || !f.fileName || (f.edition && f.editionKey !== 'theatrical') ? html`<small class="mq-copy-context">${[...new Set([f.edition, f.isDefault && severalEditions ? 'Default' : '', desktop || uniqueLibraries ? f.library : '', desktop ? fileSource(f) : '', desktop && !showProfile ? f.scoringProfile || f.profile : '', f.group].filter(Boolean))].join(' · ')}</small>` : ''}`,
+            ${desktop || copies.length > 1 || !f.fileName || (f.edition && f.editionKey !== 'theatrical') ? html`<small class="mq-copy-context">${[...new Set([f.edition, f.isDefault && severalEditions ? 'Default' : '', desktop || uniqueLibraries ? f.library : '', desktop ? sourceWord(t, f) : '', desktop && !showProfile ? f.scoringProfile || f.profile : '', f.group].filter(Boolean))].join(' · ')}</small>` : ''}`,
             f => f.fileName, { m: 'main', always: true }),
           column('picture', 'Video', f => twoLines(qualityName(f), video(f)), f => f.resolution || 0, { cls: 'mq-copy-video' }),
           column('audio', 'Audio', f => twoLines(audio(f), soundLanguages(f)), f => audio(f), { cls: 'mq-copy-audio' }),
@@ -1370,12 +1379,12 @@
         <td class="c-check"><input type="checkbox" class="mq-check" data-ep aria-label="Select episode ${e.number}"${raw(on ? ' checked' : '')}></td>
         <td class="m-main"><span class="mq-ep"><span><b><button type="button" data-episode-open><span class="mq-episode-number">${fmt.ep(s.number, e.number)}</span> ${e.title || `Episode ${e.number}`}</button></b>
           <small>${[fmt.date(e.airDate, true), e.runtime ? `${e.runtime} min` : ''].filter(Boolean).join(' · ')}</small>
-          ${e.file?.fileName ? copyableName(e.file.fileName, html`<small class="mono mq-ep-file" title="${e.file.fileName}">${filenameText(e.file.fileName)}</small>`) : ''}${e.file && matchMedia('(min-width: 901px)').matches ? html`<small class="mq-copy-context">${[...new Set([e.file.library, fileSource(e.file), e.file.scoringProfile || e.file.profile].filter(Boolean))].join(' · ')}</small>` : ''}${e.file ? subtitleLine(e.file) : ''}</span></span></td>
+          ${e.file?.fileName ? copyableName(e.file.fileName, html`<small class="mono mq-ep-file" title="${e.file.fileName}">${filenameText(e.file.fileName)}</small>`) : ''}${e.file && matchMedia('(min-width: 901px)').matches ? html`<small class="mq-copy-context">${[...new Set([e.file.library, sourceWord(t, e.file), e.file.scoringProfile || e.file.profile].filter(Boolean))].join(' · ')}</small>` : ''}${e.file ? subtitleLine(e.file) : ''}</span></span></td>
         <td class="m-side">${me ? monCell(s, me, { season: s.number, episode: e.number }, `${fmt.ep(s.number, e.number)} monitored`) : st ? MQ.stateDot(st) : ''}${procMark(t, s.number, e.number)}</td>
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
         <td class="c-num hide-md">${e.file ? fileSize(e.file.size) : ''}</td>
-        <td class="c-actions m-sub">${managerControls(t) && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}${e.placeholder ? '' : nativeAutoButton(t, { season: s.number, episode: e.number, label: fmt.ep(s.number, e.number), unaired: e.state === 'unaired', waiting: e.waiting }, true)}${!e.placeholder && MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="${e.number}" aria-label="Search with Singularr for ${fmt.ep(s.number,e.number)}">${icon('table','mq-icon--sm')}</button>` : ''}</td></tr>`;
+        <td class="c-actions m-sub">${managerControls(t) && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}${e.placeholder ? '' : nativeAutoButton(t, { season: s.number, episode: e.number, label: fmt.ep(s.number, e.number), unaired: e.state === 'unaired', waiting: e.waiting }, true)}${!e.placeholder && MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="${e.number}" aria-label="${own(t) ? 'Interactive search' : 'Search with Singularr'} for ${fmt.ep(s.number,e.number)}" data-tip="${own(t) ? 'Interactive search' : 'Search with Singularr'}">${icon('table','mq-icon--sm')}</button>` : ''}</td></tr>`;
     };
     const pickedScopes = () => seasons.flatMap(s => s.eps.filter(ep => picked.has(keyOf(s.number, ep.number))).map(ep => episodeScope(s, ep)));
     const seasonBlock = (s, only) => {

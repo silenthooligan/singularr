@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/singularr-connector-downloads", "crates/singularr-connector-managers", "crates/singularr-connector-metadata", "crates/singularr-connector-notifications", "crates/singularr-connector-jackett", "crates/singularr-connector-processing", "crates/singularr-connector-znab", "crates/singularr-connector-prowlarr", "crates/singularr-connector-requests", "crates/singularr-connector-servers", "crates/singularr-connector-subtitles", "crates/singularr-connector-tautulli", "crates/singularr-core", "crates/singularr-runner", "crates/singularr-sdk", "crates/singularr-platform", "crates/singularr-api", "crates/singularr-ui", "server"]
+members = ["crates/singularr-connector-downloads", "crates/singularr-connector-managers", "crates/singularr-connector-metadata", "crates/singularr-connector-notifications", "crates/singularr-connector-jackett", "crates/singularr-connector-processing", "crates/singularr-connector-znab", "crates/singularr-connector-prowlarr", "crates/singularr-connector-requests", "crates/singularr-connector-servers", "crates/singularr-connector-subtitles", "crates/singularr-connector-tautulli", "crates/singularr-connector-upkeep", "crates/singularr-core", "crates/singularr-runner", "crates/singularr-sdk", "crates/singularr-platform", "crates/singularr-api", "crates/singularr-ui", "server"]
 
 [workspace.package]
 version = "0.4.5"
@@ -26,6 +26,7 @@ singularr-connector-jackett = { path = "crates/singularr-connector-jackett" }
 singularr-connector-requests = { path = "crates/singularr-connector-requests" }
 singularr-connector-servers = { path = "crates/singularr-connector-servers" }
 singularr-connector-tautulli = { path = "crates/singularr-connector-tautulli" }
+singularr-connector-upkeep = { path = "crates/singularr-connector-upkeep" }
 singularr-core = { path = "crates/singularr-core" }
 singularr-runner = { path = "crates/singularr-runner" }
 singularr-sdk = { path = "crates/singularr-sdk" }

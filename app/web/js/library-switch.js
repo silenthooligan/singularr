@@ -21,6 +21,8 @@
   const mapping = () => html`<span>No matching profile. </span>${MQ.permits('rules') ?
     html`<a class="mq-link" href="${MQ.to('rules',null,{tab:'profiles'})}">Quality profiles</a> → Target → Manager profiles` :
     'Ask the owner to map a quality profile.'}`;
+  /* Radarr's or Sonarr's own library: the guide brings what it holds along, step by step. */
+  const guided = l => !!l.manager && l.management !== 'native' && !!MQ.takeover?.may();
   function compare(l) {
     if (!MQ.pathImpact?.enabled() || !l.manager || !l.managerLibrary) return;
     const section = l.plexKey ? l.sourceLibrary || (!l.ownerDefined && l.id) : null;
@@ -38,12 +40,14 @@
         ${separate ? html`<p>This catalog comes directly from ${type}. Create a separate library or link an available media server section. Existing titles and monitoring stay in ${type}.</p>` :
           html`<p>Choose a manager for this library. Existing files and titles stay with their original service.</p>`}
         <div class="lc-options" data-options role="status">Checking available managers…</div>
+        ${guided(l) ? html`<p>To bring its titles and what you follow along, <a class="mq-link" data-guide href="${MQ.takeover.href(l.manager)}">${separate ? '' : 'switch here, then '}follow the takeover from ${current(l,name).split(' · ')[0]}</a>.</p>` : ''}
         ${!separate ? html`<p class="lc-muted">Other libraries and the workspace default stay the same.</p>` : ''}
         <a class="mq-link" href="/docs/managed-libraries" target="_blank" rel="noopener noreferrer">Guide to a library without ${type}</a>
         ${MQ.pathImpact?.enabled() && l.manager && l.managerLibrary ? html`<button type="button" class="mq-link" data-compare-library>Compare ${type} with Singularr</button>` : ''}
       </div>`,
       foot:html`<button type="button" class="mq-btn" data-close>Cancel</button>`,
     });
+    $('[data-guide]',picker.el)?.addEventListener('click', () => picker.close());
     $('[data-compare-library]',picker.el)?.addEventListener('click', () => compare(l));
     const slot = $('[data-options]',picker.el);
     const go = (action, label) => html`<button type="button" class="mq-btn ${action === 'edit' ? '' : 'mq-btn--primary'}" data-target="${action}">${label}</button>`;

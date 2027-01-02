@@ -17,7 +17,43 @@ Connect them in **Settings → Integrations**. Each has a place there that says 
 | AI | Ollama, LM Studio, llama.cpp, vLLM, LiteLLM, LocalAI, OpenRouter, OpenAI's own | Translates a subtitle a video already has | Nothing is translated |
 | Metadata | TMDB, TVDB, TVmaze | Search for new titles, and their descriptions, artwork, ratings and episodes | New titles cannot be looked up, and title pages show little |
 
-Radarr, Sonarr, Seerr and Tautulli can stay connected while you move over. None of them is needed afterwards.
+## Who does what
+
+**Settings → Integrations → Who does what** lists every job and who does it: Singularr itself, or a service you run. A service you would rather keep for a job stays connected and keeps doing it. Singularr then shows its work beside everything else.
+
+These services do a job Singularr can also do itself. Each can be connected on the page, with its address and its API key:
+
+| Service | The job |
+| --- | --- |
+| Radarr, Sonarr | Movies and shows |
+| Seerr | Requests |
+| Bazarr | Subtitles |
+| Maintainerr | Library cleanup |
+| Cleanuparr | Download cleanup |
+| Tautulli | Play history |
+
+The page connects one of each. A second Radarr or Sonarr is added in the instance file ([configuration](configuration.md)). Singularr only reads Bazarr, Maintainerr, Cleanuparr and Tautulli. **Settings → Integrations → Services** shows what each does here, and what Bazarr, Maintainerr and Cleanuparr did last.
+
+## Take a job over from another service
+
+Connect the service that does the job today. Singularr says so once, and **Switch to Singularr** beside the job opens a guide. Its steps are the same for every service:
+
+1. **Connected.** Singularr reads the service through its API. Nothing in it is changed.
+2. **What comes over,** what Singularr has of its own, and what stays with the service and why.
+3. **Try it side by side,** while the service still does the work.
+4. **Switch.** Singularr does the job, and the guide says what to turn off in the service.
+5. **Way back,** at any time.
+
+The guide reads where things stand each time it is opened, so you can stop and go on later. It needs the owner, signed in on a desktop browser.
+
+| Service | What comes over |
+| --- | --- |
+| Radarr, Sonarr | Titles with what is monitored, folders, quality profiles, exclusions and the release history. Files stay where they are |
+| Seerr | People and what each may ask for, who asked for what, and the open requests. [More about it](household-requests.md#move-requests-from-seerr) |
+| Bazarr | Languages, the least score, which subtitles inside a video count, and how long a better one replaces a weak one. Subtitles you have stay and count |
+| Maintainerr | Rules for watched titles and for titles nobody plays, with their waiting time and the titles it never removes. A rule with a condition Singularr does not have stays there, and the guide names the condition |
+| Cleanuparr | Removing stalled, failed and finished downloads, with the time and ratio to share. Singularr clears only the downloads it added itself, so there is no trial |
+| Tautulli | The play history. Singularr records new plays by itself |
 
 ## Connect a subtitle, speech or AI service
 

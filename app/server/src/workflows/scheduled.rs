@@ -26,7 +26,7 @@ use crate::catalog::cuts;
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::model::TitleKind;
 use crate::catalog::own;
-use crate::catalog::store::show_choices;
+use crate::catalog::store::{self, show_choices};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -56,6 +56,9 @@ const LIVE: i64 = 10;
 /// How long a title read is good for, and how long one that could not be read waits.
 const READ_AGAIN: chrono::Duration = chrono::Duration::hours(6);
 const UNREAD_AGAIN: chrono::Duration = chrono::Duration::minutes(30);
+/// Why a library whose files nothing lists yet is not searched for.
+pub const UNREAD_LIBRARY: &str =
+    "This library's folders are being read for the first time. Searches start when that is done.";
 
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -140,6 +143,14 @@ async fn one_library(
         && let Some(problem) = native_auto::sendable(s, &caller)
     {
         return Ok(Some(problem.detail.unwrap_or(problem.title)));
+    }
+    // Before its folders were read once, or a media server listed them, nothing says what is there:
+    // all of it would read as missing, and be downloaded again.
+    if store::native_section(s.pool(), &library.id)
+        .await?
+        .is_none()
+    {
+        return Ok(Some(UNREAD_LIBRARY.into()));
     }
     schedule::settle_failed(s.pool(), &library.id).await?;
     let problem = read_titles(s, &library, kind, schedule.upgrades, out).await?;

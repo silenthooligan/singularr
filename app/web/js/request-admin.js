@@ -4,18 +4,20 @@
   const { html, $, $$, raw, icon } = MQ;
   const sections = [
     ['overview', 'Overview'], ['issues', 'Issues'], ['members', 'People'], ['policies', 'Policies'],
-    ['portal', 'Portal settings'], ['notices', 'Notifications'], ['migration', 'Migration'],
+    ['portal', 'Request site'], ['migration', 'From Seerr'],
   ].map(([id, label]) => ({ id, label }));
-  const checks = { overview, issues: (root, status) => issues(root, status), members, notices, portal: root => MQ.portalViewers(root, false, true) };
+  /* request-site.js, request-policies.js and request-migration.js add theirs. */
+  const checks = { overview, issues: (root, status) => issues(root, status), members };
   const link = (href, text, primary = false) => html`<a class="mq-btn${primary ? ' mq-btn--primary' : ''}" href="${href}">${text}</a>`;
   const get = path => MQ.fetchJson('/requests/' + path, { tries: 1, cache: 'no-store' });
   const put = (node, body) => { node.innerHTML = String(body); };
   const option = (value, text, selected) => html`<option value="${value}"${raw(selected ? ' selected' : '')}>${text}</option>`;
   const button = (key, title, primary = false) => html`<button type="button" class="mq-btn${primary ? ' mq-btn--primary' : ''}" data-action="${key}">${title}</button>`;
-  function report(node, message, error = false) {
+  /* quiet: what could not be loaded says so without taking the keyboard from where a person is working. */
+  function report(node, message, error = false, quiet = false) {
     node.textContent = message;
     node.setAttribute('role', error ? 'alert' : 'status');
-    if (error) node.focus();
+    if (error && !quiet) node.focus();
   }
   // Never assume that a timed-out mutation failed or that the next response belongs to this view.
   async function send(method, path, body) {
@@ -38,12 +40,14 @@
       if (control.isConnected) control.disabled = control.form?.dataset.empty === 'yes';
     });
   }
-  const label = p => !p.singularrOnly ? 'Seerr when linked' :
-    p.autoEnroll ? p.active ? 'Singularr · Plex shares' : 'Singularr · Enrollment paused' : 'Singularr · Invitations';
+  /* Who takes new requests, as every page here says it. */
+  const seerr = () => (MQ.workspace?.integrations || []).some(i => i.type === 'seerr');
+  const label = p => !p.singularrOnly ? seerr() ? 'Seerr' : 'Nobody yet' :
+    p.autoEnroll ? p.active ? 'Singularr, for everyone on Plex' : 'Singularr, sign-in paused' : 'Singularr, for people you allow';
   function open(view, area, counts) {
     const root = MQ.el(html`<section class="ra" data-room="${area.id}">
       <div class="ra-title"><div><a href="#tab=overview">Requests</a><h1 tabindex="-1">${area.label}</h1></div>
-      <div class="ra-actions">${area.id === 'overview' ? link('#tab=migration', 'Move from Seerr') :
+      <div class="ra-actions">${area.id === 'overview' ? seerr() ? link('#tab=migration', 'From Seerr') : '' :
         area.id === 'members' ? link('#tab=people', 'Request history') : link('#tab=overview', 'Overview')}
       ${area.id !== 'members' ? button('refresh', 'Refresh') : link('#tab=policies', 'Edit policies')}</div></div>
       <p class="ra-report" tabindex="-1" role="status">Loading ${area.label.toLowerCase()}…</p>
@@ -129,24 +133,25 @@
     ]);
     if (!root.isConnected) return;
     const metric = (href, value, text) => html`<a href="${href}"><strong>${Number(value).toLocaleString()}</strong>${text}${icon('right')}</a>`;
-    const step = (to, title, value, detail) => html`<a class="ra-step" href="#tab=${to}"><span>${title}</span>
+    const step = (to, title, value, detail, href = '#tab=' + to) => html`<a class="ra-step" href="${href}"><span>${title}</span>
       <b>${value}</b><small>${detail}</small>${icon('right')}</a>`;
     put(root, html`<div class="ra-metrics">${counts ? [
       metric('#view=waiting', counts.waiting, 'Pending approval'), metric('#view=moving', counts.moving, 'In progress'),
       metric('#view=attention', counts.attention, 'Needs attention'), metric('#', counts.total, 'All requests'),
     ] : link('#', 'Reload the request queue')}</div>
     <div class="ra-section"><h2>How requests work here</h2><p>${portal.singularrOnly ?
-      'Singularr handles new requests. Viewers sign in with Plex.' :
-      'Linked accounts can send requests to Seerr under its permissions. Other viewers use Singularr.'}</p>
-    <div class="ra-grid3">${step('portal', 'Portal settings', label(portal), 'Review sign-in and switch service')}
+      'Singularr takes new requests. People sign in to its request site with Plex.' :
+      seerr() ? 'Seerr takes new requests, and Singularr shows them here. Someone you allow can also ask in Singularr.' :
+      'Nobody takes new requests yet. Open the request site, or connect Seerr under Integrations.'}</p>
+    <div class="ra-grid3">${step('portal', 'Who takes new requests', label(portal), 'The request site, its address and what it offers')}
       ${step('members', 'People', MQ.plural(viewers.filter(v => v.allowed).length, 'allowed viewer'), 'Manage invitations, shares and blocks')}
       ${step('policies', 'Approvals', rules.enabled ? 'Household policies' : 'Per-viewer approval', rules.enabled ? 'Test a request or edit limits' : 'Shared viewers need review. Test policies here.')}</div></div>
     <section class="ra-section"><h2>Delivery destinations</h2>
       <p>${rules.enabled ? 'These destinations apply to new Singularr requests.' : 'Destinations are inactive until household policies are enabled.'} 4K needs an explicit choice. HD can use a single compatible library.</p>
       <div data-destinations></div></section>
     <div class="ra-grid3">${step('issues', 'Issues', 'Viewer reports', 'Check playback, files and subtitles')}
-      ${step('notices', 'Notifications', 'Check requester updates', 'Verify email and inspect delivery')}
-      ${step('migration', 'Migration', 'Compare with Seerr', 'Preview settings and outstanding work')}</div>`);
+      ${step('', 'Notifications', 'What people are told', 'Email, devices and what was sent', MQ.to('settings', null, { tab: 'notifications' }))}
+      ${seerr() ? step('migration', 'From Seerr', portal.singularrOnly ? 'What came over' : 'Take requests over', 'People, rules and requests') : ''}</div>`);
     destinations($('[data-destinations]', root), status, targets, routes);
   }
 
@@ -227,22 +232,19 @@
     const destination = c => c.name + ' · #' + c.id + ' · ' + c.destination;
     const name = id => users.find(u => u.plexAccountId === id)?.displayName || 'Plex ' + id;
     const person = u => u.displayName + ' · ' + u.plexAccountId;
-    put(root, html`<section class="ra-section"><h2>Requester email</h2>
-      <p>People get email at the address of their Plex account, by the rules under Notifications. <a class="mq-link" href="${MQ.to('settings', null, { tab:'notifications' })}">What people are told ${icon('right')}</a></p>
-      <h3>Another address</h3>
-      <p>For a person who wants email elsewhere, send a code to that address. The person enters it and chooses which updates to receive.</p>
+    put(root, html`<section class="ra-section"><h3>Another email address</h3>
+      <p>People get email at the address of their Plex account. For someone who wants it elsewhere, send a code to that address. They enter it and choose which updates to receive.</p>
       <form class="ra-inline">
         <label>Viewer<select class="mq-input" required name="account">${option('', 'Select a viewer', true)}
           ${eligible.map(u => option(u.plexAccountId, person(u)))}</select></label>
         <label>Dedicated email channel<select class="mq-input" name="channel" required>${option('', 'Select a channel', true)}
           ${channels.map(c => option(c.id, c.name))}</select></label>
-        <button type="submit" class="mq-btn mq-btn--primary"${raw(eligible.length && channels.length ? '' : ' disabled')}>Send verification code</button>
+        <button type="submit" class="mq-btn"${raw(eligible.length && channels.length ? '' : ' disabled')}>Send verification code</button>
       </form>
-      <p>Choose an unlinked viewer and an owner-managed email channel with one recipient and no subscriptions. Remove an earlier invitation before sending another.
-        <a class="mq-link" href="${MQ.to('settings', null, { tab:'notifications' })}">Configure channels ${icon('right')}</a></p>
+      <p>The list shows people who do not come from Seerr, and email channels with one address and no events of their own.</p>
       <div data-recipients></div></section>
-      <section class="ra-section"><h2>Update history</h2>
-        <p>Oldest first. Previewing sends nothing. Only a confirmed refusal can be retried.</p>
+      <section class="ra-section"><h3>What people were told</h3>
+        <p>Oldest first. Only a message the mail server refused can be sent again.</p>
         <div data-events></div><div class="ra-actions"><button class="mq-btn" data-next type="button">Load more</button></div>
       </section>`);
     const list = $('[data-recipients]', root), events = $('[data-events]', root);
@@ -259,7 +261,7 @@
         <span>${r.current ? r.verified ? [r.decisions && 'Decisions', r.availability && 'Availability'].filter(Boolean).join(' · ') || 'Email off' : 'Awaiting verification' : 'Verify again'}</span>
         <button type="button" class="mq-btn mq-btn--sm" data-end="${r.id}">Remove</button></div>`) : html`<p>No email recipients yet.</p>`}`);
       for (const control of $$('[data-end]', list)) control.onclick = () => task(root, control, status, async () => {
-        if (!await MQ.ask('Remove recipient?', 'Stop email for recipient #' + control.dataset.end + ' and cancel pending sends. Portal updates stay available.', 'Remove') || !root.isConnected) return;
+        if (!await MQ.ask('Remove recipient?', 'Stop email for recipient #' + control.dataset.end + ' and cancel pending sends. They still see updates on the request site.', 'Remove') || !root.isConnected) return;
         if (await send('DELETE', 'recipients/' + control.dataset.end) !== true) throw new Error('Refresh to check the recipient.');
         refresh(await get('recipients'));
         report(status, 'Recipient removed.');
@@ -312,5 +314,13 @@
     append(first);
     more.onclick = () => task(root, more, status, async () => append(await get('updates?include_replay=true&after=' + cursor)));
   }
-  MQ.requestAdmin = { open, sections, checks, get, send, put, task, report, button, option, link };
+  /** What the people who ask were told, and where: drawn in Settings, Notifications, in this page's own frame. */
+  function people(host) {
+    const root = MQ.el(html`<div class="ra"><p class="ra-report" tabindex="-1" role="status">Loading what people were told…</p><div class="ra-content"></div></div>`);
+    host.replaceChildren(root);
+    const status = $('.ra-report', root);
+    return notices($('.ra-content', root), status).then(() => { if (status.textContent.startsWith('Loading ')) report(status, ''); })
+      .catch(() => { if (root.isConnected) report(status, 'Could not load what people were told. Reload the page to try again.', true, true); });
+  }
+  MQ.requestAdmin = { open, sections, checks, get, send, put, task, report, button, option, link, label, people };
 })();

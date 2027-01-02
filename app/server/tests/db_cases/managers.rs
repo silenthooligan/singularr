@@ -777,7 +777,14 @@ async fn each_action_of_a_manager_has_its_own_access() {
     let sonarr = st.engines.access.of("sonarr");
     assert_eq!(
         sonarr.acting,
-        ["search", "grab", "import", "remove", "import-file"]
+        [
+            "search",
+            "grab",
+            "import",
+            "remove",
+            "import-file",
+            "pause-search"
+        ]
     );
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT action, access FROM integration_access WHERE integration = 'sonarr' ORDER BY action",
@@ -785,7 +792,7 @@ async fn each_action_of_a_manager_has_its_own_access() {
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert_eq!(rows.len(), 6, "{rows:?}");
     assert!(
         rows.iter()
             .all(|(action, access)| action != "*" && access == "act")
@@ -835,7 +842,7 @@ async fn each_action_of_a_manager_has_its_own_access() {
         (Some("act".into()), Some("read".into()))
     );
 
-    // The word of the whole integration: one event for each of the five that change.
+    // The word of the whole integration: one event for each of the six that change.
     let before = core_store::latest_event_id(&t.pool).await.unwrap();
     let (status, _, _) = call(
         &app,
@@ -846,7 +853,7 @@ async fn each_action_of_a_manager_has_its_own_access() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(kinds(&t.pool, before).await.len(), 5);
+    assert_eq!(kinds(&t.pool, before).await.len(), 6);
     assert!(out.check(Method::Delete, &remove, &Sent::None).is_ok());
     // An action the type does not have is refused.
     let (status, _, _) = call(
@@ -893,15 +900,18 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    // Ten for Radarr, five for Sonarr, two for qBittorrent and a request for Seerr.
+    // Eleven for Radarr, six for Sonarr, two for qBittorrent and a request for Seerr.
     for action in ["delete-file", "mark-failed", "manage-folders"] {
         assert!(recorded.contains(&("radarr".to_owned(), action.to_owned())));
         assert!(!book.allows("radarr", action));
     }
+    // Covered like the others. Only the owner's own press uses it (the takeover guide).
+    assert!(recorded.contains(&("radarr".to_owned(), "pause-search".to_owned())));
+    assert!(book.allows("radarr", "pause-search"));
     assert!(recorded.contains(&("radarr".to_owned(), "import-edit".to_owned())));
     assert!(!book.allows("radarr", "import-edit"));
     assert!(recorded.contains(&("seerr".to_owned(), "request".to_owned())));
-    assert_eq!(recorded.len(), 18, "{recorded:?}");
+    assert_eq!(recorded.len(), 20, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -951,7 +961,8 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     };
     // Each action with its own access.
     let send = json!([{"id": "send", "label": "Send a file to a flow", "access": "read"}]);
-    let sonarr_actions = json!([
+    let pause = json!({"id": "pause-search", "label": "Turn its own searching off and on", "access": "read"});
+    let mut sonarr_actions = json!([
         {"id": "search", "label": "Search for releases", "access": "read"},
         {"id": "grab", "label": "Grab a release", "access": "read"},
         {"id": "import", "label": "Import a refused download", "access": "read"},
@@ -970,7 +981,9 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         json!({"id":"delete-file","label":"Recycle a movie file from import rules","access":"read"}),
         json!({"id":"mark-failed","label":"Mark a movie grab as failed from import rules","access":"read"}),
         json!({"id":"manage-folders","label":"Add root folders and assign folders to missing movies","access":"read"}),
+        pause.clone(),
     ]);
+    sonarr_actions.as_array_mut().unwrap().push(pause);
 
     // All integrations, including the request site, start read-only.
     let ws = get_ok(&app, "/api/v1/workspace").await;

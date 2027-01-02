@@ -2,13 +2,12 @@
 import json
 import os
 from functools import partial
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
-from test_management_paths import QuietFiles
+from test_management_paths import QuietFiles, QuietServer
 
 
 def exercise(browser, base, width, scheme):
@@ -31,17 +30,15 @@ def exercise(browser, base, width, scheme):
                 "reasons": ["seasonLimit"], "actionSource": "group", "remainingAfter": 1}
     sample = {"media": "seasons", "quality": "hd", "seasons": [1, 2, 3], "at": "2026-01-06T14:00:00Z",
               "plexAccountId":account, "admission":"individual"}
-    quota = {"quotaLimit": 0, "quotaDays": 7}
-    file = {"enable":False,"export":{"version":1,"defaultPermissions":288,"defaultQuotas":{"tv":quota, "movie":quota},
-        "useDefaults":False,"replace":[52],"users":[{"id":7,"plexId":1000007,"permissions":288},{"id":8,"plexId":52,"permissions":288}]},"samples":[sample]}
-    summary = {"previewHash": "fixed", "revision": 1, "history": 1, "inFlight": 1, "unmatchedHistory": 0, "enable": False,
-               "samples":[{"account":account, "previous":decision,"seerr":decision,"proposed":decision}],
-               "plan":{"members":[{"account":account,"user":7,"included":True,"membership":"individual"},{"account":"52","user":8,"membership":"individual","included":True,"previous":{"movies":"deny"},"proposed":{"movies":"automatic"}}],
-                       "warnings":["leaveInFlightWithSeerr"],"blockers":[]}}
     delivered = {"cursor":2,"event":"request.available","requestId":3,"at":sample["at"],"kind":"movie","attempts":1,
                  "mailState":"sent"}
     replies = {
-      "whoami": {"kind":"owner","name":"Owner"}, "workspace":{"mode":"observe","libraries":[],"integrations":[]},
+      "whoami": {"kind":"owner","name":"Owner"}, "workspace":{"mode":"observe","libraries":[],"portal":{"url":"https://requests.example.org","name":"Singularr Requests"},
+        "integrations":[{"id":"seerr","name":"Seerr","type":"seerr","state":"ok"}]},
+      "settings":{"sections":[{"id":"portal","label":"Request site","groups":[{"id":"portal","label":"Name and address","help":"","fields":[
+        {"key":"portal.name","label":"Name","type":"text","value":"Singularr Requests","default":"Singularr Requests","source":"default","editable":True,"help":"","scope":"instance"},
+        {"key":"portal.url","label":"Address","type":"url","value":"https://requests.example.org","source":"environment","env":"SINGULARR_REQUESTS_PUBLIC_URL","editable":False,"help":"","scope":"instance"}]}]},
+        {"id":"notifications","label":"Notifications","groups":[],"panels":["channels"]}]},
       "people":{"people":[]}, "requests":{"requests":[],"people":[]},
       "requests/intents":{"items":[],"page":1,"total":0,"per_page":100},
       "requests/cutover":{"portal":dict(route,inherited=3),"forwardingPermitted":False,"portalOrigin":"https://requests.example.org",
@@ -59,10 +56,11 @@ def exercise(browser, base, width, scheme):
          {"id":2,"requesterMail":True,"updatedAt":sample["at"],"name":"Viewer mail","destination":"riley@example.org"},
          {"id":3,"requesterMail":False,"updatedAt":sample["at"],"name":"Group mail"},
          {"id":4,"requesterMail":True,"updatedAt":sample["at"],"name":"In use"}]},
-      "requests/migrations/seerr/preview":summary,
-      "requests/migrations/seerr/apply":{"id":4},
       "requests/migrations/seerr/4":{"appliedRevision":2,"lastRevision":2,"revertedRevision":None},
-      "requests/migrations/seerr/4/history":[],
+      "requests/migrations/seerr/4/history/501/release":True,
+      "requests/migrations/seerr/4/history":[
+         dict(requestId=501,kind="show",tmdbId=1396,title="Breaking Bad (2008)",person="Riley",requestedAt=sample["at"],is4k=False,seasons=[1,2],status="processing",releasedRevision=None),
+         dict(requestId=502,kind="movie",tmdbId=603,title=None,person=None,requestedAt=sample["at"],is4k=False,seasons=[],status="declined",releasedRevision=None)],
       "requests/watchlists":[],
       "requests/issues":[dict(id=19,requestId=61,viewer="Riley",title="A long title <fixture>",kind="show",
                               seasons=[1],episode=3,category="subtitles",is4k=True,reportedAt=sample["at"])],
@@ -181,7 +179,10 @@ def exercise(browser, base, width, scheme):
             expect(page.get_by_text("The saved settings or queue changed.", exact=False)).to_be_visible()
     expect(page.get_by_text("Saved revision 2.",exact=True)).to_be_visible()
     assert baseline["enabled"]
-    go("Notifications")
+    # What people are told lives in Settings; the old place leads there.
+    page.goto(base+"/requests#tab=notices")
+    page.wait_for_url("**/settings#tab=notifications")
+    expect(page.get_by_role("heading",name="People who request",exact=True)).to_be_visible()
     expect(page.get_by_role("button",name="Retry email")).to_have_count(1)
     page.get_by_role("button",name="Preview",exact=True).nth(2).click()
     expect(page.get_by_text("Example only",exact=True)).to_be_visible()
@@ -200,6 +201,19 @@ def exercise(browser, base, width, scheme):
     dialog.get_by_role("button",name="Send code").click()
     expect(page.get_by_text("Awaiting verification",exact=True)).to_be_visible()
     expect(page.get_by_role("button",name="Send verification code")).to_be_disabled()
+    page.goto(base+"/requests#tab=portal")
+    who = page.get_by_role("region",name="Request routing")
+    expect(who).to_contain_text("Who takes new requests?")
+    expect(who.locator("[data-mode=linked]")).to_contain_text("Current")
+    expect(page.get_by_label("Name",exact=True)).to_have_value("Singularr Requests")
+    offer = page.locator(".rs-offer tbody tr")
+    expect(offer).to_have_count(3)
+    expect(offer.nth(1)).to_contain_text("Whole seasons")
+    ensure_fit("request-site")
+    # An old link to Settings, Portal ends on the same page.
+    page.goto(base+"/settings#tab=portal")
+    page.wait_for_url("**/requests#tab=portal")
+    expect(page.get_by_role("heading",name="Request site",exact=True)).to_be_visible()
     go("Issues")
     expect(page.get_by_text("Series · 4K · Season 1 · Episode 3",exact=True)).to_be_visible()
     expect(page.get_by_text("A long title <fixture>",exact=True)).to_be_visible()
@@ -209,50 +223,42 @@ def exercise(browser, base, width, scheme):
     expect(page.get_by_text("No open reports.",exact=False)).to_be_visible()
     assert writes[-1] == ("requests/issues/19/resolve",{"confirm":True,"requestId":61})
     before_migration = len(writes)
-    go("Migration")
-    expect(page.get_by_text("3 from Seerr",exact=True)).to_be_visible()
-    expect(page.get_by_text("Saved destinations are inactive", exact=False)).to_be_visible()
+    go("From Seerr")
+    expect(page.get_by_role("heading",name="Requests from Seerr",exact=True)).to_be_visible()
+    # Nothing was copied yet: the page leads to the guide, and has no form of its own.
+    guide = page.get_by_role("link",name="Take requests over",exact=True)
+    assert "view=takeover&from=seerr" in guide.get_attribute("href")
+    expect(page.locator("input[type=file]")).to_have_count(0)
     assert page.evaluate("""() => ['https://[::ffff:127.1.2.3]', 'https://[::ffff:7f00:1]',
         'https://[::ffff:0:0]', 'https://127.1', 'https://localhost', 'https://requests.example.org/#']
         .every(url => !window.MQ.viewerAddress(url))""")
-    expect(page.locator(".ra-cut-head")).to_contain_text("4 linked accounts · Forwarding unavailable.")
-    expect(page.get_by_text("Reconcile both queues",exact=False)).to_be_visible()
-    expect(page.get_by_text("Verify https://requests.example.org/signin/plex",exact=False)).to_be_visible()
-    expect(page.get_by_role("link",name="Review switch in Portal settings")).to_have_attribute("href","#tab=portal")
     assert len(writes)==before_migration
     ensure_fit("cutover")
-    picker = page.locator("input[type=file]")
-
-    def preview(data):
-        picker.set_input_files({"name":"preview.json","mimeType":"application/json","buffer":json.dumps(data).encode()})
-        page.get_by_role("button",name="Preview transfer").click()
-
-    before = len(writes)
-    preview({"main":{"apiKey":"must stay local"}})
-    expect(page.get_by_text("This file was not uploaded.", exact=False)).to_be_visible()
-    assert len(writes) == before
-    preview(file)
-    apply = page.get_by_role("button", name="Apply transfer",exact=True)
-    expect(apply).to_be_disabled()
-    ensure_fit("migration")
-    expect(page.get_by_text("Replace personal settings",exact=False)).to_be_visible()
-    expect(page.get_by_text("Movies · Automatic",exact=False)).to_be_visible()
-    page.locator("[data-plan] input[type=checkbox]").check()
-    apply.click()
-    page.get_by_role("dialog").get_by_role("button",name="Apply transfer").click()
-    expect(page.get_by_text("Transfer #4 · Open",exact=True)).to_be_visible()
-    assert writes[-1][1]["acknowledge"] == ["leaveInFlightWithSeerr"]
-    assert writes[-1][1]["input"] == file
+    # A copy leaves its receipt here.
+    replies["requests/cutover"]["impact"]["transfer"] = 4
     go("Pending approval")
     expect(page.get_by_role("searchbox",name="Filter requests")).to_be_visible()
     page.go_back()
-    expect(page.get_by_text("Move requests from Seerr",exact=True)).to_be_visible()
+    expect(page.get_by_role("heading",name="What came over",exact=True)).to_be_visible()
+    lines = page.locator("[data-receipt] .ra-line")
+    expect(lines).to_have_count(2)
+    expect(lines.nth(0)).to_contain_text("Breaking Bad (2008) · Seasons 1, 2")
+    expect(lines.nth(0)).to_contain_text("Riley · ")
+    expect(lines.nth(1)).to_contain_text("Movie 603")
+    expect(lines.nth(0)).to_contain_text("Held")
+    expect(lines.nth(1).get_by_role("button",name="Release")).to_have_count(0)
+    ensure_fit("migration")
+    lines.nth(0).get_by_role("button",name="Release").click()
+    page.get_by_role("dialog").get_by_role("button",name="Release").click()
+    expect(page.get_by_text("Released.",exact=True)).to_be_visible()
+    assert writes[-1][0] == "requests/migrations/seerr/4/history/501/release", writes[-1]
+    assert writes[-1][1]["confirm"] is True
     if width == 1280:
         replies["requests/viewers"] = []
         replies["requests/targets"] = []
         page.goto(base+"/requests#tab=overview")
         expect(page.get_by_text("No ready library",exact=True)).to_have_count(2)
-        assert len(writes) == before + 2
+        assert len(writes) == before_migration + 1
         replies["whoami"] = {"kind":"key","name":"Read only","grants":[]}
         page.goto(base+"/requests")
         page.reload()
@@ -264,7 +270,7 @@ def exercise(browser, base, width, scheme):
 
 if __name__ == "__main__":
     web = Path(__file__).resolve().parents[1] / "web"
-    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietFiles,directory=str(web))) as server:
+    with QuietServer(("127.0.0.1",0),partial(QuietFiles,directory=str(web))) as server:
         Thread(target=server.serve_forever,daemon=True).start()
         try:
             with sync_playwright() as pw:

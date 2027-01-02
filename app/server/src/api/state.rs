@@ -387,7 +387,10 @@ pub async fn prune_unconfigured(
         .integrations
         .iter()
         .any(|i| i.kind == IntegrationType::Seerr)
-        .then_some(crate::engines::seerr::SITE);
+        || config
+            .resting_services
+            .contains(&IntegrationType::Seerr.as_str());
+    let site = site.then_some(crate::engines::seerr::SITE);
     let (requests, accounts) = crate::requests::store::prune_sites(tx.conn(), site).await?;
     (report.requests, report.accounts) = (requests, accounts.len() as u64);
     report.engine_state = crate::engines::store::prune(tx.conn(), &keep).await?;

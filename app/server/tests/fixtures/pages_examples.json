@@ -118,6 +118,7 @@
    }
   ],
   "name": "Singularr",
+  "requestsBy": "seerr",
   "portal": {
    "name": "Requests",
    "url": "https://requests.example.org"

@@ -42,8 +42,15 @@
   MQ.page({
     id: 'settings', title: 'Settings',
     async render(root, ws) {
+      /* The request site has one home, under Requests. */
+      const requestSite = () => {
+        if (MQ.hash.get('tab') !== 'portal' || !MQ.requestSiteHome()) return false;
+        location.replace(MQ.to('requests', null, { tab: 'portal' }));
+        return true;
+      };
+      if (requestSite()) return;
       const st = await MQ.data('settings.json');
-      const sections = (st.sections || []).filter(s => s && s.id);
+      const sections = (st.sections || []).filter(s => s && s.id && (s.id !== 'portal' || !MQ.requestSiteHome()));
       /* The color scheme is this browser's own choice (Dark, Light or System, drawn on Appearance). The themes are
          retired, so a server that still sends its theme field has it left off the page, and a group it leaves empty goes. */
       for (const s of sections) {
@@ -144,7 +151,7 @@
           integrations: html`<button type="button" class="mq-btn mq-btn--primary" data-add-integration>${icon('plus', 'mq-icon--sm')}Add integration</button>`,
           indexers: html`<a class="mq-btn" href="/docs/indexers" target="_blank" rel="noopener noreferrer">Indexer guide</a>`,
           libraries: html`<button type="button" class="mq-btn" data-sync-plex${MQ.live ? '' : MQ.off()}>${icon('refresh', 'mq-icon--sm')}Sync libraries</button>`,
-          portal: portal ? html`<a class="mq-btn" href="${portal}">${icon('external', 'mq-icon--sm')}Open portal</a>` : '',
+          portal: portal ? html`<a class="mq-btn" href="${portal}">${icon('external', 'mq-icon--sm')}Open the site</a>` : '',
           notifications: html`<button type="button" class="mq-btn mq-btn--primary" data-add-channel>${icon('plus', 'mq-icon--sm')}Add channel</button>`,
           api: html`<a class="mq-btn" href="/api/docs"${MQ.live ? raw(' target="_blank" rel="noopener"') : MQ.off()}>${icon('external', 'mq-icon--sm')}API reference</a>`,
           system: html`<button type="button" class="mq-btn" data-export>${icon('download', 'mq-icon--sm')}Export configuration</button>`,
@@ -397,12 +404,15 @@
         }
         /* The direct indexers; unknown (null) when the server does not list them. The demo has none. */
         let feeds = !MQ.live ? [] : sources?.ok && Array.isArray(sources.data) ? sources.data : null;
+        /* path: the default a new library starts with. rolePath: who manages the libraries there are, which the
+           roles are read by. */
         const path = MQ.stack.pathOf(d);
+        const rolePath = MQ.stack.pathIn(d, inventory?.libraries);
         const nativeLibraries = Array.isArray(inventory?.libraries) ? inventory.libraries.filter(l => l.management === 'native').length : null;
         let roles = [];
         /* The sidebar's Services line counts the required roles that need attention, as Home does. */
         const build = () => {
-          roles = MQ.stack.build({ path, integrations: d.integrations, types: d.types, feeds, placementWorker: d.placementWorker, nativeImport: d.nativeImport, portal: ws.portal });
+          roles = MQ.stack.build({ path: rolePath, integrations: d.integrations, types: d.types, feeds, placementWorker: d.placementWorker, nativeImport: d.nativeImport, portal: ws.portal });
           MQ.servicesLine?.(ws, MQ.stack.inventory(roles));
         };
         build();
@@ -424,15 +434,30 @@
           Object.assign(source, { state: i.state, detail: i.detail, lastCheck: i.lastCheck });
           build();
           repaintNav();
-          // Refresh only the status cells. Keep the Manage link for focus restoration.
-          for (const cell of $$('[data-guide-role]', extra)) {
-            const role = roles.find(r => r.id === cell.dataset.guideRole);
-            if (role) cell.innerHTML = String(MQ.guideStatus(role));
-          }
+          jobsView?.repaint(d.integrations);
         };
-        const services = MQ.serviceList(slot, { path, roleHref, runCheck, mono, accessSummary, countLabel, onCheck, testing });
+        const services = MQ.serviceList(slot, { path: rolePath, roleHref, runCheck, mono, accessSummary, countLabel, onCheck, testing });
         testResult = services.tested;
-        let shown = null;
+        let shown = null, jobsView = null;
+        /* Who does each job: read once for this page, drawn as the Who does what view and counted in the header. */
+        const jobsKept = {};
+        const jobsKnown = () => ({ d, libraries: inventory?.libraries, feeds, portal: ws.portal });
+        MQ.jobs.line($('[data-jobs-line]', slot), jobsKnown(), jobsKept);
+        MQ.jobs.follow('parts', services.parts, jobsKnown(), jobsKept);
+        if (MQ.takeover.may()) MQ.jobs.follow('offer', model => { const el = $('[data-takeover-offer]', slot); if (el) MQ.takeover.notice(el, model); }, jobsKnown(), jobsKept);
+        /* A job taken over or given back changes libraries and permissions: what this page holds of them is read again. */
+        const taken = async e => {
+          if (MQ.takeover.running(e.detail)) return;
+          if (!slot.isConnected) { removeEventListener('mq:takeover', taken); return; }
+          cache.delete('integrations.json');
+          cache.delete('libraries.json');
+          const [now, libs] = await Promise.all([integrationsData(), MQ.api('/libraries')]);
+          if (!slot.isConnected || !now || !libs) return;
+          for (const i of d.integrations) Object.assign(i, now.integrations.find(x => x.id === i.id));
+          if (inventory) Object.assign(inventory, libs);
+          MQ.jobs.line($('[data-jobs-line]', slot), jobsKnown(), jobsKept);
+        };
+        addEventListener('mq:takeover', taken);
         const section = $('[data-role-main]', slot);
         const add = slot.closest('.st-body')?.querySelector('[data-add-integration]');
         const pageActions = add?.parentElement;
@@ -458,7 +483,7 @@
             catalog: [['Singularr libraries', nativeLibraries == null ? '' : html`<a class="mq-link" href="#tab=libraries">${MQ.plural(nativeLibraries, 'library', 'libraries')}</a>`]],
             search: [['Direct indexers', feeds ? html`<a class="mq-link" href="${roleHref('indexers')}">${fmt.num(enabled)} enabled</a>` : ''], ['Indexer managers', r.services.length ? '' : MQ.stack.listWords(d.integrations.filter(i => i.group === 'indexers' && i.configured !== false).map(i => i.name))]],
             import: [['Placement worker', d.placementWorker ? 'Configured' : 'Not configured'], ['Singularr libraries', nativeLibraries == null ? '' : fmt.num(nativeLibraries)]],
-            requests: [['Portal', ws.portal?.url ? html`<a class="mq-link" href="${ws.portal.url}">${addressHost({ address: ws.portal.url }) || ws.portal.url}</a>` : html`<a class="mq-link" href="#tab=portal">Not set</a>`]],
+            requests: [['Request site', ws.portal?.url ? html`<a class="mq-link" href="${ws.portal.url}">${addressHost({ address: ws.portal.url }) || ws.portal.url}</a>` : html`<a class="mq-link" href="${MQ.requestSiteHome() ? MQ.to('requests', null, { tab: 'portal' }) : '#tab=portal'}">Not set</a>`]],
             playback: [['Media server', server ? server.name : 'Not configured'], ['Plays', html`<a class="mq-link" href="${MQ.to('stats')}">${width.matches ? 'Playback' : 'Statistics'}</a>`]],
           }[r.id] || [];
           return pairs.length ? MQ.facts(pairs, 'mq-facts--wide') : '';
@@ -488,16 +513,19 @@
           const id = r?.id || '';
           const desktop = width.matches;
           const panel = MQ.hash.get('panel');
-          const mode = !desktop || r ? 'roles' : MQ.integrationDestination({ view: MQ.hash.get('view'), panel });
+          const guide = desktop && !r && MQ.hash.get('view') === 'takeover' && MQ.takeover.may() && MQ.hash.get('from');
+          const mode = !desktop || r ? 'roles' : guide ? 'takeover' : MQ.integrationDestination({ view: MQ.hash.get('view'), panel });
           services(roles, mode, refresh);
-          const key = mode === 'roles' ? id : mode === 'config' ? 'config:' + (panel || '') : mode === 'paths' ? 'paths:' + (MQ.hash.get('check') || '') : mode;
+          const key = mode === 'roles' ? id : mode === 'config' ? 'config:' + (panel || '') : mode === 'paths' ? 'paths:' + (MQ.hash.get('check') || '') : mode === 'takeover' ? 'takeover:' + guide : mode;
+          // The guide reads for itself what it shows: a fresh list of services does not start it again.
+          if (key === shown && mode === 'takeover') return;
           if (key === shown && !refresh) return;
           shown = key;
           const body = slot.closest('.st-body');
           if (body) $$(':scope > [data-group]', body).forEach(el => {
             el.hidden = (desktop ? mode !== 'config' : !!r) && !dirty() && !(r?.id === 'metadata' && el.dataset.group === 'metadata');
           });
-          extra.hidden = mode !== 'config' && mode !== 'paths';
+          extra.hidden = !['config', 'paths', 'takeover'].includes(mode);
           if (mode === 'config') {
             const groups = integrationGroups();
             extra.innerHTML = String(html`<div class="sv-config"><h2>Configuration</h2>
@@ -510,11 +538,16 @@
               target.scrollIntoView({ block: 'start' });
             }
           } else if (mode === 'paths') {
-            extra.innerHTML = String(MQ.pathGuide(path, roles, sections, roleHref, accessSummary));
+            extra.innerHTML = String(MQ.pathGuide(path, sections));
+            jobsView = MQ.jobs.mount($('[data-jobs-slot]', extra), jobsKnown(), jobsKept);
             MQ.pathImpact?.mount(extra);
             const check = $('[data-library-check]', extra);
             if (MQ.live) MQ.libraryCheck(check, { inventory, d, roles, feeds, ws, roleHref });
             else check.remove();
+          } else if (mode === 'takeover') {
+            const host = document.createElement('div');
+            extra.replaceChildren(host);
+            MQ.takeover.mount(host, guide);
           } else extra.replaceChildren();
           // Keep one keyboard target. Return it to the heading before replacing a role.
           if (add) {
@@ -533,7 +566,7 @@
           /* A role Singularr does not fill says here what happens in it (its status and line), as its row does. */
           const lineOf = x => (!x.builtIn && x.line ? html`<p class="st-role-line">${MQ.stack.status(x)}<span>${x.line}</span></p>` : '');
           section.innerHTML = String(html`<div class="mq-section-head"><h2 tabindex="-1">${r?.label || 'Overview'}</h2>${r?.required ? html`<span class="mq-badge mq-badge--line">Required</span>` : ''}</div>
-            <p class="mq-section-note">${desktop && id === 'downloads' ? 'Use a separate torrent or Usenet client. Browsing and playback work without one.' : r ? r.note : `Workspace default · ${path === 'native' ? 'Singularr' : 'External managers'}`}</p>${r ? lineOf(r) : ''}<div data-result aria-live="polite"></div>
+            <p class="mq-section-note">${desktop && id === 'downloads' ? 'Use a separate torrent or Usenet client. Browsing and playback work without one.' : r ? r.note : desktop ? `New libraries start with ${path === 'native' ? 'Singularr' : 'Radarr or Sonarr'}` : `Workspace default · ${path === 'native' ? 'Singularr' : 'External managers'}`}</p>${r ? lineOf(r) : ''}<div data-result aria-live="polite"></div>
             ${desktop && id === 'processing' ? html`<div class="mq-row">
               ${MQ.permits('processing') ? html`<a class="mq-btn" href="${MQ.to('processing')}">Open Processing</a>` : ''}
               ${integrationGroups().some(g => g.id === 'processing') ? html`<a class="mq-btn" href="${configHref('processing')}">Processing settings</a>` : ''}
@@ -542,9 +575,9 @@
           if (desktop && r && add) $('.mq-section-head',section).append(add);
           const host = $('[data-role-table]', section);
           if (desktop && id === 'requests' && MQ.live && MQ.caller?.kind === 'owner') {
-            host.before(MQ.el(html`<div class="st-viewer-setup"><div class="mq-row"><a class="mq-btn mq-btn--primary" href="${MQ.to('requests',null,{tab:'migration'})}">Move from Seerr</a>
-              <a class="mq-btn" href="${MQ.to('requests',null,{tab:'portal'})}">Set up Plex viewer access</a></div>
-              <p>Choose automatic enrollment for Plex shares or allow individual viewers. Singularr can handle requests without Seerr.</p></div>`));
+            host.before(MQ.el(html`<div class="st-viewer-setup"><div class="mq-row"><a class="mq-btn" href="${MQ.to('requests',null,{tab:'portal'})}">Request site</a>
+              ${MQ.takeover.may() ? d.integrations.filter(i => i.type === 'seerr' && MQ.takeover.takes(i)).map(i => html`<a class="mq-btn" href="${MQ.takeover.href(i.id)}">Take requests over from ${i.name}</a>`) : ''}</div>
+              <p>People can ask in Singularr, with nothing else to run, or keep asking in Seerr.</p></div>`));
           }
           if (desktop && MQ.live && id === 'downloads') {
             const overview = document.createElement('div');
@@ -781,7 +814,7 @@
         if (!fields.length && base.demo) fields = (t.fields || []).map(f => ({ ...f, key: `integrations.${id}.${f.key}`, value: demo.all()[`integrations.${id}.${f.key}`] ?? null, set: !!demo.all()[`integrations.${id}.${f.key}`], source: 'saved', editable: true }));
         MQ.cfg.applyDemo(fields);
         /* What is saved for one of these is changed in the dialog of its own. */
-        const service = MQ.serviceConnection.handles(i.type);
+        const service = MQ.serviceConnection.owns(i);
         if (service && i.source !== 'environment') fields = [];
         const conn = { id: `int-${id}-connection`, label: 'Connection', help: i.source === 'environment' ? 'Set in the environment' : i.source === 'file' ? 'Set in the instance file' : '', fields: fields.filter(f => (f.part || 'connection') === 'connection') };
         const sched = { id: `int-${id}-schedule`, label: 'Sync schedule', fields: fields.filter(f => f.part === 'schedule') };
@@ -798,7 +831,7 @@
         const dr = MQ.drawer({
           title: desktop ? `Manage ${i.name}` : i.name, sub: String(subOf(i)), wide: true, cls: 'st-drawer',
           art: mono(i.typeLabel || i.type, i.group),
-          head: html`<div class="mq-row st-dhead">${MQ.badge(MQ.stack.stateOf(null, i))}<span class="muted">${i.configured === false ? 'Not configured' : i.detail || ''}</span></div>`,
+          head: html`<div class="mq-row st-dhead">${MQ.badge(MQ.stack.stateOf(null, i))}<span class="muted">${i.configured === false ? 'Not configured' : i.detail || ''}</span>${opensAt(i)}</div>`,
           body: html`<div data-result></div>
             ${i.error ? html`<div>${MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.detail || '', i.state === 'down' ? 'bad' : 'warn')}<details class="mq-why"><summary>Details</summary><code>${i.error}</code></details></div>` : ''}
             ${service ? MQ.serviceConnection.section(i, MQ.live && MQ.caller?.kind === 'owner') : desktop ? connectionHelp(i, conn.fields, plexManage, locked) : ''}
@@ -917,6 +950,17 @@
         if (testing.has(i.id)) busyCheck($('[data-test]', dr.el), true);
         $('[data-test]', dr.el).addEventListener('click', e => runCheck(e.currentTarget, i, 'test', dr.el));
         $('[data-sync]', dr.el)?.addEventListener('click', e => runCheck(e.currentTarget, i, 'sync', dr.el));
+      }
+      /* The service's own screen, where its address is one a browser can open: a name without a dot (http://radarr:7878)
+         is known to the server alone, and Tdarr's address is that of its API. */
+      function opensAt(i) {
+        if (i.configured === false || !['radarr', 'sonarr', 'seerr', 'bazarr', 'maintainerr', 'cleanuparr', 'tautulli', 'prowlarr', 'jackett', 'jellyfin', 'emby',
+          'qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'].includes(i.type)) return '';
+        let at;
+        try { at = new URL(i.address); } catch { return ''; }
+        if (!/^https?:$/.test(at.protocol) || !/[.:]/.test(at.hostname) || /^127\.|\.internal$/.test(at.hostname)) return '';
+        at.username = at.password = at.search = at.hash = '';
+        return html`<a class="mq-link st-opens" href="${at.href}" target="_blank" rel="noopener noreferrer">Open ${i.name || i.typeLabel}${icon('external', 'mq-icon--sm')}</a>`;
       }
       /* Test and Sync now: real calls when live; in the demo both buttons are drawn as controls that cannot act. */
       const busyCheck = (btn, busy) => {
@@ -1073,7 +1117,7 @@
         if (view.connected) openIntegration(type);
       }
       async function integrationForm(d, t) {
-        if (MQ.live && MQ.serviceConnection.handles(t.type)) {
+        if (MQ.live && MQ.serviceConnection.adds(t.type, d.integrations)) {
           MQ.serviceConnection.open(t.type, { onSaved: view => connectionChanged(t.type, view) });
           return;
         }
@@ -1789,7 +1833,7 @@
         const d = (await get('people.json')) || { people: [], roles: [] };
         const role = id => d.roles.find(r => r.id === id);
         const limit = l => (!l ? html`<span class="muted">No limit</span>` : html`<span class="st-limits">${['movies', 'seasons'].filter(k => l[k]).map(k => { const x = l[k]; const full = x.of != null && x.used >= x.of; return html`<span${raw(full ? ' class="tone-warn"' : '')}>${fmt.num(x.used)}${x.of == null ? '' : ` of ${fmt.num(x.of)}`} ${k}</span>`; })}<small>per ${dur((l.movies?.days || l.seasons?.days || 7) * 86400)}</small></span>`);
-        slot.innerHTML = String(html`${MQ.live && MQ.caller?.kind === 'owner' ? html`<p><a class="mq-link" href="${MQ.to('requests', null, { tab: 'viewers' })}">Manage viewer access to Requests</a></p>` : ''}<div data-people></div>`);
+        slot.innerHTML = String(html`${MQ.live && MQ.caller?.kind === 'owner' ? html`<p><a class="mq-link" href="${MQ.to('requests', null, { tab: MQ.requestSiteHome() ? 'members' : 'viewers' })}">Who can sign in to the request site</a></p>` : ''}<div data-people></div>`);
         MQ.table($('[data-people]', slot), {
           id: 'people', rows: d.people, pageSize: 0, noun: 'person', nouns: 'people', searchPlaceholder: 'Filter people', api: 'GET /api/v1/people', sort: { key: 'role', dir: 'asc' },
           views: [{ id: 'all', label: 'All' }, ...d.roles.filter(r => d.people.some(p => p.role === r.id)).map(r => ({ id: r.id, label: r.label, filter: p => p.role === r.id }))],
@@ -2234,6 +2278,7 @@
       addEventListener('beforeunload', e => { if (dirty() || plexEditor?.pending()) { e.preventDefault(); e.returnValue = ''; } });
       let shownTab = null; let asking = false;
       const onHash = () => {
+        if (requestSite()) return;
         const tab = current();
         if (tab !== shownTab) {
           /* The question is asked once: while it is on the screen another change of the address waits for its answer. */

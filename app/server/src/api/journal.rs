@@ -401,6 +401,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("seerr_transfer_retired", "request.transfer_retired"),
     ("seerr_transfer_reverted", "request.transfer_reverted"),
     ("seerr_reservation_released", "request.reservation_released"),
+    ("seerr_requests_moved", "request.open_requests_moved"),
     ("request_recipient_invited", "request.recipient_invited"),
     ("request_recipient_removed", "request.recipient_removed"),
     ("request_issue_changed", "request.issue_changed"),
@@ -1637,6 +1638,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
         }
         "seerr_transfer_reverted" => "Restored the previous request settings".into(),
         "seerr_reservation_released" => "Released a previous request reservation".into(),
+        "seerr_requests_moved" => "Took over the requests Seerr had not filled".into(),
         "request_target_saved" => format!(
             "{} {} request destination {}",
             if text(b, "kind") == Some("movie") {

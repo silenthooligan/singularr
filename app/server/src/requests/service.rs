@@ -235,3 +235,8 @@ pub async fn get(pool: &PgPool, rules: &Rules, id: i64) -> AppResult<RequestDeta
 pub async fn pending(pool: &PgPool) -> AppResult<i64> {
     Ok(store::pending_count(pool).await?)
 }
+
+/// Whether Singularr takes the new requests itself.
+pub async fn taken_here(pool: &PgPool) -> AppResult<bool> {
+    Ok(store::taken_here(pool).await?)
+}

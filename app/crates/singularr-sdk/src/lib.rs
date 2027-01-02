@@ -13,6 +13,7 @@
 //!   derives the app needs.
 //! - [`read`]: readers for a service's answers.
 //! - [`subtitles`]: what a provider of subtitles is asked and what it offers.
+//! - [`upkeep`]: services that do one of Singularr's own jobs beside it.
 //! - `testkit` (feature `testkit`): a transport that answers from a table and keeps every call.
 //!   Tests in every crate use it.
 //!
@@ -33,9 +34,10 @@ pub mod subtitles;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod title_lists;
+pub mod upkeep;
 pub mod whisper;
 
 /// Types appearing in the public connector ports and their asynchronous implementations.
 pub use async_trait::async_trait;
-pub use chrono::{DateTime, NaiveDate, Utc};
+pub use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 pub use serde_json::Value;

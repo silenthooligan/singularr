@@ -480,9 +480,12 @@
       ['Library folders', nativeFolders(data)]])}</div>`;
   }
 
+  /* The libraries of Singularr's own a title can be searched for: the one chosen in the address, else the library
+     that decides for the title (`ownLibrary`), else each one of its kind. */
   function nativeLibraries(t) {
+    const one = selected || t.library?.ownLibrary || null;
     return MQ.live ? (MQ.workspace?.libraries || []).filter(l => l.kind === t.kind &&
-      (!selected || selected === l.id) && Number.isSafeInteger(l.nativeSearchRevision)) : [];
+      (!one || one === l.id) && Number.isSafeInteger(l.nativeSearchRevision)) : [];
   }
 
   function openNative(t, scope = {}) {

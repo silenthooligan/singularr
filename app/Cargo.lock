@@ -3193,6 +3193,7 @@ dependencies = [
  "singularr-connector-servers",
  "singularr-connector-subtitles",
  "singularr-connector-tautulli",
+ "singularr-connector-upkeep",
  "singularr-connector-znab",
  "singularr-core",
  "singularr-platform",
@@ -3341,6 +3342,16 @@ dependencies = [
 name = "singularr-connector-tautulli"
 version = "0.4.5"
 dependencies = [
+ "singularr-sdk",
+ "tokio",
+]
+
+[[package]]
+name = "singularr-connector-upkeep"
+version = "0.4.5"
+dependencies = [
+ "serde",
+ "serde_json",
  "singularr-sdk",
  "tokio",
 ]

@@ -99,6 +99,10 @@ pub struct SeerrExport {
     /// A deliberate list of existing personal settings to replace.
     #[serde(default)]
     pub replace: Vec<i64>,
+    /// Approve what Seerr's administrators ask for at once, as Seerr does, 4K included. Without
+    /// it their requests wait for the owner. Either way they get no right over Singularr.
+    #[serde(default)]
+    pub approve_admins: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -218,6 +222,7 @@ fn restricted(
     flags: u32,
     blocked: bool,
     automatic: bool,
+    approve_admins: bool,
 ) -> RequestRuleset {
     if automatic && rules.seasons == Some(Action::Review) {
         rules.seasons = Some(Action::Automatic);
@@ -230,7 +235,7 @@ fn restricted(
     ] {
         if blocked {
             *action = Some(Action::Deny)
-        } else if flags & ADMIN != 0 {
+        } else if flags & ADMIN != 0 && !approve_admins {
             *action = Some(Action::Review)
         }
     }
@@ -345,6 +350,7 @@ pub fn preview(
         export.default_permissions,
         false,
         automatic,
+        false,
     );
     if export.use_defaults {
         plan.warnings.insert("replaceHouseholdDefaults".into());
@@ -408,7 +414,14 @@ pub fn preview(
             plan.warnings.insert("blockedViewer".into());
         }
         if user.permissions & ADMIN != 0 {
-            plan.warnings.insert("administratorsRequireReview".into());
+            plan.warnings.insert(
+                if export.approve_admins {
+                    "administratorsApproved"
+                } else {
+                    "administratorsRequireReview"
+                }
+                .into(),
+            );
         }
         let unsupported = user.permissions & !REQUEST_FLAGS;
         if unsupported != 0 {
@@ -425,7 +438,13 @@ pub fn preview(
         }
         let exempt = exemptions.contains(&user.id);
         let mut seerr = rules(export, Some(user), exempt);
-        let rules = restricted(seerr.clone(), user.permissions, blocked, automatic);
+        let rules = restricted(
+            seerr.clone(),
+            user.permissions,
+            blocked,
+            automatic,
+            export.approve_admins,
+        );
         seerr.seasons_per_show = Some(0);
         let previous = resolve(local, viewers.get(key));
         let mut included = !matches!(
@@ -590,6 +609,23 @@ mod tests {
                 .blockers
                 .is_empty()
         );
+    }
+    #[test]
+    fn seerr_migration_approves_administrators_only_when_asked() {
+        let mut input = sample();
+        input.approve_admins = true;
+        let p = preview(&input, &RequestPolicy::default(), &Accounts::default()).unwrap();
+        assert!(p.warnings.contains("administratorsApproved"));
+        assert!(!p.warnings.contains("administratorsRequireReview"));
+        let admin = &p.members[1].proposed;
+        assert_eq!(admin.movies, Some(Action::Automatic));
+        assert_eq!(admin.seasons_4k, Some(Action::Automatic));
+        assert_eq!(admin.seasons_per_show, Some(0));
+        // Nobody else gains by it, and a blocked administrator stays blocked.
+        assert_eq!(p.members[0].proposed.seasons, Some(Action::Review));
+        input.users[1].blocked = true;
+        let p = preview(&input, &RequestPolicy::default(), &Accounts::default()).unwrap();
+        assert_eq!(p.members[1].proposed.movies, Some(Action::Deny));
     }
     #[test]
     fn seerr_migration_maps_permissions_and_preserves_exceptions() {

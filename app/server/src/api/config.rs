@@ -233,7 +233,7 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
         &state.engines.access,
     )
     .await?;
-    let rows = engine_store::list(&state.pool).await?;
+    let rows = crate::engines::service::states(&state.pool).await?;
     // An integration's jobs: its schedules in the job runtime, by id.
     let mut ids: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for (of, key) in crate::lifecycle::jobs::integration_keys(&state.config, &state.engines) {
@@ -699,6 +699,14 @@ fn service_fields(config: &Config, id: &str) -> Vec<FieldView> {
                 ""
             }
             .to_string();
+            // The connection in use (#834): whose account signs in, and whose key names the program.
+            if id == OPENSUBTITLES && key == "user" {
+                f.value = account.user.clone().map(serde_json::Value::String);
+            }
+            if id == OPENSUBTITLES && key == "key" && !set {
+                f.placeholder = Some("Singularr's own".to_string());
+                f.help = "Singularr names itself with its own application key. What may be downloaded is what the signed-in account has.".to_string();
+            }
             f
         })
         .collect()
@@ -974,6 +982,20 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
                         })
                         .map_err(|e| e.to_string()),
                     _ => Err(format!("Only the first {label} is used")),
+                },
+                Some(Kind::Upkeep) => match state.engines.upkeep(id) {
+                    Some(service) => service
+                        .status()
+                        .await
+                        .map(|info| {
+                            let detail = match &info.version {
+                                Some(v) => format!("{label} {v}"),
+                                None => label.to_string(),
+                            };
+                            (info.version, detail)
+                        })
+                        .map_err(|e| e.to_string()),
+                    None => Err("Not configured".to_string()),
                 },
                 // A type that is listed and not read, and a kind no type of this version fills.
                 _ => {

@@ -286,6 +286,7 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
     assert_eq!(ws["server"]["name"], "Home Server");
     assert_eq!(ws["signOut"], "/oauth2/sign_out");
     assert_eq!(ws["portal"]["url"], "https://requests.example.org");
+    assert_eq!(ws["requestsBy"], "seerr", "the connected Seerr takes them");
     let libraries = ws["libraries"].as_array().unwrap();
     let kinds: Vec<&str> = libraries
         .iter()
@@ -343,8 +344,13 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
+    sqlx::query("UPDATE request_portal_policy SET revision=revision+1, singularr_only=true")
+        .execute(&t.pool)
+        .await
+        .unwrap();
     let after = get(&app, "/api/v1/workspace").await;
     within(&after, "workspace");
+    assert_eq!(after["requestsBy"], "singularr");
     assert_eq!(
         after["formats"],
         serde_json::json!({"timeZone": "Europe/Berlin", "date": "YYYY-MM-DD", "time": "12h"})

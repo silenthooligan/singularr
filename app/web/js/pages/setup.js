@@ -270,7 +270,7 @@
           return [];
         }
         const list = integrations().filter(i => i.group !== 'server' && i.configured !== false);
-        const order = ['managers', 'downloads', 'indexers', 'requests', 'playback', 'processing', 'subtitles', 'speech', 'ai', 'metadata'];
+        const order = ['managers', 'downloads', 'indexers', 'requests', 'playback', 'upkeep', 'processing', 'subtitles', 'speech', 'ai', 'metadata'];
         const choices = [...types.values()].filter(t => t.group !== 'server');
         const groups = (ints?.groups || []).filter(g => choices.some(t => t.group === g.id))
           .sort((a, b) => (order.indexOf(a.id) + 1 || 99) - (order.indexOf(b.id) + 1 || 99));
@@ -438,7 +438,7 @@
       /* Add an integration from the step: its typed form, saved as Settings saves it. */
       function addIntegration(type) {
         const t = types.get(type); if (!t) return;
-        if (MQ.live && MQ.serviceConnection.handles(type)) { MQ.serviceConnection.open(type, { onSaved: () => paint() }); return; }
+        if (MQ.live && MQ.serviceConnection.adds(type, integrations())) { MQ.serviceConnection.open(type, { onSaved: () => paint() }); return; }
         const taken = new Set(integrations().map(i => i.id));
         let id = t.type; for (let n = 2; taken.has(id); n++) id = `${t.type}-${n}`;
         const g = { id: 'su-new', label: '', fields: [{ key: 'name', label: 'Name', type: 'text', value: id === t.type ? t.label : `${t.label} ${id.split('-').pop()}`, required: true }, ...(t.fields || [])].map(f => ({ ...f, editable: true, source: 'default', value: f.value ?? (f.type === 'duration' ? 900 : '') })) };

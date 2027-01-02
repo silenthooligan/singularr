@@ -3,9 +3,9 @@
 (() => {
   'use strict';
   const { $, $$, html, raw, icon, fmt } = MQ;
-  const order = ['managers', 'downloads', 'indexers', 'server', 'requests', 'playback', 'processing', 'placement', 'subtitles', 'speech', 'ai', 'metadata'];
+  const order = ['managers', 'requests', 'upkeep', 'playback', 'downloads', 'indexers', 'server', 'processing', 'placement', 'subtitles', 'speech', 'ai', 'metadata'];
   const labels = { managers: 'Managers', downloads: 'Downloads', indexers: 'Indexers', server: 'Media servers',
-    requests: 'Requests', playback: 'Playback', processing: 'Processing', placement: 'Import', subtitles: 'Subtitles', speech: 'Speech recognition', ai: 'AI', metadata: 'Metadata' };
+    requests: 'Requests', upkeep: 'Subtitles and cleanup', playback: 'Playback', processing: 'Processing', placement: 'Import', subtitles: 'Subtitles', speech: 'Speech recognition', ai: 'AI', metadata: 'Metadata' };
   const nameOf = i => i.name || i.typeLabel || i.type;
   const job = i => ({ radarr: 'Movies', sonarr: 'Shows', qbittorrent: 'Torrents', transmission: 'Torrents', deluge: 'Torrents', sabnzbd: 'Usenet' }[i.type] || fmt.cap(i.role || i.typeLabel || i.type));
   const label = key => MQ.stack.role(key)?.label || key;
@@ -34,8 +34,28 @@
       <p>${offered ? 'Assigning a profile changes one movie. Its profile definition stays the same.' : movie ? 'Assign a profile in the movie editor.' : 'Assign a profile in the series editor. Episode searches use that series profile.'}</p>
     </section>`;
   }
+  /* What the service does here: from who does each job, once that is read. */
+  const partLine = (i, model) => { const p = model && i.configured !== false ? MQ.jobs.partOf(model, i) : null; return p ? p.does.join('. ') || p.note || job(i) : job(i); };
+  function partBody(i, model) {
+    const p = model && i.configured !== false ? MQ.jobs.partOf(model, i) : null;
+    if (!p || (!p.does.length && !p.note)) return '';
+    return html`<h3>What it does here</h3><p>${p.does.join('. ') || p.note}</p>
+      ${p.guide ? html`<p><a class="mq-link" href="${p.guide}">${p.does.length || i.type === 'tautulli' ? `Let Singularr do it instead of ${nameOf(i)}` : `Takeover from ${nameOf(i)}`}</a></p>` : ''}`;
+  }
+  /* The services that say what they did last: read when one is selected, and kept for a few minutes. */
+  const tells = i => MQ.live && MQ.caller?.kind === 'owner' && i.configured !== false && ['bazarr', 'maintainerr', 'cleanuparr'].includes(i.type);
+  const told = new Map();
+  async function lately(i) {
+    const had = told.get(i.id);
+    if (had && Date.now() - had.at < 300000) return had.acts;
+    const r = await MQ.send('GET', `/takeovers/${encodeURIComponent(i.id)}/plan`).catch(() => null);
+    const acts = r?.ok ? r.data.lately : null;
+    if (acts) told.set(i.id, { at: Date.now(), acts });
+    return acts;
+  }
+  const actRow = a => html`<li><b>${a.title}</b><small>${a.trial ? 'Trial: ' : ''}${a.what}${a.at ? html` · <time datetime="${a.at}" title="${fmt.datetime(a.at)}">${fmt.rel(a.at)}</time>` : a.when ? ` · ${a.when}` : ''}</small></li>`;
   /* A service the owner can connect right here. */
-  const connects = i => MQ.live && MQ.caller?.kind === 'owner' && i.configured === false && i.editable !== false && !!MQ.serviceConnection?.handles(i.type);
+  const connects = i => MQ.live && MQ.caller?.kind === 'owner' && i.configured === false && i.editable !== false && !!MQ.serviceConnection?.adds(i.type, []);
   const sync = i => i.lastSync ? html`<time datetime="${i.lastSync}" title="${fmt.datetime(i.lastSync)}">${fmt.rel(i.lastSync)}</time>` : 'No sync yet';
   const state = i => MQ.stateDot(i.state, i.state === 'off' ? 'Not configured' : MQ.state(i.state).label);
   const hint = i => {
@@ -81,45 +101,16 @@
   });
 
   // Render the actual path alongside the handoff points, without fetching service secrets or changing a grant.
-  MQ.guideStatus = r => {
-    const current = r.path === 'connected' && r.id === 'downloads' && !r.working.length ? 'No direct client connection'
-      : r.line || MQ.stack.listWords(r.working.map(nameOf)) || (r.builtIn ? 'Singularr' : r.word);
-    return html`${current}${r.attention && r.word && current !== r.word ? html`<small>${r.word}</small>` : ''}`;
-  };
-  MQ.pathGuide = (path, roles, sections, roleHref, accessSummary) => {
-    const native = path === 'native';
+  /* Who does what: the jobs of the installation and who does each one (MQ.jobs), then a check of one library or
+     title. The default for a new library is one line here; each existing library says its own manager above. */
+  MQ.pathGuide = (path, sections) => {
     const available = id => sections.some(s => s.id === id);
-    const managers = MQ.stack.inventory(roles).services.filter(isManager);
-    const roleLink = id => html`<a class="mq-link" href="${roleHref(id)}">${label(id)}</a>`;
-    const jobs = [
-      ['catalog', 'Radarr tracks movies and Sonarr tracks series. Sync brings their titles and files into Singularr.', 'Singularr builds its catalog from the media server. Choose a destination for each library.'],
-      ['search', 'Managers search their indexers and apply their profiles. Singularr can compare releases using local rules.', 'Singularr searches direct indexers or an indexer manager and scores releases locally.'],
-      ['downloads', 'The manager sends an approved grab to its download client.', 'Sending a grab requires a supported download client with write access.'],
-      ['import', 'The manager imports and renames completed downloads. Set naming and upgrade cutoffs there.', 'File placement needs a library managed by Singularr, import support and an authorized placement worker.'],
-    ];
-    const step = ([id, connected, direct]) => {
-      const r = roles.find(x => x.id === id);
-      return html`<tr><th scope="row">${roleLink(id)}</th>
-        <td>${direct}</td><td>${connected}</td>
-        <td data-guide-role="${id}">${MQ.guideStatus(r)}</td></tr>`;
-    };
     return html`<div class="sv-guide">
-      <div class="mq-section-head"><h2>Who manages each library</h2>
-        ${available('general') ? html`<a class="mq-link" href="#tab=general">Change default ${icon('right', 'mq-icon--sm')}</a>` : ''}</div>
-      ${available('libraries') ? html`<p>Existing libraries keep their manager. <a class="mq-link" href="#tab=libraries">Switch manager in Libraries</a></p>` : ''}
-      <p>${native ? 'Check the media server, indexers and download client before searching. Review Import before relying on automatic placement.' :
-        'Keep your Arr apps. Open Manage to test each connection and sync its library. Start read-only and allow individual actions in Access as needed.'}</p>
-      ${managers.length ? html`<div class="sv-steps">${managers.map(i => html`<a class="mq-btn mq-btn--sm" href="#tab=integrations&view=paths&open=${encodeURIComponent(i.id)}">Manage ${nameOf(i)} <small>${accessSummary([i])}</small></a>`)}</div>` :
-        !native ? html`<a class="mq-link" href="${roleHref('catalog')}">Connect a manager</a>` : ''}
-      ${MQ.pathImpact?.link() || ''}
+      <div data-jobs-slot><div class="mq-section-head"><h2>Who does what</h2></div><p class="jb-sum" role="status">Reading who does each job</p></div>
+      <p class="jb-default">A new library starts with ${path === 'native' ? 'Singularr' : 'Radarr or Sonarr'} as its manager.
+        ${available('general') ? html`<a class="mq-link" href="#tab=general">Change this default</a>` : ''} ${MQ.pathImpact?.link() || ''}</p>
+      <div class="mq-section-head"><h3>Check a library or a title</h3></div>
       <section class="mq-panel sv-library-check" data-library-check aria-label="Library check"></section>
-      <div class="mq-panel"><table><thead><tr><th>Role</th><th>Singularr${native ? ' · Default' : ''}</th><th>Radarr or Sonarr${!native ? ' · Default' : ''}</th><th>This workspace</th></tr></thead>
-        <tbody>${jobs.map(step)}</tbody></table></div>
-      <div class="sv-next">
-        <section><h3>Compare a release</h3><p>Open a movie or episode and search for releases. <a class="mq-link" href="${MQ.to('rules')}">Quality profiles</a> score them here. Saving a rule leaves Radarr and Sonarr profiles unchanged.</p></section>
-        <section><h3>Follow a download</h3><p>Use <a class="mq-link" href="${MQ.to('activity')}">${MQ.downloadsLabel()}</a> to follow the queue and history. A successful grab still needs an import before the file is available.</p></section>
-        <section><h3>Check ownership</h3><p>${available('libraries') ? html`<a class="mq-link" href="#tab=libraries">Libraries</a>` : 'Libraries'} can have their own management settings. Check the destination and manager before changing the workspace path.</p></section>
-      </div>
     </div>`;
   };
 
@@ -137,15 +128,16 @@
           <a class="sv-back" href="#tab=integrations">Services</a>
           <button type="button" data-filter="all">Services <b></b></button>
           <button type="button" data-filter="issues">Needs attention <b></b></button>
+          <a data-view="paths" href="#tab=integrations&view=paths">Who does what</a>
           <a data-view="roles" href="${roleHref('')}">All roles</a>
           <a data-view="config" href="#tab=integrations&view=config">Configuration</a>
-          <a data-view="paths" href="#tab=integrations&view=paths">Who manages what</a>
         </nav>
-        <span class="sv-path">${icon('layers', 'mq-icon--sm')}<span>Workspace default · ${path === 'native' ? 'Singularr' : 'Radarr or Sonarr'}</span>
-          <a class="mq-link" href="#tab=libraries">Switch manager</a></span>
+        <span class="sv-path">${icon('layers', 'mq-icon--sm')}<span data-jobs-line></span>
+          <a class="mq-link" href="#tab=integrations&view=paths">Who does what</a></span>
       </div>
       <p class="mq-callout" data-missing-service role="status" hidden></p>
       <div class="sv-gaps"></div>
+      <div data-takeover-offer></div>
       <div class="sv-body">
         <div class="sv-list">
           <div class="sv-tools">
@@ -166,10 +158,16 @@
     const rows = $('.sv-rows', pane), panel = $('.sv-inspector', pane), search = $('input[type=search]', pane);
     const fields = $('.sv-options', pane);
     const list = $('.sv-list', pane);
+    /* What stands above the list (a notice, a gap to fill) takes its height from the inspector, whose buttons stay in view. */
+    const body = $('.sv-body', pane);
+    new ResizeObserver(() => {
+      const above = Math.round(body.getBoundingClientRect().top + scrollY) + 'px';
+      if (!pane.hidden && body.style.getPropertyValue('--sv-above') !== above) body.style.setProperty('--sv-above', above);
+    }).observe(pane);
     const current = () => MQ.hash.get('service');
     const results = new Map();
     const buttons = () => $$('[data-pick]', rows);
-    let inventory, all = [], shown = [], filter = 'all', selected, last, restore = false;
+    let inventory, all = [], shown = [], filter = 'all', selected, last, restore = false, model = null;
     const checked = name => $('input[name=' + name + ']', fields).checked;
     const rowFor = id => buttons().find(b => b.dataset.pick === id);
     const matches = i => {
@@ -202,7 +200,7 @@
           <tr class="sv-group"><th scope="rowgroup" colspan="${3 + Number(time) + Number(access)}">${labels[group] || 'Other services'}</th></tr>
           ${shown.filter(i => i.group === group).map(i => html`<tr data-instance="${i.id}">
             <th scope="row"><button type="button" data-pick="${i.id}" aria-pressed="false">
-              ${mono(i.typeLabel || i.type, i.group)}<span><b>${nameOf(i)}</b><small>${job(i)}</small></span></button></th>
+              ${mono(i.typeLabel || i.type, i.group)}<span><b>${nameOf(i)}</b><small data-part>${partLine(i, model)}</small></span></button></th>
             <td data-health>${state(i)}</td>
             ${access ? html`<td>${accessFor(i)}</td>` : ''}${time ? html`<td>${sync(i)}</td>` : ''}
             <td><button type="button" class="mq-link" data-manage="${i.id}" aria-label="Manage ${nameOf(i)}">Manage</button></td>
@@ -227,14 +225,17 @@
       }
       selected = i;
       for (const b of buttons()) b.setAttribute('aria-pressed', String(b.dataset.pick === i?.id));
+      /* The list gets narrower beside an opened inspector and its lines wrap: the picked row stays where it was. */
+      const held = panel.hidden && i ? rowFor(i.id) : null, was = held?.getBoundingClientRect().top;
       panel.hidden = !i;
       if (!i) { panel.replaceChildren(); return; }
+      if (was >= 0 && was < innerHeight) scrollBy({ top: held.getBoundingClientRect().top - was, behavior: 'instant' });
       const canTest = MQ.live && i.configured !== false;
       const counts = Object.entries(i.counts || {});
       const serviceRoles = i.roles.map(key => html`<a class="mq-link" href="${roleHref(key)}">${label(key)}</a>`);
       panel.innerHTML = String(html`<header>
           ${mono(i.typeLabel || i.type, i.group)}
-          <div><h2 tabindex="-1">${nameOf(i)}</h2><small>${job(i)}</small></div>
+          <div><h2 tabindex="-1">${nameOf(i)}</h2><small>${job(i) === nameOf(i) ? labels[i.group] : job(i)}</small></div>
           <button class="mq-btn mq-btn--ghost mq-btn--icon" data-hide aria-label="Close inspector">${icon('x')}</button>
         </header>
         <div class="sv-info">
@@ -245,9 +246,9 @@
             <dl><dt>Last successful sync</dt><dd>${sync(i)}</dd>
               <dt>Last check</dt><dd data-checked>${i.lastCheck ? fmt.rel(i.lastCheck) : 'No check yet'}</dd></dl>
           </section>
-          <section><h3>Service roles</h3><div class="sv-roles">${serviceRoles}</div>
-            ${i.group === 'managers' ? html`<p>${nameOf(i)} controls upgrades and naming for the ${job(i).toLowerCase()} it manages.</p>` : ''}
-          </section>
+          <section data-part-slot${raw(partBody(i, model) ? '' : ' hidden')}>${partBody(i, model)}</section>
+          ${tells(i) ? html`<section data-lately><h3>What it did last</h3><p role="status">Reading</p></section>` : ''}
+          <section><h3>Service roles</h3><div class="sv-roles">${serviceRoles}</div></section>
           ${counts.length ? html`<section class="sv-counts"><h3>Last known</h3>
             <dl>${counts.map(([key, value]) => html`<dt>${fmt.cap(countLabel(key))}</dt><dd>${fmt.num(value)}</dd>`)}</dl>
           </section>` : ''}
@@ -261,6 +262,23 @@
         <footer>${connects(i) ? html`<a class="mq-btn mq-btn--primary" href="${MQ.serviceConnection.href(i.type)}">Connect</a>` : ''}<button class="mq-btn" data-details>Manage service</button>
           <button class="mq-btn" data-check="${i.id}"${raw(testing.has(i.id) ? ' disabled data-ready="Test connection"' : canTest ? '' : ' disabled')}>${testing.has(i.id) ? 'Testing' : 'Test connection'}</button></footer>`);
       if (focusPanel) $('h2', panel).focus({ preventScroll: true });
+      if (tells(i)) showLately(i);
+    }
+    async function showLately(i) {
+      const acts = await lately(i), slot = $('[data-lately]', panel);
+      if (!slot || selected?.id !== i.id) return;
+      slot.innerHTML = String(html`<h3>What it did last</h3>${!acts ? html`<p>${nameOf(i)} did not say.</p>` : acts.length ? html`<ul class="sv-lately">${acts.slice(0, 6).map(actRow)}</ul>` : html`<p>Nothing yet.</p>`}`);
+    }
+    /* Who does each job was read, or read again: each row and the open service say their part in place. */
+    function parts(next) {
+      model = next;
+      if (!pane.isConnected) return;
+      for (const b of buttons()) { const i = all.find(x => x.id === b.dataset.pick); if (i) $('[data-part]', b).textContent = partLine(i, model); }
+      const slot = $('[data-part-slot]', panel);
+      if (!slot || !selected) return;
+      const body = String(partBody(selected, model));
+      slot.hidden = !body;
+      if (slot.innerHTML !== body) slot.innerHTML = body;
     }
     function totals() {
       $('[data-filter=all] b', top).textContent = fmt.num(all.length);
@@ -379,7 +397,7 @@
       layout.hidden = wide && mode !== 'roles';
       pane.hidden = !visible;
       top.hidden = !wide;
-      $('.sv-path', top).hidden = mode === 'roles' && !MQ.hash.get('role');
+      $('.sv-path', top).hidden = mode === 'paths' || (mode === 'roles' && !MQ.hash.get('role'));
       back.hidden = visible;
       for (const tab of $$('[data-filter]', top)) tab.hidden = !visible;
       for (const a of $$('[data-view]', top)) {
@@ -412,6 +430,7 @@
       $('.sv-gaps', pane).innerHTML = String(html`${off ? html`<a class="sv-import" href="${roleHref('import')}">Import off · ${off.line} ${icon('right', 'mq-icon--sm')}</a>` : ''}${gaps.map(r => html`<a href="${roleHref(r.id)}">${icon('alert', 'mq-icon--sm')}${r.label} · ${r.word} ${icon('right', 'mq-icon--sm')}</a>`)}`);
     };
     show.tested = tested;
+    show.parts = parts;
     return show;
   };
 })();

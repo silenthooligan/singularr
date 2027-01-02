@@ -23,6 +23,11 @@ pub(super) struct Transfer {
     confirm: Option<String>,
     #[serde(default)]
     importer_paused: bool,
+    /// Instead of `importerPaused`: the manager keeps working while its choices are copied or taken
+    /// back. Accepted only while the library's automatic search is off or on trial, so one of the
+    /// two downloads.
+    #[serde(default)]
+    beside: bool,
     /// A review of the titles that can move: each other one is listed under `left` with the
     /// reason instead of refusing the batch.
     #[serde(default)]
@@ -1002,8 +1007,18 @@ pub(super) async fn run(
             json!({"absent":absent,"left":left,"notes":notes,"own":own,"naming":naming,"sources":body.titles,"before":before,"after":after,"revision":revision,"titles":ids,"destination":library_name(&target),"profile":target.definition.choices.profile,"source":manager,"library":source_library,"target":target.id}),
         ));
     };
-    if revision != confirm || (!body.finalize && !body.importer_paused) {
+    if revision != confirm || (!body.finalize && !body.importer_paused && !body.beside) {
         return Ok(changed());
+    }
+    if body.beside
+        && !body.importer_paused
+        && crate::acquire::schedule::read(tx.conn(), &target.id)
+            .await?
+            .is_some_and(|s| s.mode == crate::acquire::schedule::ON)
+    {
+        return Err(AppError::bad_request(
+            "Automatic search of this library is on. Set it to Trial or Off first.",
+        ));
     }
     if body.finalize {
         let id = body.restore.ok_or_else(unknown)?;

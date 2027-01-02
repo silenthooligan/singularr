@@ -1,16 +1,18 @@
-//! Services connected on the page (#757): OpenSubtitles.com, a Whisper service, an AI service. The
-//! owner alone reads and changes them. Each is tried before it is saved, and nothing it answers is
-//! repeated but the names of an AI service's models.
+//! Services connected on the page (#757): OpenSubtitles.com, a Whisper service, an AI service, and
+//! those that do one of Singularr's own jobs (#834). The owner alone reads and changes them. Each is
+//! tried before it is saved, and nothing it answers is repeated but the names of an AI service's
+//! models.
 use super::{routes::ApiPath, state::AppState};
 use crate::core::auth::Caller;
 use crate::core::checks::Check;
-use crate::core::config::given_service_url;
+use crate::core::config::{IntegrationType, given_service_url};
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::event;
 use crate::core::outbound::OutboundError;
 use crate::core::schema::ProblemDoc;
 use crate::core::units;
 use crate::engines::manager_connection::installation_key;
+use crate::engines::service::EngineSet;
 use crate::engines::service_connection::{self as services, Saved, Secrets, ServiceConnection};
 use crate::engines::{connection, service};
 use crate::settings::model::SettingsRefused;
@@ -23,6 +25,7 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 use singularr_sdk::ai::{AI_NAME, AiError};
+use singularr_sdk::kinds::EngineError;
 use singularr_sdk::subtitles::{Allowance, OPENSUBTITLES, OPENSUBTITLES_NAME, SubtitleError};
 use singularr_sdk::whisper::{WHISPER, WHISPER_NAME, WhisperError};
 use std::collections::BTreeMap;
@@ -36,7 +39,7 @@ const MODELS_NAMED: usize = 12;
 struct SaveService {
     /// The revision the change is made over: 0 while nothing was ever saved.
     revision: i64,
-    /// A Whisper or an AI service: the address the server reaches it at.
+    /// The address the server reaches the service at. OpenSubtitles.com has none.
     address: Option<String>,
     /// OpenSubtitles.com: the user name of the account. Omit it to use only a key of its own.
     user: Option<String>,
@@ -80,7 +83,7 @@ fn name_of(id: &str) -> &'static str {
     match id {
         OPENSUBTITLES => OPENSUBTITLES_NAME,
         WHISPER => WHISPER_NAME,
-        _ => AI_NAME,
+        _ => services::manager(id).map_or(AI_NAME, |kind| kind.label()),
     }
 }
 
@@ -181,6 +184,14 @@ fn checked(
     if key.as_ref().is_some_and(|key| address.contains(key)) {
         return Err(refuse("address", "Enter the address without the key."));
     }
+    if let Some(kind) = services::manager(id) {
+        if change.model.is_some() {
+            return Err(refuse("model", "This service has no model."));
+        }
+        if key.is_none() && !kind.secret_optional() {
+            return Err(refuse("key", "Enter its API key."));
+        }
+    }
     row.address = Some(address);
     row.model = name("model", change.model.as_deref())?;
     Ok((
@@ -229,6 +240,11 @@ async fn tried(
     let running = s.engines.out.as_ref().ok_or_else(unready)?;
     let allow = service::allowlist(&config).map_err(|_| unready())?;
     let out = connection::direct(running.relisted(allow), &config).map_err(|_| unready())?;
+    if let Some(kind) = services::manager(id) {
+        return answers(&EngineSet::from_config(&config, &out), kind)
+            .await
+            .map(|()| None);
+    }
     let connected = Subtitles::connect(&config, &out).ok_or_else(unready)?;
     if let Some(provider) = connected.provider.filter(|_| id == OPENSUBTITLES) {
         return provider.check().await.map_err(|e| match e {
@@ -257,6 +273,40 @@ async fn tried(
         })?;
     }
     Ok(None)
+}
+
+/// Whether a service that does one of Singularr's own jobs answers as itself and takes its key.
+async fn answers(engines: &EngineSet, kind: IntegrationType) -> Result<(), Refused> {
+    let id = kind.as_str();
+    let unready = || refuse("address", "It could not be tried. Try again.");
+    let asked = match kind {
+        IntegrationType::Radarr | IntegrationType::Sonarr => {
+            engines.arr(id).ok_or_else(unready)?.status().await
+        }
+        IntegrationType::Seerr => {
+            let site = engines.request_sites.first().ok_or_else(unready)?;
+            // Its version is told to everyone. The count asks for the key.
+            match site.status().await {
+                Ok(info) => site.count().await.map(|_| info),
+                Err(e) => Err(e),
+            }
+        }
+        IntegrationType::Tautulli => {
+            let history = engines.play_history.as_ref().ok_or_else(unready)?;
+            history.status().await
+        }
+        _ => engines.upkeep(id).ok_or_else(unready)?.status().await,
+    };
+    let another = || refuse("address", "Another service answers at this address.");
+    match asked {
+        Ok(info) => match info.app {
+            Some(app) if !app.eq_ignore_ascii_case(id) => Err(another()),
+            _ => Ok(()),
+        },
+        Err(EngineError::Outbound(e)) => Err(no_answer(&e)),
+        Err(EngineError::Login { .. }) => Err(refuse("key", "The service refused this key.")),
+        Err(_) => Err(another()),
+    }
 }
 
 /// Which of a service's models to name.
@@ -289,7 +339,7 @@ async fn current(s: &AppState, id: &'static str) -> AppResult<Response> {
 
 /// One service, as it is connected
 #[utoipa::path(get, path = "/api/v1/service-connections/{id}", tag = "settings",
-    params(("id" = String, Path, description = "`opensubtitles`, `whisper` or `ai`")),
+    params(("id" = String, Path, description = "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`")),
     responses((status = 200, body = ServiceConnection), (status = 401, body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc)))]
 async fn read(
@@ -303,7 +353,7 @@ async fn read(
 
 /// Connect a service, or change how it is connected. It is tried first
 #[utoipa::path(put, path = "/api/v1/service-connections/{id}", tag = "settings",
-    params(("id" = String, Path, description = "`opensubtitles`, `whisper` or `ai`")),
+    params(("id" = String, Path, description = "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`")),
     request_body = SaveService,
     responses((status = 200, body = ServiceConnection), (status = 400, body = ProblemDoc),
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
@@ -369,7 +419,7 @@ async fn save(
 
 /// Disconnect a service. Its key and password are removed
 #[utoipa::path(delete, path = "/api/v1/service-connections/{id}", tag = "settings",
-    params(("id" = String, Path, description = "`opensubtitles`, `whisper` or `ai`")),
+    params(("id" = String, Path, description = "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`")),
     request_body = DisconnectService,
     responses((status = 200, body = ServiceConnection), (status = 400, body = ProblemDoc),
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
