@@ -60,6 +60,18 @@ PostgreSQL holds the encrypted Plex credential. By default the owner service kee
 
 Open **Settings → Libraries** to verify the manager of each library. Movies can use Singularr or Radarr. Shows can use Singularr or Sonarr. You can keep one manager while you evaluate another library in Singularr. A change of default leaves library assignments, files and permissions in place. Review any pending jobs, monitoring and overlaps before a switch. Do not run competing automation against the same folder.
 
+### Add, arrange and archive libraries
+
+Each library has its own entry in the sidebar, under the name you give it. **Add library** under **Settings → Libraries** makes one for movies, shows, music, home videos or other videos. You can have several of each, apart from music, which has one. **Manage library** under an entry opens its settings.
+
+**Arrange sidebar** on the same page sets the order and which libraries show. It is the same in every browser. A hidden library keeps working.
+
+**Archive library**, in a library's details, takes it out of Singularr without touching a file:
+
+- Movies and shows that no other library or service has leave the catalog, and Singularr stops following them. Searching, upgrades, subtitles and imports stop for that library. The confirmation gives the numbers first and asks for the library's name.
+- Files, folders, the media server and your notes on recordings stay as they are. A download under way finishes in the download client and waits there.
+- The library moves to **Archived libraries** at the end of the page. **Bring back** returns it with its folders, profile, titles, tags, release records and history. It is refused when another library uses its folder or its media server section by then.
+
 ### Switch a library between Singularr and Radarr or Sonarr
 
 **Singularr** is the built-in manager. Earlier versions called it Native. Choose **Settings → Libraries → Switch manager** under the current manager, or expand a library in the sidebar and choose **Manage library → Switch manager**. This choice applies to one movie or show library.

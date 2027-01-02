@@ -769,6 +769,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
         "title_added" if own(b) => "Found in the library folders".to_string(),
         "title_removed" if own(b) => "Gone from the library folders".to_string(),
         "title_added" if flag(b, "arrived") => format!("Listed by {}", integration("engine")),
+        "title_added" if flag(b, "restored") => format!("Back with {}", library()),
         "title_added" if text(b, "source") == Some("monitoring") => {
             format!("Added when monitored in {}", library())
         }

@@ -65,6 +65,18 @@ pub(super) async fn library_busy(
     Ok(!work.is_empty())
 }
 
+/// Downloads and imports under way for a library, as `library_busy` sees them.
+pub(super) async fn under_way(
+    conn: &mut sqlx::PgConnection,
+    library: &str,
+) -> Result<i64, sqlx::Error> {
+    let (work, _) = pending_work(conn, Some(library)).await?;
+    Ok(work
+        .iter()
+        .map(|w| w.imports + w.unsettled_grabs + w.active_downloads)
+        .sum())
+}
+
 async fn pending_work(
     conn: &mut sqlx::PgConnection,
     library: Option<&str>,

@@ -39,7 +39,7 @@ use crate::settings::model::{FieldView, OptionView, SettingsSaved};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use chrono::Utc;
 use serde_json::json;
@@ -1248,6 +1248,13 @@ async fn libraries(
             scan_refused: scan.and_then(|s| s.refusal()),
         });
     }
+    let places = crate::catalog::sidebar::places(&state.pool).await?;
+    crate::catalog::sidebar::arrange(
+        &mut libraries,
+        &places,
+        |library| &library.id,
+        |library, hidden| library.sidebar_hidden = hidden,
+    );
     if !caller.allows(Need::read(Area::Settings)) {
         for library in &mut libraries {
             library.locations.clear();
@@ -1261,6 +1268,11 @@ async fn libraries(
         can_create,
         total: libraries.len() as i64,
         libraries,
+        archived: if can_create {
+            super::defined_libraries::archived(&state.pool).await?
+        } else {
+            Vec::new()
+        },
         // The mounts name folders of the container: the owner's and the settings grant's, as the
         // Native mounts were as settings.
         mounts: if caller.allows(Need::read(Area::Settings)) {
@@ -1718,6 +1730,18 @@ pub fn router() -> Router<AppState> {
             get(super::defined_libraries::library_folders),
         )
         .route(
+            "/libraries/sidebar",
+            put(super::defined_libraries::arrange_sidebar),
+        )
+        .route(
+            "/libraries/{id}/archive",
+            get(super::defined_libraries::archive_effect),
+        )
+        .route(
+            "/libraries/{id}/restore",
+            post(super::defined_libraries::restore_library),
+        )
+        .route(
             "/libraries/{id}",
             get(super::defined_libraries::read_defined_library)
                 .patch(super::defined_libraries::update_defined_library)
@@ -1750,6 +1774,9 @@ pub fn router() -> Router<AppState> {
     super::defined_libraries::read_defined_library,
     super::defined_libraries::update_defined_library,
     super::defined_libraries::archive_library,
+    super::defined_libraries::archive_effect,
+    super::defined_libraries::restore_library,
+    super::defined_libraries::arrange_sidebar,
     super::defined_libraries::apply_scan,
     super::title_folders::title_folders,
     super::title_folders::name_title_folder,

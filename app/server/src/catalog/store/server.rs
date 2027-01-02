@@ -525,12 +525,20 @@ async fn arrived_titles(
     .await
 }
 
+/// What makes a title `t` nobody's: see [`remove_unheld_titles`].
+pub const UNHELD: &str =
+    "NOT EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id=t.id AND ts.native_holding)
+     AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=t.id)
+     AND NOT EXISTS (SELECT 1 FROM native_monitoring m
+                     JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
+                     WHERE m.kind = t.kind AND m.tmdb_id = t.tmdb_id)";
+
 /// Remove the candidates nothing holds: no media server row that holds them, no manager's link,
 /// and no Native library's choice, on or off, in a library that is not archived
 /// (`native_monitoring`, 0073, by kind and TMDB id). A title a choice holds stays when the
 /// server drops it, and reads Missing or Unmonitored; a title only choices held leaves when
 /// Remove from library takes the last of them or their library is archived
-/// (`api/monitoring.rs`, `api/defined_libraries.rs`).
+/// (`api/monitoring.rs`, `api/defined_libraries.rs`), which sets it aside first (`shelf`).
 pub async fn remove_unheld_titles(
     conn: &mut PgConnection,
     candidates: &[i64],
@@ -538,15 +546,10 @@ pub async fn remove_unheld_titles(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as(
-        "DELETE FROM titles t WHERE t.id = ANY($1)
-         AND NOT EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id=t.id AND ts.native_holding)
-         AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=t.id)
-         AND NOT EXISTS (SELECT 1 FROM native_monitoring m
-                         JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
-                         WHERE m.kind = t.kind AND m.tmdb_id = t.tmdb_id)
-         RETURNING id,kind,title,tmdb_id",
-    )
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM titles t WHERE t.id = ANY($1) AND {UNHELD}
+         RETURNING id,kind,title,tmdb_id"
+    )))
     .bind(candidates)
     .fetch_all(conn)
     .await

@@ -549,6 +549,27 @@
   .tk-scores :is(th, td):is(:nth-child(2), :nth-child(3)) { inline-size: 9rem; text-align: end; font-variant-numeric: tabular-nums; }
   .tk-scores thead th:first-child { inline-size: 32%; }
   .tk-scores :is(th, td):nth-child(4) { padding-inline-start: 24px; }
+  .ls-effects { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; line-height: 1.5; }
+  .ls-effects li { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 10px; }
+  .ls-effects .mq-icon { margin-block-start: 3px; color: var(--text-3); }
+  .ls-effects [data-mark="check"] .mq-icon { color: var(--ok); }
+  .ls-archived { margin-block-start: 24px; }
+  .ls-archived summary { display: inline-flex; align-items: center; gap: 8px; padding: 6px 4px; cursor: pointer; list-style: none; color: var(--text-2); }
+  .ls-archived summary::-webkit-details-marker { display: none; }
+  .ls-archived summary:hover { color: var(--text); }
+  .ls-archived summary .mq-icon { transition: transform 0.12s; }
+  .ls-archived[open] summary .mq-icon { transform: rotate(90deg); }
+  .ls-archived ul { list-style: none; margin: 6px 0 0; padding: 0; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--panel); }
+  .ls-archived li { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 12px 16px; }
+  .ls-archived li + li { border-block-start: 1px solid var(--line); }
+  .ls-archived small:empty { display: none; }
+  .ls-hint { margin: 0 0 12px; color: var(--text-2); line-height: 1.5; }
+  .ls-order { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: var(--r-lg); max-block-size: min(56vh, 520px); overflow: auto; }
+  .ls-order li { display: grid; grid-template-columns: 30px minmax(0, 1fr) 96px 30px 30px; gap: 10px; align-items: center; padding: 8px 12px; background: var(--panel); }
+  .ls-order li + li { border-block-start: 1px solid var(--line); }
+  .ls-order b { overflow-wrap: anywhere; font-weight: 600; }
+  .ls-order label { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: var(--fs-sm); cursor: pointer; }
+  .ls-order [data-hidden] :is(b, .st-kind) { color: var(--text-3); }
   .tk-left { margin-block-start: 12px; }
   .tk-left summary { cursor: pointer; inline-size: fit-content; }
   .tk-left ul { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; max-block-size: 320px; overflow: auto; }

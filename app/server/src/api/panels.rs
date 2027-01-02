@@ -573,6 +573,9 @@ pub struct LibraryPanels {
     pub libraries: Vec<LibraryPanel>,
     /// The number of libraries.
     pub total: i64,
+    /// Archived libraries that can come back; for those who may configure libraries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived: Vec<super::defined_libraries::ArchivedLibrary>,
     /// The mount each kind of library takes its folders from, with where it comes from, and the
     /// movie scan's folders; for the owner and keys with the settings grant.
     #[serde(default)]

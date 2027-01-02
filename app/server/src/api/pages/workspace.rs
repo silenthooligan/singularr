@@ -422,6 +422,14 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
             }
             // By kind, the media server's sections of a kind first: a stable sort.
             items.sort_by_key(|item| kind_order(&item.kind));
+            // Then as the owner arranged the sidebar.
+            let places = crate::catalog::sidebar::places(pool).await?;
+            crate::catalog::sidebar::arrange(
+                &mut items,
+                &places,
+                |item| &item.id,
+                |item, hidden| item.sidebar_hidden = hidden,
+            );
             items
         },
         counts: WorkspaceCounts {

@@ -210,6 +210,9 @@ pub(super) async fn update(
     validate(&mut input.choices, &current.options)?;
     if current.revision == 0 || input.choices != current.choices {
         let (key, revision) = store::put(tx.conn(), &section, &input.choices).await?;
+        if input.choices.visible != current.choices.visible {
+            crate::catalog::sidebar::shown(tx.conn(), &id, input.choices.visible).await?;
+        }
         tx.append_one(event(
             "library_configuration_saved",
             "library",

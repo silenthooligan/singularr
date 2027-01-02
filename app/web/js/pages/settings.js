@@ -1237,7 +1237,10 @@
         const mountOf = (kind, purpose = 'library') => mounts.find(m => m.kind === kind && m.purpose === purpose);
         const sourceOf = m => (!m ? '' : m.source === 'environment' ? html`<span class="st-src" data-src="environment">${icon('code', 'mq-icon--sm')}<span>Environment: </span><code>${m.variable}</code></span>` : m.source === 'default' ? html`<span class="st-src" data-src="default"><span>Default</span></span>` : '');
         const overview = setup.desktop() && MQ.folderRoutes();
-        slot.innerHTML = String(html`${overview ? html`<div data-overview></div>` : ''}${MQ.live && inventory?.canCreate ? html`<div class="st-folder-actions"><button class="mq-btn ${overview && libs.some(setup.media) ? '' : 'mq-btn--primary'}" type="button" data-add-library>Add library</button></div>` : ''}<div data-libs></div>`);
+        slot.innerHTML = String(html`${overview ? html`<div data-overview></div>` : ''}${MQ.live && inventory?.canCreate ? html`<div class="st-folder-actions"><button class="mq-btn ${overview && libs.some(setup.media) ? '' : 'mq-btn--primary'}" type="button" data-add-library>Add library</button>${libs.length ? html`<button class="mq-btn" type="button" data-arrange-sidebar>Arrange sidebar</button>` : ''}</div>` : ''}<div data-libs></div><div data-archived-list></div>`);
+        if (MQ.live && inventory?.canCreate) MQ.libraryShelf.list($('[data-archived-list]', slot), inventory.archived, {
+          kinds: KIND, profileName: profName, profiles: kind => (ws.profiles || []).filter(p => p.kind === kind) });
+        $('[data-arrange-sidebar]', slot)?.addEventListener('click', () => MQ.libraryShelf.arrange(libs, labels));
         if (overview) {
           releaseView = MQ.libraryOverview($('[data-overview]',slot),inventory,intName,profName);
           const report = $('[data-overview]',slot);
@@ -1263,7 +1266,7 @@
             const selected = !!MQ.hash.get('library') && libs.some(setup.media);
             const target = pending;
             pending = null;
-            actions.hidden = table.hidden = selected;
+            actions.hidden = table.hidden = $('[data-archived-list]', slot).hidden = selected;
             report.hidden = !selected;
             // The table replaces its links in its own handler for this same event.
             if (target) queueMicrotask(() => {
@@ -1452,7 +1455,6 @@
           $('[data-change-choice]',form)?.addEventListener('click', () => { dlg.close(); switchManager(source.id); });
           if (switching) {
             displayName.closest('label').hidden = !creating;
-            visible.closest('label').hidden = !creating;
             if (owned) form.elements.plexSource.closest('label').hidden = true;
           }
           $('[data-native-library]', form)?.addEventListener('click', () => { dlg.close(); startNative(l.id); });
@@ -1476,6 +1478,8 @@
           };
           mode.value = c.mode;
           visible.checked = c.visible;
+          /* A library that stands has one place for this: Arrange sidebar. */
+          visible.closest('label').hidden = !creating;
           const populate = (select, items, chosen, placeholder) => {
             select.replaceChildren(new Option(placeholder, ''), ...items.map(o => new Option(o.label, o.id)));
             if (items.some(o => o.id === chosen)) select.value = chosen;
@@ -1729,24 +1733,6 @@
           });
         }
 
-        async function archiveLibrary(l) {
-          const route = '/libraries/' + encodeURIComponent(l.id);
-          const response = await MQ.send('GET', route);
-          if (!response.ok || response.data.archived) { MQ.toast('This library is unavailable. Reload Settings.', 'bad'); return; }
-          const kept = ['homevideo', 'video'].includes(response.data.definition.kind) ? 'Its files, folders and notes stay in place.' : 'Its media files and media server sections stay in place.';
-          const dialog = MQ.dialog({title: 'Archive ' + response.data.definition.choices.displayName + '?',
-            body: html`<p>Remove this library from Settings and the sidebar. ${kept}</p><div role="alert"></div>`,
-            foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-confirm-archive>Archive library</button>`});
-          const confirm = $('[data-confirm-archive]', dialog.el);
-          confirm.addEventListener('click', async () => {
-            confirm.disabled = true;
-            const result = await MQ.send('DELETE', route + '?revision=' + response.data.revision);
-            if (result.ok) { MQ.hash.set({open:null}); location.reload(); return; }
-            $('[role="alert"]',dialog.el).textContent = result.data?.detail || 'Archive failed. Try again.';
-            confirm.disabled = result.status === 409;
-          });
-        }
-
         /* Apply the short listing a scan refused: that library's scan runs once without the guard for that folder, as
            far as the count the dialog states. A folder that would lose more is refused again (409), and so is a
            refusal that is gone: the button then reloads, to show the scan as it stands. */
@@ -1820,7 +1806,7 @@
               if (slot.isConnected) [...slot.querySelectorAll('[data-folders-library]')].find(b => b.dataset.foldersLibrary === id)?.focus();
             },
           });
-          $('[data-archive-library]', drawer.el)?.addEventListener('click', () => archiveLibrary(l));
+          $('[data-archive-library]', drawer.el)?.addEventListener('click', () => MQ.libraryShelf.archive(l));
           $('[data-apply-scan]', drawer.el)?.addEventListener('click', () => applyScan(l));
           if (own && MQ.live) MQ.titleFolders.show($('[data-title-folders]', drawer.el), l);
           $('[data-edit-library]', drawer.el)?.addEventListener('click', () => configure(l));
