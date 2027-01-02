@@ -13,7 +13,8 @@ fn indexer_flag_evidence_respects_the_reporting_manager() {
         .unwrap();
         let matches = |raw: Value| {
             let flags = reported_flags(app, &raw);
-            let ctx = crate::policy::held_context(100, &[], None, &[], None, flags.as_deref());
+            let ctx =
+                crate::policy::held_context("A.mkv", 100, &[], None, &[], None, flags.as_deref());
             negated.matches(&Default::default(), &ctx)
         };
         for raw in [

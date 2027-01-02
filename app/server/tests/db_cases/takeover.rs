@@ -263,13 +263,13 @@ async fn files_score_as_in_the_manager_once_its_points_are_written_over_the_prof
            ('radarr',10,1,'radarr',true,'Made by hand'), ('radarr',11,2,'radarr',true,'Made by hand'),
            ('radarr',12,3,'radarr',true,'Made by hand');
          INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,lane,relative_path,
-             release_name,scene_name,name_source,parsed,held,arr_score,mq_score,assessed_with,arr_only_formats,mq_only_traits)
+             release_name,scene_name,name_source,parsed,held,arr_score,mq_score,assessed_with,arr_custom_formats,verdict)
          VALUES (1,'radarr','radarr',10,1,'movies-hd','A/a.mkv','A.2024.1080p.WEB-DL-GOOD','A.2024.1080p.WEB-DL-GOOD','scene_name','{}','{}',40,40,'old',
-                 '{}','{}'),
+                 '{}',null),
              (2,'radarr','radarr',11,2,'movies-hd','B/b.mkv','B.2024.1080p.WEB-DL-GOOD','B.2024.1080p.WEB-DL-GOOD','scene_name','{}','{}',40,15,'old',
-                 '{Good group}','{}'),
+                 '{Good group}','{\"lane\":\"movies-hd\",\"score\":15,\"quality\":null,\"rank\":null,\"matched_unscored\":[\"rule.quiet\"],\"trace\":[{\"trait_id\":\"rule.mine\",\"label\":\"A rule of its own\",\"category\":\"other\",\"points\":15,\"why\":\"\",\"evidence\":\"\"},{\"trait_id\":\"rule.nil\",\"label\":\"Worth nothing\",\"category\":\"other\",\"points\":0,\"why\":\"\",\"evidence\":\"\"}]}'),
              (3,'radarr','radarr',12,3,'movies-hd','C/c.mkv','C.2024.1080p.WEB-DL-GOOD','C.2024.1080p.WEB-DL-GOOD','scene_name','{}','{}',40,null,'old',
-                 '{}','{}');",
+                 '{}',null);",
     )
     .execute(&t.pool)
     .await
@@ -286,9 +286,9 @@ async fn files_score_as_in_the_manager_once_its_points_are_written_over_the_prof
     // The one without a score here is not compared, and nothing was scored under these profiles yet.
     assert_eq!(
         view,
-        serde_json::json!({"files": 2, "same": 1, "waiting": 2, "others": [{"title": "Second",
+        serde_json::json!({"files": 2, "same": 1, "lower": 1, "waiting": 2, "others": [{"title": "Second",
             "season": null, "episodes": [], "there": 40, "here": 15, "onlyThere": ["Good group"],
-            "onlyHere": []}]})
+            "onlyHere": ["A rule of its own"]}]})
     );
 
     // A profile of Singularr's own stands for Radarr's.
@@ -338,7 +338,7 @@ async fn files_score_as_in_the_manager_once_its_points_are_written_over_the_prof
     }
     assert_eq!(
         view,
-        serde_json::json!({"files": 3, "same": 3, "waiting": 0, "others": []})
+        serde_json::json!({"files": 3, "same": 3, "lower": 0, "waiting": 0, "others": []})
     );
     assert!(changes(&recorded).is_empty());
     t.drop_db().await;

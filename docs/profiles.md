@@ -145,6 +145,21 @@ A **naming convention** has a template for each named thing: movie folder, movie
 - **Verdict traces.** A verdict names the answer that earned or cost a release its place ("Release groups: Remux, tier 1", "Picture: Dolby Vision preferred"). Trait ids and numbers appear on request.
 - **Advanced rules.** A condition outside the five questions (the engine's full condition language) can be written as a rule with a stance under More. On import, the unusual traits of an existing policy become advanced rules. Most profiles have none.
 
+## The score of a file you already have
+
+A release on offer has one name. A file in the library has more behind it, and Singularr scores it the way Radarr and Sonarr do:
+
+| What a rule looks at | For a file you have | For a release on offer |
+| --- | --- | --- |
+| Words in the name | The name the file had in its download, or the name it has now. One of them is enough | Its name, without the movie's own title |
+| Languages | Those of its sound tracks, and those Radarr or Sonarr recorded. Without either, what its name says | What its name says, else the title's original language |
+| Release group, edition | What is on record, else what the name says | What its name says |
+| The profile's language, and words a release profile refuses or requires | Nothing. They never lower the score of a file you have | The release is refused |
+
+The name in the download comes from the history of Radarr or Sonarr, so it stays known after a file was renamed. An "except" language rule holds when the file has any other language.
+
+A rule of your own that blocks something still shows on a file you have. Only the refusals that came over from a manager's profile count for releases alone.
+
 ## Compilation
 
 The authoring model compiles to the engine's policy. Scoring, verdict traces and the shadow comparison with the managers are unchanged.

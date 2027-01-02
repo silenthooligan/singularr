@@ -8,8 +8,8 @@ SELECT
  (SELECT count(*) FROM request_sessions s WHERE s.expires_at>now() AND NOT EXISTS
      (SELECT FROM request_session_ends e WHERE e.token_sha256=s.token_sha256)) AS sessions,
  (SELECT count(*) FROM requests r WHERE r.site='plex'
-     AND (r.request_status='pending' OR (r.request_status='approved' AND r.media_status<>'available')
-      OR (r.request_status='completed' AND r.media_status IN ('pending','processing','partially_available')))
+     -- One that is completed has all it asked for, also while the show lacks other seasons.
+     AND (r.request_status='pending' OR (r.request_status='approved' AND r.media_status<>'available'))
      AND NOT EXISTS (SELECT FROM connected c JOIN request_intents i ON i.id=c.id
           WHERE c.synced_id=r.id AND i.outcome#>>'{connected,state}' IN ('pending','sending','sent','unknown'))) AS mirrored_open,
  -- Reuse the inbox's exact account, title, season and request number matching.

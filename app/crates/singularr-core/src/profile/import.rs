@@ -289,8 +289,8 @@ fn imported_pick(key: &str, points: Option<i32>) -> Pick {
     Pick {
         key: key.to_string(),
         stance: points.map_or(Stance::Allow, Stance::of_points),
-        required: false,
         points,
+        ..Pick::default()
     }
 }
 

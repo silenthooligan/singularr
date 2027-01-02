@@ -98,6 +98,7 @@ pub async fn score(
         (
             h.held(),
             held_context(
+                &h.relative_path,
                 h.size_bytes,
                 &held_tags,
                 h.original_language.as_deref(),
@@ -253,6 +254,7 @@ pub async fn simulate(
         .into_iter()
         .map(|r| {
             let ctx = held_context(
+                &r.relative_path,
                 r.size_bytes,
                 &r.tags,
                 r.original_language.as_deref(),

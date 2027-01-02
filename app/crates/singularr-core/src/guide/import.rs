@@ -61,9 +61,12 @@ fn points(value: i64) -> Result<i32, String> {
     Ok(value as i32)
 }
 
-fn attach(p: &mut Profile, key: &str, value: i32) -> bool {
-    let mut picked = Pick::new(key, Stance::of_points(value));
-    picked.points = Some(value);
+fn attach(p: &mut Profile, key: &str, value: i32, releases_only: bool) -> bool {
+    let picked = Pick {
+        points: Some(value),
+        releases_only,
+        ..Pick::new(key, Stance::of_points(value))
+    };
     if let Some(existing) = p.more.rules.iter_mut().find(|x| x.key == key) {
         if existing == &picked {
             return false;
@@ -205,6 +208,7 @@ fn profile_from(
             if let Some(other) = p.sound.languages.iter_mut().find(|x| x.key == "other") {
                 other.stance = Stance::Block;
                 other.points = None;
+                other.releases_only = true;
             }
         } else if lang != "Any" {
             let matcher = GuideMatch::missing_language(app, lang)
@@ -228,12 +232,13 @@ fn profile_from(
                     rev: 1,
                 }),
             }
-            attach(&mut p, &rule_id, -10_000);
+            attach(&mut p, &rule_id, -10_000, true);
         }
     }
     for (_, key) in &g.formats {
         let rule = format_rule(model, from, catalog, app, key, g.score_set())?;
-        attach(&mut p, &rule.id, rule.points.unwrap_or(0));
+        let words = super::service::refuses_by_words(key);
+        attach(&mut p, &rule.id, rule.points.unwrap_or(0), words);
     }
     model.profiles.push(p);
     out.changed = true;
@@ -287,7 +292,7 @@ pub fn apply(
                         .ok_or("Profile disappeared")?;
                     let effective = r.points.unwrap_or(0);
                     r.points = Some(effective);
-                    if attach(p, &r.id, effective) {
+                    if attach(p, &r.id, effective, false) {
                         r.changed = true;
                         changed_target = true;
                     }
@@ -323,11 +328,17 @@ pub fn taken_id(manager: &str, key: &str) -> String {
     service(manager, "").id(key)
 }
 
+/// How the ids of the rules that came over from a manager begin, in a policy.
+pub fn taken_rules(manager: &str) -> String {
+    profile::rule_trait(&service(manager, "").id(""))
+}
+
 /// What the owner refuses by a word of their own: a list, a rule or a built-in option that is
-/// never taken, without the points an import gives. An option every new profile refuses is not one.
+/// never taken, without the points an import gives. An option every new profile refuses is not one,
+/// nor is what the manager's own profile refuses of a release.
 fn refusals(p: &Profile) -> Vec<(Option<Group>, Pick)> {
     let plain = Profile::new("plain", "Plain", p.target.clone());
-    let own = |x: &&Pick| x.stance == Stance::Block && x.points.is_none();
+    let own = |x: &&Pick| x.stance == Stance::Block && x.points.is_none() && !x.releases_only;
     let options = Group::ALL.into_iter().flat_map(|group| {
         let usual = plain.picks(group);
         p.picks(group)
@@ -524,6 +535,18 @@ pub fn take_over(
             Some(id) => write_over(model, &from, held, g, id)?,
             None => profile_from(model, &from, &held.catalog, held.app, g)?,
         };
+        // Which of the service's formats each rule is, to set a file's matches side by side.
+        for (format, key) in &g.formats {
+            let id = from.id(key);
+            let came = model.rules.iter().any(|r| r.id == id);
+            if came && !super::service::refuses_by_words(key) {
+                // The profile lists a format by its name and its key.
+                let format = format.strip_suffix(key.as_str()).unwrap_or(format);
+                let stands = vec![format!("{manager}:{}", format.trim_end())];
+                let rule = profile::rule_trait(&id);
+                made.changed |= model.formats.insert(rule, stands.clone()) != Some(stands);
+            }
+        }
         let key = format!("{manager}:{name}");
         for p in &mut model.profiles {
             let stands = p

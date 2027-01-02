@@ -2834,6 +2834,7 @@ async fn selected_formats_preview_apply_and_survive_reopening() {
             let candidate = &releases[0];
             let parsed = singularr_core::release::parse(&candidate.name);
             let ctx = singularr::policy::held_context(
+                &candidate.name,
                 0,
                 &[],
                 None,

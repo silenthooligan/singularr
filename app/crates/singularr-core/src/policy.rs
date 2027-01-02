@@ -247,6 +247,17 @@ pub struct EvalContext {
     /// Languages known for the copy from outside the name. Used where the name states none.
     #[serde(default)]
     pub languages: Vec<String>,
+    /// The name the file has now, of a held copy; none for a release. A condition over the name
+    /// reads it beside the release name, as Radarr and Sonarr do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+}
+
+impl EvalContext {
+    /// A file held now, not a release that could be taken.
+    pub fn is_held(&self) -> bool {
+        self.file_name.is_some()
+    }
 }
 
 fn contains_ci(list: &[String], value: &str) -> bool {
@@ -290,7 +301,9 @@ impl Condition {
         }
         if let Some(pat) = &self.name {
             let re = RegexBuilder::new(pat).case_insensitive(true).build().ok()?;
-            evidence.push(format!("name has \"{}\"", re.find(&r.raw)?.as_str()));
+            let file = ctx.file_name.as_deref().unwrap_or_default();
+            let found = re.find(&r.raw).or_else(|| re.find(file))?;
+            evidence.push(format!("name has \"{}\"", found.as_str()));
         }
         if !self.kind.is_empty() && !self.kind.contains(&r.kind) {
             return None;
@@ -523,6 +536,10 @@ pub struct Lane {
     /// title synced from an arr in its lane. Scoring ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arr_profiles: Vec<String>,
+    /// Traits whose points count for a release alone. Radarr and Sonarr refuse a release by its
+    /// language or a release profile's words, and score the file they hold without either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub releases_only: Vec<String>,
 }
 
 fn one() -> i32 {
@@ -534,6 +551,12 @@ fn max_score() -> i32 {
 }
 
 impl Lane {
+    /// The points of a trait for what is scored: a release, or a file held now.
+    pub fn points_of(&self, id: &str, ctx: &EvalContext) -> Option<i32> {
+        let apart = ctx.is_held() && self.releases_only.iter().any(|x| x == id);
+        self.points.get(id).copied().filter(|_| !apart)
+    }
+
     /// Position of a quality in the ladder, 0 is best. `None` when the lane does not take it.
     pub fn rank(&self, q: Quality) -> Option<usize> {
         self.ladder
@@ -813,12 +836,12 @@ pub fn evaluate(policy: &Policy, lane: &Lane, r: &ParsedRelease, ctx: &EvalConte
         let Some(evidence) = t.when.matches(r, ctx) else {
             continue;
         };
-        match lane.points.get(&t.id) {
-            Some(points) if *points != 0 => trace.push(TraceItem {
+        match lane.points_of(&t.id, ctx) {
+            Some(points) if points != 0 => trace.push(TraceItem {
                 trait_id: t.id.clone(),
                 label: t.label.clone(),
                 category: t.category.clone(),
-                points: *points,
+                points,
                 why: t.why.clone(),
                 evidence,
             }),

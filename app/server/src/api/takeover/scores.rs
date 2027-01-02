@@ -5,7 +5,11 @@ use crate::core::{auth::Caller, error::AppResult, schema::ProblemDoc};
 use crate::policy::saved::{self, Origin};
 use axum::{Extension, Json, extract::State, http::header, response::IntoResponse};
 use serde::Serialize;
-use singularr_core::guide::{import, service::ServiceProfiles};
+use singularr_core::{
+    Policy,
+    guide::{import, service::ServiceProfiles},
+    policy::{Trait, Verdict},
+};
 use utoipa::ToSchema;
 
 /// How many files that score differently are named.
@@ -20,9 +24,10 @@ struct TakeoverScored {
     episodes: Vec<i32>,
     there: i32,
     here: i32,
-    /// Custom formats of the service with no like in Singularr's profile. With none on either side,
-    /// both count the same with other points.
+    /// Custom formats the service matched and Singularr did not, without those that count nothing
+    /// there. With none on either side, both count the same with other points.
     only_there: Vec<String>,
+    /// Rules with points that matched here alone.
     only_here: Vec<String>,
 }
 
@@ -31,9 +36,11 @@ struct TakeoverScored {
 pub(super) struct TakeoverScores {
     files: i64,
     same: i64,
+    /// Files with fewer points here: a release the service would leave alone may replace them.
+    lower: i64,
     /// Files not scored again since the quality profiles last changed.
     waiting: i64,
-    /// The largest differences.
+    /// The largest differences, those with fewer points here first.
     others: Vec<TakeoverScored>,
 }
 
@@ -44,8 +51,49 @@ struct Row {
     episode_numbers: Vec<i32>,
     there: i32,
     here: i32,
-    arr_only_formats: Vec<String>,
-    mq_only_traits: Vec<String>,
+    formats: Vec<String>,
+    verdict: Option<serde_json::Value>,
+    lane: Option<String>,
+}
+
+/// Whether a format of the service may have points there. All that has points is in a profile taken
+/// over from it, so one that is not counts nothing.
+fn counts(policy: &Policy, lane: Option<&str>, id: &str, format: &str) -> bool {
+    let Some(lane) = lane.and_then(|l| policy.lane(l)) else {
+        return true;
+    };
+    let of_service = |t: &&Trait| {
+        let like = |f: &String| f.split_once(':').is_some_and(|(arr, _)| arr == id);
+        t.arr_formats.iter().any(like)
+    };
+    let taken = |t: &Trait| t.id.starts_with(&import::taken_rules(id));
+    let pointed = |t: &&Trait| lane.points.contains_key(&t.id);
+    let exact = policy.traits.iter().filter(of_service).filter(pointed);
+    !exact.into_iter().any(taken) || policy.traits_for_arr_format(id, format).iter().any(pointed)
+}
+
+/// What counted for the file on one side alone: the service's formats, and the rules here with
+/// points, those the service has nothing like included.
+fn alone(policy: &Policy, id: &str, r: &Row) -> (Vec<String>, Vec<String>) {
+    let verdict = r.verdict.clone();
+    let Some(Ok(verdict)) = verdict.map(serde_json::from_value::<Verdict>) else {
+        return Default::default();
+    };
+    let like = |format: &String| policy.traits_for_arr_format(id, format);
+    let matched = |t: &&Trait| {
+        let scored = verdict.trace.iter().any(|i| i.trait_id == t.id);
+        scored || verdict.matched_unscored.contains(&t.id)
+    };
+    let both: Vec<&Trait> = r.formats.iter().flat_map(like).collect();
+    let there = r.formats.iter();
+    let there = there.filter(|f| !like(f).iter().any(matched));
+    let there = there.filter(|f| counts(policy, r.lane.as_deref(), id, f));
+    let here = verdict.trace.iter().filter(|i| i.points != 0);
+    let here = here.filter(|i| !both.iter().any(|t| t.id == i.trait_id));
+    (
+        there.cloned().collect(),
+        here.map(|i| i.label.clone()).collect(),
+    )
 }
 
 /// The same file as Singularr reads it itself, where the library is its own already, and else as
@@ -54,10 +102,10 @@ const SIDES: &str = "WITH sides AS (
     SELECT t.title, c.season_number, c.episode_numbers, c.arr_score AS there,
            coalesce(own.mq_score, c.mq_score) AS here,
            coalesce(own.assessed_with, c.assessed_with, '') NOT LIKE $2 AS waiting,
-           c.arr_only_formats, c.mq_only_traits
+           c.arr_custom_formats AS formats, coalesce(own.verdict, c.verdict) AS verdict, c.lane
     FROM copies c JOIN titles t ON t.id = c.title_id
     LEFT JOIN LATERAL (
-        SELECT o.mq_score, o.assessed_with FROM copies o
+        SELECT o.mq_score, o.assessed_with, o.verdict FROM copies o
         WHERE o.title_id = c.title_id AND o.engine = 'singularr' AND o.mq_score IS NOT NULL
           AND o.season_number IS NOT DISTINCT FROM c.season_number
           AND regexp_replace(o.relative_path, '^.*/', '') = regexp_replace(c.relative_path, '^.*/', '')
@@ -79,48 +127,45 @@ pub(super) async fn scores(
     let (i, _) = service(&s, &id)?;
     let policy = s.policy.current();
     let stamp = format!("{}:%", &policy.hash[..16.min(policy.hash.len())]);
-    let (files, same, waiting): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SIDES} SELECT count(*), count(*) FILTER (WHERE here = there), count(*) FILTER (WHERE waiting)
+    let (files, same, lower, waiting): (i64, i64, i64, i64) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{SIDES} SELECT count(*), count(*) FILTER (WHERE here = there),
+                count(*) FILTER (WHERE here < there), count(*) FILTER (WHERE waiting)
          FROM sides WHERE here IS NOT NULL"
-    )))
-    .bind(&id)
-    .bind(&stamp)
-    .fetch_one(&s.pool)
-    .await?;
+        )))
+        .bind(&id)
+        .bind(&stamp)
+        .fetch_one(&s.pool)
+        .await?;
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SIDES} SELECT title, season_number, episode_numbers, there, here, arr_only_formats,
-                mq_only_traits
+        "{SIDES} SELECT title, season_number, episode_numbers, there, here, formats, verdict, lane
          FROM sides WHERE here <> there
-         ORDER BY abs(here::bigint - there) DESC, title, season_number, episode_numbers LIMIT $3"
+         ORDER BY here > there, abs(here::bigint - there) DESC, title, season_number, episode_numbers LIMIT $3"
     )))
     .bind(&id)
     .bind(&stamp)
     .bind(NAMED)
     .fetch_all(&s.pool)
     .await?;
-    let label = |id: String| {
-        let rule = policy.policy.traits.iter().find(|t| t.id == id);
-        rule.map_or(id, |t| t.label.clone())
-    };
     let others = rows
         .into_iter()
-        .map(|r| TakeoverScored {
-            title: r.title,
-            season: r.season_number,
-            episodes: r.episode_numbers,
-            there: r.there,
-            here: r.here,
-            only_there: r
-                .arr_only_formats
-                .into_iter()
-                .map(|n| shown(i, n))
-                .collect(),
-            only_here: r.mq_only_traits.into_iter().map(label).collect(),
+        .map(|r| {
+            let (there, here) = alone(&policy.policy, &id, &r);
+            TakeoverScored {
+                title: r.title,
+                season: r.season_number,
+                episodes: r.episode_numbers,
+                there: r.there,
+                here: r.here,
+                only_there: there.into_iter().map(|n| shown(i, n)).collect(),
+                only_here: here,
+            }
         })
         .collect();
     let view = TakeoverScores {
         files,
         same,
+        lower,
         waiting,
         others,
     };

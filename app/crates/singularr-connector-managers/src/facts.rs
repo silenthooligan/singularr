@@ -145,6 +145,7 @@ pub(super) fn file_facts(raw: RawFile, app: App) -> FileFacts {
         arr_custom_formats: names(raw.custom_formats),
         arr_score: raw.custom_format_score,
         languages: names(raw.languages),
+        recorded_languages: vec![],
         media_info: raw.media_info,
     }
 }
@@ -235,6 +236,11 @@ pub(super) fn history_entry(raw: RawHistoryItem) -> Option<HistoryEntry> {
         indexer: field("indexer"),
         reason: field("reason").or_else(|| field("message")),
         imported_path: field("importedPath"),
+        file_id: field("fileId")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n > 0),
+        source_file: field("droppedPath")
+            .and_then(|p| text(p.rsplit(['/', '\\']).next().map(str::to_string))),
     })
 }
 

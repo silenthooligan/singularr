@@ -176,7 +176,7 @@ impl Condition {
             let Ok(re) = RegexBuilder::new(pat).case_insensitive(true).build() else {
                 return Truth::No;
             };
-            no!(re.is_match(&r.raw));
+            no!(re.is_match(&r.raw) || ctx.file_name.as_deref().is_some_and(|f| re.is_match(f)));
         }
         if !self.kind.is_empty() {
             no!(self.kind.contains(&r.kind));

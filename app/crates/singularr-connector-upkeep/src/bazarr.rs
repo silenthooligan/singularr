@@ -1,5 +1,5 @@
 //! Bazarr 1.6: languages, scores and sources, and the subtitles it fetched. Its work is its
-//! sources: with none switched on it looks nowhere, whatever its schedule says.
+//! sources: with one switched on it fetches for every new file, also while its schedule is off.
 use crate::{PAUSE_WORK, Service, key};
 use serde::Deserialize;
 use singularr_sdk::http::{Body, Calls, HttpProfile, Method};
@@ -68,8 +68,6 @@ pub fn acts(calls: Calls) -> Calls {
     calls.act_form(PAUSE_WORK, Method::Post, SETTINGS, SOURCES)
 }
 
-/// Bazarr keeps "never" as a hundred years of hours.
-const NEVER: f64 = 876_000.0;
 /// Titles of one answer.
 const PAGE: u32 = 500;
 /// More titles than this are not counted by their languages.
@@ -102,8 +100,6 @@ struct General {
     use_embedded_subs: bool,
     ignore_pgs_subs: bool,
     ignore_vobsub_subs: bool,
-    wanted_search_frequency: f64,
-    wanted_search_frequency_movie: f64,
     use_sonarr: bool,
     use_radarr: bool,
 }
@@ -120,8 +116,6 @@ impl Default for General {
             use_embedded_subs: true,
             ignore_pgs_subs: false,
             ignore_vobsub_subs: false,
-            wanted_search_frequency: 6.0,
-            wanted_search_frequency_movie: 6.0,
             use_sonarr: false,
             use_radarr: false,
         }
@@ -274,7 +268,7 @@ impl Bazarr {
         path: &str,
         profiles: &[Profile],
         looks: bool,
-        (every, least, missing): (f64, f64, i64),
+        (least, missing): (f64, i64),
     ) -> Result<SubtitleScope, EngineError> {
         let (used, without) = self.used(path).await?;
         let mut mine: Vec<SubtitleProfile> = profiles
@@ -290,7 +284,7 @@ impl Bazarr {
         mine.sort_by_key(|p| std::cmp::Reverse(p.titles));
         Ok(SubtitleScope {
             kind,
-            working: looks && searches(every),
+            working: looks,
             least: percent(least),
             missing: u32::try_from(missing).unwrap_or_default(),
             profiles: mine,
@@ -369,9 +363,7 @@ impl Upkeep for Bazarr {
 
     async fn working(&self) -> Result<bool, EngineError> {
         let g = self.general().await?;
-        Ok(!g.enabled_providers.is_empty()
-            && (g.use_radarr && searches(g.wanted_search_frequency_movie)
-                || g.use_sonarr && searches(g.wanted_search_frequency)))
+        Ok(!g.enabled_providers.is_empty() && (g.use_radarr || g.use_sonarr))
     }
 
     async fn plan(&self) -> Result<UpkeepPlan, EngineError> {
@@ -381,18 +373,14 @@ impl Upkeep for Bazarr {
         let missing: Badges = self.0.read(BADGES, &[]).await?;
         let mut scopes = Vec::new();
         if g.use_radarr {
-            let set = (
-                g.wanted_search_frequency_movie,
-                g.minimum_score_movie,
-                missing.movies,
-            );
+            let set = (g.minimum_score_movie, missing.movies);
             scopes.push(
                 self.scope(UpkeepKind::Movie, MOVIES, &profiles, looks, set)
                     .await?,
             );
         }
         if g.use_sonarr {
-            let set = (g.wanted_search_frequency, g.minimum_score, missing.episodes);
+            let set = (g.minimum_score, missing.episodes);
             scopes.push(
                 self.scope(UpkeepKind::Show, SERIES, &profiles, looks, set)
                     .await?,
@@ -454,11 +442,6 @@ impl Upkeep for Bazarr {
             })
             .collect())
     }
-}
-
-/// Whether it looks for missing subtitles by itself, by the hours between two searches.
-fn searches(every: f64) -> bool {
-    every > 0.0 && every < NEVER
 }
 
 fn did(action: i64) -> &'static str {
