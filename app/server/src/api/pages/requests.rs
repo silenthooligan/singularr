@@ -230,7 +230,10 @@ pub(super) async fn enrich(
             .then(|| downloads.iter().map(|(_, p)| *p).reduce(f64::min))
             .flatten()
             .map(|p| (p * 1000.0).round() / 10.0);
-        let note = if matches!(gate.result.as_str(), "trim" | "decline") {
+        let withdrawn = f.request_status == "withdrawn";
+        let note = if withdrawn {
+            Some("It was still open in Seerr when Seerr was disconnected. It can be asked for again.".to_string())
+        } else if matches!(gate.result.as_str(), "trim" | "decline") {
             Some(gate.reason.clone())
         } else if cleanup.applies {
             Some(cleanup.reason.clone())
@@ -248,6 +251,7 @@ pub(super) async fn enrich(
             },
             at: f.requested_at,
             status: status.to_string(),
+            withdrawn,
             progress,
             note,
             rules: gate_line(&gate, &f.kind).into_iter().collect(),

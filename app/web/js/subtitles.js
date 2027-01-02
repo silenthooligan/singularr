@@ -1,4 +1,4 @@
-/* Singularr subtitle inventory, and the subtitles Singularr wrote. What to highlight stays in this desktop tab. The
+/* Singularr subtitle inventory, and the subtitles Singularr wrote. What it checks for stays in this desktop tab. The
    owner's search for missing ones is subtitle-search.js. */
 (() => {
   'use strict';
@@ -7,7 +7,8 @@
     'pl','pt','pt-BR','pt-PT','ro','ru','si','sk','sl','sq','sr','sv','ta','te','th','tr','uk','ur','vi','zh','zh-CN','zh-TW'];
   function language(code) {
     if (!code) return 'Unknown';
-    try { return new Intl.DisplayNames(['en'], { type:'language' }).of(code); }
+    // Some files give a language by its name, in small letters.
+    try { return fmt.cap(new Intl.DisplayNames(['en'], { type:'language' }).of(code)); }
     catch { return fmt.lang(code); }
   }
   MQ.subtitleLanguageName=language;
@@ -55,7 +56,7 @@
     const state = preferred ? 'Preferred' : file.folder && !checked ? 'Unreadable' :
       unconfirmed || unsure || tracks.some(t=>t.external==null) ? 'Unknown' :
       known.length ? 'Present' : checked && reported ? 'Missing' : 'Unknown';
-    const reason = {Preferred:'Matches this preview',Present:'Other tracks found',Unknown:'More evidence needed',
+    const reason = {Preferred:'Has what you check for',Present:'Other tracks found',Unknown:'More evidence needed',
       Missing:'No tracks or sidecars',Unreadable:'Folder check failed'}[state];
     return {all,known,state,reason,checked,reported,unconfirmed};
   }
@@ -85,14 +86,12 @@
       if (/^[a-z]{2}(-[A-Z]{2})?$/.test(old?.lang)) Object.assign(prefs,{lang:old.lang,forced:old.forced===true,sdh:old.sdh===true});
     } catch {}
     root.innerHTML=String(html`<div class="mq-wrap sub-work">${MQ.head({title:'Subtitles'})}
-      <div class="sub-bar"><label>Singularr library <select class="mq-select" data-library>
-        ${data.libraries.map(l=>html`<option value="${l.id}">${l.name.toLowerCase()===(l.kind==='show'?'series':'movies')?l.name:l.name+' · '+(l.kind==='show'?'Series':'Movies')}</option>`)}</select></label>
-        <span class="muted">Last media server listing and matching files on disk</span></div>
+      <div class="sub-bar"><label>Library <select class="mq-select" data-library>
+        ${data.libraries.map(l=>html`<option value="${l.id}">${l.name.toLowerCase()===(l.kind==='show'?'series':'movies')?l.name:l.name+' · '+(l.kind==='show'?'Series':'Movies')}</option>`)}</select></label></div>
       <div data-tabs></div><section data-body></section></div>`);
     const choice=$('[data-library]',root), body=$('[data-body]',root);
     choice.value=lib.id;
     choice.onchange=()=>location.assign(link(choice.value,MQ.hash.get('tab')));
-    const policy=()=>html`<span class="mq-tag">${phrase(prefs)}</span>`;
     const owner=()=>MQ.live && MQ.caller?.kind==='owner';
     const clear=()=>{body.replaceChildren();return document.createElement('div');};
     let filter='All';
@@ -115,13 +114,14 @@
       body.innerHTML=String(html`<div class="sub-bar">
         ${copy ? html`<a class="mq-link" href="${back}">All files in ${lib.name}</a>` :
           html`<form class="mq-row" data-search><input type="search" value="${q}" class="mq-input" aria-label="Title" placeholder="Find a title"><button class="mq-btn">Search</button></form>`}
-        <div class="mq-row">Preview ${policy()} <a class="mq-link" href="#tab=preferences">Change</a></div></div>
+        <form class="mq-row sub-check" data-check aria-label="Check for"><label>Check for <select name="lang" class="mq-select" aria-label="Language or dialect">${MQ.subtitleLanguages(prefs.lang).map(([c,name])=>html`<option value="${c}">${name}</option>`)}</select></label>
+          <label><input name="forced" type="checkbox"> Forced dialogue</label><label data-tip="Captions for deaf and hard of hearing viewers"><input name="sdh" type="checkbox"> SDH</label></form></div>
         <div class="mq-row sub-filters" aria-label="Filter this page">${filters.map(k=>html`<button class="mq-btn mq-btn--sm" data-filter="${k}" aria-pressed="${k===filter}">${k} <span>${rows.filter(r=>has(r,k)).length}</span></button>`)}</div>
         <div class="sub-bar muted"><span>${visible.length} of ${rows.length} files on this page</span>
         <div class="mq-row">${page>1?html`<a class="mq-link" href="${go(page-1)}">Previous</a>`:''}${!copy?'Page '+page:''}
         ${data.more?html`<a class="mq-link" href="${go(page+1)}">Next</a>`:''}</div></div>
         ${!visible.length?MQ.empty('No files in this view','Change the filter or search another title.','subtitles'):
-          html`<div class="mq-panel sub-list"><div class="sub-line sub-label"><span>Title and file</span><span>Subtitle tracks</span><span>Preference check</span><span>Review</span></div>
+          html`<div class="mq-panel sub-list"><div class="sub-line sub-label"><span>Title and file</span><span>Subtitle tracks</span><span>Check</span><span>Review</span></div>
             ${visible.map(r=>html`<div class="sub-line">
               ${facts(r.f)}
               <div>${r.known.length?r.known.map(t=>html`<div>${language(t.language)} ${flags(t).join(' · ')} <small>${kindOf(t)}</small></div>`):
@@ -130,35 +130,24 @@
               <div class="mq-stack"><a class="mq-link" href="${fileLink(r.f,'preview')}">Details</a>
                 ${r.f.tmdb?html`<a class="mq-link" href="${titleLink(r.f)}">Open title</a>`:''}</div>
             </div>`)}</div>`}
-        <p class="muted">Missing requires both an empty server track list and a checked folder. A file name alone cannot verify subtitle timing.</p>`);
+        <details class="muted"><summary>How files are checked</summary>
+          <p>A language accepts its regional dialects. A dialect needs the same region. Without Forced dialogue, tracks for foreign dialogue only do not count. With both boxes checked, one track must be both.</p>
+          <p>Embedded tracks come from the media server. Separate files come from the video's folder on disk. Missing needs an empty track list and a checked folder. A file name alone cannot verify subtitle timing.</p></details>`);
+      const check=$('[data-check]',body);
+      check.elements.lang.value=prefs.lang; check.elements.forced.checked=prefs.forced; check.elements.sdh.checked=prefs.sdh;
+      check.onsubmit=e=>e.preventDefault();
+      check.onchange=e=>{
+        const fields=check.elements,name=e.target.name;
+        Object.assign(prefs,{lang:fields.lang.value,forced:fields.forced.checked,sdh:fields.sdh.checked});
+        try{sessionStorage.setItem(prefKey,JSON.stringify(prefs));}catch{}
+        inventory();
+        $(`[data-check] [name="${name}"]`,body).focus();
+      };
       const form=$('[data-search]',body);
       if(form)form.onsubmit=e=>{e.preventDefault();location.assign(link(lib.id,null,{q:$('input',form).value.trim()}));};
       body.querySelectorAll('[data-filter]').forEach(btn=>btn.onclick=()=>{filter=btn.dataset.filter;inventory();$('[data-filter][aria-pressed=true]',body).focus();});
     }
 
-    function preferences(){
-      body.innerHTML=String(html`<div class="sub-split">
-        <form class="mq-panel mq-stack"><h2>Preferences for ${lib.name}</h2>
-        <label class="mq-field">Language or dialect<select name="lang" class="mq-select">${MQ.subtitleLanguages(prefs.lang).map(([c,name])=>html`<option value="${c}">${name}</option>`)}</select></label>
-        <label><input name="forced" type="checkbox"> Require forced dialogue</label>
-        <label><input name="sdh" type="checkbox"> Require SDH captions for deaf and hard of hearing viewers</label>
-        <p class="muted">Applies to the inventory in this desktop tab only.</p>
-        <button class="mq-btn mq-btn--primary">Preview inventory</button></form>
-        <div class="mq-panel mq-stack"><h2>Match rules</h2>
-        <p>Standard dialogue excludes forced-only tracks. A language accepts its regional dialects. A specific dialect needs the same region. When both flags are checked, one track must meet both.</p>
-        <p>Embedded tracks come from the media server. Separate files come from a matching video and folder on disk. An unconfirmed report stays visible in Details.</p>
-        <p data-estimate role="status"></p></div></div>`);
-      const form=$('form',body),fields=form.elements;
-      fields.lang.value=prefs.lang; fields.forced.checked=prefs.forced; fields.sdh.checked=prefs.sdh;
-      const next=()=>({lang:fields.lang.value,forced:fields.forced.checked,sdh:fields.sdh.checked});
-      form.oninput=()=>{ const p=next(); $('[data-estimate]',body).textContent=phrase(p)+' matches '+data.files.filter(f=>assess(f,p).state==='Preferred').length+' of '+data.files.length+' files on this page.'; };
-      form.oninput();
-      form.onsubmit=e=>{
-        e.preventDefault(); Object.assign(prefs,next());
-        try{sessionStorage.setItem(prefKey,JSON.stringify(prefs));}catch{}
-        filter='All';MQ.hash.set({tab:null});
-      };
-    }
     function preview(){
       if (!data.files.length) { body.innerHTML=String(MQ.empty('No files listed','Check the library link or clear the search.','subtitles',html`<a class="mq-link" href="${link(lib.id)}">Inventory</a>`));return; }
       if (!copy) {
@@ -234,7 +223,7 @@
         MQ.subtitleWorkspace(root);
       };
     }
-    MQ.tabs.mount($('[data-tabs]',root),[{id:'inventory',label:'Inventory'},...(owner()?[{id:'search',label:'Automatic search'}]:[]),{id:'preferences',label:'Preferences'},{id:'preview',label:'File details'}],
-      id=>({inventory,preferences,preview,search:()=>MQ.subtitleSearch(body.appendChild(clear()),lib.id)})[id]());
+    MQ.tabs.mount($('[data-tabs]',root),[{id:'inventory',label:'Inventory'},...(owner()?[{id:'search',label:'Automatic search'}]:[]),{id:'preview',label:'File details'}],
+      id=>({inventory,preview,search:()=>MQ.subtitleSearch(body.appendChild(clear()),lib.id)})[id]());
   };
 })();

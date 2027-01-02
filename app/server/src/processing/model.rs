@@ -374,13 +374,15 @@ pub fn is_stuck(run: &Run, worked_on: bool, now: DateTime<Utc>, after: Duration)
     !run.controller && run.is_open() && !worked_on && now - run.created_at > after
 }
 
-/// The bytes an imported run saved: its source's size less its result's. `None` unless it was
-/// imported and both sizes are known. Negative when the result is the larger file.
+/// The bytes a run saved whose result is in the library: its source's size less its result's. A
+/// manager imported the result, or Singularr placed it, and then the output is the result. `None`
+/// when a size is not known. Negative when the result is the larger file.
 pub fn saved(run: &Run) -> Option<i64> {
-    if run.state != IMPORTED {
+    if run.state != IMPORTED && run.state != PLACED {
         return None;
     }
-    Some(run.source_size? - run.result_size?)
+    let output = run.output_size.filter(|_| run.controller);
+    Some(run.source_size? - run.result_size.or(output)?)
 }
 
 /// The seconds from a run's start to its end.
@@ -415,7 +417,7 @@ pub struct FlowStat {
     pub runs: i64,
     pub imported: i64,
     pub last_run: Option<DateTime<Utc>>,
-    /// The sizes of the sources and of the results of its imported runs.
+    /// The sizes of the sources and of the results of its runs whose result is in the library.
     pub source_bytes: Option<i64>,
     pub result_bytes: Option<i64>,
     /// The median of the seconds its imported runs took.
@@ -614,7 +616,13 @@ mod tests {
         assert_eq!((saved(&run), took(&run)), (Some(400), Some(675)));
         run.result_size = Some(1200);
         assert_eq!(saved(&run), Some(-200), "the result is the larger file");
-        // Only an import saves anything; a run that ended before it started took no time.
+        // Singularr's own run places its output itself: that output is the result.
+        let mut placed = listed(PLACED, None);
+        placed.controller = true;
+        placed.result_size = None;
+        placed.output_size = Some(700);
+        assert_eq!(saved(&placed), Some(300));
+        // Only a result in the library saves anything; a run that ended before it started took no time.
         let mut failed = listed("failed", None);
         failed.result_size = Some(600);
         failed.finished_at = Some(at("2026-11-23T09:00:00Z"));

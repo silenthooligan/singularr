@@ -48,7 +48,8 @@ def exercise(browser, base, width, scheme):
         "impact":dict(linked=4,individual=2,blocked=1,sessions=2,automatic=0,mirroredOpen=0,awaitingSync=0,unconfirmed=0,localOpen=3,
           transfer=None,canRestoreRules=False,reservations=0,verifiedMail=1,mailAttention=2,openIssues=1,watchlists=0)},
       "requests/policies":baseline,"requests/viewers":[example, disabled, retained],"requests/viewers/policy":route,
-      "requests/targets":[target,dict(target,library="other",name="Other movies",quality="4k")],"requests/targets/bindings":routes,
+      "requests/targets":[dict(target,automatic=True),dict(target,library="other",name="Other movies",quality="4k"),
+         dict(target,library="empty",name="Old films",ready=False,problems=[{"code":"destination","next":"Choose a folder."}])],"requests/targets/bindings":routes,
       "requests/updates":[dict(delivered,cursor=1,mailState="refused",canReplay=False),delivered,dict(delivered,cursor=3,requestId=5,mailState="refused",canReplay=True)],
       "requests/updates/3/preview":{"subject":"Available","body":"Example only"},
       "requests/updates/2/preview":{"subject":"Available","body":"Example only"},
@@ -115,7 +116,14 @@ def exercise(browser, base, width, scheme):
     expect(page.get_by_text("How requests work here",exact=True)).to_be_visible()
     ensure_fit("overview")
     expect(page.get_by_text("4K is off",exact=True)).to_have_count(2)
-    expect(page.get_by_text("Destinations are inactive",exact=False)).to_be_visible()
+    expect(page.get_by_text("This applies once household policies are on.",exact=False)).to_be_visible()
+    # Without a choice the server names the library, whatever else there is.
+    expect(page.locator(".ra-destination").first).to_contain_text("Movies HD")
+    waiting = page.locator(".ra-waiting")
+    expect(waiting.locator("summary")).to_have_text("1 library can't take requests yet")
+    expect(waiting.get_by_text("Choose a folder.")).to_be_hidden()
+    waiting.locator("summary").click()
+    expect(waiting.get_by_text("Choose a folder.")).to_be_visible()
     assert not writes
     page.get_by_label("Movies · HD destination").select_option("0")
     page.locator("[data-bind='0']").click()

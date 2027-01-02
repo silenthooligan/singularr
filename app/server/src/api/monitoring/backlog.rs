@@ -16,6 +16,32 @@ pub(super) fn label(value: String) -> String {
     }
 }
 
+/// The library shown when none is named: the one that monitors the most titles of this kind,
+/// so that an empty library whose name comes first does not open the page with nothing.
+pub(super) async fn fullest<'a>(
+    pool: &PgPool,
+    kind: TitleKind,
+    libraries: &'a [DefinedLibrary],
+) -> AppResult<Option<&'a DefinedLibrary>> {
+    if libraries.len() < 2 {
+        return Ok(libraries.first());
+    }
+    let ids: Vec<&str> = libraries.iter().map(|l| l.id.as_str()).collect();
+    let most: Option<String> = sqlx::query_scalar(
+        "SELECT library_id FROM native_monitoring WHERE kind=$1 AND library_id=ANY($2)
+         GROUP BY library_id ORDER BY count(DISTINCT tmdb_id) FILTER (WHERE monitored) DESC,library_id
+         LIMIT 1",
+    )
+    .bind(kind.as_str())
+    .bind(&ids)
+    .fetch_optional(pool)
+    .await?;
+    Ok(libraries
+        .iter()
+        .find(|l| Some(&l.id) == most.as_ref())
+        .or_else(|| libraries.first()))
+}
+
 pub(super) async fn verify_library(
     s: &AppState,
     kind: TitleKind,
@@ -252,7 +278,7 @@ pub(super) async fn backlog(
                 .find(|l| l.id == id)
                 .ok_or_else(|| AppError::bad_request("Choose an active Native movie library."))?,
         ),
-        None => libraries.first(),
+        None => fullest(&s.pool, kind, &libraries).await?,
     };
     let mut result = NativeBacklog {
         libraries: libraries

@@ -31,6 +31,9 @@
   .ra-step:hover, .ra-metrics a:hover { background:color-mix(in srgb,var(--accent) 9%,transparent); }
   .ra-line, .ra-destination { grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) minmax(80px,auto); align-items:center; padding-block:12px; border-top:1px solid var(--line-2); overflow-wrap:anywhere; }
   .ra-destination:last-of-type { margin-bottom:12px; }
+  .ra-waiting { margin-bottom:12px; font-size:var(--fs-sm); }
+  .ra-waiting > div { display:grid; gap:4px; padding-block:10px; }
+  .ra-waiting ul { margin:0; padding-inline-start:18px; color:var(--text-2); }
   .ra-policy-grid { grid-template-columns:minmax(0,1.9fr) minmax(270px,1fr); align-items:start; }
   .ra-matrix { grid-template-columns:minmax(72px,.45fr) repeat(2,minmax(0,1fr)); align-items:center; gap:10px; }
   .ra-matrix :is(strong,b,span) { font-size:var(--fs-sm); }
@@ -65,7 +68,7 @@
   .ra-account { border-block-start:1px solid var(--line); padding:10px 0; }
   .ra-account .ra-grid3 { margin-top:10px; font-size:var(--fs-sm); }
   .ra-policy-facts { display:grid; gap:4px; margin-top:6px; color:var(--text-2); overflow-wrap:anywhere; }
-  .ra .rq-access [data-directory] { max-inline-size:100%; overflow-x:auto; }
+  .ra .rq-access [data-directory] { max-inline-size:100%; }
   .ra .mq-link { display:inline-flex; gap:4px; align-items:center; }
   .ra .ra-title h1:focus { outline:0; }
   @media (min-width:901px) and (max-width:1150px) {

@@ -8,12 +8,12 @@
     grabbed: ['Grabbed', 'info'], imported: ['Imported', 'ok'], upgraded: ['Upgraded', 'ok'], found: ['Found', 'info'],
     processed: ['Processed', 'proc'], changed: ['Changed', 'warn'], renamed: ['Renamed', 'mute'], moved: ['Moved', 'mute'],
     removed: ['Removed', 'mute'], restored: ['Restored', 'ok'], read: ['Folders read', 'mute'], taken: ['Taken over', 'info'],
-    returned: ['Given back', 'info'], failed: ['Failed', 'bad'],
+    returned: ['Given back', 'info'], declined: ['Not imported', 'mute'], failed: ['Failed', 'bad'],
   };
   const WHAT = [
     ['all', 'All'], ['imported', 'Imported', ['imported', 'upgraded', 'found']], ['grabbed', 'Grabbed', ['grabbed']],
     ['changed', 'Changed', ['processed', 'changed', 'renamed', 'moved']], ['removed', 'Removed', ['removed']],
-    ['restored', 'Restored', ['restored']], ['failed', 'Failed', ['failed']], ['libraries', 'Libraries', ['read', 'taken', 'returned']],
+    ['restored', 'Restored', ['restored']], ['declined', 'Not imported', ['declined']], ['failed', 'Failed', ['failed']], ['libraries', 'Libraries', ['read', 'taken', 'returned']],
   ];
   const HOW = { download: 'Download', person: 'By hand', flow: 'Processing', cleanup: 'Cleanup', outside: 'Outside Singularr', manager: 'Manager' };
   const KINDS = [['all', 'All'], ['movie', 'Movies'], ['show', 'Shows']];
@@ -25,13 +25,14 @@
   const quality = r => (r.from ? html`<span class="mq-inline hi-from"><span class="muted">${fmt.quality(r.from)}</span>${icon('right', 'mq-icon--sm')}<b>${fmt.quality(r.quality)}</b></span>` : fmt.quality(r.quality));
 
   const COLUMNS = [
-    { key: 'at', label: 'When', type: 'rel', always: true, sort: false, width: '88px', cls: 'c-dim', m: 'sub' },
+    { key: 'at', label: 'When', type: 'rel', always: true, sort: false, width: '104px', cls: 'c-dim', m: 'sub' },
     { key: 'title', label: 'Title', always: true, sort: false, m: 'main', width: '25%', value: r => r.title.title,
       render: r => MQ.titleCell(r.title, episode(r), r.title.id ? {} : { plain: true, href: false }) },
-    { key: 'event', label: 'Event', always: true, sort: false, m: 'side', width: '118px', value: r => event(r)[0],
+    { key: 'event', label: 'Event', always: true, sort: false, m: 'side', width: '132px', value: r => event(r)[0],
       render: r => html`<span class="mq-state" data-tone="${event(r)[1]}"><span class="mq-dot"></span>${event(r)[0]}</span>` },
-    { key: 'by', label: 'How', sort: false, m: 'sub', width: '144px', value: how },
-    { key: 'quality', label: 'Quality', sort: false, m: 'sub', width: '212px', value: r => fmt.quality(r.quality), render: quality },
+    { key: 'by', label: 'How', sort: false, m: 'sub', width: '144px', value: how,
+      render: r => (r.seeding ? html`<span class="mq-cell-two"><span>${how(r)}</span><small title="${`Still seeding in ${r.seeding}`}">Still seeding</small></span>` : how(r)) },
+    { key: 'quality', label: 'Quality', sort: false, m: 'sub', width: '236px', value: r => fmt.quality(r.quality), render: quality },
     { key: 'detail', label: 'Detail', sort: false, cls: 'hide-md c-dim', m: 'hide', render: r => html`<span class="hi-line" title="${r.detail || ''}">${r.detail || ''}</span>` },
     { key: 'library', label: 'Library', sort: false, optional: true, cls: 'c-dim', m: 'hide', width: '120px' },
     { key: 'size', label: 'Size', type: 'size', sort: false, optional: true, m: 'hide', width: '92px' },
@@ -78,7 +79,7 @@
       body: html`<p class="hi-detail">${r.detail || ''}</p>
         ${MQ.kv([['How', r.by === 'manager' || !r.via ? how(r) : `${how(r)} · ${r.via}`], ['Library', r.library],
           ['Quality', r.from ? `${fmt.quality(r.from)} to ${fmt.quality(r.quality)}` : fmt.quality(r.quality)], ['Source', r.source],
-          ['Release group', r.group], ['Indexer', r.indexer], ['Size', fmt.size(r.size)]])}
+          ['Release group', r.group], ['Indexer', r.indexer], ['Download', r.seeding ? `Still seeding in ${r.seeding}` : ''], ['Size', fmt.size(r.size)]])}
         ${files.length ? html`<h4>${files.length === 50 ? 'First 50 files' : MQ.plural(files.length, r.event === 'moved' ? 'folder' : 'file')}</h4>
           <ul class="hi-files">${files.map(f => html`<li>${named ? html`<span class="sr">From </span>` : ''}<code>${f.name}</code>${f.to ? html`<span class="hi-to">${icon('right', 'mq-icon--sm')}<span class="sr">to </span><code>${f.to}</code></span>` : ''}</li>`)}</ul>` : ''}`,
       foot: html`<a class="mq-btn mq-btn--ghost" href="${MQ.to('journal', null, { q: r.title.title })}">${icon('journal', 'mq-icon--sm')}Open in Journal</a><span class="mq-spacer"></span>

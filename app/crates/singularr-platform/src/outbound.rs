@@ -1207,16 +1207,25 @@ impl Outbound {
                 } else {
                     message
                 };
-                tracing::warn!(
-                    target: "singularr::outbound",
-                    method = req.method.as_str(),
-                    host = %host,
-                    path = %path,
-                    ms,
-                    attempt,
-                    error = %message,
-                    "{label}"
-                );
+                macro_rules! note {
+                    ($level:ident) => {
+                        tracing::$level!(
+                            target: "singularr::outbound",
+                            method = req.method.as_str(),
+                            host = %host,
+                            path = %path,
+                            ms,
+                            attempt,
+                            error = %message,
+                            "{label}"
+                        )
+                    };
+                }
+                if self.allow.profile_of(&label).silence_expected {
+                    note!(debug);
+                } else {
+                    note!(warn);
+                }
                 metrics::counter!(
                     "singularr_outbound_requests_total",
                     "target" => label,

@@ -30,6 +30,39 @@ pub struct Indexer {
     /// Effective eligibility, including current availability. None means unknown.
     pub interactive: Option<bool>,
     pub automatic: Option<bool>,
+    /// How it takes a search. For the search alone, never part of the listed inventory.
+    #[serde(skip)]
+    pub takes: SearchShape,
+}
+
+/// The numbers an indexer can search by, as it declares them. One it does not declare is never sent:
+/// Prowlarr answers such a search with an empty list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchIds {
+    pub imdb: bool,
+    pub tmdb: bool,
+    pub tvdb: bool,
+}
+
+/// How an indexer takes a search, as it declares it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchShape {
+    /// The numbers of a movie.
+    pub movie: SearchIds,
+    /// The numbers of a show, with the season and the episode.
+    pub episode: SearchIds,
+    /// The most releases it gives at once.
+    pub page: Option<usize>,
+}
+
+/// What a search names its title by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchBy {
+    /// The words of its name.
+    #[default]
+    Words,
+    /// Its numbers at IMDb, TMDB and TVDB: those of the query that are set.
+    Ids,
 }
 
 /// Operator preferences for one direct source. Defaults preserve existing installations.
@@ -65,7 +98,9 @@ impl Default for IndexerPreferences {
     }
 }
 
-/// A read-only lookup against one inventory entry. Identifiers stay scoped to its connector.
+/// A read-only lookup against one inventory entry, one page of its answer. Identifiers stay scoped to
+/// its connector.
+#[derive(Debug, Clone)]
 pub struct IndexerQuery {
     pub indexer: i64,
     pub text: String,
@@ -78,6 +113,10 @@ pub struct IndexerQuery {
     pub tvdb: Option<i64>,
     pub imdb: Option<i64>,
     pub movie: bool,
+    pub by: SearchBy,
+    /// The releases of the pages before this one.
+    pub offset: usize,
+    /// The releases of one page. An indexer may send more: none of them is left out.
     pub limit: usize,
 }
 
@@ -218,6 +257,7 @@ pub struct IndexerPage {
     pub offers: Vec<IndexerOffer>,
     pub omitted: usize,
     pub delivery: Option<Delivery>,
+    /// Another page follows this one. None: the indexer does not say.
     pub has_more: Option<bool>,
     pub malformed: usize,
 }

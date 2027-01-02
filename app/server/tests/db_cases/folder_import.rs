@@ -8,7 +8,7 @@ use super::native_import::{
 use super::native_place::{
     Worker, deliver, entries, look_now, start_with, switch_on, with_worker_and,
 };
-use super::{Folder, StatusCode, call, routes};
+use super::{Folder, QBIT, StatusCode, call, routes, runtime, start_sync_jobs};
 use serde_json::{Value, json};
 use singularr_sdk::http::Method;
 use std::path::{Path, PathBuf};
@@ -25,12 +25,17 @@ struct Own {
 }
 
 async fn own(name: &str) -> Option<Own> {
+    own_with(name, &[]).await
+}
+
+async fn own_with(name: &str, more: &[(&str, &str)]) -> Option<Own> {
     let ours = Folder::new(&format!("{name}-given"));
     let given = ours.0.join("discs");
     std::fs::create_dir_all(&given).unwrap();
     let path = given.display().to_string();
-    let (fx, top, worker) =
-        with_worker_and(name, &[("SINGULARR_NATIVE_IMPORT_ROOT", path.as_str())]).await?;
+    let mut env = vec![("SINGULARR_NATIVE_IMPORT_ROOT", path.as_str())];
+    env.extend_from_slice(more);
+    let (fx, top, worker) = with_worker_and(name, &env).await?;
     drop(worker);
     // The same worker, with the owner's folder among those it reads from.
     let worker = start_with(&top.0, &[&fx.movies, &fx.shows], &[&fx.downloads, &given]);
@@ -441,6 +446,85 @@ async fn files_that_are_not_ready_or_not_videos_or_not_given_are_refused_with_wh
             .unwrap();
     assert_ne!(state, "placed");
     assert_eq!(placed(fx).len(), 1, "only the finished download's");
+    o.fx.db.drop_db().await;
+}
+
+/// A torrent a person added in the client and imported from its folder belongs to nobody until the
+/// import: then it has left the queue, and History says that it still seeds.
+#[tokio::test]
+async fn a_torrent_imported_from_its_folder_leaves_the_queue() {
+    let client = [("QBIT_URL", QBIT), ("QBIT_PASS", "p")];
+    let Some(o) = own_with("folder_torrent", &client).await else {
+        return;
+    };
+    let fx = &o.fx;
+    let source = fx.downloads.join(FILM).join(format!("{FILM}.mkv"));
+    old(&source);
+    let bytes = std::fs::metadata(&source).unwrap().len();
+    let login = [("set-cookie", "SID=test; path=/")];
+    fx.recorded
+        .answer_with(Method::Post, "/api/v2/auth/login", 200, "Ok.", &login);
+    let hash = "a".repeat(40);
+    let read = async |size: u64| {
+        let torrents = json!([{
+            "hash": hash, "name": "Fixture Film as shared", "category": "", "state": "stalledUP",
+            "progress": 1, "size": size, "added_on": 1763800000, "completion_on": 1763800100,
+            "seeding_time": 60, "save_path": text(&fx.downloads), "content_path": fx.content(FILM),
+            "ratio": 0, "tags": "", "dlspeed": 0, "eta": 0, "num_seeds": 0, "num_leechs": 0}]);
+        fx.recorded.answer(
+            Method::Get,
+            "/api/v2/torrents/info",
+            200,
+            &torrents.to_string(),
+        );
+        let (jobs, sync) = start_sync_jobs(&fx.st).await;
+        let ended = runtime::run_and_wait(fx.pool(), "qbittorrent:downloads", json!({}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ended.ok(), "{ended:?}");
+        jobs.stop().await;
+        sync.stop();
+        let (_, answer) = send(fx, "GET", "/api/v1/activity/queue", OWNER, &Value::Null).await;
+        answer["queue"].as_array().unwrap().clone()
+    };
+    // Nobody claims it. With every manager heard that is said, and it waits for the owner.
+    read(bytes).await;
+    sqlx::query("UPDATE downloads SET orphan = true, orphan_reason = 'Nobody claims it'")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let waits = read(bytes).await;
+    let [row] = &waits[..] else {
+        panic!("one row: {waits:?}")
+    };
+    assert_eq!(row["stage"], "unassigned", "{row}");
+    assert!(row["attention"]["reason"].is_string(), "{row}");
+
+    begin(fx, &film(&[&source])).await;
+    finish(fx).await;
+    assert_eq!(placed(fx).len(), 1, "{}", why(fx).await);
+    // The film is a small part of what this one holds: the rest still belongs to nobody.
+    let left = read(bytes * 3).await;
+    assert_eq!(left[0]["stage"], "unassigned", "{left:?}");
+    let left = read(bytes).await;
+    assert!(left.is_empty(), "{left:?}");
+    let (_, one) = send(
+        fx,
+        "GET",
+        &format!("/api/v1/activity/queue?ids=q-{hash}"),
+        OWNER,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(one["queue"][0]["stage"], "seeding", "{one}");
+    let (_, history) = send(fx, "GET", "/api/v1/activity/history", OWNER, &Value::Null).await;
+    let row = &history["history"][0];
+    assert_eq!(
+        (&row["event"], &row["by"], &row["seeding"]),
+        (&json!("imported"), &json!("person"), &json!("qBittorrent")),
+        "{history}"
+    );
     o.fx.db.drop_db().await;
 }
 

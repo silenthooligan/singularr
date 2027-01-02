@@ -79,7 +79,7 @@ def check(browser, base, width, theme):
     expect(row("bazarr")).to_contain_text("http://bazarr:6767")
     expect(row("bazarr")).to_contain_text("Answered at this address · Asks for its API key")
     expect(row("tdarr")).to_contain_text("Works without a key unless it asks for one")
-    expect(row("qbittorrent")).to_contain_text("Radarr uses it at this address · Asks for its user name and password, when it has one")
+    expect(row("qbittorrent")).to_contain_text("Radarr uses it at this address · Asks for its user name and password, if it has them")
     # One that this page has no form for is not offered.
     expect(finder.locator("[data-found]")).to_have_count(3)
     assert server.looks == 1 and not server.sent

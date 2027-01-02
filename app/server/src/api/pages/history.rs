@@ -42,6 +42,7 @@ const EVENTS: &[&str] = &[
     "read",
     "taken",
     "returned",
+    "declined",
     "failed",
 ];
 
@@ -70,9 +71,20 @@ pub struct HistoryQuery {
 const IMPORTED: &str = "('downloadFolderImported','movieFolderImported','seriesFolderImported')";
 const REMOVED: &str = "('movieFileDeleted','episodeFileDeleted')";
 
+/// A manager that gave the title to a Singularr library no longer finds a file where it was: the
+/// library gave the file another name, or replaced it. The library's own rows say so, and a file
+/// that really went is there as well (`library_outside_changes`).
+const NOT_ITS_FILE: &str = "lower(coalesce(h.reason,''))='missingfromdisk'
+    AND EXISTS (SELECT FROM monitoring_transfers x
+        WHERE x.manager=h.manager AND x.kind=h.kind AND x.restored_at IS NULL
+          AND x.created_at<=h.at
+          AND (h.tmdb_id=ANY(x.titles) OR EXISTS (SELECT FROM native_monitoring m
+                WHERE m.library_id=x.target AND m.kind=h.kind AND m.tmdb_id=h.tmdb_id)))";
+
 /// The records of the managers. The removal of a file because a better one came is part of that
 /// import, at most ten minutes apart: the import becomes `upgraded` and names the quality it
-/// replaced. Renames and ignored downloads name nothing and are left out.
+/// replaced. Renames and ignored downloads name nothing and are left out, and so is a file a
+/// manager misses in a library that is no longer its own.
 fn by_managers(table: &str, only: &str) -> String {
     let same = |x: &str| {
         format!(
@@ -107,7 +119,8 @@ fn by_managers(table: &str, only: &str) -> String {
          WHERE (h.event IN ('grabbed','downloadFailed') OR h.event IN {IMPORTED}
                 OR (h.event IN {REMOVED} AND NOT (lower(coalesce(h.reason,''))='upgrade'
                     AND EXISTS (SELECT FROM told i WHERE {of_i} AND i.event IN {IMPORTED}
-                                 AND i.at BETWEEN h.at-{near} AND h.at+{near}))))
+                                 AND i.at BETWEEN h.at-{near} AND h.at+{near}))
+                    AND NOT ({NOT_ITS_FILE})))
            {only}",
         of_d = same("d"),
         of_j = same("j"),
@@ -143,12 +156,15 @@ const OWN: &[&str] = &[
      FROM native_import_files f JOIN native_imports i ON i.id=f.import_id
      LEFT JOIN native_replacements r ON r.import_id=f.import_id AND r.ordinal=f.ordinal
      WHERE f.placed_at IS NOT NULL AND f.kind='video'",
-    // An import that ended without a file in the library.
-    "SELECT 'import-'||i.id,i.closed_at,'failed',
+    // An import that ended without a file in the library: it failed, the library did not need it, or
+    // a person canceled it.
+    "SELECT 'import-'||i.id,i.closed_at,
+        CASE WHEN i.state IN ('failed','refused') THEN 'failed' ELSE 'declined' END,
         CASE WHEN i.grab_act_id IS NULL THEN 'person' ELSE 'download' END,NULL,i.library_id,i.kind,
         i.tmdb_id,i.title,i.year,NULL,i.season,i.episodes,NULL,i.release,NULL,NULL,NULL,NULL,NULL,
         coalesce(i.closed_why,'Not imported'),i.size_bytes,i.grab_act_id,NULL,NULL,NULL
-     FROM native_imports i WHERE i.closed_at IS NOT NULL AND i.state IN ('failed','refused')",
+     FROM native_imports i WHERE i.closed_at IS NOT NULL
+        AND i.state IN ('failed','refused','not_needed','cancelled')",
     "SELECT 'processed-'||r.act_id,r.replaced_at,'processed','flow',
         regexp_replace(r.reason,'^Processed by ',''),r.library_id,r.kind,r.tmdb_id,r.title,NULL,NULL,
         r.season,r.episodes,NULL,r.release,NULL,NULL,r.installed,NULL,NULL,r.reason,r.bytes,NULL,NULL,
@@ -399,10 +415,58 @@ pub async fn page(state: &AppState, query: &HistoryQuery) -> AppResult<HistoryPa
         .flatten();
     let ids: Vec<i64> = rows.iter().filter_map(|r| r.known).collect();
     let cards = Cards::of_titles(&state.pool, &ids).await?;
+    let imports: Vec<i64> = rows.iter().filter_map(|r| import_of(&r.id)).collect();
+    let seeding = seeding(&state.pool, &imports).await?;
     Ok(HistoryPage {
-        history: rows.into_iter().map(|r| r.view(state, &cards)).collect(),
+        history: rows
+            .into_iter()
+            .map(|r| {
+                let client = import_of(&r.id).and_then(|i| seeding.get(&i));
+                let seeding = integration_name(state, client.map(String::as_str));
+                HistoryRow {
+                    seeding,
+                    ..r.view(state, &cards)
+                }
+            })
+            .collect(),
         next,
     })
+}
+
+/// The import a row is of.
+fn import_of(row: &str) -> Option<i64> {
+    let rest = row.strip_prefix("h-singularr-")?;
+    ["file-", "hand-", "import-"]
+        .iter()
+        .find_map(|p| rest.strip_prefix(p))?
+        .split('-')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The client that still seeds what each of these imports brought, by import.
+async fn seeding(
+    pool: &sqlx::PgPool,
+    imports: &[i64],
+) -> Result<std::collections::HashMap<i64, String>, sqlx::Error> {
+    if imports.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (i.id) i.id, d.client
+         FROM native_imports i LEFT JOIN native_grabs g ON g.act_id = i.grab_act_id
+         JOIN downloads d ON d.protocol = 'torrent' AND d.progress >= 1 AND d.absent_since IS NULL
+          AND CASE WHEN i.protocol = 'folder' THEN d.content_path = i.content_path
+                   ELSE d.client = i.client AND d.hash = i.download_id
+                        AND coalesce(d.added_at = g.download_added_at, true) END
+         WHERE i.id = ANY($1)
+         ORDER BY i.id, d.client",
+    )
+    .bind(imports)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// The quality a path's file name says.
@@ -491,6 +555,7 @@ impl Row {
             size: self.size,
             indexer: self.indexer,
             act: self.act,
+            seeding: None,
         }
     }
 

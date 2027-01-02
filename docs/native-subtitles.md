@@ -12,7 +12,7 @@ Search by title, then use the filters on each page of up to 25 files. Use **Deta
 | Unknown | A server report, language, origin or accessibility flag is incomplete or unverified. |
 | Unreadable | The configured folder or video could not be checked safely. Review the path, access, file size and possible name collisions. |
 
-**Preferences** is a preview for one library in the current browser tab. A dialect requires a regional match. Full dialogue requires a track explicitly marked as non-forced. An unreported flag stays unknown. SDH means subtitles for deaf and hard of hearing viewers. A plain subtitle listing with no SDH information cannot prove an SDH match. A separately named file shows what the folder contains, independently of what Plex last reported. No file content or timing is inferred from its name.
+**Check for** above the list sets the language and the kind of subtitle the results refer to, for one library in the current browser tab. It changes nothing in the library: what Singularr looks for is set under **Automatic search**. A dialect requires a regional match. Full dialogue requires a track explicitly marked as non-forced. An unreported flag stays unknown. SDH means subtitles for deaf and hard of hearing viewers. A plain subtitle listing with no SDH information cannot prove an SDH match. A separately named file shows what the folder contains, independently of what Plex last reported. No file content or timing is inferred from its name.
 
 **File details** shows one file: its tracks, the subtitles Singularr wrote beside it and, for the owner, a search for more.
 

@@ -1493,6 +1493,7 @@ pub async fn inventory_checked(
             .fetch_all(tx.conn())
             .await?;
     reconcile_availability(tx, server, &complete, at).await?;
+    store::history_held(tx.conn()).await?;
     Ok(())
 }
 

@@ -25,6 +25,7 @@ use singularr::lifecycle::downloads::GrabClaim;
 use singularr::policy::{ActivePolicy, BUILTIN, PolicySource};
 use singularr_sdk::indexers::{
     Indexer, IndexerInventory, IndexerOffer, IndexerPage, IndexerQuery, IndexerSource, ReleaseLink,
+    SearchBy,
 };
 use sqlx::PgPool;
 use std::net::SocketAddr;
@@ -492,6 +493,8 @@ fn query(indexer: i64) -> IndexerQuery {
         tvdb: None,
         imdb: None,
         movie: true,
+        by: SearchBy::Words,
+        offset: 0,
         limit: 50,
     }
 }
@@ -2741,6 +2744,7 @@ async fn a_prowlarr_search_keeps_its_links_under_its_indexers_names() {
             unavailable_until: None,
             interactive: Some(true),
             automatic: Some(true),
+            takes: Default::default(),
         }],
     };
     let linking = grabs::Linking::wrap(pool, &Sealer::of(&fx.st.config), Arc::new(source));

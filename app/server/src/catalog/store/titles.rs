@@ -223,7 +223,7 @@ pub async fn lead_copies(
                 COALESCE(c.held ->> 'group', c.arr_group) AS \"group\",
                 CASE WHEN c.edition_marked THEN c.edition_label END AS edition,
                 c.mq_score AS score, c.size_bytes, c.date_added, c.protections
-         FROM copies c
+         FROM copies c JOIN counted_copies k ON k.id = c.id
          WHERE c.title_id = ANY($1)
          ORDER BY c.title_id, c.mq_score DESC NULLS LAST, c.date_added DESC NULLS LAST, c.id",
     )
@@ -282,7 +282,7 @@ pub async fn season_files(pool: &PgPool, title_id: i64) -> Result<Vec<SeasonFile
                 count(*)::bigint AS files,
                 COALESCE(sum(c.size_bytes), 0)::bigint AS size_bytes,
                 max(c.date_added) AS last_added
-         FROM copies c
+         FROM copies c JOIN counted_copies k ON k.id = c.id
          WHERE c.title_id = $1 AND c.season_number IS NOT NULL
          GROUP BY 1, 2, 3
          ORDER BY 1, 4 DESC",
@@ -312,7 +312,8 @@ pub async fn episode_names(
 /// Copies held per lane.
 pub async fn lane_copy_counts(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
     sqlx::query_as::<_, (String, i64)>(
-        "SELECT lane, count(*)::bigint FROM copies WHERE lane IS NOT NULL GROUP BY lane",
+        "SELECT c.lane, count(*)::bigint FROM copies c JOIN counted_copies k ON k.id = c.id
+         WHERE c.lane IS NOT NULL GROUP BY c.lane",
     )
     .fetch_all(pool)
     .await
@@ -425,7 +426,7 @@ pub async fn title_links(
     sqlx::query_as::<_, TitleLink>(
         "SELECT t.id, t.kind, t.tmdb_id, t.tvdb_id,t.poster_url,
                 EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding) AS native_holding,
-                (SELECT count(*) FROM copies c WHERE c.title_id = t.id) AS copies
+                (SELECT count(*) FROM counted_copies c WHERE c.title_id = t.id) AS copies
          FROM titles t
          WHERE t.tmdb_id = ANY($1) OR t.tvdb_id = ANY($2)
          ORDER BY t.id",
@@ -581,7 +582,7 @@ pub async fn title_engines(pool: &PgPool, title_id: i64) -> Result<Vec<EngineFac
 pub async fn title_seasons(pool: &PgPool, title_id: i64) -> Result<Vec<Season>, sqlx::Error> {
     sqlx::query_as::<_, Season>(
         "SELECT s.season_number, s.episode_count, s.total_episode_count, s.episode_file_count,
-                (SELECT count(*) FROM copies c
+                (SELECT count(*) FROM copies c JOIN counted_copies k ON k.id = c.id
                  WHERE c.title_id = s.title_id AND c.season_number = s.season_number) AS copies
          FROM seasons s WHERE s.title_id = $1 ORDER BY s.season_number",
     )

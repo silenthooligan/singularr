@@ -7,13 +7,14 @@
 use super::activity::wants;
 use super::cards::Cards;
 use super::labels;
-use super::managers::WANTED_LIMIT;
+use super::managers::{WANTED_LIMIT, WantedTotal};
 use super::model::{EpisodeLine, TitleCard, WantedRow};
 use crate::acquire::schedule;
 use crate::api::state::AppState;
 use crate::core::error::AppResult;
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::PgPool;
+use std::collections::HashSet;
 
 /// The libraries that search by themselves.
 const SEARCHING: &str = "native_search_schedules s
@@ -30,15 +31,31 @@ fn wanted_now() -> String {
 }
 
 /// How much these libraries want. None: no library searches by itself.
-pub async fn wanted_total(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT CASE WHEN EXISTS (SELECT FROM {SEARCHING}) THEN
-            (SELECT count(*) FROM {SEARCHING}
-             JOIN native_search_checks c ON c.library_id=s.library_id WHERE {}) END",
+pub async fn wanted_total(pool: &PgPool) -> Result<Option<WantedTotal>, sqlx::Error> {
+    let counted: Option<(i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(c.id) FILTER (WHERE NOT c.upgrade),count(c.id) FILTER (WHERE c.upgrade)
+         FROM {SEARCHING}
+         LEFT JOIN native_search_checks c ON c.library_id=s.library_id AND {}
+         HAVING count(*)>0",
         wanted_now()
     )))
-    .fetch_one(pool)
-    .await
+    .fetch_optional(pool)
+    .await?;
+    Ok(counted.map(|(missing, upgrades)| WantedTotal { missing, upgrades }))
+}
+
+/// The managers' titles such a library monitors too, by manager and the manager's id. Singularr
+/// looks for them, so a manager that is still connected lists them for itself alone.
+pub async fn searched_here(pool: &PgPool) -> Result<HashSet<(String, i64)>, sqlx::Error> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT e.engine,e.engine_title_id FROM title_engines e JOIN titles t ON t.id=e.title_id
+         WHERE EXISTS (SELECT FROM {SEARCHING}
+              JOIN native_monitoring m ON m.library_id=s.library_id
+              WHERE m.kind=t.kind AND m.tmdb_id=t.tmdb_id)"
+    )))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 #[derive(sqlx::FromRow)]

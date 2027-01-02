@@ -321,13 +321,14 @@ pub struct CountsView {
     pub verifying: i64,
     /// Open for longer than the stuck threshold with no worker on them.
     pub stuck: i64,
+    /// Runs whose result is in the library: a manager imported it, or Singularr placed it.
     pub imported: i64,
     pub failed: i64,
     pub refused: i64,
     pub pruned: i64,
     pub superseded: i64,
     pub total: i64,
-    /// Source size less result size, over the imported runs.
+    /// Source size less result size, over the runs whose result is in the library.
     pub saved_bytes: i64,
     /// The start of the oldest run known.
     pub since: Option<DateTime<Utc>>,

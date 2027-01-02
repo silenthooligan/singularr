@@ -188,7 +188,7 @@
           const result = response.ok && Array.isArray(response.data?.indexers) && response.data.connectorId === (action==='check'?'feed-'+id:id)
             ? response.data.indexers : null;
           if (action==='check') {
-            probes.set(id,{caps:result?.length===1 ? result[0] : null,time:new Date().toLocaleTimeString()});
+            probes.set(id,{caps:result?.length===1 ? result[0] : null,time:MQ.fmt.time(new Date())});
           } else {
             pairs.clear();
             inventories.set(id,result);

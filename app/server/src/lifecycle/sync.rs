@@ -59,6 +59,10 @@ pub const REQUESTS: &str = "requests.pass";
 pub const ACCOUNTS: &str = "requests.accounts";
 pub const DISCOVER: &str = "requests.discover";
 pub const RATINGS: &str = "requests.ratings";
+pub const CHECK: &str = "service.check";
+
+/// How often a service that does a job beside Singularr is asked whether it is there.
+pub const CHECK_EVERY: Duration = Duration::from_secs(300);
 
 /// The marker of a Seerr site's discover lists: when they were last stored.
 pub const DISCOVER_AT: &str = "discover.at";
@@ -503,6 +507,16 @@ async fn store_listing(
         crate::acquire::grabs::store::claimed(&deps.pool, client, &ids).await?,
     );
     claims.unnamed_grab = unnamed;
+    // A finished download nobody claims can be one a person imported from its folder.
+    let unclaimed: Vec<_> = listing
+        .downloads
+        .iter()
+        .filter(|d| d.progress >= 1.0 && !claims.named(&d.download_id))
+        .collect();
+    let by_folder = crate::import::store::from_folders(&deps.pool, &unclaimed).await?;
+    claims
+        .grabbed
+        .extend(super::downloads::GrabClaim::of(by_folder));
     let report = reconcile_at(&deps.pool, journal, client, listing, &claims, observed_at).await?;
     let grabbed: Vec<String> = claims.grabbed.keys().cloned().collect();
     let mut conn = deps.pool.acquire().await?;
@@ -1045,6 +1059,40 @@ impl Handler for ServerJob {
             journal: &deps.journal,
             engine: &id,
             pass: "server",
+        };
+        sync.end(&run, started, outcome, Last::Nothing).await.1
+    }
+}
+
+/// `service.check`: whether a service that does one of Singularr's jobs answers, and its version.
+/// What it is set to do is read when a page asks. Without this its state would stay unknown.
+pub struct CheckJob(pub Arc<SyncJobs>);
+
+#[async_trait]
+impl Handler for CheckJob {
+    async fn run(&self, cx: Cx) -> Result<Done, Failed> {
+        let sync = &self.0;
+        let id = cx.job.integration.clone().unwrap_or_default();
+        let service = sync
+            .deps
+            .engines
+            .upkeep(&id)
+            .ok_or_else(|| Failed::from(format!("no service `{id}` runs in this process")))?;
+        let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
+        let started = Instant::now();
+        let outcome = match service.status().await {
+            Ok(info) => Ok(PassOk {
+                took: started.elapsed(),
+                version: info.version,
+                counts: json!({}),
+            }),
+            Err(e) => Err(e.to_string()),
+        };
+        let run = Run {
+            cx: &cx,
+            journal: &journal,
+            engine: &id,
+            pass: "check",
         };
         sync.end(&run, started, outcome, Last::Nothing).await.1
     }

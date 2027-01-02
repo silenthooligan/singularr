@@ -374,16 +374,18 @@ pub async fn title_name(conn: &mut PgConnection, id: i64) -> Result<Option<Strin
         .await
 }
 
-/// The catalog's titles a library's choices name, on or off, by kind and TMDB id: those its
-/// archiving may release.
-pub async fn titles_chosen_in(
+/// The catalog's titles in a library: those its choices name, on or off, by kind and TMDB id, and
+/// those Singularr found in its folders. Archiving it may release them.
+pub async fn titles_in_library(
     conn: &mut PgConnection,
     library: &str,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT t.id FROM native_monitoring m
+        "SELECT t.id FROM native_monitoring m
          JOIN titles t ON t.kind = m.kind AND t.tmdb_id = m.tmdb_id
-         WHERE m.library_id = $1 ORDER BY t.id",
+         WHERE m.library_id = $1
+         UNION SELECT title_id FROM title_server WHERE server = 'singularr' AND library_id = $1
+         ORDER BY 1",
     )
     .bind(library)
     .fetch_all(conn)

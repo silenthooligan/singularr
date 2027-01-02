@@ -6,7 +6,7 @@
    (GET /api/v1/processing, /processing/runs, and `processing` on a title record); this file words
    and draws them the same way on every page.
 
-   MQ.proc = { summary(), runs(query), isOpen(run), word(run), mark(run), change(run), span(seconds),
+   MQ.proc = { summary(), runs(query), isOpen(run), isDone(run), word(run), mark(run), change(run), span(seconds),
                sentence(run), drawer(run, opts), send(title, file), columns(kind), normalize(run) } */
 (() => {
   'use strict';
@@ -23,6 +23,8 @@
   };
   const OPEN = ['staged', 'working', 'verifying', 'queued', 'waiting', 'handing_back'];
   const isOpen = r => OPEN.includes(r.state);
+  /* The result is in the library: a manager imported it, or Singularr placed it. */
+  const isDone = r => r.state === 'imported' || r.state === 'placed';
   const flowHold = r => r?.state === 'staged' && (r.detail === 'Changed in Tdarr' || r.detail === 'Could not check the flow in Tdarr');
   const word = r => r.trial && r.state === 'checked' ? 'Completed' : flowHold(r) ? (r.detail === 'Changed in Tdarr' ? r.detail : 'Check pending') : (STATES[r.state] || [fmt.cap(r.state), 'mute'])[0];
   const tone = r => (flowHold(r) || r.stuck ? 'warn' : (STATES[r.state] || ['', 'mute'])[1]);
@@ -53,7 +55,7 @@
   /** One line about a run, for the line under a file. */
   function sentence(r) {
     const by = r.trigger?.label ? html` <span class="muted">· ${r.trigger.label}</span>` : '';
-    if (r.state === 'imported') return html`<b>${flowOf(r)}</b>, ${fmt.date(r.finished || r.updated || r.at, true)}${change(r) ? html`: ${change(r)}` : ''}${r.took ? html`, ${span(r.took)}` : ''}${by}`;
+    if (isDone(r)) return html`<b>${flowOf(r)}</b>, ${fmt.date(r.finished || r.updated || r.at, true)}${change(r) ? html`: ${change(r)}` : ''}${r.took ? html`, ${span(r.took)}` : ''}${by}`;
     if (isOpen(r)) {
       const w = r.worker;
       return html`<b>${flowOf(r)}</b>: ${word(r).toLowerCase()} ${span((MQ.now - new Date(r.at)) / 1000)}${w?.percent != null ? html`, ${Math.round(w.percent)}%${w.eta ? html`, ${w.eta} left` : ''}` : ''}${by}${stuckText(r) ? html` <span class="mq-proc-warn">${stuckText(r)}</span>` : r.stuck ? html` <span class="mq-proc-warn">Stuck</span>` : ''}`;
@@ -775,5 +777,5 @@
     ].filter(Boolean);
   }
 
-  MQ.proc = { summary, runs, isOpen, word, mark, change, span, percent, sentence, drawer, workerDrawer, send, fileRuns, columns, normalize, STATES, OPEN };
+  MQ.proc = { summary, runs, isOpen, isDone, word, mark, change, span, percent, sentence, drawer, workerDrawer, send, fileRuns, columns, normalize, STATES, OPEN };
 })();

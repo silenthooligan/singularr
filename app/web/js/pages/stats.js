@@ -632,7 +632,7 @@
       const failed = valid && s.server && data.sources.some(x => x.id === s.server && !x.available);
       if (valid && !(failed && last)) {
         list.innerHTML = String(show(data));
-        last = failed || !data.configured ? '' : new Date().toLocaleString();
+        last = failed || !data.configured ? '' : fmt.time(new Date());
         status.textContent = last ? `Updated ${last}` : '';
       } else {
         const reason = failed ? `${name(s.server)} unavailable.` : 'Refresh failed.';

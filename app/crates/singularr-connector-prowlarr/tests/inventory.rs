@@ -175,3 +175,26 @@ async fn unavailable_data_is_distinct_from_denied_search_or_an_empty_installatio
         .is_err()
     );
 }
+
+/// An indexer says which numbers it can search by, for movies and for shows, and how many releases
+/// it gives at once.
+#[tokio::test]
+async fn an_indexer_s_numbers_and_page_come_from_its_capabilities() {
+    let mut first = row(1, json!(["q", "season", "ep", "tvdbId"]));
+    first["capabilities"]["movieSearchParams"] = json!(["q", "imdbId", "tmdbId"]);
+    first["capabilities"]["limitsMax"] = json!(50);
+    let found = adapter(
+        "ref",
+        Some(json!([first, row(2, Value::Null)])),
+        Some(profiles()),
+        Some(json!([])),
+    )
+    .inventory()
+    .await
+    .unwrap();
+    let takes = found.indexers[0].takes;
+    assert!(takes.movie.imdb && takes.movie.tmdb && !takes.movie.tvdb);
+    assert!(takes.episode.tvdb && !takes.episode.imdb && !takes.episode.tmdb);
+    assert_eq!(takes.page, Some(50));
+    assert_eq!(found.indexers[1].takes, Default::default());
+}

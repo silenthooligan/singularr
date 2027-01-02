@@ -50,6 +50,7 @@
   .rl-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--s4); }
   .rl-card { cursor: pointer; display: flex; flex-direction: column; }
   .rl-card:hover { border-color: var(--line-2); }
+  .rl-card-go { display: inline-flex; align-items: center; gap: 4px; }
   .rl-card:hover .mq-panel-head { background: var(--raised); }
   .rl-card .mq-panel-head h3 { font-size: var(--fs-base); flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rl-card .mq-panel-body { flex: 1; display: grid; gap: 10px; align-content: start; }

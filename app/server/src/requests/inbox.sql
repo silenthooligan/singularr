@@ -6,6 +6,7 @@
            r.requested_at AS at, CASE WHEN r.is_4k THEN '4K' ELSE 'HD' END AS target,
            r.title_id, r.seasons, NULL::integer AS episode,NULL::text AS receipt_label,
            CASE WHEN r.request_status = 'pending' THEN 'requested'
+                WHEN r.request_status = 'withdrawn' THEN 'withdrawn'
                 WHEN r.request_status = 'declined' THEN 'declined'
                 WHEN r.request_status = 'failed' THEN 'failed'
                 WHEN r.request_status NOT IN ('approved','completed') THEN 'pending'
@@ -20,6 +21,7 @@
       LEFT JOIN request_media m ON m.kind=r.kind AND m.tmdb_id=r.tmdb_id
       LEFT JOIN titles t ON t.id=r.title_id
      WHERE NOT $14 AND NOT EXISTS (SELECT FROM connected c WHERE c.synced_id=r.id)
+       AND NOT EXISTS (SELECT FROM moved m WHERE m.request_id=r.seerr_id)
     UNION ALL
     SELECT -c.id,concat('connected-',c.id),c.kind,c.title,c.year,c.person,c.person_id,c.at,'HD',NULL,c.seasons,NULL,
            concat_ws(' ',c.label,c.detail),c.status FROM connected c

@@ -85,7 +85,7 @@
       root.addEventListener('click', e => {
         const b = e.target.closest('[data-more]'); if (!b) return;
         MQ.menu(b, [
-          { label: 'Refresh metadata', icon: 'refresh', disabled: true, tip: MQ.needTip('server') }, '-',
+          { label: 'Refresh metadata', icon: 'refresh', never: true, disabled: true, tip: MQ.needTip('server') }, '-',
           { label: 'API request', icon: 'api', onClick: () => MQ.toast(html`<span class="mono">GET /api/v1/music/artists/${id}</span>`) },
         ]);
       });

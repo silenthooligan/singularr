@@ -180,6 +180,8 @@
     let mode = cfg.grid ? modeIn(MQ.hash.get(key('mode'))) || modeIn(store('mode')) || cfg.mode || 'grid' : 'table';
     const selected = new Set();
     const remote = cfg.remote;
+    /* Rows are picked to do something with them: on an installation a list without one act for them has no checkboxes. */
+    if (MQ.live && cfg.selectable && cfg.bulk?.length && !cfg.bulk.some(b => b.onClick || b.onIds || b.gated)) cfg = { ...cfg, selectable: false };
     const virtual = !!cfg.virtual && !cfg.pageTotal && !cfg.pinnedRow;
     /* A remote virtual list tracks completed and failed blocks, the place of each row by ID, and the
        controller for each outstanding read. A canceled read may finish after its replacement. */
@@ -616,7 +618,7 @@
         ${remote && result && selected.size < total ? html`<button class="mq-btn mq-btn--sm" data-matches${raw(selectionRequest ? ' disabled' : '')}>${selectionRequest ? 'Selecting…' : 'Select all ' + fmt.num(total) + ' matches'}</button>` : ''}
         ${(cfg.bulk || []).map((b, i) => ((remote ? b.onIds : b.onClick)
         ? html`<button class="mq-btn mq-btn--sm${b.tone === 'bad' ? ' mq-btn--danger' : ''}${b.primary ? ' mq-btn--primary' : ''}" data-bulk="${i}">${b.icon ? icon(b.icon, 'mq-icon--sm') : ''}${b.label}</button>`
-        : MQ.act(b.label, { sm: true, icon: b.icon, danger: b.tone === 'bad', needs: b.needs, kind: b.kind, action: b.action })))}<button class="mq-btn mq-btn--ghost mq-btn--sm" data-none>Clear</button>`);
+        : MQ.act(b.label, { sm: true, gated: b.gated, icon: b.icon, danger: b.tone === 'bad', needs: b.needs, kind: b.kind, action: b.action })))}<button class="mq-btn mq-btn--ghost mq-btn--sm" data-none>Clear</button>`);
       /* A list drawn whole measures nothing: the next long list measures its own lines. A kept place, once the rows
          are there, draws the window around its item and puts the screen back. */
       const back = restoring && (!remote || result) ? restoring : null;

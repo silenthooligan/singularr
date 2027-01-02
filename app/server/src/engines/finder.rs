@@ -47,6 +47,7 @@ const PROFILE: HttpProfile = HttpProfile {
         failures: u16::MAX,
         ..HttpProfile::DEFAULT.breaker
     },
+    silence_expected: true,
     ..HttpProfile::DEFAULT
 };
 
@@ -201,12 +202,9 @@ const LOOKS: [Look; 19] = [
         id: "maintainerr",
         names: &["maintainerr"],
         port: 6246,
-        path: "/api/app/status",
-        itself: |r| {
-            json(r, |v| {
-                v["status"] == 1 && v["version"].is_string() && v.get("commitTag").is_some()
-            })
-        },
+        // Its status asks the internet for a newer version first, and can take ten seconds.
+        path: "/",
+        itself: |r| title(r, "maintainerr"),
     },
     Look {
         id: "cleanuparr",
@@ -686,10 +684,7 @@ mod tests {
             ),
             ("tautulli", page(r#"{"result":"success","message":"Ok"}"#)),
             ("bazarr", page("<title>Bazarr</title>")),
-            (
-                "maintainerr",
-                page(r#"{"status":1,"version":"3","commitTag":"x"}"#),
-            ),
+            ("maintainerr", page("<title>Maintainerr</title>")),
             ("cleanuparr", page("<title>Cleanuparr</title>")),
             (
                 "tdarr",

@@ -28,7 +28,8 @@ const POINTING: [(&str, &str); 4] = [
     ("processing_rule_log", "bigint"),
 ];
 
-/// How many of `candidates` leave the catalog when `library` holds nothing any more.
+/// How many of `candidates` leave the catalog when `library` holds nothing any more: neither
+/// through a choice nor through the files Singularr found in its folders ([`release`]).
 pub async fn leaving(
     conn: &mut PgConnection,
     library: &str,
@@ -36,7 +37,11 @@ pub async fn leaving(
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT count(*) FROM titles t WHERE t.id = ANY($1)
-         AND NOT EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id=t.id AND ts.native_holding)
+         AND NOT EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id=t.id AND ts.native_holding
+                         AND NOT (ts.server = 'singularr' AND ts.library_id = $2))
+         AND NOT EXISTS (SELECT 1 FROM title_server p
+                         JOIN libraries l ON l.id = p.library_id AND l.integration = p.server
+                         WHERE p.title_id = t.id AND p.server_kind = 'plex')
          AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=t.id)
          AND NOT EXISTS (SELECT 1 FROM native_monitoring m
                          JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
@@ -48,17 +53,39 @@ pub async fn leaving(
     .await
 }
 
-/// The managers that list any of `candidates` themselves: those titles stay in the catalog.
-pub async fn managers_of(
+/// The managers and Plex servers that list any of `candidates` themselves: those titles stay in
+/// the catalog.
+pub async fn others_with(
     conn: &mut PgConnection,
     candidates: &[i64],
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT engine FROM title_engines WHERE title_id = ANY($1) ORDER BY engine",
+        "SELECT engine FROM title_engines WHERE title_id = ANY($1)
+         UNION SELECT p.server FROM title_server p
+               JOIN libraries l ON l.id = p.library_id AND l.integration = p.server
+               WHERE p.title_id = ANY($1) AND p.server_kind = 'plex'
+                 AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = p.title_id)
+         ORDER BY 1",
     )
     .bind(candidates)
     .fetch_all(conn)
     .await
+}
+
+/// The library gives up what Singularr found in its folders, as it gives up its choices by being
+/// archived: a title Plex lists is held through Plex from now on, and one nothing else holds is
+/// set aside next ([`shelve`]). The next reading of the folders would only remove it. It takes
+/// the library's files away, and finds them again when the library is back.
+pub async fn release(
+    conn: &mut PgConnection,
+    library: &str,
+    candidates: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM title_server WHERE server = 'singularr' AND library_id = $1")
+        .bind(library)
+        .execute(&mut *conn)
+        .await?;
+    super::store::hand_to_plex(conn, candidates).await
 }
 
 /// Set those of `candidates` aside that nothing holds: the ones `remove_unheld_titles` removes

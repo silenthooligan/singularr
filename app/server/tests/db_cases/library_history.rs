@@ -332,3 +332,49 @@ async fn every_kind_of_record_says_what_happened_and_how() {
     assert_eq!(gone, None);
     fx.t.drop_db().await;
 }
+
+/// A manager goes on looking for the files of the titles it gave to Singularr. What it misses there
+/// has another name or was replaced, so it is no removal. Before the move, for a title it kept, after
+/// the move back, and for any other reason it is one.
+#[tokio::test]
+async fn a_file_a_manager_misses_after_the_move_is_no_removal() {
+    let Some(fx) = setup("history_missed").await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO monitoring_transfers(target,manager,kind,titles,before_rows,after_rows,
+                created_at)
+            VALUES ('films','radarr','movie','{701,702}','[]','[]',now()-interval '60 minutes');
+         INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
+            VALUES ('films','movie',704,true,'user:o');
+         INSERT INTO manager_history(manager,record_id,at,kind,event,engine_title_id,tmdb_id,title,
+                reason)
+            VALUES ('radarr',1,now()-interval '90 minutes','movie','movieFileDeleted',1,701,
+                    'Before the move','MissingFromDisk'),
+                   ('radarr',2,now()-interval '30 minutes','movie','movieFileDeleted',1,701,
+                    'After the move','MissingFromDisk'),
+                   ('radarr',3,now()-interval '29 minutes','movie','movieFileDeleted',2,702,
+                    'By hand','Manual'),
+                   ('radarr',4,now()-interval '28 minutes','movie','movieFileDeleted',3,703,
+                    'Kept by Radarr','MissingFromDisk'),
+                   ('radarr',5,now()-interval '27 minutes','movie','movieFileDeleted',4,704,
+                    'Added in Singularr','MissingFromDisk'),
+                   ('radarr',6,now()-interval '26 minutes','movie','movieFileDeleted',5,NULL,
+                    'Without a number','MissingFromDisk');",
+    )
+    .execute(&fx.t.pool)
+    .await
+    .unwrap();
+    let removed = answer(&fx.app, "?by=radarr&what=removed").await;
+    assert_eq!(
+        ids(&removed),
+        ["h-radarr-6", "h-radarr-4", "h-radarr-3", "h-radarr-1"]
+    );
+    sqlx::raw_sql("UPDATE monitoring_transfers SET restored_at=now()")
+        .execute(&fx.t.pool)
+        .await
+        .unwrap();
+    let removed = answer(&fx.app, "?by=radarr&what=removed").await;
+    assert_eq!(removed["history"].as_array().unwrap().len(), 6);
+    fx.t.drop_db().await;
+}

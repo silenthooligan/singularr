@@ -732,6 +732,45 @@ pub async fn of_downloads(
     .await
 }
 
+/// Which of these finished downloads a person imported from their folder: each with the title of
+/// its files, when it is one, and its own name. Most of the download (four fifths of its size) is in
+/// a library or on its way there: what is left are samples and extras.
+pub async fn from_folders(
+    pool: &PgPool,
+    downloads: &[&crate::engines::ClientDownload],
+) -> Result<Vec<(String, Option<i64>, String)>, sqlx::Error> {
+    let of: Vec<_> = downloads
+        .iter()
+        .filter_map(|d| Some((d, d.content_path.as_deref()?.trim_end_matches('/'))))
+        .filter(|(_, path)| !path.is_empty())
+        .collect();
+    if of.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<&str> = of.iter().map(|(d, _)| d.download_id.as_str()).collect();
+    let paths: Vec<&str> = of.iter().map(|(_, path)| *path).collect();
+    let sizes: Vec<i64> = of.iter().map(|(d, _)| d.size_bytes).collect();
+    let names: Vec<&str> = of.iter().map(|(d, _)| d.name.as_str()).collect();
+    sqlx::query_as(
+        "WITH held AS (
+             SELECT DISTINCT ON (d.id, f.source) d.id, d.size, d.name, i.title_id, f.size_bytes
+             FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[]) AS d(id, path, size, name)
+             JOIN native_imports i ON i.protocol = 'folder'
+             JOIN native_import_files f ON f.import_id = i.id AND f.kind = 'video'
+              AND (f.source = d.path OR starts_with(f.source, d.path || '/'))
+             WHERE i.closed_at IS NULL OR f.placed_at IS NOT NULL
+             ORDER BY d.id, f.source, i.id DESC)
+         SELECT id, CASE WHEN count(DISTINCT title_id) = 1 THEN max(title_id) END, name
+         FROM held GROUP BY id, name, size HAVING sum(size_bytes) * 5 >= size::numeric * 4",
+    )
+    .bind(&ids)
+    .bind(&paths)
+    .bind(&sizes)
+    .bind(&names)
+    .fetch_all(pool)
+    .await
+}
+
 /// The imports of a title, by kind and TMDB id, newest first: the title page's history names
 /// each with the library setup it used.
 pub async fn of_title(

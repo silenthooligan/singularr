@@ -75,8 +75,8 @@
         ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'monitored', label: 'Monitored', filter: r => r.monitored === true }] : []),
         { id: 'missing', label: 'Missing episodes', tone: 'warn', filter: r => r.episodes && (r.have || 0) < r.episodes },
         ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'wanted', label: 'Wanted', filter: r => r.monitored === true &&
-          (r.cutoffMet === false || (r.episodes > 0 && (r.have || 0) < r.episodes)) }] : []),
-        { id: 'below', label: matchMedia('(min-width: 901px)').matches ? 'Cutoff unmet' : 'Can be upgraded', filter: r => r.cutoffMet === false },
+          r.episodes > 0 && (r.have || 0) < r.episodes }] : []),
+        { id: 'below', label: 'Can be upgraded', filter: r => r.cutoffMet === false },
         { id: 'soon', label: 'Airing soon', filter: r => r.nextAir && day(r.nextAir) >= today && day(r.nextAir) <= soon, sort: { key: 'nextAir', dir: 'asc' } },
         { id: 'recent', label: 'Recently added', filter: r => r.added && r.added >= since, sort: { key: 'added', dir: 'desc' } },
         { id: 'continuing', label: 'Continuing', filter: r => r.status === 'continuing' },
@@ -109,7 +109,7 @@
 
       MQ.libraryContext(root, ws, 'show', libs, selectedLibrary);
       const host = $('#lib', root);
-      /* Bulk actions need write access to the show manager: without onClick the table draws them as controls that cannot act. */
+      /* None of these acts exists yet: only the demo draws them, and an installation's list has no checkboxes. */
       const bulk = label => ({ label, needs: 'manager', kind: 'show' });
       MQ.table(host, {
         id: '', rows, columns, views, facets, noun: 'show', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true, keepPlace: true,
@@ -141,9 +141,9 @@
         if (f) { e.preventDefault(); MQ.hash.set({ ['f.' + f.dataset.f]: f.dataset.v, page: null }); scrollTo({ top: 0 }); }
       });
       $('[data-more]', root).addEventListener('click', e => MQ.menu(e.currentTarget, [
-        { label: 'Scan library', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', 'show') },
-        { label: 'Refresh metadata', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', 'show') },
-        { label: 'Search missing', icon: 'search', disabled: true, tip: MQ.needTip('manager', 'show') },
+        { label: 'Scan library', icon: 'refresh', never: true, disabled: true, tip: MQ.needTip('manager', 'show') },
+        { label: 'Refresh metadata', icon: 'refresh', never: true, disabled: true, tip: MQ.needTip('manager', 'show') },
+        { label: 'Search missing', icon: 'search', never: true, disabled: true, tip: MQ.needTip('manager', 'show') },
         '-',
         { label: 'Calendar', icon: 'calendar', href: MQ.to('calendar', null, { kind: 'show' }) },
         { label: 'Wanted episodes', icon: 'search', href: MQ.to('activity', null, { tab: 'wanted', kind: 'show' }) },

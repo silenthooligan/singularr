@@ -86,9 +86,9 @@ MQ.libraryContext = (root, ws, kind, libs, selected) => {
     nav.innerHTML = String(html`${wanted && MQ.permits('acquire') ? link(MQ.to('activity', null, { tab: 'wanted', kind }), 'Manager wanted list') : ''}
       ${setup ? html`<a class="mq-btn mq-btn--sm" href="${current ? MQ.to('settings', null, {tab:'integrations',view:'paths',check:current.id}) : MQ.to('settings', null, {tab:'libraries'})}">${icon(current ? 'check' : 'settings', 'mq-icon--sm')}${current ? 'Check library' : 'Libraries'}</a>` : ''}`);
   }
-  const note = MQ.el(html`<p class="mq-section-note lb-wanted" hidden>Monitored titles with a known gap or a score below cutoff. ${kind === 'show' ? 'Singularr checks aired episodes using saved season data. ' : ''}Open a title to check each library before searching.</p>`);
+  const note = MQ.el(html`<p class="mq-section-note lb-wanted" hidden>Monitored titles that are out and not here yet. Files a better release could replace are under Can be upgraded.</p>`);
   host.after(note);
-  if (current) host.after(MQ.el(html`<p class="mq-section-note lb-coverage">Status and monitoring follow this library. File sizes, formats and scores can include copies from other libraries.</p>`));
+  if (current && libs.filter(l => !l.sidebarHidden).length > 1) host.after(MQ.el(html`<p class="mq-section-note lb-coverage">Status and monitoring follow this library. File sizes, formats and scores can include copies from other libraries.</p>`));
   const explain = () => {
     if (!host.isConnected) removeEventListener('mq:hash', explain);
     else note.hidden = MQ.hash.get('view') !== 'wanted';

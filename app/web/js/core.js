@@ -193,11 +193,11 @@
     pct(n) { return n == null ? '' : Math.round(n) + '%'; },
     money(n) { if (!n) return ''; return n >= 1e9 ? `$${(n / 1e9).toFixed(2)} billion` : n >= 1e6 ? `$${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1)} million` : '$' + fmtNum(n); },
     ep(season, number) { return `S${pad(season)}E${pad(number)}`; },
-    /** "en" and "eng" to "English", "US" to "United States"; anything else comes back as given. */
+    /** "en", "eng" and "english" to "English"; anything else comes back as given. */
     lang(c) {
       const odd = { und: 'Unknown', mis: 'Unknown', mul: 'Multiple languages', zxx: 'No speech' }[c];
       if (odd) return odd;
-      try { return /^[a-z]{2,3}$/.test(c || '') ? new Intl.DisplayNames(['en'], { type: 'language' }).of(c) : c || ''; } catch { return c || ''; }
+      try { return /^[a-z]{2,3}$/.test(c || '') ? new Intl.DisplayNames(['en'], { type: 'language' }).of(c) : /^[a-z]{4,}$/.test(c || '') ? fmt.cap(c) : c || ''; } catch { return c || ''; }
     },
     /** A list of language codes in words, each once: "English, Spanish". Past `max` names it is a count: "5 languages". */
     langs(list, max = 3) {
@@ -483,7 +483,7 @@
     available: ['Available', 'ok'], partial: ['Partial', 'ok', 1], requested: ['Requested', 'warn'], pending: ['Pending', 'warn'],
     approved: ['Approved', 'info'], searching: ['Searching', 'info'], downloading: ['Downloading', 'info'], importing: ['Importing', 'info'],
     processing: ['Processing', 'proc'], seeding: ['Seeding', 'mute'], completed: ['Completed', 'mute'], missing: ['Missing', 'mute', 1], unaired: ['Not aired', 'mute'],
-    attention: ['Needs attention', 'bad'], stuck: ['Stuck', 'bad'], failed: ['Failed', 'bad'], declined: ['Declined', 'mute'],
+    attention: ['Needs attention', 'bad'], stuck: ['Stuck', 'bad'], failed: ['Failed', 'bad'], declined: ['Declined', 'mute'], withdrawn: ['Withdrawn', 'mute'],
     unassigned: ['Unassigned', 'warn'], grabbed: ['Grabbed', 'info'], queued: ['Queued', 'info'], monitored: ['Monitored', 'info'], unmonitored: ['Unmonitored', 'mute', 1],
     ok: ['Healthy', 'ok'], warn: ['Degraded', 'warn'], down: ['Offline', 'bad'], continuing: ['Continuing', 'ok'], ended: ['Ended', 'mute'], upcoming: ['Upcoming', 'info'],
     /* A role Singularr fills itself: a dot of its own, never the dot of something switched off. */
@@ -857,6 +857,9 @@
   /** A menu under a button. items: [{label, icon, hint, href, tone, disabled, onClick}] | '-' | {heading}; or markup. Returns {el, close}. */
   MQ.menu = (anchor, items, opts = {}) => {
     if (anchor._menu) { anchor._menu(); return null; }
+    /* On an installation an item that can never act (never) is left out, and a line never stands beside nothing. */
+    if (Array.isArray(items) && MQ.live) items = items.filter(it => !it?.never)
+      .filter((it, i, all) => it !== '-' || (i > 0 && i < all.length - 1 && all[i - 1] !== '-'));
     const body = Array.isArray(items) ? items.map((it, i) => it === '-' ? html`<div class="mq-menu-sep"></div>` : it.heading ? html`<div class="mq-menu-label">${it.heading}</div>`
       : html`<${raw(it.href ? 'a' : 'button')} class="mq-menu-item" ${raw(it.href ? `href="${esc(it.href)}"` : 'type="button"')} data-i="${i}"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}${raw(it.disabled ? ' aria-disabled="true"' : '')}${raw(it.tip ? ` data-tip="${esc(it.tip)}"` : '')}>${it.icon ? icon(it.icon) : ''}<span>${it.label}</span>${it.hint != null ? html`<small>${it.hint}</small>` : ''}${it.checked ? icon('check') : ''}</${raw(it.href ? 'a' : 'button')}>`) : items;
     const el = MQ.el(html`<div class="mq-menu${opts.wide ? ' mq-menu--wide' : ''}" role="menu">${body}</div>`);
@@ -1236,7 +1239,7 @@
     const labels = desktop && MQ.live ? MQ.libraryLabels(libraries, id =>
       (ws.integrations || []).find(i => i.id === id)?.name || id) : new Map();
     const mediaViews = [sub('Monitored', { view: 'monitored' }), sub('Missing', { view: 'missing' }),
-      sub('Wanted', { view: 'wanted' }), sub('Cutoff unmet', { view: 'below' })];
+      sub('Wanted', { view: 'wanted' }), sub('Can be upgraded', { view: 'below' })];
     const kinds = [sub('Movies', { kind: 'movie' }), sub('Shows', { kind: 'show' })];
     const views = kind => {
       if (!desktop) return [];
@@ -1269,24 +1272,24 @@
       ...(desktop && MQ.live && MQ.caller?.kind === 'owner' && !(ws.libraries || []).length && MQ.folderRoutes()
         ? [{ id:'add-library', label:'Add library', icon:'plus', page:'settings', hash:{tab:'libraries', add:'library'} }] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.permits('library') ? [{ id:'subtitles', label:'Subtitles', icon:'subtitles', page:'library', query:{workspace:'subtitles',library:MQ.param('workspace')==='subtitles'?MQ.param('library'):null},
-        children:[sub('Inventory'),...(MQ.caller?.kind==='owner'?[sub('Automatic search',{tab:'search'})]:[]),sub('Preferences',{tab:'preferences'}),sub('File details',{tab:'preview'})] }] : []),
+        children:[sub('Inventory'),...(MQ.caller?.kind==='owner'?[sub('Automatic search',{tab:'search'})]:[]),sub('File details',{tab:'preview'})] }] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'lists', label:'Import lists', icon:'layers', page:'library', query:{workspace:'lists',library:MQ.param('workspace')==='lists'?MQ.param('library'):null} }] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'cleanup', label:'Cleanup', icon:'trash', page:'library', query:{workspace:'cleanup',library:MQ.param('workspace')==='cleanup'?MQ.param('library'):null} }] : []),
       ...(desktop ? [{ id: 'history', label: 'History', icon: 'clock', page: 'activity', hash: { tab: 'history' } }, ...watching] : []),
       { group: desktop ? 'Acquire' : 'Manage' },
       { id: 'requests', label: 'Requests', libraryName: 'Requests', owner: desktop && MQ.live ? MQ.requestsOwner(ws) : '', icon: 'requests', page: 'requests', count: c.requestsPending, children: desktop && MQ.live && MQ.caller?.kind === 'owner' ? [
         sub('Overview', { tab: 'overview' }), sub('Pending approval', { view: 'waiting' }), sub('All requests'),
-        sub('Needs attention', { view: 'attention' }), sub('Issues', { tab: 'issues' }), ...kinds, sub('People', { tab: 'members' }),
+        sub('Needs attention', { view: 'attention' }), sub('Issues', { tab: 'issues' }), sub('People', { tab: 'members' }),
         sub('Policies', { tab: 'policies' }), sub('Request site', { tab: 'portal' }),
         ...(ws?.integrations?.some(i => i.type === 'seerr') ? [sub('From Seerr', { tab: 'migration' })] : []),
-      ] : [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' })] },
+      ] : [...(desktop ? [sub('Needs attention', { view: 'attention' })] : kinds), sub('People', { tab: 'people' })] },
       ...(acquisition ? [
         {id:'indexers', label:'Indexers', icon:'search', page:'settings', hash:{tab:'indexers'},
           children: MQ.permits('library') ? libraries.filter(l => ['movie','show'].includes(l.kind))
             .map(l => sub(labels.get(l.id)?.label || l.name, {tab:'indexers',library:l.id})) : []},
         {id:'clients', label:'Download clients', icon:'download', page:'settings', hash:{tab:'integrations', role:'downloads'}},
       ] : []),
-      { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
+      { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? activity : kinds },
       ...(desktop ? [{ group: 'Automate' }] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.caller?.kind==='owner' ? [{ id:'automations', label:'Automations', icon:'bolt', page:'library', query:{workspace:'automations'} }] : []),
       ...((desktop && (!MQ.live || MQ.permits('processing'))) || (ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
@@ -2201,9 +2204,38 @@
   /** The standard page header. opts: title, meta, sub, crumbs [{label, href}], actions (markup). */
   MQ.head = opts => html`${opts.crumbs ? html`<nav class="mq-crumbs" aria-label="Breadcrumb">${MQ.join(opts.crumbs.map(c => c.href ? html`<a href="${c.href}">${c.label}</a>` : html`<span>${c.label}</span>`), icon('right'))}</nav>` : ''}
     <header class="mq-head"><h1>${opts.title}${opts.meta != null ? html`<span class="mq-head-meta">${opts.meta}</span>` : ''}</h1>${opts.actions ? html`<div class="mq-head-actions">${opts.actions}</div>` : ''}${opts.sub ? html`<p class="mq-head-sub">${opts.sub}</p>` : ''}</header>`;
-  /** A control that cannot act: a disabled button whose tooltip says what it needs (MQ.needTip). o: needs, kind and
-      action (what it needs), icon, primary, ghost, sm, danger, iconOnly (the label names the button and is not drawn). */
-  MQ.act = (label, o = {}) => html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.ghost ? ' mq-btn--ghost' : ''}${o.sm ? ' mq-btn--sm' : ''}${o.danger ? ' mq-btn--danger' : ''}${o.iconOnly ? ' mq-btn--icon' : ''}"${MQ.off(o.needs, o.kind, o.action)}${raw(o.iconOnly ? ` aria-label="${esc(label)}"` : '')}>${o.icon ? icon(o.icon, o.sm ? 'mq-icon--sm' : '') : ''}${o.iconOnly ? '' : label}</button>`;
+  /** The address of a service's own screen, where a browser can open it: a name without a dot (http://radarr:7878)
+      is known to the server alone, and Tdarr's address is that of its API. */
+  MQ.opens = i => {
+    if (!i || i.configured === false || !['radarr', 'sonarr', 'seerr', 'bazarr', 'maintainerr', 'cleanuparr', 'tautulli', 'prowlarr', 'jackett', 'jellyfin', 'emby',
+      'qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'].includes(i.type)) return '';
+    let at;
+    try { at = new URL(i.address); } catch { return ''; }
+    if (!/^https?:$/.test(at.protocol) || !/[.:]/.test(at.hostname) || /^127\.|\.internal$/.test(at.hostname)) return '';
+    at.username = at.password = at.search = at.hash = '';
+    return at.href;
+  };
+  /** The way to a service of a type, as a button, for what is decided there. It leads to the service's place in
+      Settings, and straight to its own screen once its address has been read: the workspace does not carry it. */
+  const openAt = new Map();
+  const readOpens = async id => {
+    openAt.set(id, '');
+    const to = MQ.opens(await MQ.api('/integrations/' + encodeURIComponent(id)));
+    if (!to) return;
+    openAt.set(id, to);
+    for (const a of $$('[data-opens]')) if (a.dataset.opens === id) Object.assign(a, { href: to, target: '_blank', rel: 'noopener noreferrer' });
+  };
+  MQ.openIn = (label, type, o = {}) => {
+    const i = (MQ.workspace?.integrations || []).find(x => x.type === type && x.configured !== false);
+    if (!i || MQ.caller?.kind !== 'owner') return '';
+    if (!openAt.has(i.id)) readOpens(i.id);
+    const to = openAt.get(i.id);
+    return html`<a class="mq-btn${o.sm ? ' mq-btn--sm' : ''}" data-opens="${i.id}" href="${to || MQ.to('settings', null, { tab: 'integrations', open: i.id })}"${raw(to ? ' target="_blank" rel="noopener noreferrer"' : '')}>${label} ${i.name}${icon('external', 'mq-icon--sm')}</a>`;
+  };
+  /** A control that cannot act: a disabled button whose tooltip says what it needs (MQ.needTip). On an installation it
+      is drawn only for an act that exists and is not allowed now (gated); one that can never act is left out there, and
+      only the demo shows it. o: needs, kind and action (what it needs), icon, primary, ghost, sm, danger, iconOnly (the label names the button and is not drawn). */
+  MQ.act = (label, o = {}) => MQ.live && !o.gated ? '' : html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.ghost ? ' mq-btn--ghost' : ''}${o.sm ? ' mq-btn--sm' : ''}${o.danger ? ' mq-btn--danger' : ''}${o.iconOnly ? ' mq-btn--icon' : ''}"${MQ.off(o.needs, o.kind, o.action)}${raw(o.iconOnly ? ` aria-label="${esc(label)}"` : '')}>${o.icon ? icon(o.icon, o.sm ? 'mq-icon--sm' : '') : ''}${o.iconOnly ? '' : label}</button>`;
   /** Whether a control may act now: a server is behind the page and the action of the integration it needs has write
       access (needs, kind and action as for MQ.needTip). Without an action: any action of it. */
   /* The read model shows the current caller's grants. The server checks every send again.
@@ -2238,7 +2270,7 @@
       MQ.act, and data: the attribute markup the page's click handler finds it by ('data-search'). */
   MQ.actBtn = (label, o = {}) => (MQ.mayAct(o.needs, o.kind, o.action)
     ? html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.ghost ? ' mq-btn--ghost' : ''}${o.sm ? ' mq-btn--sm' : ''}${o.danger ? ' mq-btn--danger' : ''}"${raw(o.data ? ' ' + o.data : '')}>${o.icon ? icon(o.icon, o.sm ? 'mq-icon--sm' : '') : ''}${label}</button>`
-    : MQ.act(label, o));
+    : MQ.act(label, { ...o, gated: true }));
   /** Ask before an act: the title is the act as a question, one line of consequence, Cancel and the verb. Resolves true
       when the verb is pressed. */
   MQ.ask = (title, line, verb, o = {}) => new Promise(done => {

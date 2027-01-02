@@ -3078,5 +3078,21 @@ async fn request_targets_refuse_ambiguous_or_outdated_libraries_without_monitori
     assert!(monitoring::rows(pool, 603).await.is_empty());
     assert!(bodies(pool, "monitoring_changed").await.is_empty());
     assert_eq!(portal.both(&fx.app, &token, id).await, "requested");
+    // A library without a folder cannot take a file, so beside one that can it is no second choice.
+    sqlx::query(
+        r#"UPDATE defined_libraries SET revision=revision+1, definition=definition
+            || '{"destinations":[{"root":"/library/movies","relative":"Films"}]}' WHERE id='films'"#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(native_requests::approve_automatic(&fx.st).await.unwrap(), 1);
+    let library: String =
+        sqlx::query_scalar("SELECT target_library FROM request_intents WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(library, "films");
     portal.close(fx.t).await;
 }

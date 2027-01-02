@@ -520,13 +520,13 @@ pub async fn counts(pool: &PgPool) -> Result<StoredCounts, sqlx::Error> {
         "SELECT count(*) AS total,
                 count(*) FILTER (WHERE state = 'staged') AS staged,
                 count(*) FILTER (WHERE state = 'verifying') AS verifying,
-                count(*) FILTER (WHERE state = 'imported') AS imported,
+                count(*) FILTER (WHERE state IN ('imported', 'placed')) AS imported,
                 count(*) FILTER (WHERE state = 'failed') AS failed,
                 count(*) FILTER (WHERE state = 'refused') AS refused,
                 count(*) FILTER (WHERE state = 'pruned') AS pruned,
                 count(*) FILTER (WHERE state = 'superseded') AS superseded,
-                COALESCE(sum(source_size - result_size) FILTER (WHERE state = 'imported'),
-                         0)::bigint AS saved_bytes,
+                COALESCE(sum(source_size - COALESCE(result_size, CASE WHEN controller THEN output_size END))
+                         FILTER (WHERE state IN ('imported', 'placed')), 0)::bigint AS saved_bytes,
                 min(created_at) AS since
          FROM processing_runs",
     )
@@ -547,19 +547,21 @@ pub async fn flow_stats(
     sqlx::query_as::<_, FlowStat>(
         "SELECT r.integration, COALESCE(g.flow, r.flow) AS flow,
                 count(*) AS runs,
-                count(*) FILTER (WHERE r.state = 'imported') AS imported,
+                count(*) FILTER (WHERE r.state IN ('imported', 'placed')) AS imported,
                 max(r.created_at) AS last_run,
-                (sum(r.source_size) FILTER (WHERE r.state = 'imported'
-                     AND r.source_size IS NOT NULL AND r.result_size IS NOT NULL))::bigint
+                (sum(r.source_size) FILTER (WHERE r.state IN ('imported', 'placed')
+                     AND r.source_size IS NOT NULL AND s.result IS NOT NULL))::bigint
                     AS source_bytes,
-                (sum(r.result_size) FILTER (WHERE r.state = 'imported'
-                     AND r.source_size IS NOT NULL AND r.result_size IS NOT NULL))::bigint
+                (sum(s.result) FILTER (WHERE r.state IN ('imported', 'placed')
+                     AND r.source_size IS NOT NULL AND s.result IS NOT NULL))::bigint
                     AS result_bytes,
                 percentile_cont(0.5) WITHIN GROUP (
                     ORDER BY EXTRACT(EPOCH FROM (r.finished_at - r.created_at))::double precision
-                ) FILTER (WHERE r.state = 'imported' AND r.finished_at IS NOT NULL)
+                ) FILTER (WHERE r.state IN ('imported', 'placed') AND r.finished_at IS NOT NULL)
                     AS median_seconds
          FROM processing_runs r
+         CROSS JOIN LATERAL (SELECT COALESCE(r.result_size,
+                    CASE WHEN r.controller THEN r.output_size END) AS result) s
          LEFT JOIN unnest($1::text[], $2::text[], $3::text[]) AS g(integration, mode, flow)
                 ON g.integration = r.integration AND g.mode = r.flow
          GROUP BY r.integration, COALESCE(g.flow, r.flow)

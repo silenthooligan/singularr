@@ -35,6 +35,21 @@ class QuietServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
+WEB = Path(__file__).resolve().parents[1] / "web"
+
+
+def give_an_act(page):
+    """Rows of a live library can be picked only when something can be done with them, which Movies and Shows do not
+    offer yet. This gives the two pages one act that works, so a check can still pick rows. Call it before the page opens."""
+    def with_act(route):
+        name = route.request.url.split("?")[0].rsplit("/", 1)[1]
+        code = (WEB / "js/pages" / name).read_text(encoding="utf-8")
+        assert code.count("        bulk: [\n") == 1, name
+        route.fulfill(content_type="text/javascript",
+                      body=code.replace("        bulk: [\n", "        bulk: [{ label: 'Check', onIds: () => {} },\n"))
+    page.route(re.compile(r"/js/pages/(movies|shows)\.js"), with_act)
+
+
 def check_rehearsal(page):
     """No calls to either manager, no saving a hypothetical plan."""
     result = page.evaluate("""() => {

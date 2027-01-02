@@ -34,7 +34,7 @@ Open **Settings → Libraries**. The **Managed by** column and the label below e
 
 ## Status
 
-**0.4.5 is a beta.** Start with [one familiar title](docs/configuration.md#check-one-title-on-desktop). Check its folder, profile, download route and playback before switching another library. Keep a [tested backup](docs/backup.md) and leave existing managers available until you have checked recovery. See the [changelog](CHANGELOG.md) for upgrade notes and the [roadmap](docs/roadmap.md) for coverage.
+**0.4.6 is a beta.** Start with [one familiar title](docs/configuration.md#check-one-title-on-desktop). Check its folder, profile, download route and playback before switching another library. Keep a [tested backup](docs/backup.md) and leave existing managers available until you have checked recovery. See the [changelog](CHANGELOG.md) for upgrade notes and the [roadmap](docs/roadmap.md) for coverage.
 
 ## Contributing
 
@@ -69,7 +69,8 @@ episodes and their availability. Your request history shows the exact episode yo
 - **Search** uses direct indexers or a supported manager. Inspect a release before sending it to the selected external client, or let a library search for what is missing by itself.
 - **Files:** import from a download client or any folder, by copy, hard link, symbolic link or move. Rename, move or delete a title's files. **Replaced files** lists every original and brings it back. **History** shows what came in, changed and left.
 - **Subtitles** come with a download, from OpenSubtitles.com, or from a Whisper or AI service of your own. They are timed to the sound of the video. [Subtitles](docs/native-subtitles.md)
-- **Services to connect:** OpenSubtitles.com, Whisper and AI are connected on the page, tried before they are saved. What each outside service adds, and what works without it, is in the [guide](docs/connected-services.md).
+- **Who does what** lists every job, who does it here, Singularr or a service you connected, and where to change that. A guide takes a job over from Radarr, Sonarr, Seerr, Bazarr, Maintainerr, Cleanuparr or Tautulli, with a way back. Each of them can also stay.
+- **Services to connect:** download clients, indexer managers, media servers, Tdarr, TMDB, TVDB, OpenSubtitles.com, Whisper and AI are connected on the page, tried before they are saved. Singularr can look for the ones that already run. What each outside service adds, and what works without it, is in the [guide](docs/connected-services.md).
 - **Cleanup** removes movies and seasons by rules you set. Each title is listed days before it goes and can be kept or restored. Stuck, failed and finished torrents have rules of their own.
 - **Quality profiles** explain accepted qualities, format scores, ranked lists and upgrade limits. Try two names or compare a candidate to a library file. The [scoring guide](docs/profiles.md) walks through an example.
 - **Guides:** the whole [TRaSH Guides](https://github.com/TRaSH-Guides/Guides) catalog for Radarr
@@ -127,13 +128,13 @@ release's tag. Either command below checks an image before it runs: the first ne
 later, the second the GitHub CLI.
 
 ```bash
-cosign verify ghcr.io/silenthooligan/singularr:0.4.5 \
-  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.4.5 \
+cosign verify ghcr.io/silenthooligan/singularr:0.4.6 \
+  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.4.6 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.4.5 \
+gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.4.6 \
   --repo silenthooligan/singularr \
   --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml \
-  --source-ref refs/tags/v0.4.5
+  --source-ref refs/tags/v0.4.6
 ```
 
 For another release, change the version in the image, in the identity (`@refs/tags/v<version>`) and

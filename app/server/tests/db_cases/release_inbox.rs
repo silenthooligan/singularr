@@ -220,7 +220,7 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
         endpoint: upstream.clone(),
     };
     assert!(restarted.get(&next).await.is_err());
-    use singularr_sdk::indexers::{IndexerQuery, IndexerSource};
+    use singularr_sdk::indexers::{IndexerQuery, IndexerSource, SearchBy};
     // Cold caches on both feeds. The account must fund one full lookup
     // even when the second inventory is fetched before any title lookup.
     let counter = Arc::new(Protocol(AtomicUsize::new(0)));
@@ -252,6 +252,8 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
         tvdb: None,
         imdb: None,
         movie: true,
+        by: SearchBy::Words,
+        offset: 0,
         limit: 25,
     };
     chosen.search(&query).await.unwrap();

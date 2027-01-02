@@ -542,9 +542,9 @@ pub async fn list_scoped(
     page: Option<u32>,
     per_page: Option<u32>,
 ) -> AppResult<Page<RequestIntent>> {
-    if scope.is_some_and(|word| !matches!(word, "episode" | "native")) {
+    if scope.is_some_and(|word| !matches!(word, "episode" | "native" | "waiting")) {
         return Err(AppError::bad_request(
-            "Use episode or native for the intent scope.",
+            "Use episode, native or waiting for the intent scope.",
         ));
     }
     let state = state.map(str::trim).filter(|s| !s.is_empty());

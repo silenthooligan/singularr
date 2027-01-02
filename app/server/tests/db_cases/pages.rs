@@ -630,6 +630,50 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
     assert_eq!(playing[1]["title"]["title"], "Breaking Bad");
     assert!(!home["added"]["movies"].as_array().unwrap().is_empty());
     assert!(!home["added"]["episodes"].as_array().unwrap().is_empty());
+    let tile = |home: &serde_json::Value| {
+        let tiles = home["stats"].as_array().unwrap();
+        let of = tiles.iter().find(|s| s["id"] == "wanted").unwrap();
+        (
+            of["value"].as_i64(),
+            of["detail"].as_str().unwrap().to_string(),
+        )
+    };
+    assert_eq!(
+        tile(&home),
+        (Some(8), "7 missing, 1 can be upgraded".to_string())
+    );
+
+    // A library of Singularr's that searches looks for the movie itself: the connected manager's
+    // list has it no second time. While the search is off, the manager alone looks for it.
+    sqlx::raw_sql(
+        r#"INSERT INTO defined_libraries(id,creation_key,definition) VALUES('films','films',
+             '{"kind":"movie","choices":{"mode":"native","profile":"movies-hd","displayName":"Films",
+               "visible":true},"destinations":[]}');
+           INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
+             VALUES('films','movie',673,true,'owner');
+           INSERT INTO native_search_schedules(library_id,mode,live_source,daily_limit,repeat_hours,
+             changed_by) VALUES('films','off','none',1,72,'owner');"#,
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let upgrades = |activity: &serde_json::Value| {
+        let rows = activity["wanted"].as_array().unwrap();
+        (rows.len(), rows.iter().any(|w| w["why"] == "upgrade"))
+    };
+    let all = get(&app, "/api/v1/activity/wanted").await;
+    assert_eq!(upgrades(&all), (3, true));
+    sqlx::query("UPDATE native_search_schedules SET mode='trial' WHERE library_id='films'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let all = get(&app, "/api/v1/activity/wanted").await;
+    assert_eq!(upgrades(&all), (2, false), "{}", all["wanted"]);
+    let fresh = routes::router(state_on(&t.pool, journal.clone(), &env, recorded.clone()));
+    let home = get(&fresh, "/api/v1/home").await;
+    assert_eq!(tile(&home), (Some(7), "7 missing".to_string()));
+    let ws = get(&fresh, "/api/v1/workspace").await;
+    assert_eq!(ws["counts"]["wanted"], 7);
 
     // Nothing but GET reached a manager or the server; the one POST is the qBittorrent sign-in.
     for (method, url) in recorded.seen.lock().unwrap().iter() {

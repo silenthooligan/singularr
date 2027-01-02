@@ -362,6 +362,19 @@ pub async fn hold_through_plex(
     .map(|_| ())
 }
 
+/// The same for the titles a library Singularr reads itself gives up, through every Plex server
+/// that lists a section here.
+pub async fn hand_to_plex(conn: &mut PgConnection, titles: &[i64]) -> Result<(), sqlx::Error> {
+    let servers: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT p.server FROM title_server p
+         JOIN libraries l ON l.id = p.library_id AND l.integration = p.server
+         WHERE p.server_kind = 'plex'",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    hold_through_plex(conn, &servers, titles).await
+}
+
 /// Whether a manager still links the title.
 pub async fn linked(conn: &mut PgConnection, title_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM title_engines WHERE title_id = $1)")

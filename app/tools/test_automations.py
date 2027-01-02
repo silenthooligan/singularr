@@ -106,6 +106,8 @@ def overview(browser, base, width, name):
     expect(films.nth(3)).to_contain_text("Prowlarr does not answer")
     expect(films.nth(3)).to_contain_text("4 chosen")
     expect(films.nth(4)).to_contain_text("Off")
+    # With better files off nothing is compared, so there is no number to show.
+    expect(films.nth(4)).not_to_contain_text("below target")
     expect(line("Import lists", "Movies")).to_contain_text("1 list · 27 waiting · 2 of 5 in 24 h")
     expect(line("Subtitles", "Movies")).to_contain_text("Downloads, makes subtitles")
     expect(line("Processing rules", "Through the shelves")).to_contain_text("2 of 3 open · 7 started · 1 failed")

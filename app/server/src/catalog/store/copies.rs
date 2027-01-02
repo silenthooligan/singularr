@@ -407,7 +407,7 @@ pub async fn sim_rows(pool: &PgPool) -> Result<Vec<SimRow>, sqlx::Error> {
         "SELECT c.id, c.title_id, t.title, c.library_id, c.lane, c.release_name, c.relative_path,
                 c.size_bytes, c.held, c.indexer_flags, c.media_info, c.languages,
                 t.original_language, COALESCE(te.tags, title_tags_of(c.title_id)) AS tags
-         FROM copies c
+         FROM copies c JOIN counted_copies k ON k.id = c.id
          JOIN titles t ON t.id = c.title_id
          LEFT JOIN title_engines te
                 ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
@@ -588,7 +588,17 @@ pub async fn lock_rule_copy(
     .await
 }
 
-/// Yield copies in catalog order from a single PostgreSQL snapshot.
+/// Which rows of a title's files a page shows: each file once, as the library or the manager that
+/// decides for the title lists it.
+pub async fn shown_copies(pool: &PgPool, title_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM counted_copies WHERE title_id = $1")
+        .bind(title_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// Yield copies in catalog order from a single PostgreSQL snapshot. Without named copies each file
+/// comes once.
 pub fn rule_file_rows<'p>(
     pool: &'p PgPool,
     copies: Option<&[i64]>,
@@ -605,7 +615,9 @@ pub fn rule_file_rows<'p>(
             FROM titles t JOIN (
                 SELECT DISTINCT title_id FROM (
                     SELECT title_id FROM copies
-                    WHERE $5 AND ($1::bigint[] IS NULL OR id = ANY($1)) AND id > $2 AND id <= $3
+                    WHERE $5 AND CASE WHEN $1::bigint[] IS NULL
+                                      THEN id IN (SELECT id FROM counted_copies) ELSE id = ANY($1) END
+                      AND id > $2 AND id <= $3
                     ORDER BY id LIMIT $4
                 ) page
             ) wanted ON wanted.title_id=t.id
@@ -622,7 +634,9 @@ pub fn rule_file_rows<'p>(
          LEFT JOIN LATERAL ({own}) own ON true
          LEFT JOIN title_engines te
                 ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
-         WHERE ($1::bigint[] IS NULL OR c.id = ANY($1)) AND c.id > $2 AND c.id <= $3
+         WHERE CASE WHEN $1::bigint[] IS NULL
+                    THEN c.id IN (SELECT id FROM counted_copies) ELSE c.id = ANY($1) END
+           AND c.id > $2 AND c.id <= $3
          ORDER BY c.id LIMIT $4",
         demand = recent_demand!(),
         own = own_file(),

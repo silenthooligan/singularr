@@ -11,7 +11,9 @@
   function mappedName(value) {
     const [id, ...name] = value.split(':');
     const manager = managers().find(m => equal(m.id, id));
-    return wide() ? [manager?.name, id, name.join(':')].filter(Boolean).join(' · ') : name.join(':') || value;
+    /* The service by its name. Its ID only where two services share a name, or it is gone. */
+    const alone = manager?.name && managers().filter(m => m.name === manager.name).length === 1;
+    return wide() ? [manager?.name, alone ? '' : id, name.join(':')].filter(Boolean).join(' · ') : name.join(':') || value;
   }
 
   const STANCES = ['prefer', 'allow', 'avoid', 'block'];
@@ -185,6 +187,8 @@
   }
 
   /* ============================================================ the cards */
+  const keepers = () => [...new Map((MQ.workspace?.integrations || []).filter(i => ['radarr', 'sonarr'].includes(i.type) && i.configured !== false).map(i => [i.type, i.type === 'radarr' ? 'Radarr' : 'Sonarr'])).values()];
+  const keeps = () => keepers().join(' and ') + (keepers().length > 1 ? ' keep their' : ' keeps its');
   function cards(view, ctx) {
     const all = ctx.profiles.profiles || [];
     const card = p => html`<article class="mq-panel rl-card" tabindex="0" role="button" data-open="${p.id}" aria-label="${p.name}">
@@ -192,7 +196,7 @@
       <div class="mq-panel-body"><p class="rl-summary">${p.summary || ''}</p>
       ${wide() ? html`<div class="rl-use">${MQ.plural(p.more?.rules?.filter(x=>x.stance !== 'allow').length || 0,'weighted format')} · ${p.lists?.ranked?.filter(x=>x.stance !== 'allow').length || 0} ranked lists</div>
         ${assignments(p,ctx).length ? html`<span>Used by ${assignments(p,ctx).map(l=>l.name).join(', ')}</span>` : ''}
-        <b class="mq-link">Review rules and test releases ${icon('right','mq-icon--sm')}</b>` : ''}
+        <b class="mq-link rl-card-go">Review rules and test releases ${icon('right','mq-icon--sm')}</b>` : ''}
       ${(p.managerProfiles || []).length ? html`<div class="rl-managers">${p.managerProfiles.map(m => html`<span class="mq-tag mono">${mappedName(m)}</span>`)}</div>` : ''}</div></article>`;
     const block = kind => {
       const ps = all.filter(p => (p.target?.kind || 'movie') === kind);
@@ -201,7 +205,7 @@
     view.innerHTML = String(html`<div class="rl-toolbar">${matchMedia('(min-width: 901px)').matches ? html`<a class="mq-btn" href="#tab=scoring">Try a score comparison ${icon('right', 'mq-icon--sm')}</a>` : ''}<span class="mq-spacer"></span>${ctx.editable ? html`<a class="mq-btn" href="#tab=guides&amp;kind=quality_profile">Add from TRaSH Guides</a>` : ''}${ctx.editable
       ? html`<button type="button" class="mq-btn mq-btn--primary" data-new>${icon('plus', 'mq-icon--sm')}New profile</button>`
       : off('New profile', needs(ctx), { icon: 'plus', primary: true })}</div>
-      ${(MQ.workspace?.integrations || []).some(i => ['radarr', 'sonarr'].includes(i.type) && i.configured !== false) ? html`<p class="mq-section-note" data-profile-owner>Saved in Singularr for release scoring. A manager profile mapping matches by name. Edit the original quality and cutoff in the manager under Settings → Profiles. <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations' })}">Check manager access</a></p>` : ''}
+      ${(MQ.workspace?.integrations || []).some(i => ['radarr', 'sonarr'].includes(i.type) && i.configured !== false) ? html`<p class="mq-section-note" data-profile-owner>These profiles decide for the libraries Singularr manages. ${keeps()} own profiles for the libraries you leave to ${keepers().length > 1 ? 'them' : 'it'}. <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', view: 'paths' })}">Who does what</a></p>` : ''}
       ${wide() ? introduction() : ''}
       ${all.length ? html`${block('movie')}${block('show')}` : MQ.empty('No quality profiles', '', 'rules')}`);
     view.onclick = e => {

@@ -1404,6 +1404,9 @@ pub struct HttpProfile {
     /// For reads alone.
     pub retry: Retry,
     pub breaker: Breaker,
+    /// Most addresses it asks give no answer, and that is no fault: a call without one is logged
+    /// for debugging alone.
+    pub silence_expected: bool,
 }
 
 /// So many calls per period.
@@ -1451,6 +1454,7 @@ impl HttpProfile {
             failures: 5,
             open_for: Duration::from_secs(60),
         },
+        silence_expected: false,
     };
 }
 

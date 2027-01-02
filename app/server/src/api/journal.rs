@@ -1453,10 +1453,16 @@ pub fn summary(e: &Event, names: &Names) -> String {
             let copies = int(&b["catalog"], "copies").unwrap_or(0);
             let titles = int(&b["catalog"], "titles").unwrap_or(0);
             let set_aside = int(b, "downloads_set_aside").unwrap_or(0);
+            let ended = int(b, "requests_ended").unwrap_or(0);
             if gone.is_empty() && set_aside > 0 {
                 format!(
                     "Set aside: {}",
                     units::counted(set_aside, "download", "downloads")
+                )
+            } else if gone.is_empty() && ended > 0 {
+                format!(
+                    "Seerr is no longer connected. Its history stays, {} ended",
+                    units::counted(ended, "open request", "open requests")
                 )
             } else if gone.is_empty() {
                 "Data of unlisted integrations removed".to_string()

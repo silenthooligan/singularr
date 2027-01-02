@@ -6,7 +6,7 @@ use singularr_sdk::{
     async_trait,
     error::OutboundError,
     http::{OutResponse, QueryEndpoint},
-    indexers::{IndexerQuery, IndexerSource},
+    indexers::{IndexerQuery, IndexerSource, SearchBy},
     kinds::EngineError,
 };
 use std::sync::{Arc, Mutex};
@@ -84,6 +84,8 @@ fn query(indexer: i64, movie: bool, limit: usize) -> IndexerQuery {
         tvdb: None,
         imdb: None,
         movie,
+        by: SearchBy::Words,
+        offset: 0,
         limit,
     }
 }
@@ -207,8 +209,8 @@ async fn a_search_asks_one_indexer_and_keeps_the_links_beside_the_offers() {
             results(5000)
         ]
     );
-    assert_eq!((page.offers.len(), page.omitted, page.malformed), (3, 1, 1));
-    let [hdtv, web, old] = &page.offers[..] else {
+    assert_eq!((page.offers.len(), page.omitted, page.malformed), (4, 0, 1));
+    let [hdtv, web, old, _] = &page.offers[..] else {
         panic!()
     };
     assert_eq!(hdtv.published.as_deref(), Some("2026-12-28T12:00:00Z"));

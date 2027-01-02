@@ -298,9 +298,10 @@
     const done = p.have >= p.asked;
     return MQ.progress(p.asked ? (100 * p.have) / p.asked : 0, done ? 'ok' : 'info', `${fmt.num(p.have)} of ${fmt.num(p.asked)}`);
   }
-  /* Approve and decline need write access to the request service. */
+  /* A request that waits in the connected request service is decided there: the button opens it. */
   function decide(r, sm = true) {
     if (!isWait(r)) return '';
+    if (MQ.live) return MQ.openIn('Decide in', 'seerr', { sm });
     const approve = MQ.act('Approve', { sm, icon: 'check', primary: true, needs: 'requests' });
     /* In a row the decline button is an icon. */
     const decline = sm
@@ -463,7 +464,7 @@
       ${rules.length ? html`<table class="rq-rules"><tbody>${rules.map(x => { const v = RULE[x.result] || ['ended', fmt.cap(x.result)]; return html`<tr><td>${x.label}</td><td>${MQ.stateDot(v[0], v[1])}</td><td class="muted">${x.detail || ''}</td></tr>`; })}</tbody></table>`
         : html`<p class="muted">No rules applied</p>`}
       <h4>Status</h4>
-      <div class="rq-pipe">${r.status === 'declined' ? MQ.stateDot('declined') : MQ.steps(r.status)}</div>
+      <div class="rq-pipe">${r.withdrawn ? MQ.stateDot('withdrawn') : r.status === 'declined' ? MQ.stateDot('declined') : MQ.steps(r.status)}</div>
       ${queue.length ? html`<h4>Queue</h4><div class="mq-panel"><div class="mq-list">${queue.map(q => html`<a class="mq-list-row rq-qrow" href="${activityHref}"><div><b>${q.episode ? html`<span class="mq-coord">${fmt.ep(q.episode.season, q.episode.number)}</span> <span class="muted" style="font-weight:400">${q.episode.title || ''}</span>` : q.pack ? `Season ${q.pack.season}` : q.edition || 'Movie'}</b><small class="mono">${q.release || ''}</small></div>${MQ.progress(q.progress, TONE[q.attention ? 'attention' : q.stage] || 'info')}${MQ.stateDot(q.attention ? 'attention' : q.stage)}</a>`)}</div></div>` : ''}
       <h4>Timeline</h4>${timeline(r)}`;
     const foot = html`${decide(r, false)}${!isWait(r) ? MQ.act('Edit request', { icon: 'edit', ghost: true, needs: 'requests' }) : ''}${MQ.act('Remove request', { icon: 'trash', ghost: true, needs: 'requests' })}
@@ -492,9 +493,9 @@
       { label: 'Open title', icon: kindOf(r), href: MQ.link(r.title.id) },
       r.queue?.length ? { label: 'Open in ' + MQ.downloadsLabel(), icon: 'activity', href: MQ.to('activity', null, { kind: kindOf(r), q: r.title.title }) } : null,
       '-',
-      { label: 'Edit request', icon: 'edit', disabled: true, tip: MQ.needTip('requests') },
-      ['attention', 'failed'].includes(r.status) ? { label: 'Search again', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', kindOf(r)) } : null,
-      { label: 'Remove request', icon: 'trash', tone: 'bad', disabled: true, tip: MQ.needTip('requests') },
+      { label: 'Edit request', icon: 'edit', never: true, disabled: true, tip: MQ.needTip('requests') },
+      ['attention', 'failed'].includes(r.status) ? { label: 'Search again', icon: 'refresh', never: true, disabled: true, tip: MQ.needTip('manager', kindOf(r)) } : null,
+      { label: 'Remove request', icon: 'trash', tone: 'bad', never: true, disabled: true, tip: MQ.needTip('requests') },
     ].filter(Boolean), { align: 'end' });
   }
 
@@ -826,13 +827,18 @@
   function drawPeople(view) {
     view.innerHTML = '';
     const order = [...roles.keys()];
+    /* A column nobody has a value in is left out: without Seerr's limits there is nothing to compare. */
+    const any = {
+      movies: people.some(p => quotaOf(p).movies), seasons: people.some(p => quotaOf(p).seasons),
+      auto: people.some(p => p.autoApprove != null), lastSeen: people.some(p => p.lastSeen),
+    };
     MQ.table(view, {
       id: 'pp', rows: people, noun: 'person', nouns: 'people', pageSize: 0, sort: { key: 'requests', dir: 'desc' }, api: 'GET /api/v1/people',
       searchPlaceholder: 'Filter people',
       facets: [
         { key: 'role', label: 'Role', value: p => p.role, labels: Object.fromEntries(people.map(p => [p.role, roleLabel(p.role)])), order },
         { key: 'auto', label: 'Approval', value: p => (p.autoApprove == null ? '' : p.autoApprove ? 'auto' : 'review'), labels: { auto: 'Automatic', review: 'Manual' } },
-      ],
+      ].filter(f => any[f.key] !== false),
       columns: [
         { key: 'name', label: 'Name', always: true, width: '26%', render: p => html`<a class="rq-person-cell" href="#tab=people&who=${encodeURIComponent(p.id)}">${MQ.avatar(p.name)}<span><b>${p.name}</b></span></a>` },
         { key: 'role', label: 'Role', cls: 'c-dim', m: 'sub', value: p => roleLabel(p.role), sortValue: p => (order.indexOf(p.role) + 1 || 99) },
@@ -841,7 +847,7 @@
         { key: 'seasons', label: 'Season limit', m: 'sub', value: p => quotaOf(p).seasons?.used, sortValue: p => { const q = quotaOf(p).seasons; return limitOf(q) ? q.used / limitOf(q) : -1; }, render: p => limitCell(quotaOf(p).seasons, 'Seasons'), tip: 'Used of limit' },
         { key: 'auto', label: 'Approval', m: 'side', value: p => (p.autoApprove == null ? '' : p.autoApprove ? 'Automatic' : 'Manual'), render: p => (p.autoApprove == null ? '' : p.autoApprove ? MQ.stateDot('ok', 'Automatic') : MQ.stateDot('requested', 'Manual')) },
         { key: 'lastSeen', label: 'Last seen', type: 'rel', cls: 'c-dim hide-md' },
-      ],
+      ].filter(c => any[c.key] !== false),
       onRow: p => MQ.hash.set({ who: p.id }),
       empty: { title: 'No people', icon: 'users' },
     });

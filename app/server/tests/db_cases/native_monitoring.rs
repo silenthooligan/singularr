@@ -1206,8 +1206,47 @@ async fn a_moved_title_reads_its_library_not_its_old_manager() {
             page["library"]["monitored"].as_bool(),
         )
     };
+    // Both read the same folder: Radarr holds the file, and so does the library. Radarr still
+    // remembers the size it had before it was converted.
+    sqlx::raw_sql(
+        "UPDATE libraries SET section_key = 'films', integration = 'singularr' WHERE id = 'films';
+         INSERT INTO libraries (id, name, kind, integration, section_key)
+           VALUES ('films', 'Films', 'movie', 'singularr', 'films') ON CONFLICT (id) DO NOTHING;
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, release_name, name_source, parsed, held, size_bytes,
+                             edition_key, edition_label)
+           SELECT t.id, x.library, x.engine, 7, 9, 'Fixture.Film.1999.1080p.mkv',
+                  'Fixture.Film.1999.1080p', 'file', '{}', '{}', x.size, 'theatrical', 'Theatrical'
+             FROM titles t, (VALUES ('managed', 'radarr', 900), ('films', 'singularr', 400))
+                  AS x(library, engine, size) WHERE t.tmdb_id = 603;
+         INSERT INTO title_editions (title_id, key, label, wanted, is_default, rank)
+           SELECT id, 'theatrical', 'Theatrical', true, true, 0 FROM titles WHERE tmdb_id = 603;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let files = |page: &Value| -> Vec<(String, i64)> {
+        let editions = page["library"]["editions"].as_array().unwrap().iter();
+        editions
+            .flat_map(|e| e["files"].as_array().unwrap())
+            .map(|f| {
+                (
+                    f["manager"].as_str().unwrap().into(),
+                    f["size"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let counted = async || -> Vec<(String, i64)> {
+        sqlx::query_as("SELECT engine, size_bytes FROM counted_copies ORDER BY engine")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    };
+    let (theirs, ours) = (("radarr".to_string(), 900), ("singularr".to_string(), 400));
     let held = get_ok(&fx.app, "/api/v1/metadata/titles/movie/603").await;
     assert_eq!(facts(&held), (None, Some(false)), "{held}");
+    assert_eq!(counted().await, [theirs.clone(), ours.clone()]);
     // Another manager's move, or a move to another kind, changes nothing for this title.
     sqlx::raw_sql(
         "INSERT INTO monitoring_transfers (target, manager, kind, titles, before_rows, after_rows)
@@ -1233,6 +1272,9 @@ async fn a_moved_title_reads_its_library_not_its_old_manager() {
         (Some("films".to_string()), Some(true)),
         "{moved}"
     );
+    // One file on the disk is one file on the page and in every total: the library's own.
+    assert_eq!(files(&moved), std::slice::from_ref(&ours), "{moved}");
+    assert_eq!(counted().await, [ours]);
     // The manager's record is only read.
     let engine: bool =
         sqlx::query_scalar("SELECT monitored FROM title_engines WHERE engine = 'radarr'")
@@ -1247,8 +1289,14 @@ async fn a_moved_title_reads_its_library_not_its_old_manager() {
     .execute(pool)
     .await
     .unwrap();
+    sqlx::query("UPDATE copies SET size_bytes = 900")
+        .execute(pool)
+        .await
+        .unwrap();
     let back = get_ok(&fx.app, "/api/v1/metadata/titles/movie/603").await;
     assert_eq!(facts(&back), (None, Some(false)), "{back}");
+    assert_eq!(files(&back), std::slice::from_ref(&theirs), "{back}");
+    assert_eq!(counted().await, [theirs]);
     fx.t.drop_db().await;
 }
 
@@ -1824,6 +1872,33 @@ async fn movie_backlog_keeps_libraries_separate_through_arrival_gaps_and_restart
         .0,
         StatusCode::BAD_REQUEST
     );
+    // Without a name the library with the most monitored titles opens, not the first by name.
+    for (kind, route, library) in [
+        ("movie", "backlog", "films"),
+        ("show", "series-backlog", "series"),
+    ] {
+        sqlx::query("INSERT INTO defined_libraries(id,creation_key,definition) VALUES ($1,$1,$2)")
+            .bind(format!("empty-{kind}"))
+            .bind(native(kind, "A library without titles", "movies-uhd", None))
+            .execute(pool)
+            .await
+            .unwrap();
+        if kind == "show" {
+            put_ok(
+                &fx,
+                "show-1396",
+                json!({"library":"series","changes":[{"monitored":true}]}),
+            )
+            .await;
+        }
+        let first = get_ok(&fx.app, &format!("/api/v1/acquire/{route}")).await;
+        assert_eq!(
+            first["libraries"].as_array().unwrap()[0]["id"],
+            format!("empty-{kind}"),
+            "{first}"
+        );
+        assert_eq!(first["library"], library, "{first}");
+    }
     let sent = fx.recorded.calls_sent().len();
     let report = get_ok(&fx.app, backlog).await;
     let find = |v: &Value, id: i64| {

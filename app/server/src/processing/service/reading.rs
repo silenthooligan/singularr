@@ -111,9 +111,12 @@ impl Reading<'_> {
         (None, None)
     }
 
-    /// The label of a run's flow, in its adapter's words; the flow's id as words when the run's
-    /// service is not configured any more.
+    /// The label of a run's flow: the name Singularr's own flow had at the run, else its adapter's
+    /// words, or the flow's id as words when the run's service is not configured any more.
     pub fn flow_label(&self, run: &Run) -> String {
+        if let Some(name) = run.flow_name.as_ref().filter(|_| run.controller) {
+            return name.clone();
+        }
         match self.engines.processor(&run.integration) {
             Some(p) => p.flow_label(&run.flow),
             None => id_words(&run.flow),
@@ -131,6 +134,7 @@ impl Reading<'_> {
             .filter(|_| stuck)
             .and_then(|f| stuck_why(f.state.as_deref(), f.words.as_deref(), f.hold_until));
         let trigger = match self.engines.processor(&run.integration) {
+            _ if run.controller => own_trigger(&run.trigger),
             Some(p) => p.trigger(&run.trigger),
             None => TriggerWords {
                 kind: "other",
@@ -187,6 +191,20 @@ impl Reading<'_> {
             in_worker: facts,
             stuck_why: why,
         }
+    }
+}
+
+/// What started one of Singularr's own runs: a person, a rule, or a batch a person chose.
+fn own_trigger(raw: &str) -> TriggerWords {
+    let (kind, label) = match raw {
+        crate::processing::runs::HAND => ("manual", "By hand"),
+        crate::processing::runs::RULE => ("rule", "Rule"),
+        "batch" => ("backlog", "Batch"),
+        other => ("other", other),
+    };
+    TriggerWords {
+        kind,
+        label: label.to_string(),
     }
 }
 

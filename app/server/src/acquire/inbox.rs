@@ -82,8 +82,6 @@ pub struct SourceRoute {
     pub configured_for_search: bool,
     /// False when blocked. Without a fresh capability read and a slot the result is unknown.
     pub live_search: Option<bool>,
-    /// Limit across all sources. A rehearsal does not claim a slot.
-    pub search_job_limit: usize,
     pub live_block: Option<&'static str>,
     pub collection: String,
     pub background_budget: Option<bool>,
@@ -137,7 +135,6 @@ pub async fn source_routes(
             accepts_kind: if movie { prefs.movies } else { prefs.episodes },
             configured_for_search: block.is_none(),
             live_search: block.map(|_| false),
-            search_job_limit: super::native::SOURCE_LIMIT,
             live_block: block,
             collection: row
                 .try_get::<Option<String>, _>("mode")?
@@ -230,9 +227,9 @@ pub(crate) async fn cooldown(
 #[async_trait]
 impl QueryEndpoint for Budgeted {
     async fn get(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
-        let bg = params
-            .iter()
-            .any(|(key, _)| matches!(*key, "offset" | "since"));
+        // A page of the newest is the collector's. A later page of a search is the search's own.
+        let has = |names: &[&str]| params.iter().any(|(key, _)| names.contains(key));
+        let bg = has(&["offset", "since"]) && !has(&["q", "imdbid", "tmdbid", "tvdbid"]);
         let spool = params
             .iter()
             .any(|(k, v)| *k == "t" && v == "announcements");
@@ -426,7 +423,7 @@ pub async fn scored(pool: &PgPool, judge: &Judge<'_>) -> AppResult<Results> {
                 name: name.clone(),
                 status: "Answered".into(),
                 returned: 0,
-                omitted: 0,
+                more: false,
             });
         }
         results
@@ -437,11 +434,8 @@ pub async fn scored(pool: &PgPool, judge: &Judge<'_>) -> AppResult<Results> {
         results
             .offers
             .push(native::score_offer(offer, (&name, &id, 1, &prefs.0), judge));
-        if results.offers.len() >= 512 {
-            native::rank(&mut results, 250);
-        }
     }
-    native::rank(&mut results, 250);
+    native::order(&mut results);
     Ok(results)
 }
 

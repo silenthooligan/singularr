@@ -6,7 +6,7 @@ use singularr_sdk::{
     http::{Calls, QueryEndpoint},
     indexers::{
         Indexer, IndexerInventory, IndexerOffer, IndexerPage, IndexerPreferences, IndexerQuery,
-        IndexerSource, ReleaseLink,
+        IndexerSource, ReleaseLink, SearchBy, SearchIds, SearchShape,
     },
     kinds::EngineError,
     numbers::at_tmdb,
@@ -69,6 +69,14 @@ impl Mode {
             return Some(("imdbid", format!("{id:07}")));
         }
         None
+    }
+    /// The numbers it can search by.
+    fn ids(&self) -> SearchIds {
+        SearchIds {
+            imdb: self.has("imdbid"),
+            tmdb: self.has("tmdbid"),
+            tvdb: self.has("tvdbid"),
+        }
     }
     fn identity(&self) -> bool {
         ["q", "imdbid", "tmdbid", "tvdbid"]
@@ -488,25 +496,41 @@ impl IndexerSource for Feed {
                 unavailable_until: None,
                 interactive: Some(true),
                 automatic: Some(false),
+                takes: SearchShape {
+                    movie: c.movie.ids(),
+                    episode: c.tv.ids(),
+                    page: Some(c.max),
+                },
             }],
         })
     }
+    /// One page of a search by the title's numbers or by its words. A feed that takes one of the two
+    /// alone answers the other with nothing, and is not asked.
     async fn search(&self, q: &IndexerQuery) -> Result<IndexerPage, EngineError> {
         let caps = self.capabilities().await?;
-        let params = self
+        let by_number = self
             .search_params(&caps, q, true)
-            .ok_or_else(|| invalid("search parameters for this title"))?;
-        let reply = self.endpoint.get(&params).await?;
-        let page = offers(&reply.body, 2000, self.torrent())?;
-        // Providers may advertise an ID selector without linking all releases to that ID.
-        // A successful empty ID query gets one title lookup within the same source deadline.
-        if page.offers.is_empty()
-            && !params.iter().any(|(k, _)| *k == "q")
-            && let Some(by_title) = self.search_params(&caps, q, false)
-        {
-            let reply = self.endpoint.get(&by_title).await?;
-            return offers(&reply.body, 2000, self.torrent());
+            .filter(|p| !p.iter().any(|(k, _)| *k == "q"));
+        let params = match q.by {
+            SearchBy::Ids => by_number,
+            SearchBy::Words => match self.search_params(&caps, q, false) {
+                None if by_number.is_none() => {
+                    return Err(invalid("search parameters for this title"));
+                }
+                words => words,
+            },
+        };
+        let Some(mut params) = params else {
+            return Ok(IndexerPage::default());
+        };
+        if q.offset > 0 {
+            params.push(("offset", q.offset.to_string()));
         }
+        let reply = self.endpoint.get(&params).await?;
+        let mut page = offers(&reply.body, 2000, self.torrent())?;
+        // A feed that does not say how many there are in all has more while its pages are full.
+        let full = page.offers.len() + page.malformed >= q.limit.min(caps.max).max(1);
+        page.has_more = page.has_more.or(Some(full));
         Ok(page)
     }
 }

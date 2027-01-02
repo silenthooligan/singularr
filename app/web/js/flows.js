@@ -57,7 +57,9 @@
 
   /* ------------------------------------------------------------ words */
   const TDARR = { missing: ['Missing', 'mute'], available: ['Available', 'ok'], degraded: ['Degraded', 'warn'], unknown: ['Offline', 'mute'] };
-  const tdarrState = s => { const w = TDARR[s] || [fmt.cap(s || ''), 'mute']; return html`<span class="mq-state" data-tone="${w[1]}"><span class="mq-dot"></span>${w[0]}</span>`; };
+  /* Without a connected Tdarr no flow can be there, and none is missing. */
+  const noTdarr = () => MQ.live && !(MQ.workspace?.integrations || []).some(i => i.type === 'tdarr' && i.configured !== false);
+  const tdarrState = s => { const w = s === 'missing' && noTdarr() ? ['Not connected', 'mute'] : TDARR[s] || [fmt.cap(s || ''), 'mute']; return html`<span class="mq-state" data-tone="${w[1]}"><span class="mq-dot"></span>${w[0]}</span>`; };
   const rate = kbps => (kbps >= 1000 ? `${fmt.num(Math.round(kbps / 100) / 10)} Mb/s` : `${fmt.num(kbps)} kb/s`);
   const pct = v => `${fmt.num(Math.round(v * 1000) / 10)}%`;
   const gib = v => (v < 1 ? `${fmt.num(Math.round(v * 10240) / 10)} MiB` : `${fmt.num(Math.round(v * 100) / 100)} GiB`);

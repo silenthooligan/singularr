@@ -49,6 +49,26 @@ const ROW_SELECT: &str = "SELECT r.id, r.site, r.seerr_id, r.kind, r.tmdb_id, r.
         m.title, m.year, m.poster_path, m.backdrop_path
      FROM requests r LEFT JOIN request_media m ON m.kind = r.kind AND m.tmdb_id = r.tmdb_id";
 
+/// The requests `r` of Seerr, without those that went on as Singularr's own: each is that one from
+/// then on, until it is given back.
+macro_rules! not_moved {
+    () => {
+        "NOT EXISTS (SELECT FROM seerr_transfer_history h
+             JOIN seerr_transfers x ON x.id = h.transfer_id
+             JOIN native_requests o ON o.intent_id = h.intent_id
+             WHERE h.request_id = r.seerr_id
+               AND (x.reverted_revision IS NULL OR o.state <> 'declined'))"
+    };
+}
+
+/// Singularr's own requests `i` that wait for the owner: `n` is their state.
+macro_rules! own_waiting {
+    () => {
+        "n.status = 'requested' AND i.tmdb_id > 0
+         AND NOT EXISTS (SELECT FROM request_withdrawals w WHERE w.intent_id = i.id)"
+    };
+}
+
 const STORED_SELECT: &str =
     "SELECT r.id, r.site, r.seerr_id, r.kind, r.tmdb_id, r.tvdb_id, r.is_4k,
         r.request_status, r.media_status, r.status, r.requested_by, r.requested_by_id,
@@ -234,7 +254,30 @@ pub async fn related(
     qb.build_query_as::<StoredRequest>().fetch_all(pool).await
 }
 
-/// Open requests (pending, approved, processing) for these TMDB ids: kind, TMDB id and the
+/// The titles among these TMDB ids somebody asked for and has not got yet, in Seerr or here.
+pub async fn asked_for(
+    pool: &PgPool,
+    tmdb_ids: &[i64],
+) -> Result<std::collections::HashSet<(String, i64)>, sqlx::Error> {
+    if tmdb_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT kind, tmdb_id FROM requests
+         WHERE tmdb_id = ANY($1) AND status IN ('pending', 'approved', 'processing')
+         UNION
+         SELECT i.kind, i.tmdb_id FROM request_intents i JOIN native_request_states n ON n.id = i.id
+         WHERE i.tmdb_id = ANY($1)
+           AND n.status IN ('requested', 'approved', 'downloading', 'importing', 'awaitingPlex')
+           AND NOT EXISTS (SELECT FROM request_withdrawals w WHERE w.intent_id = i.id)",
+    )
+    .bind(tmdb_ids.to_vec())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Seerr's open requests (pending, approved, processing) for these TMDB ids: kind, TMDB id and the
 /// request's id, newest first.
 pub async fn open_requests(
     pool: &PgPool,
@@ -256,7 +299,8 @@ pub async fn open_requests(
 /// One request of a title, as its page lists it.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct TitleRequestRow {
-    pub id: i64,
+    /// `r-<id>` of Seerr's, `native-<id>` of Singularr's own.
+    pub id: String,
     pub requested_by: String,
     pub requested_by_id: Option<i64>,
     pub requested_at: chrono::DateTime<chrono::Utc>,
@@ -272,9 +316,24 @@ pub async fn title_requests(
     tmdb_id: i64,
 ) -> Result<Vec<TitleRequestRow>, sqlx::Error> {
     sqlx::query_as::<_, TitleRequestRow>(
-        "SELECT id, requested_by, requested_by_id, requested_at, status, is_4k, seasons
-         FROM requests WHERE kind = $1 AND tmdb_id = $2
-         ORDER BY requested_at DESC, id DESC LIMIT 50",
+        concat!(
+            "SELECT 'r-' || r.id AS id, r.requested_by, r.requested_by_id, r.requested_at,
+                    CASE WHEN r.request_status = 'withdrawn' THEN 'withdrawn' ELSE r.status END AS status,
+                    r.is_4k, r.seasons
+             FROM requests r WHERE r.kind = $1 AND r.tmdb_id = $2 AND ",
+            not_moved!(),
+            " UNION ALL
+             SELECT 'native-' || i.id, i.display_name, i.seerr_user_id, i.created_at,
+                    CASE WHEN EXISTS (SELECT FROM request_withdrawals w WHERE w.intent_id = i.id)
+                              THEN 'withdrawn'
+                         WHEN n.status = 'requested' THEN 'pending'
+                         WHEN n.status IN ('downloading', 'importing', 'awaitingPlex') THEN 'processing'
+                         ELSE n.status END,
+                    i.is_4k, coalesce(n.seasons, i.seasons)
+             FROM request_intents i JOIN native_request_states n ON n.id = i.id
+             WHERE i.kind = $1 AND i.tmdb_id = $2
+             ORDER BY requested_at DESC, id DESC LIMIT 50"
+        ),
     )
     .bind(kind)
     .bind(tmdb_id)
@@ -297,16 +356,27 @@ pub struct WaitingOnHome {
     pub at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Home shows pending ids and titles from the same bounded history as the full inbox.
+/// Home shows pending ids and titles from the same bounded history as the full inbox, and
+/// Singularr's own requests that wait for the owner.
 pub async fn waiting_on_home(pool: &PgPool, limit: i64) -> Result<Vec<WaitingOnHome>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT 'r-' || r.id AS id, coalesce(m.title, t.title, 'Unknown title') AS title, r.requested_at AS at
-         FROM (SELECT id, kind, tmdb_id, title_id, requested_at, request_status FROM requests
+         FROM (SELECT id, seerr_id, kind, tmdb_id, title_id, requested_at, request_status FROM requests
                ORDER BY requested_at DESC, id DESC LIMIT $1) r
          LEFT JOIN request_media m ON m.kind = r.kind AND m.tmdb_id = r.tmdb_id
          LEFT JOIN titles t ON t.id = r.title_id
-         WHERE r.request_status = 'pending' ORDER BY r.requested_at DESC, r.id DESC",
-    ).bind(limit).fetch_all(pool).await
+         WHERE r.request_status = 'pending' AND ",
+        not_moved!(),
+        " UNION ALL
+         SELECT 'native-' || i.id, coalesce(i.title, 'Unknown title'), i.created_at
+         FROM request_intents i JOIN native_request_states n ON n.id = i.id
+         WHERE ",
+        own_waiting!(),
+        " ORDER BY at DESC, id DESC LIMIT $1"
+    ))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
 }
 
 /// An account of a request site, by its display name.
@@ -329,6 +399,7 @@ pub async fn directory(
         ", recent AS (
              SELECT requested_by_id, requested_by, requested_at, r.id FROM requests r
              WHERE NOT EXISTS (SELECT FROM connected c WHERE c.synced_id=r.id)
+               AND NOT EXISTS (SELECT FROM moved m WHERE m.request_id=r.seerr_id)
              UNION ALL
              SELECT person_id,person,at,-id FROM connected
              UNION ALL
@@ -395,10 +466,18 @@ pub async fn recent_titles(pool: &PgPool, limit: i64) -> Result<Vec<RecentTitle>
     .await
 }
 
+/// The requests that wait for the owner, in Seerr and here.
 pub async fn pending_count(pool: &PgPool) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM requests WHERE status = 'pending'")
-        .fetch_one(pool)
-        .await
+    sqlx::query_scalar::<_, i64>(concat!(
+        "SELECT (SELECT count(*) FROM requests r WHERE r.status = 'pending' AND ",
+        not_moved!(),
+        ") + (SELECT count(*) FROM request_intents i JOIN native_request_states n ON n.id = i.id
+              WHERE ",
+        own_waiting!(),
+        ")"
+    ))
+    .fetch_one(pool)
+    .await
 }
 
 /// Whether new requests are Singularr's alone: the switch of the request site.
@@ -680,6 +759,87 @@ pub async fn remove_seerr_users(
     .await?;
     removed.sort_by_key(|a| a.seerr_user_id);
     Ok(removed)
+}
+
+/// Whether requests are Singularr's: it takes the new ones alone, or Seerr's were copied and not
+/// given back. What Seerr knew is then part of this household's history.
+pub async fn taken_over(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce((SELECT singularr_only FROM request_portal_policy), false)
+             OR EXISTS (SELECT FROM seerr_transfers WHERE reverted_revision IS NULL)",
+    )
+    .fetch_one(conn)
+    .await
+}
+
+/// Seerr is gone and its requests stay as history. One that goes on as Singularr's own is only that
+/// one; one that was still open there and has no file here ends: nobody works on it, and it can be
+/// asked for again. Returns how many ended. A Seerr that is connected again is read anew.
+pub async fn close_site(conn: &mut PgConnection, site: &str) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM request_site_reads WHERE site = $1")
+        .bind(site)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(concat!(
+        "DELETE FROM requests r WHERE r.site = $1 AND NOT (",
+        not_moved!(),
+        ")"
+    )))
+    .bind(site)
+    .execute(&mut *conn)
+    .await?;
+    history_held(&mut *conn).await?;
+    Ok(sqlx::query(
+        "UPDATE requests SET request_status = 'withdrawn', status = 'declined', updated_at = now()
+         WHERE site = $1 AND (request_status = 'pending'
+             OR (request_status = 'approved' AND media_status <> 'available'))",
+    )
+    .bind(site)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected())
+}
+
+/// Keep the history of a Seerr that is gone true to the library: what was asked for is available
+/// while a file of it is here. No service says so any more.
+pub async fn history_held(conn: &mut PgConnection) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "WITH history AS (
+             SELECT r.id, r.kind, r.is_4k, r.seasons, r.request_status, r.media_status, t.id AS title_id
+             FROM requests r LEFT JOIN LATERAL (
+                 SELECT t.id FROM titles t WHERE t.kind = r.kind AND t.tmdb_id = r.tmdb_id
+                 ORDER BY t.id LIMIT 1) t ON true
+             WHERE r.request_status IN ('pending', 'approved', 'completed')
+               AND NOT EXISTS (SELECT FROM request_site_reads s WHERE s.site = r.site)
+         ), held AS (
+             SELECT h.*, h.title_id IS NOT NULL AND CASE
+                 WHEN EXISTS (SELECT FROM copies c WHERE c.title_id = h.title_id) THEN
+                     h.kind = 'movie' OR cardinality(h.seasons) = 0 OR EXISTS (
+                         SELECT FROM copies c WHERE c.title_id = h.title_id
+                           AND c.season_number = ANY(h.seasons))
+                 ELSE EXISTS (SELECT FROM title_server s WHERE s.title_id = h.title_id)
+                 END AS here
+             FROM history h
+         ), said AS (
+             SELECT h.id, h.title_id, 'completed' AS request,
+                    CASE WHEN NOT h.here THEN 'deleted'
+                         WHEN h.media_status = 'partially_available' THEN h.media_status
+                         ELSE 'available' END AS media,
+                    CASE WHEN h.here THEN 'available' ELSE 'removed' END AS word
+             FROM held h
+             -- A file in HD says nothing of a request in 4K.
+             WHERE h.request_status = 'completed' OR h.media_status = 'available'
+                OR (h.here AND NOT h.is_4k)
+         )
+         UPDATE requests r SET request_status = s.request, media_status = s.media, status = s.word,
+                title_id = s.title_id, updated_at = now()
+         FROM said s WHERE r.id = s.id
+           AND (r.request_status, r.media_status, r.status, r.title_id)
+               IS DISTINCT FROM (s.request, s.media, s.word, s.title_id)",
+    )
+    .execute(conn)
+    .await?
+    .rows_affected())
 }
 
 /// Remove the requests and accounts of request sites other than `keep` (all of them when no
@@ -1085,6 +1245,12 @@ pub async fn list_intents(
     let scoped = match scope {
         Some("episode") => "episode_number IS NOT NULL",
         Some("native") => "id IN (SELECT id FROM native_request_states)",
+        // Of these, the ones the owner has to decide.
+        Some("waiting") => {
+            "id IN (SELECT i.id FROM request_intents i JOIN native_request_states n ON n.id = i.id
+                    WHERE n.status = 'requested' AND i.tmdb_id > 0 AND NOT EXISTS
+                        (SELECT FROM request_withdrawals w WHERE w.intent_id = i.id))"
+        }
         _ => "true",
     };
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(

@@ -897,7 +897,7 @@ async fn a_part_goes_off_alone_and_a_refused_change_is_said() {
 }
 
 /// The way out a start with these variables has: its own services and no other.
-fn reaching(env: &[(&str, &str)], recorded: Arc<Recorded>) -> Outbound {
+pub(super) fn reaching(env: &[(&str, &str)], recorded: Arc<Recorded>) -> Outbound {
     let mut all = BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]);
     all.extend(env.iter().copied());
     let config = Config::from(&all).unwrap();

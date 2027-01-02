@@ -147,6 +147,31 @@ pub(crate) fn legacy_hd(library: &DefinedLibrary, policy: &ActivePolicy) -> bool
         .any(|(quality, _)| *quality == RequestQuality::Hd)
 }
 
+/// The library a request without a chosen destination goes to: the only one of its kind that
+/// Singularr manages. Beside others, one without a folder cannot take a file and does not count.
+pub(crate) fn automatic<'a>(
+    libraries: &'a [DefinedLibrary],
+    kind: &str,
+) -> Result<&'a DefinedLibrary, &'static str> {
+    use crate::catalog::configuration::Mode;
+    let all: Vec<_> = libraries
+        .iter()
+        .filter(|d| {
+            !d.archived && d.definition.kind == kind && d.definition.choices.mode == Mode::Native
+        })
+        .collect();
+    let with_folder: Vec<_> = all
+        .iter()
+        .copied()
+        .filter(|d| !d.definition.destinations.is_empty())
+        .collect();
+    match (all.as_slice(), with_folder.as_slice()) {
+        ([], _) => Err("Choose an active Singularr library before approving."),
+        ([only], _) | (_, [only]) => Ok(*only),
+        _ => Err("Select one checked library for this request."),
+    }
+}
+
 /// None means a legacy, unbound request. Never turn stale proof into an unbound request.
 #[derive(sqlx::FromRow)]
 pub(crate) struct Pin {

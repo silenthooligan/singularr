@@ -694,6 +694,9 @@ impl EngineSet {
         if let Some(history) = &self.play_history {
             out.push((history.id().to_string(), "plays"));
         }
+        for service in &self.upkeeps {
+            out.push((service.id().to_string(), "check"));
+        }
         out
     }
 

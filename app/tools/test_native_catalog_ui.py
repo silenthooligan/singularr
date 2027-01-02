@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from test_management_paths import QuietFiles, QuietServer
+from test_management_paths import QuietFiles, QuietServer, give_an_act
 
 
 SECTIONS = [
@@ -132,6 +132,7 @@ def check_paged_browse(browser, base):
         return route.fulfill(json=browse_reply(url.query, columns, rows))
 
     page.route("**/api/v1/**", routes)
+    give_an_act(page)
     with page.expect_request(lambda r: "/library/movies/browse?" in r.url):
         page.goto(base + "/movies", wait_until="domcontentloaded")
     library = page.locator("#lib")

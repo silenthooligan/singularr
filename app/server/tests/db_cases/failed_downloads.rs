@@ -656,9 +656,9 @@ async fn a_temporary_library_or_provider_error_waits_for_recovery() {
 }
 
 /// One previous failure can cover many GUIDs with the same release name.
-/// Keep a lower-scoring alternative even when the feed ignores the limit.
+/// The list has all of them, and a lower-scoring alternative comes before them.
 #[tokio::test]
-async fn direct_limit_follows_prior_download_refusals() {
+async fn an_alternative_comes_before_every_refused_copy() {
     let Some(fx) = setup("failed_direct_cut").await else {
         return;
     };
@@ -681,9 +681,9 @@ async fn direct_limit_follows_prior_download_refusals() {
     .await;
     let results = &list["results"];
     assert_eq!(results["sources"][0]["returned"], 51);
-    assert_eq!(results["sources"][0]["omitted"], 1);
+    assert_eq!(results["sources"][0]["more"], false);
     let rows = results["offers"].as_array().unwrap();
-    assert_eq!(rows.len(), 50);
+    assert_eq!(rows.len(), 51);
     assert_eq!(rows[0]["release"], "alt");
     assert_eq!(rows[0]["accepted"], true);
     assert!(
@@ -1654,6 +1654,7 @@ async fn activity_follows_the_import_after_a_failed_download_resumes() {
     .execute(pool)
     .await
     .unwrap();
+    let by_id = format!("/api/v1/activity/queue?ids=q-{}", HASH_1.to_lowercase());
     for stage in ["importing", "seeding"] {
         if stage == "seeding" {
             sqlx::query(
@@ -1664,7 +1665,11 @@ async fn activity_follows_the_import_after_a_failed_download_resumes() {
             .await
             .unwrap();
         }
+        // Its import over, it is no longer in the queue, and answers by its id.
         let queue = get_ok(&fx.app, "/api/v1/activity/queue").await;
+        let listed = queue["queue"].as_array().unwrap().len();
+        assert_eq!(listed, usize::from(stage == "importing"), "{queue}");
+        let queue = get_ok(&fx.app, &by_id).await;
         let row = &queue["queue"][0];
         assert_eq!(row["id"], format!("q-{}", HASH_1.to_lowercase()), "{queue}");
         assert_eq!(row["stage"], stage, "{row}");
@@ -1686,7 +1691,7 @@ async fn activity_follows_the_import_after_a_failed_download_resumes() {
         .execute(pool)
         .await
         .unwrap();
-    let queue = get_ok(&fx.app, "/api/v1/activity/queue").await;
+    let queue = get_ok(&fx.app, &by_id).await;
     assert_eq!(queue["queue"][0]["import"]["id"], import);
     assert_eq!(queue["queue"][0]["stage"], "seeding");
     assert_eq!(failures(&fx, "movie-603").await, vec![failure]);

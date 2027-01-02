@@ -3190,12 +3190,15 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
         err.to_string()
             .contains("Rollback would discard recorded movie rule checks")
     );
-    // Today's passes go on with the older database. They ask a table it does not have yet, so an
-    // empty one stands in for it.
-    sqlx::raw_sql("CREATE TABLE file_releases (title_id bigint, file text, release_name text)")
-        .execute(pool)
-        .await
-        .unwrap();
+    // Today's passes go on with the older database. They ask a table and a view it does not have
+    // yet, so an empty table and a plain view stand in for them.
+    sqlx::raw_sql(
+        "CREATE TABLE file_releases (title_id bigint, file text, release_name text);
+         CREATE VIEW counted_copies AS SELECT id, title_id FROM copies;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
     assert_eq!(stats(&read().await, "tags"), (3, 1));
     // Simulate a restart with both IDs retained from different endpoints.
     // The generic inventory and site timestamps still exist.

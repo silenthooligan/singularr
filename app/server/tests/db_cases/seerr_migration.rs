@@ -2,6 +2,7 @@
 //! writes to the old site or turns a historical request into a new job.
 use super::super::{Area, Grant, Journal, SEERR, face_data, granted, routes, state_on};
 use super::*;
+use singularr::core::config::Config;
 const ROOT: &str = "/api/v1/requests/migrations/seerr";
 fn export() -> Value {
     json!({"export":{"version":1,"defaultPermissions":288,
@@ -673,4 +674,168 @@ async fn open_requests_wait_for_people_the_plex_server_lets_in() {
     .await
     .unwrap();
     assert!(bound);
+}
+
+/// The requests `r` as the list and the title page say them, by Seerr's number.
+async fn said(pool: &PgPool) -> Vec<(i64, String, String, String)> {
+    sqlx::query_as(
+        "SELECT seerr_id,request_status,media_status,status FROM requests ORDER BY seerr_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Seerr is disconnected after Singularr took the requests: who asked for what, and which of it is
+/// the owner's, stays. A request that went on is there once, as Singularr's own; one that was still
+/// open in Seerr ends. What was asked for is available while a file of it is here. Given back to
+/// Seerr, its requests are its own and go with it.
+#[tokio::test]
+async fn what_was_asked_for_stays_when_seerr_goes() {
+    let Some(fx) = monitoring::setup("seerr_migration_gone").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    face_data(pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title) VALUES ('movie:605','movie',605,'Kept','kept'),('movie:606','movie',606,'Gone','gone')
+            ON CONFLICT DO NOTHING;
+         INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,relative_path,release_name,name_source,parsed,held)
+            SELECT id,'s1','singularr',605,605,'Kept/Kept.mkv','Kept','file','{}','{}' FROM titles WHERE tmdb_id=605;
+         INSERT INTO requests(site,seerr_id,kind,tmdb_id,is_4k,request_status,media_status,status,requested_by,requested_by_id,requested_at,seasons) VALUES
+            ('plex',401,'movie',605,false,'completed','available','available','Bright Friend',7,now()-interval '90 days','{}'),
+            ('plex',402,'movie',606,false,'completed','available','available','Other Friend',9,now()-interval '80 days','{}'),
+            ('plex',403,'movie',605,false,'approved','processing','processing','Owner Account',1,now()-interval '70 days','{}');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    follow_one_season(pool).await;
+    let app = &fx.app;
+    let input = export();
+    let plan = post(app, "preview", &input, StatusCode::OK).await;
+    let apply = json!({"input":input,"revision":plan["revision"],"previewHash":plan["previewHash"],
+        "acknowledge":plan["plan"]["warnings"],"confirm":true});
+    let receipt = post(app, "apply", &apply, StatusCode::OK).await;
+    let portal = Portal::open(&fx.t).await;
+    sqlx::query("UPDATE request_portal_policy SET singularr_only=true,revision=revision+1")
+        .execute(pool)
+        .await
+        .unwrap();
+    portal.viewer(pool, 1000007, "First", false).await;
+    let open = format!("{}/open", receipt["id"]);
+    let guard = json!({"revision":receipt["appliedRevision"],"confirm":true});
+    assert_eq!(post(app, &open, &guard, StatusCode::OK).await["moved"], 1);
+
+    // While Seerr is still there, the one that went on is there once.
+    let title = get_ok(app, "/api/v1/metadata/titles/show/1396").await;
+    let asked = title["requests"].as_array().unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0]["id"].as_str().unwrap().starts_with("native-"));
+    assert_eq!(asked[0]["status"], "approved");
+    assert_eq!(get_ok(app, "/api/v1/summary").await["requests_pending"], 2);
+
+    let journal = Journal::new();
+    let config = |extra: &[(&'static str, &'static str)]| {
+        let mut env =
+            std::collections::BTreeMap::from([("DATABASE_URL", "postgres://x@127.0.0.1:1/x")]);
+        env.extend(extra.iter().copied());
+        Config::from(&env).unwrap()
+    };
+    let without = config(&[("RADARR_URL", "http://192.0.2.61:7979")]);
+    let prune = || singularr::api::state::prune_unconfigured(pool, &journal, &without);
+    let report = prune().await.unwrap();
+    assert_eq!(
+        (report.requests, report.accounts, report.requests_ended),
+        (0, 0, 2)
+    );
+    let row = |id: i64, a: &str, b: &str, c: &str| (id, a.into(), b.into(), c.into());
+    let history = vec![
+        row(401, "completed", "available", "available"),
+        row(402, "completed", "deleted", "removed"),
+        row(403, "completed", "available", "available"),
+        row(501, "withdrawn", "pending", "declined"),
+        row(503, "withdrawn", "pending", "declined"),
+    ];
+    assert_eq!(said(pool).await, history);
+    let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM seerr_users WHERE is_owner")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(owners, 1);
+    assert_eq!(get_ok(app, "/api/v1/summary").await["requests_pending"], 0);
+    let list = get_ok(
+        app,
+        "/api/v1/requests?view=window&native=true&movie_size=20&show_size=20",
+    )
+    .await;
+    let ended: Vec<_> = list["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["withdrawn"] == true)
+        .collect();
+    assert_eq!(ended.len(), 2, "{list}");
+    // The next start finds nothing to do.
+    assert!(prune().await.unwrap().is_empty());
+
+    // The file goes, and the history says so with the next listing of the library.
+    sqlx::query("DELETE FROM copies")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(rs::history_held(&mut conn).await.unwrap(), 2);
+    assert_eq!(rs::history_held(&mut conn).await.unwrap(), 0);
+    drop(conn);
+    assert_eq!(
+        said(pool).await[0],
+        row(401, "completed", "deleted", "removed")
+    );
+
+    // Given back, the requests are Seerr's, and go with it.
+    let back = format!("{}/rollback", receipt["id"]);
+    let revision = get_ok(app, "/api/v1/requests/policies").await["revision"].clone();
+    let guard = json!({"revision":revision,"confirm":true});
+    post(app, &back, &guard, StatusCode::OK).await;
+    sqlx::query("UPDATE request_portal_policy SET singularr_only=false,revision=revision+1")
+        .execute(pool)
+        .await
+        .unwrap();
+    let report = prune().await.unwrap();
+    assert_eq!((report.requests, report.accounts), (5, 3));
+    portal.close(fx.t).await;
+}
+
+/// A request somebody made in Singularr waits for the owner like one of Seerr's: in the sidebar's
+/// count, on Home, in the list of those to decide, and with the title.
+#[tokio::test]
+async fn an_own_request_that_waits_is_counted_everywhere() {
+    let Some(fx) = monitoring::setup("seerr_migration_waits").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let app = &fx.app;
+    let portal = Portal::open(&fx.t).await;
+    let friend = portal.viewer(pool, 1000007, "First", false).await;
+    let id = portal.ask(&fx.st, &friend, "movie", 605, &[], None).await;
+    assert_eq!(portal.reads(&friend, id).await.0, "requested");
+    let name = format!("native-{id}");
+    assert_eq!(get_ok(app, "/api/v1/summary").await["requests_pending"], 1);
+    assert_eq!(get_ok(app, "/api/v1/home").await["requests"], json!([name]));
+    let waiting = get_ok(app, "/api/v1/requests/intents?scope=waiting").await;
+    assert_eq!(
+        (&waiting["total"], &waiting["items"][0]["id"]),
+        (&json!(1), &json!(id))
+    );
+    let title = get_ok(app, "/api/v1/metadata/titles/movie/605").await;
+    assert_eq!(title["requests"][0]["id"], name);
+    assert_eq!(title["requests"][0]["status"], "pending");
+    sqlx::query("UPDATE request_intents SET outcome=jsonb_build_object('gate',jsonb_build_object('result','decline')) WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(get_ok(app, "/api/v1/summary").await["requests_pending"], 0);
+    portal.close(fx.t).await;
 }

@@ -100,8 +100,7 @@
       <div><p>Install Tdarr separately if you want to process files. Keep your external download client and Plex. Libraries without a processing rule can import and play normally.</p>
       <details open><summary>Installation guide</summary><ol>
       <li>Run a Tdarr server and at least one node in your stack. Point the node at that server. Manage the server and its plugins in Tdarr.</li>
-      <li>In Singularr, open I have Tdarr. Use the server API address reachable from Singularr. Copy the key from Tdarr server settings into the protected credential field or deployment secret.</li>
-      <li>For deployment-managed values, update the service configuration and recreate the affected container. Test the connection and enable sync. Return to ${target('Setup and guide','setup')} and recheck.</li>
+      <li>In Singularr, open I have Tdarr. Enter the address Singularr reaches it at, with port 8265 unless you changed it, and the key if your Tdarr asks for one. Test the connection and save it.</li>
       <li>Check ${target('Nodes','worker')} for an active health check slot. Review the queue mapping under ${target('Libraries','libraries')}.</li>
       </ol></details>
       ${worker ? html`<p><b>${worker.name}</b> · ${worker.lastSync ? `Last sync ${fmt.rel(worker.lastSync)}` : 'No saved sync time'} · ${page ? MQ.plural(page.nodes.length, 'node') : 'Nodes unavailable'}</p>` : ''}

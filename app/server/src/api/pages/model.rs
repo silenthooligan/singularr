@@ -347,7 +347,8 @@ pub struct HistoryRow {
     pub episode: Option<EpisodeLine>,
     /// `grabbed`, `imported`, `upgraded`, `processed`, `changed`, `renamed`, `moved`, `removed`,
     /// `restored`, `found`, `read` (a folder's first reading), `taken` (a library taken over from a
-    /// manager), `returned` (and given back) or `failed`.
+    /// manager), `returned` (and given back), `declined` (an import the library did not need, or one
+    /// a person canceled) or `failed`.
     pub event: String,
     /// How it came about: `download`, `person` (by hand), `flow`, `cleanup`, `outside` (not by
     /// Singularr) or `manager`.
@@ -377,6 +378,9 @@ pub struct HistoryRow {
     /// The delivery it belongs to (`GET /api/v1/activity/deliveries?act=`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub act: Option<i64>,
+    /// For an import of Singularr's: the client that still seeds the download.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seeding: Option<String>,
 }
 
 /// One entry of a manager's wanted lists, or of what a library Singularr manages wants.
@@ -500,6 +504,9 @@ pub struct RequestItem {
     /// `attention`, `partial`, `available`, `missing` (it left the library), `declined`,
     /// `failed`.
     pub status: String,
+    /// It ended without a decision: with the service it was made in.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
     /// 0 to 100, while it downloads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<f64>,

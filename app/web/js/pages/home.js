@@ -183,6 +183,10 @@
       t.el.dataset.kind = b.kind;
     }
   }
+  /* A request made in Singularr itself, as the list draws one of Seerr's. */
+  const ownRequest = i => ({ id: 'native-' + i.id, own: true, status: 'requested', at: i.asked_at, target: i.is4k ? '4K' : 'HD', by: { name: i.requested_by }, note: i.nativeReason || '',
+    title: { id: i.kind + '-' + i.tmdb_id, kind: i.kind, title: i.title || (i.kind === 'show' ? 'Show ' : 'Movie ') + i.tmdb_id, year: i.year },
+    what: i.kind !== 'show' ? { type: 'movie' } : i.episode_number ? { type: 'episodes', items: [{ season: i.seasons?.[0], episodes: [i.episode_number] }] } : { type: 'seasons', seasons: i.seasons || [] } });
   function requestsPanel(host, d) {
     const blocked = r => { const f = (r.rules || []).find(x => x.result === 'fail'); return f ? `${f.label}: ${f.detail || ''}` : ''; };
     const why = r => { const h = (r.rules || []).find(x => x.result !== 'pass'); return h ? h.detail || h.label : r.note || ''; };
@@ -205,7 +209,7 @@
           columns: [
             { key: 'title', label: k === 'show' ? 'Show' : 'Movie', always: true, sort: false, width: '38%', render: r => linkCell(r.title, byLine(r)) },
             { key: 'what', label: 'Request', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-ask"><span>${askedWords(r.what)} <span class="faint">·</span> ${r.target || 'HD'}</span>${blocked(r) ? html`<small class="tone-warn" data-tip="${blocked(r)}">${blocked(r)}</small>` : html`<small data-tip="${why(r)}">${why(r)}</small>`}</span>` },
-            { key: 'act', label: '', m: 'sub', sort: false, always: true, td: 'c-actions home-act', render: r => html`<span class="home-decide">${MQ.act('Approve', { sm: true, primary: true, icon: 'check', needs: 'requests' })}${MQ.act('Decline', { sm: true, needs: 'requests' })}</span>` },
+            { key: 'act', label: '', m: 'sub', sort: false, always: true, td: 'c-actions home-act', render: r => html`<span class="home-decide">${r.own ? html`<a class="mq-btn mq-btn--sm" href="${MQ.to('requests', null, { id: r.id })}">Decide</a>` : MQ.live ? MQ.openIn('Decide in', 'seerr', { sm: true }) : html`${MQ.act('Approve', { sm: true, primary: true, icon: 'check', needs: 'requests' })}${MQ.act('Decline', { sm: true, needs: 'requests' })}`}</span>` },
           ],
           empty: { title: 'No pending requests', icon: 'check' },
         };
@@ -425,7 +429,8 @@
       const [homeRec, act, req, cal, sessions, stackFacts] = await Promise.all([
         lean('home.json', '/home', j => Array.isArray(j.stats)),
         lean('activity.json', '/activity/queue', j => Array.isArray(j.queue)),
-        lean('requests.json', '/requests', j => Array.isArray(j.requests)),
+        Promise.all([lean('requests.json', '/requests', j => Array.isArray(j.requests)),
+          MQ.live ? MQ.api('/requests/intents?scope=waiting&per_page=100') : null]).then(([j, own]) => j && { ...j, requests: [...j.requests, ...(own?.items || []).map(ownRequest)] }),
         lean('calendar.json', '/calendar', j => Array.isArray(j.items)),
         MQ.api('/server/sessions'),
         MQ.stack.facts(ws).catch(() => null),

@@ -479,9 +479,7 @@ async fn a_library_key_cannot_seed_owner_observations_and_a_feed_may_overlap_a_s
         1
     );
     assert_eq!(
-        rows.iter()
-            .filter(|r| r["liveSearch"].is_null() && r["searchJobLimit"] == 24)
-            .count(),
+        rows.iter().filter(|r| r["liveSearch"].is_null()).count(),
         25
     );
     let preflight = "/api/v1/storage/preflight";

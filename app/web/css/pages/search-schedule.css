@@ -1,7 +1,7 @@
 /* The automatic searches of each library, above the wanted lists. */
 @layer pages {
   [data-search-schedule] { margin-block: var(--s3); padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); }
-  .ss-library { display: grid; gap: 12px; padding-block: 14px; border-block-start: 1px solid var(--line); min-inline-size: 0; }
+  .ss-library { display: grid; gap: 8px; padding-block: 12px; border-block-start: 1px solid var(--line); min-inline-size: 0; }
   .ss-library:last-child { padding-block-end: 0; }
   .ss-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
   .ss-head h3 { font-size: var(--fs-lg); overflow-wrap: anywhere; }
@@ -10,8 +10,11 @@
   .ss-fields { display: grid; grid-template-columns: 15rem repeat(2, 11rem) 15rem; justify-content: start; align-items: start; gap: 12px 20px; }
   .ss-fields .mq-input { appearance: auto; }
   .ss-counts:empty { display: none; }
+  .ss-lines { display: flex; flex-wrap: wrap; gap: 2px 20px; }
+  .ss-lines:not(:has(.ss-counts:not(:empty))) { display: none; }
+  .ss-settings:not([hidden]) { display: grid; gap: 14px; padding-block: 8px 4px; }
   .ss-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-  .ss-actions .mq-btn { block-size: 34px; }
+  .ss-head .ss-actions { margin-inline-start: auto; }
   .ss-counts { color: var(--text-2); font-variant-numeric: tabular-nums; }
   .ss-problem { display: flex; flex-wrap: wrap; gap: 4px 10px; }
   .ss-chips { flex-wrap: wrap; gap: 6px; margin-block-end: 8px; }

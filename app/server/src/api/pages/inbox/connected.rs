@@ -52,6 +52,7 @@ impl Receipt {
             by,
             at: self.at,
             status: self.status,
+            withdrawn: false,
             progress: None,
             note: Some(self.label),
             rules,

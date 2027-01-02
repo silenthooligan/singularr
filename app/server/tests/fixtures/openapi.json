@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.4.5"
+    "version": "0.4.6"
   },
   "paths": {
     "/api/v1/account": {
@@ -3182,7 +3182,7 @@
         "tags": [
           "pages"
         ],
-        "summary": "Activity's queue: every download the server tracks, with the managers' queue facts, the\nrelease's score and trace in the title's profile, and the journal's timeline. Each row says\nwhether it is a movie or a show. The managers are not asked for a history or a wanted list.\n(Activity's record is three addresses, none ending in `/activity`: EasyPrivacy blocks a\nfirst-party request whose address ends there.)",
+        "summary": "Activity's queue: every download that moves, waits for something or failed, with the managers'\nqueue facts, the release's score and trace in the title's profile, and the journal's timeline.\nA download leaves it once its import is over, also while it seeds (`GET\n/api/v1/activity/history` has it then); asked for by its id, it is answered as well. Each row\nsays whether it is a movie or a show. The managers are not asked for a history or a wanted list.\n(Activity's record is three addresses, none ending in `/activity`: EasyPrivacy blocks a\nfirst-party request whose address ends there.)",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "activity_queue",
         "parameters": [
@@ -8868,7 +8868,7 @@
         "tags": [
           "catalog"
         ],
-        "summary": "Archive a library. Its Native monitoring choices hold nothing from then on: the titles only\nthey held are set aside and leave the catalog in the same transaction (`title_removed` with\n`source: \"monitoring\"` and `archived`), and the choices stay with the archived library.\n`POST /libraries/{id}/restore` brings all of it back.",
+        "summary": "Archive a library. Its Native monitoring choices and the files Singularr found in its folders\nhold nothing from then on: the titles only they held are set aside and leave the catalog in the\nsame transaction (`title_removed` with\n`source: \"monitoring\"` and `archived`), and the choices stay with the archived library.\n`POST /libraries/{id}/restore` brings all of it back.",
         "description": "**Grant:** `library`, or `library` narrowed to `singularr: configuration`.",
         "operationId": "archive_library",
         "parameters": [
@@ -17955,7 +17955,7 @@
           {
             "name": "scope",
             "in": "query",
-            "description": "Limit the page and total to individual episodes with `scope=episode`, or to the requests\nfulfilled by Singularr Native with `scope=native`.",
+            "description": "Limit the page and total to individual episodes with `scope=episode`, or to the requests\nfulfilled by Singularr Native with `scope=native`, of which `scope=waiting` are the ones\nthe owner has to decide.",
             "required": false,
             "schema": {
               "type": "string"
@@ -32119,7 +32119,8 @@
           },
           "imported": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "Runs whose result is in the library: a manager imported it, or Singularr placed it."
           },
           "open": {
             "type": "integer",
@@ -32137,7 +32138,7 @@
           "savedBytes": {
             "type": "integer",
             "format": "int64",
-            "description": "Source size less result size, over the imported runs."
+            "description": "Source size less result size, over the runs whose result is in the library."
           },
           "since": {
             "type": [
@@ -32904,6 +32905,7 @@
           },
           "omitted": {
             "type": "integer",
+            "description": "Its releases after the best ones, which the explanation does not keep.",
             "minimum": 0
           },
           "returned": {
@@ -39130,7 +39132,7 @@
           },
           "event": {
             "type": "string",
-            "description": "`grabbed`, `imported`, `upgraded`, `processed`, `changed`, `renamed`, `moved`, `removed`,\n`restored`, `found`, `read` (a folder's first reading), `taken` (a library taken over from a\nmanager), `returned` (and given back) or `failed`."
+            "description": "`grabbed`, `imported`, `upgraded`, `processed`, `changed`, `renamed`, `moved`, `removed`,\n`restored`, `found`, `read` (a folder's first reading), `taken` (a library taken over from a\nmanager), `returned` (and given back), `declined` (an import the library did not need, or one\na person canceled) or `failed`."
           },
           "files": {
             "type": "array",
@@ -39178,6 +39180,13 @@
               "null"
             ],
             "description": "The manager's quality name: `WEBDL-1080p`."
+          },
+          "seeding": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an import of Singularr's: the client that still seeds the download."
           },
           "size": {
             "type": [
@@ -55320,6 +55329,10 @@
           },
           "what": {
             "$ref": "#/components/schemas/What"
+          },
+          "withdrawn": {
+            "type": "boolean",
+            "description": "It ended without a decision: with the service it was made in."
           }
         }
       },
@@ -55698,9 +55711,14 @@
           "kind",
           "profileHash",
           "ready",
+          "automatic",
           "problems"
         ],
         "properties": {
+          "automatic": {
+            "type": "boolean",
+            "description": "Requests without a chosen destination go here: it is the only library of its kind that\ncan take them."
+          },
           "kind": {
             "type": "string"
           },
@@ -61056,7 +61074,7 @@
           "name",
           "status",
           "returned",
-          "omitted"
+          "more"
         ],
         "properties": {
           "connector": {
@@ -61069,15 +61087,16 @@
             ],
             "format": "int64"
           },
+          "more": {
+            "type": "boolean",
+            "description": "It has more than it gave in the time of a search."
+          },
           "name": {
             "type": "string"
           },
-          "omitted": {
-            "type": "integer",
-            "minimum": 0
-          },
           "returned": {
             "type": "integer",
+            "description": "The releases it gave, all of them in the list.",
             "minimum": 0
           },
           "status": {
@@ -61095,7 +61114,6 @@
           "enabled",
           "acceptsKind",
           "configuredForSearch",
-          "searchJobLimit",
           "collection"
         ],
         "properties": {
@@ -61158,11 +61176,6 @@
           "revision": {
             "type": "integer",
             "format": "int64"
-          },
-          "searchJobLimit": {
-            "type": "integer",
-            "description": "Limit across all sources. A rehearsal does not claim a slot.",
-            "minimum": 0
           },
           "source": {
             "type": "string"

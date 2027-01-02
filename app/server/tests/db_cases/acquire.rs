@@ -245,8 +245,8 @@ async fn downloads_get_owners_and_stuck_ones_and_orphans_are_journaled() {
 
 /// Two download clients side by side, a torrent client and a usenet client: each is read on
 /// its own and its pass touches its own rows. A usenet job meets its manager by its job id as a
-/// torrent does by its hash: Sonarr names SABnzbd's `nzo_id` as the download id. On Activity a
-/// usenet download its client completed reads Completed.
+/// torrent does by its hash: Sonarr names SABnzbd's `nzo_id` as the download id. A usenet download
+/// that its client completed and Sonarr imported reads Completed, and is not in the queue.
 #[tokio::test]
 async fn a_usenet_client_lives_beside_a_torrent_client_and_meets_its_manager() {
     let Some(t) = TestDb::new("usenet").await else {
@@ -442,14 +442,24 @@ async fn a_usenet_client_lives_beside_a_torrent_client_and_meets_its_manager() {
     assert_eq!(subset["queue"], serde_json::json!([expected]));
     let empty = get_ok(&app, "/api/v1/activity/queue?ids=q-absent").await;
     assert_eq!(empty["queue"], serde_json::json!([]));
-    let stage_of = |id: &str| {
-        let row = queue["queue"]
+    let ids = [MOVING, DONE, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"]
+        .map(|id| format!("q-{}", id.to_ascii_lowercase()));
+    let named = get_ok(
+        &app,
+        &format!("/api/v1/activity/queue?ids={}", ids.join(",")),
+    )
+    .await;
+    let found = |rows: &serde_json::Value, id: &str| {
+        rows["queue"]
             .as_array()
             .unwrap()
             .iter()
             .find(|r| r["id"] == format!("q-{}", id.to_ascii_lowercase()))
-            .unwrap_or_else(|| panic!("{id} in {queue}"))
-            .clone();
+            .cloned()
+    };
+    assert!(found(&queue, DONE).is_none(), "{queue}");
+    let stage_of = |id: &str| {
+        let row = found(&named, id).unwrap_or_else(|| panic!("{id} in {named}"));
         (row["stage"].clone(), row["client"].clone())
     };
     assert_eq!(

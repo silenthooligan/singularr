@@ -146,8 +146,8 @@
     <div class="ra-grid3">${step('portal', 'Who takes new requests', label(portal), 'The request site, its address and what it offers')}
       ${step('members', 'People', MQ.plural(viewers.filter(v => v.allowed).length, 'allowed viewer'), 'Manage invitations, shares and blocks')}
       ${step('policies', 'Approvals', rules.enabled ? 'Household policies' : 'Per-viewer approval', rules.enabled ? 'Test a request or edit limits' : 'Shared viewers need review. Test policies here.')}</div></div>
-    <section class="ra-section"><h2>Delivery destinations</h2>
-      <p>${rules.enabled ? 'These destinations apply to new Singularr requests.' : 'Destinations are inactive until household policies are enabled.'} 4K needs an explicit choice. HD can use a single compatible library.</p>
+    <section class="ra-section"><h2>Where new requests go</h2>
+      <p>${rules.enabled ? 'For requests made in Singularr.' : 'This applies once household policies are on.'} A single library that fits is found by itself. 4K stays off until you choose a library for it.</p>
       <div data-destinations></div></section>
     <div class="ra-grid3">${step('issues', 'Issues', 'Viewer reports', 'Check playback, files and subtitles')}
       ${step('', 'Notifications', 'What people are told', 'Email, devices and what was sent', MQ.to('settings', null, { tab: 'notifications' }))}
@@ -161,7 +161,7 @@
       const scope = (binding.kind === 'movie' ? 'Movies' : 'Shows') + (binding.is4k ? ' · 4K' : ' · HD');
       const options = targets.filter(t => t.kind === binding.kind && t.quality === quality && t.ready);
       const saved = options.find(t => t.library === binding.library && t.revision === binding.libraryRevision && t.profileHash === binding.profileHash);
-      const current = binding.library ? saved : !binding.is4k && options.length === 1 && targets.every(t => t.kind !== binding.kind || t.library === options[0].library) && options[0];
+      const current = binding.library ? saved : options.find(t => t.automatic);
       const problem = binding.library ? 'Check saved library' : binding.is4k ? '4K is off' : options.length ? 'Choose a library' : 'No ready library';
       return html`<div class="ra-destination"><div><strong>${scope}</strong>
         <small>${current ? current.name + ' · ' + current.library + (current.profile ? ' · ' + current.profile : '') : problem}</small></div>
@@ -172,8 +172,10 @@
         </select>
         <button class="mq-btn" type="button" data-bind="${i}" disabled>Save</button></div>`;
     };
+    const waiting = targets.filter((t, i) => !t.ready && targets.findIndex(o => o.library === t.library) === i);
     put(root, html`${routes.map(render)}
-      ${targets.filter((t, i) => !t.ready && targets.findIndex(o => o.library === t.library) === i).map(t => html`<p>${t.name} · ${t.problems.map(problem => problem.next).join(' · ')}</p>`)}
+      ${waiting.length ? html`<details class="ra-waiting"${raw(targets.some(t => t.ready) ? '' : ' open')}><summary>${MQ.plural(waiting.length, 'library', 'libraries')} can't take requests yet</summary>
+        ${waiting.map(t => html`<div><b>${t.name}</b><ul>${t.problems.map(problem => html`<li>${problem.next}</li>`)}</ul></div>`)}</details>` : ''}
       <a class="mq-link" href="${MQ.to('settings', null, { tab:'libraries' })}">Check libraries and paths ${icon('right')}</a>`);
     for (const select of $$('[data-route]', root)) {
       const index = Number(select.dataset.route), saved = routes[index], original = select.value;
@@ -205,7 +207,7 @@
     put(root, html`<section class="ra-section"><h2>Open viewer reports</h2>
       <p>Check the file or playback before resolving. The viewer sees your decision in My requests.</p>
       ${rows.length ? rows.map(item => html`<article class="ra-issue">
-        <div><strong>${labels[item.category]}</strong><small>${new Date(item.reportedAt).toLocaleDateString()}</small></div>
+        <div><strong>${labels[item.category]}</strong><small>${MQ.fmt.date(item.reportedAt)}</small></div>
         <div><a class="mq-link" href="#id=native-${item.requestId}">${item.title || 'Request ' + item.requestId}</a><small>${scope(item)}</small></div>
         <div>${item.viewer}<small>Reported by</small></div>
         <button type="button" class="mq-btn" data-resolve="${item.id}">Resolve</button></article>`) :
@@ -289,7 +291,7 @@
         cursor = u.cursor;
         const row = MQ.el(html`<div class="ra-update">
           <div class="ra-line"><div><b>${u.event.replace(/^request\./,'').replaceAll('_',' ')} · Request #${u.requestId}</b>
-            <small>${u.kind === 'show' ? 'Show' : 'Movie'} · ${u.is4k ? '4K' : 'HD'} · ${new Date(u.at).toLocaleString()}</small></div>
+            <small>${u.kind === 'show' ? 'Show' : 'Movie'} · ${u.is4k ? '4K' : 'HD'} · ${MQ.fmt.datetime(u.at)}</small></div>
             <span>${u.mailState} · ${MQ.plural(u.attempts,'attempt')}</span><div class="ra-actions">
             ${button('preview','Preview')}${u.canReplay === true && u.mailState === 'refused' ? button('retry','Retry email') : ''}</div></div>
           <div hidden class="ra-letter"></div></div>`);

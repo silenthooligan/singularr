@@ -143,13 +143,7 @@ fn route(b: &TargetBinding, list: &[RequestTarget], settings: &ApprovalSettings)
                 && Some(t.profile_hash.as_str()) == b.profile_hash.as_deref()
         })
     } else {
-        // Automatic is the only library of its kind, whatever qualities it takes.
-        let first = same.next();
-        let only = list
-            .iter()
-            .filter(|t| t.kind == b.kind)
-            .all(|t| first.is_some_and(|f| f.library == t.library));
-        first.filter(|_| only && !b.is_4k)
+        same.find(|t| t.automatic)
     };
     CutoverRoute {
         kind: b.kind.clone(),
@@ -269,6 +263,7 @@ mod tests {
             profile_hash: "hash".into(),
             quality: Some(quality),
             ready: true,
+            automatic: quality == RequestQuality::Hd,
             problems: vec![],
         };
         let hd = route(&b, &[target(RequestQuality::Hd)], &settings);
@@ -278,7 +273,9 @@ mod tests {
         assert!(route(&b, &both, &settings).ready);
         let mut second = target(RequestQuality::FourK);
         second.library = "film-4k".into();
-        let two = [target(RequestQuality::Hd), second];
+        let mut first = target(RequestQuality::Hd);
+        first.automatic = false;
+        let two = [first, second];
         assert!(!route(&b, &two, &settings).ready);
         b.library = Some("film".into());
         b.library_revision = Some(1);

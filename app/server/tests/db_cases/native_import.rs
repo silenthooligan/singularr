@@ -1465,6 +1465,116 @@ async fn a_download_a_manager_claims_or_in_another_category_gets_no_import() {
     fx.db.drop_db().await;
 }
 
+/// The queue holds a download until its import is over. What became of it is in History, which also
+/// says that it still seeds; asked for by its id, the queue still answers.
+#[tokio::test]
+async fn a_download_leaves_the_queue_once_its_import_is_over() {
+    let Some(fx) = fixture("import_over").await else {
+        return;
+    };
+    library(&fx, "films", "movie", "Films", false).await;
+    let content = fx.downloads.join(FILM);
+    let act = grab(&fx, &film("films", "OVER1"), "confirmed", true).await;
+    download(&fx, "OVER1", &content.display().to_string(), 1.0).await;
+    // Radarr's: one it has imported, and one it still holds.
+    for (hash, state) in [("THEIR1", None), ("THEIR2", Some("importPending"))] {
+        download(&fx, hash, "/downloads/theirs", 1.0).await;
+        sqlx::query("UPDATE downloads SET owner = 'radarr', queue_state = $2 WHERE hash = $1")
+            .bind(hash)
+            .bind(state)
+            .execute(fx.pool())
+            .await
+            .unwrap();
+    }
+    let app = routes::router(fx.st.clone());
+    let get = async |path: &str| {
+        let (status, _, body) = call(&app, "GET", path, OWNER, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    let queue = async || {
+        let answer = get("/api/v1/activity/queue").await;
+        let mut rows: Vec<(String, String, String)> = answer["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let word = |v: &Value| v.as_str().unwrap_or("-").to_string();
+                (
+                    word(&r["id"]),
+                    word(&r["stage"]),
+                    word(&r["attention"]["reason"]),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let row =
+        |id: &str, stage: &str, why: &str| (id.to_string(), stage.to_string(), why.to_string());
+    let theirs = row("q-their2", "importing", "-");
+    // All of it is there and its import comes next.
+    assert_eq!(
+        queue().await,
+        [row("q-over1", "importing", "-"), theirs.clone()]
+    );
+    // In another category Singularr does not import it, and says so.
+    let category = async |name: Option<&str>| {
+        sqlx::query("UPDATE downloads SET category = $1 WHERE hash = 'OVER1'")
+            .bind(name)
+            .execute(fx.pool())
+            .await
+            .unwrap();
+    };
+    category(Some("other")).await;
+    let moved = "Its category changed in qBittorrent";
+    assert_eq!(
+        queue().await,
+        [row("q-over1", "importing", moved), theirs.clone()]
+    );
+    category(None).await;
+    video(&content.join(format!("{FILM}.mkv")));
+    settle(&fx.deps).await;
+    assert!(import_of(fx.pool(), act).await.is_some());
+    for (state, why, event) in [
+        ("imported", "In the library", None),
+        ("not_needed", "The library holds as good", Some("declined")),
+        ("cancelled", "Canceled", Some("declined")),
+        ("refused", "It holds no video", Some("failed")),
+    ] {
+        sqlx::query(
+            "UPDATE native_imports SET state = $1, closed_at = now(), closed_why = $2,
+                 wait_class = NULL, wait_reason = NULL",
+        )
+        .bind(state)
+        .bind(why)
+        .execute(fx.pool())
+        .await
+        .unwrap();
+        // A client's own rule may file it elsewhere once it is imported.
+        category((state == "imported").then_some("done")).await;
+        let expected = if state == "refused" {
+            vec![row("q-over1", "refused", why), theirs.clone()]
+        } else {
+            vec![theirs.clone()]
+        };
+        assert_eq!(queue().await, expected, "{state}");
+        let counted = get("/api/v1/workspace").await["counts"]["queue"].clone();
+        assert_eq!(counted, 1, "{state}");
+        let one = get("/api/v1/activity/queue?ids=q-over1").await;
+        assert_eq!(one["queue"].as_array().unwrap().len(), 1, "{one}");
+        let Some(event) = event else { continue };
+        let history = get(&format!("/api/v1/activity/history?what={event}")).await;
+        let line = &history["history"][0];
+        assert_eq!(
+            (&line["detail"], &line["act"], &line["seeding"]),
+            (&json!(why), &json!(act), &json!("qBittorrent")),
+            "{history}"
+        );
+    }
+    fx.db.drop_db().await;
+}
+
 /// A download's row as its client lists it once more after a removal: a new instance under the
 /// same hash, added at another time.
 async fn added_again(fx: &Fx, hash: &str, content: &str) {

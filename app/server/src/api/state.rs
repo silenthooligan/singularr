@@ -287,6 +287,8 @@ pub struct PruneReport {
     /// Downloads of a client no longer listed, set aside now and kept for its return.
     pub downloads_set_aside: u64,
     pub requests: u64,
+    /// Requests of a Seerr that is gone, still open there, that ended. Its history stays.
+    pub requests_ended: u64,
     pub accounts: u64,
     pub engine_state: u64,
     /// Saved permissions to act on an integration.
@@ -301,6 +303,7 @@ impl PruneReport {
             && self.downloads == 0
             && self.downloads_set_aside == 0
             && self.requests == 0
+            && self.requests_ended == 0
             && self.accounts == 0
             && self.engine_state == 0
             && self.access == 0
@@ -390,8 +393,13 @@ pub async fn prune_unconfigured(
         || config
             .resting_services
             .contains(&IntegrationType::Seerr.as_str());
-    let site = site.then_some(crate::engines::seerr::SITE);
+    // Requests Singularr has taken over are its own history: they stay when Seerr goes.
+    let history = !site && crate::requests::store::taken_over(tx.conn()).await?;
+    let site = (site || history).then_some(crate::engines::seerr::SITE);
     let (requests, accounts) = crate::requests::store::prune_sites(tx.conn(), site).await?;
+    if history && let Some(site) = site {
+        report.requests_ended = crate::requests::store::close_site(tx.conn(), site).await?;
+    }
     (report.requests, report.accounts) = (requests, accounts.len() as u64);
     report.engine_state = crate::engines::store::prune(tx.conn(), &keep).await?;
     // The placement worker and the subtitle, Whisper and AI services have

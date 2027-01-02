@@ -239,9 +239,11 @@ struct QueueQuery {
     ids: Option<String>,
 }
 
-/// Activity's queue: every download the server tracks, with the managers' queue facts, the
-/// release's score and trace in the title's profile, and the journal's timeline. Each row says
-/// whether it is a movie or a show. The managers are not asked for a history or a wanted list.
+/// Activity's queue: every download that moves, waits for something or failed, with the managers'
+/// queue facts, the release's score and trace in the title's profile, and the journal's timeline.
+/// A download leaves it once its import is over, also while it seeds (`GET
+/// /api/v1/activity/history` has it then); asked for by its id, it is answered as well. Each row
+/// says whether it is a movie or a show. The managers are not asked for a history or a wanted list.
 /// (Activity's record is three addresses, none ending in `/activity`: EasyPrivacy blocks a
 /// first-party request whose address ends there.)
 #[utoipa::path(get, path = "/api/v1/activity/queue", tag = "pages",

@@ -27,14 +27,21 @@
     let data = null, wanted = null, generation = 0, resultsRead = 0;
     /* The library whose list is open, which list ('results', 'replacements' or 'deleted'), the outcome picked and the page. */
     const open = { library: null, list: null, outcome: null, page: 1 };
+    /* The libraries whose settings are open. They stay open over a save and a refresh. */
+    const unfolded = new Set();
     const lists = { results: () => results(), replacements: () => replacements(), deleted: () => deleted() };
     const draftKey = { liveSource: String, dailyLimit: Number, repeatHours: Number, upgrades: v => v === 'true', replaceMode: String, replaceLimit: Number, keepDays: Number };
     const saved = (l, key) => (key === 'keepDays' ? l.keepDays || 0 : l[key]);
-    const libraries = () => (data?.libraries || []).filter(l => !wanted || wanted === 'all' || l.kind === wanted);
+    /* A library without a monitored title has nothing to search for: it comes last. */
+    const libraries = () => (data?.libraries || []).filter(l => !wanted || wanted === 'all' || l.kind === wanted)
+      .sort((a, b) => !a.counts.monitored - !b.counts.monitored);
     const panel = id => $$('[data-ss-library]', host).find(el => el.dataset.ssLibrary === id);
 
+    const idle = l => !l.counts.monitored && !l.counts.missing;
+    const says = l => (idle(l) ? 'No monitored titles' : MODES.find(m => m[0] === l.mode)[2]);
     function counts(l) {
       const c = l.counts;
+      if (idle(l)) return '';
       return [MQ.plural(c.missing, 'missing', 'missing'),
         l.liveSource !== 'none' && c.waiting ? `${fmt.num(c.waiting)} not searched live` : '',
         l.liveSource !== 'none' && l.mode !== 'off' ? `${fmt.num(c.live)} of ${fmt.num(l.dailyLimit)} live searches in 24 h` : '',
@@ -63,6 +70,7 @@
       const id = 'ss-' + l.library;
       const searched = l.revision > 0;
       const shown = list => open.library === l.library && open.list === list;
+      const settings = unfolded.has(l.library);
       const kept = l.keepDays || 0;
       const keeps = KEEP.includes(kept) ? KEEP : [...KEEP, kept].sort((a, b) => a - b);
       const pick = (value, now, label) => html`<option value="${value}"${MQ.raw(String(value) === String(now) ? ' selected' : '')}>${label}</option>`;
@@ -70,7 +78,15 @@
         <div class="ss-head"><span class="mq-kind-icon">${icon(l.kind)}</span><h3>${l.name}</h3>
           <div class="mq-seg" role="group" aria-label="Automatic search">${MODES.map(([v, label]) =>
             html`<button type="button" data-ss-mode="${v}" aria-pressed="${v === l.mode}">${label}</button>`)}</div>
-          <small data-ss-says>${MODES.find(m => m[0] === l.mode)[2]}</small></div>
+          <small data-ss-says>${says(l)}</small>
+          <div class="ss-actions">
+            <button type="button" class="mq-btn mq-btn--sm" data-ss-open="results" aria-expanded="${shown('results')}"${MQ.raw(searched ? '' : ' hidden')}>Results</button>
+            <button type="button" class="mq-btn mq-btn--sm" data-ss-open="replacements" aria-expanded="${shown('replacements')}"${MQ.raw(l.counts.kept || l.counts.replaced || searched ? '' : ' hidden')}>Replaced files</button>
+            <button type="button" class="mq-btn mq-btn--sm" data-ss-open="deleted" aria-expanded="${shown('deleted')}"${MQ.raw(l.counts.deleted ? '' : ' hidden')}>Deleted files</button>
+            <button type="button" class="mq-btn mq-btn--sm" data-ss-settings aria-expanded="${settings}" aria-controls="${id}-settings">${icon('settings', 'mq-icon--sm')}Settings</button></div></div>
+        <div class="ss-lines"><p class="ss-counts">${counts(l)}</p><p class="ss-counts" data-ss-files>${files(l)}</p></div>
+        ${problems(l)}
+        <div class="ss-settings" id="${id}-settings"${MQ.raw(settings ? '' : ' hidden')}>
         <div class="ss-fields">
           <div class="mq-field"><label for="${id}-source">Live source</label>
             <select class="mq-input" id="${id}-source" name="liveSource">${choices(data.sources, l.liveSource).map(([v, label]) =>
@@ -86,7 +102,6 @@
             <select class="mq-input" id="${id}-upgrades" name="upgrades">${pick(false, l.upgrades, 'Missing titles')}${pick(true, l.upgrades, 'Missing titles and upgrades')}</select>
             <small>Better scores come from new releases</small></div>
         </div>
-        <p class="ss-counts">${counts(l)}</p>
         <div class="ss-fields" role="group" aria-label="Replacements">
           <div class="mq-field"><label for="${id}-replace">Better files</label>
             <select class="mq-input" id="${id}-replace" name="replaceMode">${pick('ask', l.replaceMode, 'Confirm each one')}${pick('auto', l.replaceMode, 'Replace automatically')}</select>
@@ -98,13 +113,14 @@
             <select class="mq-input" id="${id}-keep" name="keepDays">${keeps.map(n => pick(n, kept, days(n)))}</select>
             <small data-ss-keep>${keepSays(kept)}</small></div>
         </div>
-        <p class="ss-counts" data-ss-files>${files(l)}</p>
-        ${problems(l)}
-        <div class="ss-actions"><button type="submit" class="mq-btn mq-btn--primary" disabled>Save</button>
-          <button type="button" class="mq-btn" data-ss-open="results" aria-expanded="${shown('results')}"${MQ.raw(searched ? '' : ' hidden')}>Results</button>
-          <button type="button" class="mq-btn" data-ss-open="replacements" aria-expanded="${shown('replacements')}"${MQ.raw(l.counts.kept || l.counts.replaced || searched ? '' : ' hidden')}>Replaced files</button>
-          <button type="button" class="mq-btn" data-ss-open="deleted" aria-expanded="${shown('deleted')}"${MQ.raw(l.counts.deleted ? '' : ' hidden')}>Deleted files</button></div>
+        <div><button type="submit" class="mq-btn mq-btn--primary" disabled>Save</button></div></div>
         <div data-ss-list${MQ.raw(open.library === l.library ? '' : ' hidden')}></div></form>`;
+    }
+    /* Save stands with the settings: a changed mode opens them. */
+    function unfold(form, show) {
+      if (show) unfolded.add(form.dataset.ssLibrary); else unfolded.delete(form.dataset.ssLibrary);
+      $('.ss-settings', form).hidden = !show;
+      $('[data-ss-settings]', form).setAttribute('aria-expanded', String(show));
     }
     const keepSays = n => (n ? 'Then removed for good' : 'Never removed');
     function draw() {
@@ -295,6 +311,9 @@
         $$('[data-ss-mode]', form).forEach(x => x.setAttribute('aria-pressed', String(x === b)));
         $('[data-ss-says]', form).textContent = MODES.find(m => m[0] === b.dataset.ssMode)[2];
         changed(form);
+        unfold(form, true);
+      } else if ('ssSettings' in b.dataset) {
+        unfold(form, b.getAttribute('aria-expanded') !== 'true');
       } else if (b.dataset.ssOpen) {
         const id = form.dataset.ssLibrary, was = open.library, same = was === id && open.list === b.dataset.ssOpen;
         if (was && panel(was)) {

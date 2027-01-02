@@ -11,7 +11,7 @@
   function asks(s) {
     const needs = MQ.serviceConnection.fields(s.id).filter(f => f.saved);
     if (!needs.length) return '';
-    if (needs.every(f => !f.required)) return s.password ? 'Asks for its user name and password, when it has one' : 'Works without a key unless it asks for one';
+    if (needs.every(f => !f.required)) return s.password ? 'Asks for its user name and password, if it has them' : 'Works without a key unless it asks for one';
     return needs.some(f => f.name === 'password') ? 'Asks for its password' : 'Asks for its API key';
   }
 

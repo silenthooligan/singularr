@@ -3,6 +3,67 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## 0.4.6 (beta)
+
+### Before upgrading
+
+- Back up PostgreSQL, your connection key and your files. Going back means restoring that backup.
+
+### Your files and data
+
+- Your titles, requests and history stay when you disconnect an old service or archive a library ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- Archiving a library says first what stays on disk, who manages its titles afterwards, and what stops ([#187](https://github.com/silenthooligan/singularr/pull/187))
+- Singularr changes a setting in another service only after you allow it ([#186](https://github.com/silenthooligan/singularr/pull/186))
+- **Find services** looks only on Singularr's own network, when you press it. Nothing connects by itself ([#190](https://github.com/silenthooligan/singularr/pull/190))
+
+### New
+
+- **Who does what**: for every job, whether Singularr does it or the service you connected, and how to change that ([#183](https://github.com/silenthooligan/singularr/pull/183))
+- A guide to take over from Radarr, Sonarr, Seerr, Bazarr, Maintainerr, Cleanuparr or Tautulli, and a way back. Any of them can keep its job ([#183](https://github.com/silenthooligan/singularr/pull/183))
+- The guide turns the old service's own work off and on ([#186](https://github.com/silenthooligan/singularr/pull/186))
+- Quality profiles with exactly the points of Radarr or Sonarr, compared for every file first ([#186](https://github.com/silenthooligan/singularr/pull/186), [#189](https://github.com/silenthooligan/singularr/pull/189))
+- Connect every service in setup or **Settings → Integrations**, and let Singularr find the ones that already run ([#190](https://github.com/silenthooligan/singularr/pull/190))
+- Archive a library, bring it back with its titles, tags and requests, and arrange the sidebar ([#187](https://github.com/silenthooligan/singularr/pull/187))
+- A file that runs as long as several episodes can be named for all of them ([#188](https://github.com/silenthooligan/singularr/pull/188))
+- The search trial lists the files that would be replaced, before you turn search on ([#185](https://github.com/silenthooligan/singularr/pull/185))
+- The files of a failed processing run can be removed on its page ([#185](https://github.com/silenthooligan/singularr/pull/185))
+- The settings of the request site and of notifications each have one place ([#183](https://github.com/silenthooligan/singularr/pull/183))
+
+### Fixed
+
+- A search lists every release your indexers send, and the automatic search chooses from all of them. It used to keep 15 per indexer and 60 in all ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- Indexers are asked by the title's IMDb, TMDB or TVDB number too, and page by page when they have more ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- A download leaves the queue once its import is over. **History** has it, says while it still seeds, and lists imports that were canceled or not needed ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- **History** no longer says a file was removed when Radarr or Sonarr only misses it under its old name in a library Singularr manages ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- Wanted lists what is missing. What could be better is under **Can be upgraded** ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- **Downloads → Wanted** shows the titles of Singularr's own libraries too. It used to say that nothing was wanted. Automatic search takes one row per library, with its settings behind a button ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- Buttons, menu entries and checkboxes that could not do anything are gone. A request that waits in Seerr has a button that opens Seerr ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- Beside a connected Radarr or Sonarr, each title and file counts once ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- **Processing** counts what Singularr's own conversions saved, and says who started each run ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- Pages that told you to edit files on the server now lead to the form that connects the service ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- **Settings → Integrations → Configuration** no longer says "Not set" for a service you connected on the page ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- **Subtitles** has its language choice above the list. The requests overview, People and the sidebar are shorter ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- Dates and times follow the format you chose on every page ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- Singularr's own requests count in the sidebar, on Home and on a title's page ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- A request goes to the only library that can take it. A second library without a folder no longer makes it wait, and approving one no longer asks for a storage check first ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- A connected service shows whether it answers ([#191](https://github.com/silenthooligan/singularr/pull/191))
+- Files with TrueHD or VC-1 pass the check after processing ([#182](https://github.com/silenthooligan/singularr/pull/182))
+- Processed files and new episodes get the right name, and editions keep theirs ([#185](https://github.com/silenthooligan/singularr/pull/185))
+- Sign language versions are left out unless a profile wants them ([#184](https://github.com/silenthooligan/singularr/pull/184))
+- A file imported while its library is being read stays in the catalog ([#184](https://github.com/silenthooligan/singularr/pull/184))
+- A restart keeps the permissions of subtitle services ([#184](https://github.com/silenthooligan/singularr/pull/184))
+- A download client no longer needs a way to the indexer ([#185](https://github.com/silenthooligan/singularr/pull/185))
+- A release a title already had is not fetched again ([#185](https://github.com/silenthooligan/singularr/pull/185))
+- Feeds return to their newest releases, and say so when a source brings nothing for a day ([#185](https://github.com/silenthooligan/singularr/pull/185))
+- Languages in episode names count ([#185](https://github.com/silenthooligan/singularr/pull/185))
+- A show counts its episodes the same on its card and on its page ([#183](https://github.com/silenthooligan/singularr/pull/183))
+- Saving many tags or profiles in a row no longer runs out of memory ([#185](https://github.com/silenthooligan/singularr/pull/185))
+- Request emails load a small poster ([#185](https://github.com/silenthooligan/singularr/pull/185))
+
+### Removed
+
+- The built-in bridge to an outside processing script. Use your own Tdarr with the rules in Singularr ([#186](https://github.com/silenthooligan/singularr/pull/186))
+
 ## 0.4.5 (beta)
 
 - An API key can have **Full control**: everything the owner can do, including setup, adding libraries, moving them over from Radarr and Sonarr, connecting services, and importing by hand. ([#181](https://github.com/silenthooligan/singularr/pull/181))

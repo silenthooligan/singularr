@@ -80,10 +80,10 @@ pub(in crate::api) async fn archive_effect(
             (held.get(&id).map_or(0, |(n, _)| *n), 0, Vec::new())
         }
         _ => {
-            let chosen = store::titles_chosen_in(&mut conn, &id).await?;
-            let leaving = shelf::leaving(&mut conn, &id, &chosen).await?;
-            let beside = shelf::managers_of(&mut conn, &chosen).await?;
-            (chosen.len() as i64, leaving, beside)
+            let held = store::titles_in_library(&mut conn, &id).await?;
+            let leaving = shelf::leaving(&mut conn, &id, &held).await?;
+            let beside = shelf::others_with(&mut conn, &held).await?;
+            (held.len() as i64, leaving, beside)
         }
     };
     let under_way = super::super::impact::under_way(&mut conn, &id).await?;

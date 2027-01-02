@@ -87,6 +87,59 @@ def check(browser, base, width):
     page.close()
 
 
+def own_requests(browser, base):
+    """A request made in Singularr waits on Home beside Seerr's; one that ended with Seerr says so."""
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    errors, asked, held = [], [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    own = {"id": 7, "kind": "movie", "tmdb_id": 605, "title": "Harbor Film", "year": 2024, "seasons": [], "episode_number": None,
+           "is4k": False, "asked_at": "2026-12-30T10:00:00Z", "requested_by": "Test viewer"}
+    seerr = {"id": "r-8", "at": "2026-12-29T10:00:00Z", "status": "pending", "by": {"id": "u-7", "name": "Another viewer"},
+             "title": {"kind": "show", "id": "show-9", "title": "Archive series"}, "what": {"type": "seasons", "scope": "all"}}
+    ended = {**seerr, "id": "r-5", "status": "declined", "withdrawn": True,
+             "note": "It was still open in Seerr when Seerr was disconnected. It can be asked for again."}
+
+    def route_api(route):
+        url = urlsplit(route.request.url)
+        key, query = url.path.removeprefix("/api/v1/"), parse_qs(url.query)
+        if key == "requests/intents" and query.get("scope") == ["waiting"]:
+            asked.append(query)
+            return route.fulfill(json={"items": [own], "total": 1, "page": 1})
+        if key == "requests" and "view" in query:
+            return route.fulfill(json={"requests": [ended], "people": [],
+                "window": {"counts": [{"kind": "show", "bucket": "ended", "overall": 1, "matched": 1}], "order": ["r-5"], "episodes": []}})
+        if key == "integrations/seerr":
+            held.append(route)
+            return None
+        answers = {"whoami": {"kind": "owner"}, "workspace": {"user": {}, "libraries": [], "integrations": [
+            {"id": "seerr", "type": "seerr", "name": "Seerr", "access": "read", "actions": [], "state": "ok"}]}, "home": {"stats": [], "requests": ["r-8", "native-7"]},
+                   "activity/queue": {"queue": []}, "requests": {"requests": [seerr], "people": []}, "calendar": {"items": []}, "requests/intents": {"items": [], "total": 0}}
+        route.fulfill(json=answers.get(key, {}))
+    page.route("**/api/v1/**", route_api)
+    page.goto(base + "/?view=home", wait_until="domcontentloaded")
+    waiting = page.locator("#waiting")
+    expect(waiting).to_contain_text("Harbor Film")
+    expect(waiting).to_contain_text("Archive series")
+    # A request that waits in Seerr is decided there: through its place in Settings until its address is known.
+    expect(waiting.get_by_role("button", name="Approve")).to_have_count(0)
+    there = waiting.get_by_role("link", name="Decide in Seerr", exact=True)
+    expect(there).to_have_attribute("href", "/settings#tab=integrations&open=seerr")
+    assert len(held) == 1, held
+    held[0].fulfill(json={"id": "seerr", "type": "seerr", "name": "Seerr", "address": "http://192.0.2.9:5055/"})
+    expect(there).to_have_attribute("href", "http://192.0.2.9:5055/")
+    expect(there).to_have_attribute("target", "_blank")
+    expect(waiting.get_by_role("link", name="Decide", exact=True)).to_have_attribute("href", "/requests#id=native-7")
+    assert asked, "Home did not ask for its own requests"
+    if os.environ.get("SINGULARR_REVIEW_SCREENSHOTS"):
+        page.screenshot(path=str(Path(os.environ["SINGULARR_REVIEW_SCREENSHOTS"]) / "home-own-request.png"))
+    page.goto(base + "/requests#id=r-5", wait_until="domcontentloaded")
+    drawer = page.get_by_role("dialog")
+    expect(drawer).to_contain_text("Withdrawn")
+    expect(drawer).to_contain_text("It can be asked for again.")
+    assert not errors, errors
+    page.close()
+
+
 if __name__ == "__main__":
     web = Path(__file__).resolve().parents[1] / "web"
     with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(web))) as server:
@@ -96,5 +149,7 @@ if __name__ == "__main__":
             for width in (390, 1440):
                 check(browser, f"http://127.0.0.1:{server.server_port}", width)
                 print(f"{width}px: inbox and drawer usable before secondary reads; only visible shows hydrated")
+            own_requests(browser, f"http://127.0.0.1:{server.server_port}")
+            print("own requests wait on Home, and one that ended with Seerr says so")
             browser.close()
         server.shutdown()

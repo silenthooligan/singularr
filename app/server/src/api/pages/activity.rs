@@ -1,6 +1,7 @@
 //! Activity: the queue from the downloads the server tracks (joined with what the managers'
 //! queues say, stored by the sync, and with the native grabs that name them), the grabs no
-//! download is listed for yet, and the wanted lists. What happened is in [`super::history`].
+//! download is listed for yet, and the wanted lists. A download leaves the queue once its import is
+//! over, also while it seeds: what happened is in [`super::history`].
 
 use super::cards::Cards;
 use super::labels::{self, HeldFacts};
@@ -33,12 +34,13 @@ use std::collections::HashMap;
 #[derive(Debug, Clone)]
 pub struct Queued {
     pub row: QueueRow,
+    /// Its import is over and nothing of it is left to do: the history has it, not the queue.
+    over: bool,
 }
 
 impl Queued {
-    /// Not done: everything but a torrent that seeds and a usenet download its client is done
-    /// with, as the Activity page counts "in motion" (one no manager owns waits for someone to
-    /// deal with it).
+    /// Not done: everything but what failed, as the Activity page counts "Active" (one no manager
+    /// owns waits for someone to deal with it).
     pub fn in_motion(&self) -> bool {
         !labels::queue_done(&self.row.stage)
     }
@@ -191,9 +193,9 @@ fn last_of(events: &[&Event], kind: &str) -> Option<DateTime<Utc>> {
     events.iter().rev().find(|e| e.kind == kind).map(|e| e.at)
 }
 
-/// Every download the server tracks, newest first, then the grabs no download is listed for
-/// yet. With `full`, each row also carries its score and trace, its timeline and the request for
-/// its title; without, only what the counts and the attention list need.
+/// Every download that moves, waits for something or failed, newest first, then the grabs no
+/// download is listed for yet. With `full`, each row also carries its score and trace, its timeline
+/// and the request for its title; without, only what the counts and the attention list need.
 pub async fn queue(state: &AppState, full: bool) -> AppResult<Vec<Queued>> {
     let downloads = downloads_store::all(&state.pool).await?;
     let listed: std::collections::HashSet<(String, String)> = downloads
@@ -201,6 +203,7 @@ pub async fn queue(state: &AppState, full: bool) -> AppResult<Vec<Queued>> {
         .map(|d| (d.client.clone(), d.hash.clone()))
         .collect();
     let mut rows = queue_rows(state, full, downloads).await?;
+    rows.retain(|q| !q.over);
     rows.extend(grab_rows(state, full, &listed).await?);
     Ok(rows)
 }
@@ -336,6 +339,7 @@ async fn grab_rows(
             _ => (None, None),
         };
         out.push(Queued {
+            over: false,
             row: QueueRow {
                 manager_id: None,
                 client_id: g.client.clone(),
@@ -387,6 +391,7 @@ async fn grab_rows(
     Ok(out)
 }
 
+/// The rows of these downloads, also of those whose import is over: a request names them.
 pub async fn selected_queue(state: &AppState, hashes: &[String]) -> AppResult<Activity> {
     let downloads = downloads_store::current_by_hash(&state.pool, hashes).await?;
     let rows = queue_rows(state, true, downloads).await?;
@@ -761,7 +766,54 @@ async fn queue_rows(
             steps.insert(0, grabbed_step(g));
         }
         let progress = (d.progress * 1000.0).round() / 10.0;
+        let mut stage = failure
+            .map(|_| "failed")
+            .or_else(|| import.and_then(import_stage))
+            .unwrap_or_else(|| {
+                labels::queue_stage(
+                    d.orphan && by_hand.is_none(),
+                    d.progress,
+                    d.queue_state.is_some(),
+                    d.usenet(),
+                    d.status.as_deref(),
+                )
+            });
+        let done = matches!(stage, "seeding" | "completed");
+        // An import of it is next or open, also where the download is not the one the grab brought any
+        // more: it was added again, or filed elsewhere in its client. Filed elsewhere after the
+        // import, it is over.
+        let key = (d.client.clone(), d.hash.clone());
+        let held = imports.get(&key).copied();
+        let next = done
+            && import.is_none()
+            && held.map_or_else(|| grabbed.contains_key(&key), ImportRow::open);
+        let attention = attention.or_else(|| {
+            if !next {
+                return None;
+            }
+            held.and_then(import_attention).or_else(|| {
+                (grab.is_some() && !same_category(d)).then(|| QueueAttention {
+                    reason: format!("Its category changed in {client}"),
+                    since: None,
+                    message: None,
+                })
+            })
+        });
+        if next {
+            stage = "importing";
+        }
         out.push(Queued {
+            over: done
+                && !next
+                && attention.is_none()
+                && !matches!(
+                    removal,
+                    Some(
+                        QueueRemoval::Pending
+                            | QueueRemoval::Unconfirmed
+                            | QueueRemoval::StillListed
+                    )
+                ),
             row: QueueRow {
                 manager_id: d.owner.clone(),
                 client_id: d.client.clone(),
@@ -792,19 +844,7 @@ async fn queue_rows(
                     .or_else(|| grab.map(|g| g.indexer.clone())),
                 client: Some(client.clone()),
                 manager: integration_name(state, d.owner.as_deref()),
-                stage: failure
-                    .map(|_| "failed")
-                    .or_else(|| import.and_then(import_stage))
-                    .unwrap_or_else(|| {
-                        labels::queue_stage(
-                            d.orphan && by_hand.is_none(),
-                            d.progress,
-                            d.queue_state.is_some(),
-                            d.usenet(),
-                            d.status.as_deref(),
-                        )
-                    })
-                    .to_string(),
+                stage: stage.to_string(),
                 instance: Some(instance),
                 removal,
                 attention,
@@ -849,10 +889,10 @@ pub(super) fn wants(lane: &Lane) -> Option<String> {
         .or_else(|| lane.ladder.first().and_then(|s| s.first().cloned()))
 }
 
-/// What is wanted: the managers' lists, each missing first, then below the cutoff; then what the
-/// libraries Singularr manages want.
+/// What is wanted: the managers' lists for the titles they look for, each missing first, then
+/// below the cutoff; then what the libraries Singularr manages want.
 pub async fn wanted(state: &AppState) -> AppResult<Vec<WantedRow>> {
-    let lists = managers::wanted(state).await;
+    let lists = managers::wanted_theirs(state).await?;
     let engine_ids: Vec<(String, Vec<i64>)> = lists
         .iter()
         .map(|w| {
