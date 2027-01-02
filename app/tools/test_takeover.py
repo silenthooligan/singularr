@@ -434,9 +434,9 @@ def stops_and_goes_on(browser, base, width):
     ends(page, "Radarr searches by itself again.")
     assert world.paused["radarr"] is None
     # Singularr that has not read the folders does not search: the switch waits and says for what.
-    world.reading = "This library's folders are being read for the first time. Searches start when that is done."
+    world.reading = "This library's folders are being read. Searches start when that is done."
     page.reload()
-    expect(step(page, "switch").locator('[data-check="read"]')).to_contain_text("read for the first time")
+    expect(step(page, "switch").locator('[data-check="read"]')).to_contain_text("folders are being read")
     expect(step(page, "switch").get_by_role("button", name="Switch to Singularr")).to_be_disabled()
     world.reading = None
     step(page, "switch").get_by_role("button", name="Read again").click()

@@ -229,6 +229,50 @@ async fn a_library_is_searched_only_once_its_folders_were_read() {
     fx.t.drop_db().await;
 }
 
+/// A library brought back is read again from its folders. The media server's list stands in
+/// meanwhile, and what that lacks would read as missing: nothing is searched before the reading.
+#[tokio::test]
+async fn a_library_brought_back_waits_for_its_own_reading() {
+    let Some(fx) = setup("scheduled_brought_back").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    sqlx::raw_sql(
+        "INSERT INTO engine_state (engine, kind) VALUES ('plex-a', 'plex');
+         INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+           VALUES ('s1', 'Cinema', 'movie', 'plex-a', '1', 'm1');
+         UPDATE defined_libraries SET revision = revision + 1, definition = jsonb_set(definition, '{plexSource}',
+           '{\"source\":\"plex-a\",\"machine\":\"m1\",\"section\":\"1\",\"kind\":\"movie\"}') WHERE id = 'films';
+         INSERT INTO library_scans (library_id, folders, ok, last_scan_at, last_ok_at, took_ms, counts)
+           VALUES ('films', '{}', true, now(), now(), 1, '{}');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    saved_plan(&fx, "films", "on", "prowlarr", 50).await;
+    assert_eq!(pass_once(&fx).await, Passed::default());
+    let all = get_ok(&fx.app, SCHEDULES).await;
+    let mut libraries = all["libraries"].as_array().unwrap().iter();
+    let films = libraries.find(|l| l["library"] == "films").unwrap();
+    assert_eq!(films["problem"], scheduled::UNREAD_LIBRARY, "{films}");
+    assert_eq!((grabs(pool).await, asked_live(&fx)), (0, 0));
+
+    sqlx::query(
+        "INSERT INTO libraries (id, name, kind, integration, section_key)
+         VALUES ('films', 'films', 'movie', 'singularr', 'films')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let running = acts_runtime(&fx.st);
+    assert_eq!(pass_once(&fx).await.taken, 1);
+    running.stop().await;
+    fx.t.drop_db().await;
+}
+
 /// A trial makes the whole decision and leaves no act; turned on, the same choice is sent once,
 /// and neither the next pass nor two at once send it again.
 #[tokio::test]

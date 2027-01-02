@@ -21304,6 +21304,54 @@
         }
       }
     },
+    "/api/v1/service-connections/find": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Look for services that run beside Singularr",
+        "description": "Asks the usual names and ports of the services that can be connected, on the owner's own network:\none GET each, without a key. Nothing is saved.\n\n**Grant:** the owner alone can look for services on the network. A key with `full` counts as the owner.",
+        "operationId": "find",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FoundServices"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/service-connections/{id}": {
       "get": {
         "tags": [
@@ -21316,7 +21364,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`",
+            "description": "`opensubtitles`, `whisper`, `ai`, `tmdb`, `tvdb`, or the type of an integration: `radarr`, `qbittorrent`, `prowlarr`, `tdarr`",
             "required": true,
             "schema": {
               "type": "string"
@@ -21373,7 +21421,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`",
+            "description": "`opensubtitles`, `whisper`, `ai`, `tmdb`, `tvdb`, or the type of an integration: `radarr`, `qbittorrent`, `prowlarr`, `tdarr`",
             "required": true,
             "schema": {
               "type": "string"
@@ -21479,7 +21527,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`",
+            "description": "`opensubtitles`, `whisper`, `ai`, `tmdb`, `tvdb`, or the type of an integration: `radarr`, `qbittorrent`, `prowlarr`, `tdarr`",
             "required": true,
             "schema": {
               "type": "string"
@@ -28222,9 +28270,17 @@
           "own",
           "titles",
           "leaving",
+          "beside",
           "underWay"
         ],
         "properties": {
+          "beside": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The services that hold some of the movies and shows that stay, by their ids."
+          },
           "kind": {
             "type": "string"
           },
@@ -36926,6 +36982,64 @@
           "timeZone": {
             "type": "string",
             "description": "The IANA name of the zone times are shown in (`general.timeZone`); empty for the\nbrowser's own."
+          }
+        }
+      },
+      "FoundService": {
+        "type": "object",
+        "description": "A service that was found, ready to be connected once its key is known.",
+        "required": [
+          "id",
+          "name",
+          "address",
+          "password"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "Where the server reaches it, or where the service that names it does."
+          },
+          "id": {
+            "type": "string",
+            "description": "The id it is connected under: `radarr`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "namedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The connected service that names it. Null: it answered at this address itself."
+          },
+          "password": {
+            "type": "boolean",
+            "description": "It asks for a password instead of an API key."
+          }
+        }
+      },
+      "FoundServices": {
+        "type": "object",
+        "description": "The services that run beside Singularr and are not connected yet.",
+        "required": [
+          "found",
+          "named"
+        ],
+        "properties": {
+          "found": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoundService"
+            },
+            "description": "Those that answered as themselves."
+          },
+          "named": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoundService"
+            },
+            "description": "Those a connected service names, at the address it has them at. They were not asked."
           }
         }
       },
@@ -57747,7 +57861,7 @@
               "string",
               "null"
             ],
-            "description": "The address the server reaches the service at. OpenSubtitles.com has none."
+            "description": "The address the server reaches the service at. OpenSubtitles.com, TMDB and TVDB have none."
           },
           "key": {
             "type": [
@@ -57769,7 +57883,7 @@
               "string",
               "null"
             ],
-            "description": "OpenSubtitles.com: the password of the account. Omit it to keep the one saved for this user.",
+            "description": "The password. Omit it to keep the one saved for this address and user. Leave it empty to\nremove a download client's.",
             "writeOnly": true
           },
           "revision": {
@@ -57782,7 +57896,7 @@
               "string",
               "null"
             ],
-            "description": "OpenSubtitles.com: the user name of the account. Omit it to use only a key of its own."
+            "description": "The user name, for a service that signs in with one. OpenSubtitles.com: omit it to use only\na key of its own."
           }
         },
         "additionalProperties": false
@@ -59764,7 +59878,7 @@
           },
           "id": {
             "type": "string",
-            "description": "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`,\n`maintainerr` or `cleanuparr`."
+            "description": "`opensubtitles`, `whisper`, `ai`, `tmdb`, `tvdb`, or the type of an integration: `radarr`,\n`qbittorrent`."
           },
           "keySet": {
             "type": "boolean"
@@ -59795,7 +59909,7 @@
               "string",
               "null"
             ],
-            "description": "The user name saved for OpenSubtitles.com."
+            "description": "The user name saved for a service that signs in with one."
           }
         }
       },

@@ -59,6 +59,15 @@ impl ProviderSet {
     }
 }
 
+/// Whether TMDB or TVDB takes the key this configuration has for it: one request.
+pub async fn accepts(config: &Config, out: &Outbound, id: &str) -> Result<(), MetadataError> {
+    if id == singularr_sdk::metadata::TVDB.id {
+        return tvdb::sign_in(config.tvdb_key.clone(), out.clone()).await;
+    }
+    let tmdb = Tmdb::new(config.tmdb_token.clone(), out.clone());
+    tmdb.get_json("/configuration").await.map(|_| ())
+}
+
 fn blank(provider: &str, status: &str, message: Option<String>) -> ProviderTitle {
     ProviderTitle {
         provider: provider.to_string(),
@@ -78,7 +87,8 @@ async fn ask(provider: &dyn MetadataProvider, ids: &TitleIds) -> ProviderTitle {
         return blank(
             &info.id,
             "unconfigured",
-            info.needs.map(|var| format!("{var} is not set")),
+            info.needs
+                .map(|_| format!("{} is not connected", info.name)),
         );
     }
     if !info.kinds.iter().any(|k| k == ids.kind.as_str()) {
@@ -490,7 +500,7 @@ mod tests {
         assert_eq!(by("tmdb").status, "unconfigured");
         assert_eq!(
             by("tmdb").message.as_deref(),
-            Some("SINGULARR_TMDB_TOKEN is not set")
+            Some("The Movie Database is not connected")
         );
         assert_eq!(by("tvdb").status, "unconfigured");
         assert_eq!(by("tvmaze").status, "ok");

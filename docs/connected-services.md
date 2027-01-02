@@ -4,6 +4,18 @@ Singularr manages movies and shows by itself: it finds releases, imports and upg
 
 Connect them in **Settings → Integrations**. Each has a place there that says what it adds, also while nothing is connected.
 
+## Find the services that run already
+
+**Find services** under **Settings → Integrations** looks for the services you run and lists what it found, ready to be connected. Setup offers the same at its steps for the download client and the indexers.
+
+- It runs only when the owner presses it, and takes a few seconds.
+- It asks the usual names and ports of the services on this page: on the network Singularr is on, on the machine it runs on, and on the hosts of the page and of the services you have connected. An address outside your own network is not asked.
+- A service is known by what it answers, and no key is sent. Access to Docker is not needed.
+- A connected Radarr, Sonarr, Prowlarr, Seerr or Bazarr names the services it uses itself, such as its download clients. They are listed with the address it uses.
+- Nothing is saved by looking. **Connect** opens the form with the address filled in.
+
+A service with a name or a port of its own is added with **Add integration**.
+
 ## What each one adds
 
 | Service | Programs | What it adds | Without it |
@@ -68,18 +80,37 @@ What the switch turns off, and the way back turns on again:
 | Cleanuparr | The cleaners you choose. Its malware blocker is not touched |
 | Tautulli | Nothing. Both can record plays |
 
-## Connect a subtitle, speech or AI service
+<a id="connect-a-subtitle-speech-or-ai-service"></a>
+
+## Connect a service
 
 On the page, as the owner (an API key with **Full control** can do it too):
 
-1. In **Settings → Integrations** choose the service and select **Connect**.
-2. Fill in its form:
-   - **OpenSubtitles.com:** the user name and password of your account there. The account sets how many subtitles a day can be downloaded. An API key of your own is optional.
-   - **Whisper service** or **AI service:** its address as the server running Singularr reaches it. A key and a model only when the service asks for them.
+1. In **Settings → Integrations** choose the service and select **Connect**, or find it with **Find services**.
+2. Fill in its form. An address is the one the server running Singularr reaches.
+
+   | Service | What it asks for | Where to find it |
+   | --- | --- | --- |
+   | Radarr, Sonarr, Prowlarr, Seerr | Address and API key | Its **Settings → General** |
+   | Bazarr | Address and API key | **Settings → General → Security** |
+   | Cleanuparr | Address and API key | **Settings → Account** |
+   | Tautulli | Address and API key | **Settings → Web Interface** |
+   | Maintainerr, Tdarr | Address. A key only when it asks for one | |
+   | SABnzbd | Address and API key | **Config → General** |
+   | Jackett | Address and API key | At the top of its page |
+   | qBittorrent, Transmission, NZBGet | Address, user name and password. Leave both blank when it asks for no sign-in | Its settings for the web interface |
+   | Deluge | Address and the password of its web page | |
+   | Jellyfin | Address and API key | **Dashboard → API Keys** |
+   | Emby | Address and API key | **Manage Emby Server → Advanced → API Keys** |
+   | OpenSubtitles.com | User name and password of your account there. An API key of your own is optional | The account sets how many subtitles a day can be downloaded |
+   | Whisper service, AI service | Address. A key and a model only when the service asks for them | |
+   | TMDB | API Read Access Token, the longer of the two TMDB shows | Your account at themoviedb.org: **Settings → API** |
+   | TVDB | API key for version 4, of the kind that works without a subscriber PIN | Your account at thetvdb.com |
+
 3. Select **Test and connect**. Singularr tries the service first. When something is wrong, nothing is saved, and the field to correct says why.
 4. Allow what it may do under **Access**. A new connection is read-only.
 
-It is in use at once, without a restart. **Disconnect** in the same form removes the saved key and password.
+It is in use at once, without a restart. **Disconnect** in the same form removes the saved key and password. Plex has a form of its own, in the **Media server** step of setup and under **Settings → General**.
 
 - Keys and passwords are encrypted with the key of your installation and never shown again. A key stays with the address it was entered for, and a password with its user name.
 - A [backup](backup.md) holds the connections. They open again only with the key of the same installation.
@@ -93,7 +124,7 @@ TMDB is the main source. A title is not lost when TMDB lacks it:
 - **TMDB never had a show, or splits it into two:** the details, seasons and episodes come from TVDB, or from TVmaze when no TVDB key is set or TVDB lacks the show too. The title page shows the source under **Details from**. Singularr looks at TMDB again every week and changes over when a record fits.
 - **Radarr or Sonarr has a wrong number:** Singularr compares the IMDb and TVDB IDs and the seasons you have before it uses one.
 
-TVmaze needs no key. For TVDB, set `SINGULARR_TVDB_KEY`.
+TVmaze needs no key. TVDB needs one: [connect it](#connect-a-service) under **Settings → Integrations**, or in the **Libraries** step of setup.
 
 A movie has no second source for its details. One that TMDB never had is not added.
 

@@ -44,6 +44,9 @@ impl Saved {
     }
 }
 
+/// What a save says where the installation was restored without its key.
+const LOST_KEY: &str = "The key that protects this installation's saved passwords is missing. Put connection.key back from your backup, restart Singularr and try again.";
+
 /// The installation's key, for a credential about to be saved. What is saved already has to open with
 /// it: a key lost after a restore must not silently split the installation.
 pub(crate) async fn installation_key(
@@ -53,9 +56,7 @@ pub(crate) async fn installation_key(
     let key = sealer.key(false);
     let (opened, total) = crate::backup::open_sealed(db, key.as_ref()).await?;
     if opened != total {
-        return Err(AppError::Internal(
-            "Restore the original installation key before saving.".into(),
-        ));
+        return Err(AppError::Forbidden(LOST_KEY.into()));
     }
     key.or_else(|| sealer.key(total == 0))
         .ok_or_else(|| AppError::Internal("The installation key is unavailable.".into()))

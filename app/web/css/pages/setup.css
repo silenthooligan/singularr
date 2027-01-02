@@ -49,6 +49,7 @@
   [data-path-error]:empty { display: none; }
   /* what a Native step requires */
   .su-need { display: grid; gap: 8px; color: var(--text-2); font-size: var(--fs-md); }
+  .su-need > .mq-badge { justify-self: start; }
   .su-need-links { display: flex; flex-wrap: wrap; gap: 8px; }
   .su-int { display: inline-flex; align-items: center; min-block-size: 32px; padding-inline-end: 4px; }
 
@@ -63,6 +64,7 @@
   .su-types { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 12px; }
   .su-typegroup { min-inline-size: 0; padding: 16px; border: 1px solid var(--line); border-radius: var(--r-lg); }
   .su-typegroup h2 { font-size: var(--fs-base); }
+  .su-typegroup h2 + .su-options { margin-block-start: 10px; }
   .su-typegroup p { margin-block: 4px 12px; color: var(--text-2); font-size: var(--fs-md); }
   .su-options { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .su-options .mq-chip { min-block-size: 32px; }

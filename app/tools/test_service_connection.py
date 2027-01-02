@@ -274,11 +274,9 @@ def takes_over(page, server, base, visit, shot, unseen):
     save.click()
     expect(dialog).to_have_count(0)
     assert server.sent[-1] == ("PUT", "maintainerr", {"revision": 0, "address": "http://maintainerr:6246"})
-    toast = page.locator(".mq-toast").last
-    expect(toast).to_contain_text("Maintainerr is connected and goes on working.")
-    expect(toast.get_by_role("link", name="See how")).to_have_attribute("href", re.compile("takeover"))
+    expect(page.locator(".mq-toast").last).to_contain_text("Maintainerr is connected and goes on working")
     drawer = page.locator('[data-integration="maintainerr"]')
-    expect(drawer).to_be_visible()
+    expect(drawer.get_by_role("link", name="Let Singularr do it instead")).to_have_attribute("href", re.compile("takeover.*maintainerr"))
     # Its address is a name only the server knows: no link that leads nowhere. Another one opens in a tab of its own.
     expect(drawer.locator(".st-opens")).to_have_count(0)
     shot("maintainerr-connected")

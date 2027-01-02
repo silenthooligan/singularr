@@ -15,6 +15,7 @@ use crate::engines::access::{
 };
 use crate::engines::model::IntegrationView;
 use crate::engines::store::EngineStateRow;
+use crate::metadata::model::ProviderInfo;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -484,6 +485,32 @@ pub fn service_panel(
         panel.source = "saved".to_string();
     } else {
         panel.source = "default".to_string();
+        panel.detail = "Not connected".to_string();
+    }
+    panel
+}
+
+/// TMDB or TVDB as an integration. Its key is saved on the page, unless the environment names it.
+pub fn metadata_panel(
+    config: &Config,
+    source: &ProviderInfo,
+    checks: &[Check],
+) -> IntegrationPanel {
+    let pinned = crate::engines::service_connection::pinned(config, &source.id);
+    let needs = source.needs.as_deref().filter(|_| pinned);
+    let connected = source.configured;
+    let mut panel = provider_panel(
+        &source.id,
+        &source.name,
+        connected,
+        needs,
+        &source.host,
+        checks,
+    );
+    panel.editable = !pinned;
+    if !pinned && connected {
+        panel.source = "saved".to_string();
+    } else if !connected {
         panel.detail = "Not connected".to_string();
     }
     panel

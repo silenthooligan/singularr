@@ -919,6 +919,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/service-connections/{id}"),
     ("put", "/service-connections/{id}"),
     ("delete", "/service-connections/{id}"),
+    ("post", "/service-connections/find"),
     ("get", "/integrations/plex/connection"),
     ("put", "/integrations/plex/connection"),
     ("delete", "/integrations/plex/connection"),
@@ -1301,6 +1302,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Takeovers"
         } else if path == "/manager-connections/{id}" {
             "Manager connection credentials"
+        } else if path == "/service-connections/find" {
+            "Service discovery"
         } else if path == "/service-connections/{id}" {
             "Service connection credentials"
         } else if path == "/integrations/plex/connection" {
@@ -1447,6 +1450,9 @@ fn owner_line(method: &str, path: &str) -> String {
     }
     if path == "/service-connections/{id}" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner alone can connect a service or disconnect it.".to_owned();
+    }
+    if path == "/service-connections/find" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone can look for services on the network.".to_owned();
     }
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."

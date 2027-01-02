@@ -18,7 +18,7 @@ use crate::core::config::{FACE_PROXIES_VAR, RequestsFaceConfig};
 use crate::core::http;
 use crate::engines::model::DiscoverList;
 use crate::metadata::record::RatingSource;
-use crate::metadata::tmdb::Tmdb;
+use crate::metadata::{MetadataProvider, tmdb::Tmdb};
 use crate::requests::model::{FaceRules, FaceSession};
 use crate::requests::store as requests_store;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
@@ -30,8 +30,8 @@ use axum::{Extension, Router};
 use chrono::Utc;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -67,7 +67,10 @@ pub struct FaceInner {
     pub config: RequestsFaceConfig,
     pub pool: sqlx::PgPool,
     pub plex: PlexSignIn,
-    pub tmdb: Tmdb,
+    /// TMDB with the token in use. In the full process it changes with the connection the owner
+    /// saves ([`FaceState::use_token`]).
+    tmdb: RwLock<Arc<Tmdb>>,
+    out: crate::core::outbound::Outbound,
     /// Sign-ins started per client ([`SIGNINS`]).
     pub signins: Limiter,
     /// Reads of a PIN per client ([`PIN_READS`]).
@@ -103,7 +106,8 @@ impl FaceState {
     ) -> FaceState {
         FaceState(Arc::new(FaceInner {
             plex: PlexSignIn::new(out.clone()),
-            tmdb: Tmdb::new(config.tmdb_token.clone(), out),
+            tmdb: RwLock::new(Arc::new(Tmdb::new(config.tmdb_token.clone(), out.clone()))),
+            out,
             config,
             pool,
             signins: Limiter::new(SIGNINS.0, SIGNINS.1),
@@ -114,6 +118,22 @@ impl FaceState {
             plex_turns: Semaphore::new(PLEX_AT_ONCE),
             spent: Spent::new(Duration::from_secs(PIN_SECS as u64), LIMITER_KEYS),
         }))
+    }
+
+    /// TMDB as it is asked now.
+    pub fn tmdb(&self) -> Arc<Tmdb> {
+        self.tmdb.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether there is a token, so titles can be looked up.
+    fn looks_up(&self) -> bool {
+        self.tmdb().info().configured
+    }
+
+    /// Ask TMDB with this token from now on.
+    pub fn use_token(&self, token: Option<String>) {
+        let next = Arc::new(Tmdb::new(token, self.out.clone()));
+        *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// The client a request's limits count ([`client_key`]).
@@ -473,7 +493,7 @@ async fn discover(State(state): State<FaceState>, headers: HeaderMap) -> Respons
     shell.poster_sources = poster_sources(&headers);
     html_response(
         StatusCode::OK,
-        html::discover(&shell, &lists, state.config.tmdb_token.is_some()),
+        html::discover(&shell, &lists, state.looks_up()),
     )
 }
 
@@ -489,14 +509,14 @@ async fn search(
         .map(|s| s.trim().chars().take(100).collect())
         .unwrap_or_default();
     let mut shell = shell(&me, rules.as_ref(), Here::Search);
-    if state.config.tmdb_token.is_none() {
+    if !state.looks_up() {
         return html_response(StatusCode::OK, html::search_setup(&shell));
     }
     shell.poster_sources = poster_sources(&headers);
     if words.is_empty() {
         return html_response(StatusCode::OK, html::search(&shell, "", None, None));
     }
-    let found = match state.tmdb.search(&words, 1).await {
+    let found = match state.tmdb().search(&words, 1).await {
         Ok(found) => found,
         Err(e) => {
             tracing::warn!(error = %e, "a search failed");
@@ -584,7 +604,7 @@ async fn title_page_with_selection(
     shell.quality = target.options;
     shell.poster_sources = poster_sources(headers);
     let mut t = match state
-        .tmdb
+        .tmdb()
         .viewer_title(kind, tmdb_id, &state.config.watch_region)
         .await
     {
@@ -791,7 +811,7 @@ async fn season_metadata(
     if tmdb < 1 || season < 0 {
         return Ok(None);
     }
-    let raw = state.tmdb.get_json(&season_path(tmdb, season)).await?;
+    let raw = state.tmdb().get_json(&season_path(tmdb, season)).await?;
     Ok(raw.and_then(|r| season_record(tmdb, season, &r)))
 }
 
@@ -846,7 +866,7 @@ async fn episode_provider_ids(
     }
     let path = format!("/tv/{series}/season/{season}/episode/{episode}/external_ids");
     let ids = state
-        .tmdb
+        .tmdb()
         .get_json(&path)
         .await
         .map_err(|_| unavailable())?
@@ -1036,7 +1056,7 @@ async fn request_title(
             Ok(_) => return quality_changed(),
             Err(e) => return failed(e, "the selected quality could not be checked"),
         };
-    let t = match state.tmdb.details(kind, tmdb_id).await {
+    let t = match state.tmdb().details(kind, tmdb_id).await {
         Ok(Some(t)) => t,
         Ok(None) => {
             return html_response(
@@ -2846,6 +2866,30 @@ mod tests {
             .oneshot(req.body(Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    /// Inside the full process the owner can save, change and remove the token while it runs.
+    #[tokio::test]
+    async fn titles_are_looked_up_with_the_token_in_use() {
+        let recorded = Recorded::new();
+        recorded.answer(
+            crate::core::outbound::Method::Get,
+            "/3/search/multi",
+            200,
+            r#"{"results": []}"#,
+        );
+        let state = state_with(recorded.clone(), &[]);
+        assert!(!state.looks_up());
+        for token in ["first", "second"] {
+            state.use_token(Some(token.to_string()));
+            assert!(state.looks_up());
+            state.tmdb().search("any", 1).await.unwrap();
+            let sent = recorded.calls_sent().pop().unwrap();
+            let bearer = format!("Bearer {token}");
+            assert!(sent.headers.iter().any(|(_, value)| *value == bearer));
+        }
+        state.use_token(None);
+        assert!(!state.looks_up());
     }
 
     /// The separation is in the build: no owner route is registered on this face, so each one

@@ -246,11 +246,13 @@ pub(crate) async fn search_holding(
     } else {
         store::native_holds(pool, &library.id, title_id).await?
     };
-    Ok(if unknown {
-        Holding::Unread
-    } else {
-        Holding::Nothing
-    })
+    Ok(
+        if unknown || store::native_being_read(pool, &library.id).await? {
+            Holding::Unread
+        } else {
+            Holding::Nothing
+        },
+    )
 }
 
 /// What a Native library holds of a whole show, read once: each episode's files in its media
@@ -327,7 +329,8 @@ pub async fn show_holding(
         }
     }
     let read: Vec<_> = out.files.keys().copied().collect();
-    out.held = store::episode_unknown(pool, &library.id, title_id, None, Some(&read)).await?;
+    out.held = store::episode_unknown(pool, &library.id, title_id, None, Some(&read)).await?
+        || store::native_being_read(pool, &library.id).await?;
     Ok(out)
 }
 

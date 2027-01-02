@@ -58,7 +58,7 @@ const READ_AGAIN: chrono::Duration = chrono::Duration::hours(6);
 const UNREAD_AGAIN: chrono::Duration = chrono::Duration::minutes(30);
 /// Why a library whose files nothing lists yet is not searched for.
 pub const UNREAD_LIBRARY: &str =
-    "This library's folders are being read for the first time. Searches start when that is done.";
+    "This library's folders are being read. Searches start when that is done.";
 
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -149,6 +149,7 @@ async fn one_library(
     if store::native_section(s.pool(), &library.id)
         .await?
         .is_none()
+        || store::native_being_read(s.pool(), &library.id).await?
     {
         return Ok(Some(UNREAD_LIBRARY.into()));
     }

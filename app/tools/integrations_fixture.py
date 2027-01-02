@@ -71,7 +71,7 @@ ROWS = [
     ("tdarr-archive", "tdarr", "Tdarr archive", "processing", "ok", "2 flows", "2.45.01", "http://tdarr-archive:8265", True, [], 33, 320, 39, {"flows": 2}, None),
     ("seerr", "seerr", "Seerr", "requests", "ok", "1,543 requests, 3 pending", "2.7.3", "http://seerr:5055", True, [], 110, 118, 63, {"requests": 1543, "pending": 3}, None),
     ("tmdb", "tmdb", "TMDB", "Titles, people, collections, artwork, trailers, ratings and where to watch", "ok", "Configured", None, "https://api.themoviedb.org", True, [], 600, None, 120, {}, None),
-    ("tvdb", "tvdb", "TVDB", "Episode order and numbering", "warn", "Not configured: SINGULARR_TVDB_KEY is not set", None, "https://api4.thetvdb.com", False, [], None, None, None, {}, None),
+    ("tvdb", "tvdb", "TVDB", "Episode order and numbering", "warn", "Not connected", None, "https://api4.thetvdb.com", False, [], None, None, None, {}, None),
 ]
 
 READS = {

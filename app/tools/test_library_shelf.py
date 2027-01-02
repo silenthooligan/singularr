@@ -36,9 +36,10 @@ def library(ident, name, kind, **more):
 LIBRARIES = [library("films", "Movies", "movie", titles=4490, have=4481), library("tv", "Shows", "show", titles=379),
              library("home", "Home Movies", "homevideo", titles=19, have=19)]
 EFFECTS = {
-    "films": {"revision": 7, "name": "Movies", "kind": "movie", "own": True, "titles": 4490, "leaving": 4478, "underWay": 1},
-    "tv": {"revision": 3, "name": "Shows", "kind": "show", "own": True, "titles": 0, "leaving": 0, "underWay": 0},
-    "home": {"revision": 2, "name": "Home Movies", "kind": "homevideo", "own": False, "titles": 19, "leaving": 0, "underWay": 0},
+    "films": {"revision": 7, "name": "Movies", "kind": "movie", "own": True, "titles": 4490, "leaving": 4478, "beside": ["radarr"], "underWay": 1},
+    "both": {"revision": 1, "name": "Classics", "kind": "movie", "own": True, "titles": 12, "leaving": 0, "beside": ["radarr", "radarr4k"], "underWay": 0},
+    "tv": {"revision": 3, "name": "Shows", "kind": "show", "own": True, "titles": 0, "leaving": 0, "beside": [], "underWay": 0},
+    "home": {"revision": 2, "name": "Home Movies", "kind": "homevideo", "own": False, "titles": 19, "leaving": 0, "beside": [], "underWay": 0},
 }
 
 
@@ -64,7 +65,7 @@ class Server:
         brief = [{k: r[k] for k in ("id", "name", "kind", "ownerDefined", "management", "sidebarHidden") if k in r} for r in self.rows]
         answers = {
             "whoami": {"kind": self.caller},
-            "workspace": {"name": "Test", "libraries": brief, "integrations": [],
+            "workspace": {"name": "Test", "libraries": brief, "integrations": [{"id": "radarr", "name": "Radarr"}, {"id": "radarr4k", "name": "Radarr 4K"}],
                           "profiles": [{"id": p, "label": "Movies, 1080p" if p == "movies-hd" else p, "kind": "movie"} for p in self.profiles]},
             "settings": {"sections": [{"id": "libraries", "label": "Libraries", "groups": [], "panels": ["libraries"]}]},
             "libraries": {"libraries": self.rows, "canCreate": True, "total": len(self.rows), "mounts": [],
@@ -136,7 +137,7 @@ def archive_and_back(browser, base, width, theme):
     dialog = page.get_by_role("dialog", name="Archive Movies?")
     expect(dialog.locator(".ls-effects li")).to_have_text([
         re.compile(r"4,478 movies leave Singularr, and it stops following them\."),
-        re.compile(r"12 movies stay listed, because another library or service has them too\."),
+        re.compile(r"12 movies stay listed, because Radarr has them too\."),
         "Searching, better files, new subtitles and imports stop for this library.",
         re.compile(r"1 download under way finishes in the download client and waits there\."),
         "The files on disk, their folders and your media server stay as they are.",
@@ -183,6 +184,20 @@ def archive_and_back(browser, base, width, theme):
     assert server.sent[1:] == [("DELETE", "libraries/films?revision=7", None),
                                ("POST", "libraries/films/restore", {"revision": 8}),
                                ("POST", "libraries/films/restore", {"revision": 8})], server.sent
+    done(page, errors)
+
+
+def held_elsewhere(browser, base, width, theme):
+    """A library whose titles other services have too says that nothing here follows them any more, and asks for its name."""
+    server = Server(libraries=[*LIBRARIES, library("both", "Classics", "movie", titles=12)])
+    page, errors = open_page(browser, base, width, theme, server, PAGE + "&open=both")
+    page.locator(".mq-drawer").get_by_role("button", name="Archive library").click()
+    dialog = page.get_by_role("dialog", name="Archive Classics?")
+    expect(dialog.locator(".ls-effects li").first).to_have_text(
+        "Singularr stops following 12 movies. They stay listed, because Radarr and Radarr 4K have them too.")
+    expect(dialog.get_by_role("button", name="Archive library")).to_be_disabled()
+    dialog.get_by_label("Type Classics to archive it").fill("classics")
+    expect(dialog.get_by_role("button", name="Archive library")).to_be_enabled()
     done(page, errors)
 
 
@@ -277,7 +292,7 @@ def main():
         browser = p.chromium.launch()
         for width in (int(w) for w in os.environ.get("WIDTHS", "1280,1920").split(",")):
             for theme in ("dark", "light"):
-                for check in (archive_and_back, without_titles, another_profile, arrange, sidebar):
+                for check in (archive_and_back, held_elsewhere, without_titles, another_profile, arrange, sidebar):
                     check(browser, base, width, theme)
                 print(f"{width} {theme} passed")
         browser.close()
