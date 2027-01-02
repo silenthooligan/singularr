@@ -411,17 +411,17 @@ def library_editor(browser, base, width):
         form.get_by_label("Managed by", exact=True).select_option("native")
         form.get_by_label("Default quality profile").select_option("film")
     form.get_by_label("Display name", exact=False).fill("Weekend movies")
-    form.get_by_label("Show in the workspace sidebar").uncheck()
+    # Whether it stands in the sidebar is decided in one place, Arrange sidebar, and this leaves it as it was.
+    expect(form.get_by_label("Show in the workspace sidebar")).to_be_hidden()
     page.locator("[data-save-library]").click()
     if width >= 901:
         page.locator("[data-confirm-manager]").click()
     expect(table.get_by_text("Weekend movies", exact=True)).to_be_visible()
     expect(table.get_by_text("Radarr" if width >= 901 else "Singularr Native", exact=True)).to_be_visible()
-    expect(page.locator(".mq-nav a").filter(has_text="Weekend movies")).to_have_count(0)
     if width >= 901:
-        assert choices == dict(displayName="Weekend movies",mode="connected",profile="hd",manager="radarr",visible=False)
+        assert choices == dict(displayName="Weekend movies",mode="connected",profile="hd",manager="radarr",visible=True)
     else:
-        assert choices == dict(displayName="Weekend movies",mode="native",profile="film",manager=None,visible=False)
+        assert choices == dict(displayName="Weekend movies",mode="native",profile="film",manager=None,visible=True)
     assert len(writes) == 2 and not errors, errors
     page.close()
 
@@ -497,7 +497,7 @@ def exercise_defined_library(page, base, retry=False):
     dialog = page.get_by_role("dialog", name="Archive Family archive fixture?")
     if not dialog.count():
         dialog = page.locator("[role=dialog]").filter(has=page.locator("[data-confirm-archive]"))
-    expect(dialog).to_contain_text("Its media files and media server sections stay in place")
+    expect(dialog).to_contain_text("The files on disk, their folders and your media server stay as they are.")
     dialog.get_by_role("button", name="Cancel").click()
     expect(edit).to_be_visible()
     page.get_by_role("button", name="Archive library", exact=True).click()
@@ -541,6 +541,10 @@ def library_creation(browser, base, width):
                 record["archived"] = True
                 return route.fulfill(status=204)
             return route.fulfill(json=record)
+        if name == "libraries/lib-fixture/archive":
+            c = record["definition"]["choices"]
+            return route.fulfill(json=dict(revision=record["revision"],name=c["displayName"],kind=record["definition"]["kind"],
+                                           own=c["mode"]=="native",titles=0,leaving=0,beside=[],underWay=0))
         if name == "libraries/folders":
             q=parse_qs(url.query); movie=q["kind"]==["movie"]; relative=q.get("relative",[""])[0]
             return route.fulfill(json=dict(root="/media/fixture" if movie else None,relative=relative,visible=movie,
