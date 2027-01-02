@@ -33,6 +33,7 @@
 
 pub mod changes;
 pub mod decide;
+pub mod episodes;
 pub mod evidence;
 pub mod examine;
 pub mod folder;

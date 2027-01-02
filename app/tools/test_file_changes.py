@@ -4,7 +4,7 @@ The review shows what a rename changes and picks it; a deletion starts with noth
 come back and unmonitors the title unless told not to. A move names the library's other folders. A file that may not change cannot be picked. What was sent is
 followed until the worker is done, and each change has its way back. A library without write access, a review that went
 stale and a failed read say so. A file is given another edition, one of the list or one by its own name, and its review
-follows. At 390, 1440 and 1920 pixels (`WIDTHS` to choose), light and dark; with `SHOTS_DIR` set,
+follows. A file that runs as long as three episodes is given them, from the title page or in the dialog. At 390, 1440 and 1920 pixels (`WIDTHS` to choose), light and dark; with `SHOTS_DIR` set,
 a picture of each goes to that folder.
 """
 import os
@@ -48,6 +48,7 @@ class Fixture:
         self.stale = self.fail = False
         self.others, self.busy, self.folder = list(OTHERS), None, FOLDER
         self.keep = 7
+        self.long = False
         self.changes = []
         self.films = [
             file(RELEASE + ".mkv", proposed=NEW + ".mkv", edition="Extended", editionKey="extended",
@@ -63,10 +64,14 @@ class Fixture:
         show = query["kind"] == "show"
         season = int(query.get("season", 1)) if show else None
         files = self.episodes[season] if show else self.films if library == "films" else []
+        if self.long and show and season == 1:
+            files = [files[0] | dict(likely=dict(first=1, last=3))] + files[3:]
+        if "firstEpisode" in query:
+            files = [self.holding(f, int(query["firstEpisode"]), int(query["lastEpisode"])) if f["path"] == query["file"] else f for f in files]
         if "edition" in query:
             files = [self.given(f, query["edition"]) if f["path"] == query["file"] else f for f in files]
         return dict(library=library, kind=query["kind"], tmdb=int(query["tmdb"]), title="Generated", season=season,
-                    seasons=[1, 2] if show else [], folder=self.folder if files else None, folders=self.others if files else [],
+                    seasons=[1, 2] if show else [], episodes=[1, 2, 3] if show else [], folder=self.folder if files else None, folders=self.others if files else [],
                     folderKept=self.busy, canMove=self.access, files=files, others=0 if show else 2,
                     problem=None, canRename=self.access, canDelete=self.access, keepDays=self.keep)
 
@@ -77,6 +82,14 @@ class Fixture:
         base = f["name"].split(" {edition-")[0].split(" [")[0].removesuffix(".mkv")
         name = f["name"] if "{edition-" + label + "}" in f["name"] else f"{base} {{edition-{label}}} [Bluray-1080p]-GRP.mkv"
         return f | dict(edition=label, editionKey=key, offBy=None, madeFrom=None, byLength=False, status="changed", proposed=name, review=f"{f['review']}-{key}")
+
+    @staticmethod
+    def holding(f, first, last):
+        """A file as the review shows it with the episodes the owner says it holds."""
+        held = f | dict(episodes=list(range(first, last + 1)), review=f"{f['review']}-{first}-{last}")
+        if (first, last) == (2, 3):
+            return held | dict(status="skipped", proposed=None, reason="Episode 2 has a file of its own.")
+        return held | dict(status="changed", proposed=f"Generated Show (2010) - S01E0{first}-E0{last} - Episode {first} [WEBDL-1080p]-GRP.mkv")
 
     def settle(self):
         """What the worker does between two reads: every open change done."""
@@ -117,6 +130,8 @@ class Fixture:
                 return route.fulfill(status=202, json=dict(queued=1))
             names = [f["path"].split("/")[-1] for f in body["files"]]
             moved = [f for rows in (self.films, *self.episodes.values()) for f in rows if f["name"] in names]
+            held = {f["path"]: f["episodes"] for f in body["files"] if "episodes" in f}
+            moved = [self.holding(f, **held[f["path"]]) if f["path"] in held else f for f in moved]
             asked = {f["path"]: f["edition"] for f in body["files"] if "edition" in f}
             before = {f["path"]: f for f in moved}
             moved = [self.given(f, asked[f["path"]]) if f["path"] in asked else f for f in moved]
@@ -145,6 +160,10 @@ class Fixture:
                 library=library | dict(editions=[dict(key="x", label="Extended", files=[dict(fileName=RELEASE + ".mkv", size=8_400_000_000)])])),
             "metadata/titles/show/1396": dict(id="show-1396", title="Generated Show", kind="show", year=2010, history=[], library=library | dict(library="TV", have=6),
                 seasons=[dict(number=n, name=f"Season {n}", total=3, aired=3, inLibrary=[1, 2, 3]) for n in (1, 2)]),
+            "metadata/shows/1396/seasons/1": dict(number=1, name="Season 1", have=1 if self.long else 3, total=3, episodes=[
+                dict(number=n, title=f"Part {n}", airDate="2010-01-01", runtime=33, state="missing" if self.long and n > 1 else "available")
+                | (dict(file=dict(library="TV", fileName="generated.show.s01e01.mkv", size=2_100_000_000, likely=dict(first=1, last=3)))
+                   if self.long and n == 1 else {}) for n in (1, 2, 3)]),
         }.get(path)
         if path.endswith("/monitoring"):
             record = dict(title=parts[1], titleId=None, libraries=[], editions=[dict(key=k, label=v) for k, v in LISTED])
@@ -365,6 +384,60 @@ def series(browser, base, width, name):
     page.close()
 
 
+def episodes(browser, base, width, name):
+    """One file holds the season: the page says so, and the dialog opens with the three chosen."""
+    fx = Fixture()
+    fx.long = True
+    page, errors = open_page(browser, width, fx)
+    page.goto(f"{base}/title?id=show-1396#at=library")
+    season = page.get_by_role("button", name="Season 1", exact=True)
+    if season.get_attribute("aria-expanded") == "false":
+        season.click()
+    first = page.locator('.mq-season[data-s="1"] tr[data-e="1"]')
+    expect(first).to_contain_text("Runs as long as S01E01-E03")
+    expect(page.locator(".mq-ep-holds")).to_have_count(1)
+    shot(page, f"long-page-{name}")
+    first.get_by_role("button", name="Set episodes").click()
+    dialog = page.get_by_role("dialog", name=re.compile("^Files · "))
+    row, go = dialog.locator("tbody tr").first, dialog.locator("[data-tf-go]")
+    expect(row).to_contain_text("S01E01-E03 - Episode 1")
+    expect(go).to_have_text("Rename 1 file")
+    shot(page, f"long-given-{name}")
+    # Back to its name, and the offer stands beside it.
+    row.get_by_role("button", name="Keep the episodes in its name").click()
+    use = row.get_by_role("button", name="Use these episodes")
+    expect(use).to_be_visible()
+    expect(row).not_to_contain_text("S01E01-E03 - Episode 1")
+    change = row.get_by_role("button", name=re.compile("^Change episodes of "))
+    expect(change).to_be_focused()
+    shot(page, f"long-offer-{name}")
+    # Others, chosen by hand, in either order; one that has its own file cannot be given, and says so.
+    change.click()
+    expect(row.get_by_label("First episode")).to_be_focused()
+    row.get_by_label("First episode").select_option("3")
+    row.get_by_label("Last episode").select_option("2")
+    shot(page, f"long-choice-{name}")
+    row.get_by_role("button", name="Use", exact=True).click()
+    expect(row).to_contain_text("Episode 2 has a file of its own.")
+    expect(go).to_be_disabled()
+    change.click()
+    page.keyboard.press("Escape")
+    expect(row.get_by_label("First episode")).to_have_count(0)
+    expect(dialog).to_be_visible()
+    row.get_by_role("button", name="Keep the episodes in its name").click()
+    use.click()
+    expect(row).to_contain_text("S01E01-E03 - Episode 1")
+    no_sideways(page)
+    go.click()
+    expect(page.locator(".mq-toast").last).to_contain_text("Renaming 1 file")
+    sent = fx.sent[-1][1]
+    assert sent["season"] == 1 and sent["files"][0]["episodes"] == dict(first=1, last=3), sent
+    assert "edition" not in sent["files"][0], sent
+    expect(dialog.locator("[data-tf-changes]")).to_contain_text("S01E01-E03 - Episode 1", timeout=9000)
+    assert not errors, errors
+    page.close()
+
+
 def refused(browser, base, width):
     fx = Fixture([FILMS, MORE])
     fx.access = False
@@ -410,6 +483,7 @@ if __name__ == "__main__":
                     edition(Themed(), base, width, f"{width}-{theme}")
                     folder(Themed(), base, width, f"{width}-{theme}")
                     series(Themed(), base, width, f"{width}-{theme}")
+                    episodes(Themed(), base, width, f"{width}-{theme}")
                 refused(browser, base, width)
             browser.close()
         server.shutdown()

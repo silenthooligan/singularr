@@ -28,14 +28,16 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, Event, EventQuery, Need, SINGULARR};
 use crate::core::schema::ProblemDoc;
 use crate::engines::MediaServer;
+use crate::import::episodes::likely;
 use crate::lifecycle::model::Download;
 use crate::lifecycle::store as downloads_store;
 use crate::metadata::MetadataProvider;
 use crate::metadata::record::{
     BrowseList, BrowseTile, Card, CollectionMap, CollectionRecord, DiscoverPage, DiscoverRow,
-    EpisodeFile, EpisodeRef, FileMedia, HistoryItem, LibraryEdition, LibraryFacts, LibraryFile,
-    PersonRecord, Plays, PlexLink, QueueItem, RatingSource, RequestWhat, Requester, RottenTomatoes,
-    Score, SeasonRecord, ServerLink, Specials, TitleCredits, TitleRecord, TitleRequest, TraceLine,
+    EpisodeFile, EpisodeRecord, EpisodeRef, EpisodeSpan, FileMedia, HistoryItem, LibraryEdition,
+    LibraryFacts, LibraryFile, PersonRecord, Plays, PlexLink, QueueItem, RatingSource, RequestWhat,
+    Requester, RottenTomatoes, Score, SeasonRecord, ServerLink, Specials, TitleCredits,
+    TitleRecord, TitleRequest, TraceLine,
 };
 use crate::metadata::records::{
     ListKey, RECORD_TTL, collection_path, collection_record, title_id, title_path,
@@ -48,6 +50,7 @@ use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::Value;
+use singularr_core::edition::lengths;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use utoipa::OpenApi;
@@ -1321,6 +1324,33 @@ async fn title_credits(
     ))
 }
 
+/// The files of a season that hold more episodes than their names say, going by their length: by
+/// the copy, the episodes. Specials follow no order.
+fn holds_more(
+    copies: &[CopyView],
+    season: &[EpisodeRecord],
+    usual: Option<i32>,
+    n: i32,
+) -> HashMap<i64, EpisodeSpan> {
+    let held: HashSet<i32> = copies
+        .iter()
+        .flat_map(|c| c.episode_numbers.clone())
+        .collect();
+    copies
+        .iter()
+        .filter(|_| n != 0)
+        .filter_map(|c| {
+            let seconds = lengths::seconds(c.media_info.as_ref()?.get("runTime")?.as_str()?)?;
+            let mut own = c.episode_numbers.clone();
+            own.sort_unstable();
+            let likely = likely(&own, seconds as f64 / 60.0, season, usual, |e| {
+                held.contains(&e)
+            })?;
+            Some((c.id, likely))
+        })
+        .collect()
+}
+
 /// The episodes of one season with air dates and stills, each with its library state and file.
 #[utoipa::path(get, path = "/api/v1/metadata/shows/{tmdb}/seasons/{n}", tag = "metadata",
     params(("tmdb" = i64, Path, description = "The show's TMDB id"), ("n" = i32, Path, description = "The season number")),
@@ -1358,6 +1388,15 @@ async fn season_record(
         }
         let marks = FileMarks::of(&state, id).await?;
         let policy = state.policy.current();
+        // An episode without a running time of its own runs as long as the show usually does.
+        let usual = if s.episodes.iter().any(|e| e.runtime.is_none()) {
+            let records = state.metadata.records(&state.pool);
+            let show = records.title(TitleKind::Show, tmdb).await.ok();
+            show.and_then(|r| r.runtime)
+        } else {
+            None
+        };
+        let likely = holds_more(&copies, &s.episodes, usual, n);
         for ep in s.episodes.iter_mut() {
             if let Some(c) = by_episode.get(&ep.number) {
                 let file = library_file(c, &policy, &detail, &libs, None);
@@ -1392,6 +1431,7 @@ async fn season_record(
                     added: file.added,
                     file_name: file.file_name,
                     file_path: file.file_path,
+                    likely: likely.get(&c.id).copied(),
                     subs: file.subs,
                     formats: file.formats,
                     cutoff_met: file.cutoff_met,

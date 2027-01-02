@@ -2,13 +2,17 @@
 //! moved together with what carries a video's name, kept after a deletion for the library's days,
 //! and taken back on request. The placement worker runs as its own process on the test's folders.
 use super::library_reading::{aged, reader};
-use super::native_import::{FILM, Fx, OWNER, kinds_after, library, settle, video, write};
+use super::native_import::{
+    FILM, Fx, OWNER, kinds_after, library, long_video, settle, video, write,
+};
+use super::native_monitoring::first;
 use super::native_place::{act_state, entries, grow, with_worker};
 use super::native_replacements::{days_pass, held_film, read, rule};
-use super::{Area, Grant, StatusCode, call, granted, routes};
+use super::{Area, Grant, Method, StatusCode, call, granted, routes};
 use serde_json::{Value, json};
 use singularr::catalog::reading;
 use singularr::import;
+
 use std::path::{Path, PathBuf};
 
 const FOLDER: &str = "Films/Fixture Film (1999) {tmdb-4242}";
@@ -474,6 +478,153 @@ async fn a_placeholder_is_no_episode_title() {
     {
         assert!(name.contains(&format!(" - {title} [")), "{name}: {title}");
     }
+    fx.db.drop_db().await;
+}
+
+/// A file named as the first episode that runs as long as three: its length says so, the owner gives
+/// it the three, and the library then holds all of them and looks for none. The way back is the
+/// rename's own. An episode with a file of its own, and one the season lacks, cannot be given. The
+/// record lists no episode's running time, only how long the show's episodes usually run.
+#[tokio::test]
+async fn a_file_can_be_named_as_the_episodes_it_holds() {
+    let Some((mut fx, _top, _worker)) = with_worker("files_episodes").await else {
+        return;
+    };
+    fx.recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/tv/4343?",
+        200,
+        &json!({"id": 4343, "name": "Fixture Show", "first_air_date": "2001-01-01",
+                "seasons": [{"season_number": 1, "episode_count": 3}], "episode_run_time": [33],
+                "external_ids": {"tvdb_id": 74343}, "original_language": "en"})
+        .to_string(),
+    );
+    library(&fx, "series", "show", "Series", true).await;
+    known(&fx).await;
+    monitor(&fx, "series", "show", 4343).await;
+    allow(&fx, true).await;
+    let listed: Vec<Value> = (1..=3)
+        .map(|n| {
+            json!({"id": 9000 + n, "episode_number": n, "name": format!("Part {n}"),
+                "runtime": null, "air_date": "2001-01-01"})
+        })
+        .collect();
+    fx.recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/tv/4343/season/1",
+        200,
+        &json!({"season_number": 1, "name": "Season 1", "episodes": listed}).to_string(),
+    );
+    fx.recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/find/74343?",
+        200,
+        r#"{"tv_results": [{"id": 4343, "name": "Fixture Show"}]}"#,
+    );
+    let season = fx.shows.join(SERIES).join("Season 01");
+    let old = "Fixture Show (2001) - S01E01 - Part 1 [WEBDL-720p]-OLD.mkv";
+    long_video(&season.join(old), 100);
+    write(&season.join(old.replace(".mkv", ".en.srt")), b"1");
+    aged(&season.join(old), 48);
+    fx.deps.reading = Some(reader(&fx));
+    reading::pass(&reader(&fx)).await.unwrap();
+
+    let have = async || {
+        let page = read(&fx, "/api/v1/metadata/shows/4343/seasons/1").await;
+        let monitored = read(&fx, "/api/v1/titles/show-4343/monitoring?season=1").await;
+        let missing: Vec<bool> = first(&monitored)["seasons"][0]["episodes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{monitored}"))
+            .iter()
+            .map(|e| e["state"] == "missing")
+            .collect();
+        let likely = page["episodes"][0]["file"]["likely"].clone();
+        (page["have"].clone(), likely, missing)
+    };
+    let three = json!({"first": 1, "last": 3});
+    let two = vec![false, true, true];
+    assert_eq!(have().await, (json!(1), three.clone(), two.clone()));
+
+    let at = format!("{}?kind=show&tmdb=4343", path("series"));
+    let review = read(&fx, &at).await;
+    let file = &review["files"][0];
+    assert_eq!(review["episodes"], json!([1, 2, 3]), "{review}");
+    assert_eq!(
+        (&file["episodes"], &file["likely"]),
+        (&json!([1]), &three),
+        "{review}"
+    );
+    let asked = |first: i32, last: i32| {
+        let file = file["path"].as_str().unwrap().replace(' ', "%20");
+        format!("{at}&file={file}&firstEpisode={first}&lastEpisode={last}")
+    };
+    // Two of them are as good, should the owner say so; a fourth there is not.
+    let given = read(&fx, &asked(1, 2)).await;
+    assert_eq!(given["files"][0]["episodes"], json!([1, 2]), "{given}");
+    let given = read(&fx, &asked(1, 4)).await;
+    assert_eq!(
+        (&given["files"][0]["status"], &given["files"][0]["reason"]),
+        (&json!("skipped"), &json!("Season 1 has no episode 4.")),
+        "{given}"
+    );
+    let routes = routes::router(fx.st.clone());
+    for path in [
+        asked(3, 1),
+        format!("{at}&firstEpisode=1&lastEpisode=2"),
+        format!("{}&edition=imax", asked(1, 2)),
+    ] {
+        let (status, _, body) = call(&routes, "GET", &path, OWNER, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+    }
+
+    let given = read(&fx, &asked(1, 3)).await;
+    let file = &given["files"][0];
+    let new = file["proposed"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{given}"));
+    assert!(new.contains("S01E01-E03 - Part 1"), "{new}");
+    assert_eq!(
+        (&file["status"], &file["likely"]),
+        (&json!("changed"), &three)
+    );
+    // Without the episodes it was reviewed with, it is not the file that was shown.
+    let mut body = confirmed(&given, "rename", |_| true);
+    change(&fx, "series", &body, StatusCode::BAD_REQUEST).await;
+    body["files"][0]["episodes"] = three.clone();
+    change(&fx, "series", &body, StatusCode::ACCEPTED).await;
+    finish(&fx).await;
+    let mut both = vec![new.to_string(), new.replace(".mkv", ".en.srt")];
+    both.sort();
+    assert_eq!(names(&season), both);
+    assert_eq!(have().await, (json!(3), Value::Null, vec![false; 3]));
+
+    let row = changes(&fx, "series").await.remove(0);
+    assert_eq!(row["files"][0]["episodes"], json!([1, 2, 3]), "{row}");
+    let undo = format!(
+        "/api/v1/acquire/file-changes/{}/undo",
+        row["id"].as_str().unwrap()
+    );
+    post(&fx, &undo, None, StatusCode::ACCEPTED).await;
+    finish(&fx).await;
+    assert_eq!(have().await, (json!(1), three, two));
+
+    // The second episode arrives in a file of its own: the first is a long one, and no more.
+    let second = season.join("Fixture Show (2001) - S01E02 - Part 2 [WEBDL-720p]-OLD.mkv");
+    video(&second);
+    aged(&second, 48);
+    reading::pass(&reader(&fx)).await.unwrap();
+    assert_eq!(have().await.1, Value::Null);
+    let given = read(&fx, &asked(1, 3)).await;
+    let first = &given["files"][0];
+    assert_eq!(
+        (&first["status"], &first["likely"], &first["reason"]),
+        (
+            &json!("skipped"),
+            &Value::Null,
+            &json!("Episode 2 has a file of its own.")
+        ),
+        "{given}"
+    );
     fx.db.drop_db().await;
 }
 

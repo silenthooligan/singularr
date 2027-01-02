@@ -258,7 +258,7 @@ async fn name_now(
     } else {
         TitleKind::Movie
     };
-    let given = HashMap::new();
+    let given = Given::default();
     let looked = look(
         deps,
         &r.library_id,
