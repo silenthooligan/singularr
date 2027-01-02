@@ -45,16 +45,6 @@ pub struct EngineSlot {
     pub configured: bool,
 }
 
-/// The connector of a type that does one of Singularr's own jobs beside it.
-fn upkeep(kind: IntegrationType) -> Option<&'static singularr_connector_upkeep::Registration> {
-    match kind {
-        IntegrationType::Bazarr => Some(&singularr_connector_upkeep::BAZARR),
-        IntegrationType::Maintainerr => Some(&singularr_connector_upkeep::MAINTAINERR),
-        IntegrationType::Cleanuparr => Some(&singularr_connector_upkeep::CLEANUPARR),
-        _ => None,
-    }
-}
-
 /// True for the kinds of engine that are arrs.
 fn is_arr(kind: &str) -> bool {
     kind == ArrKind::Radarr.as_str() || kind == ArrKind::Sonarr.as_str()
@@ -313,7 +303,7 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
         }
     }
     for i in config.integrations.iter().filter(|i| i.configured()) {
-        if let (Some(service), Some(url)) = (upkeep(i.kind), &i.url) {
+        if let (Some(service), Some(url)) = (super::upkeep::registration(i.kind), &i.url) {
             allow.allow_integration(&i.id, url, service.calls())?;
         }
     }
@@ -517,23 +507,16 @@ impl EngineSet {
         }
         let mut upkeeps: Vec<Arc<dyn Upkeep>> = Vec::new();
         for i in &config.integrations {
-            let Some(service) = upkeep(i.kind) else {
+            if super::upkeep::registration(i.kind).is_none() {
                 continue;
-            };
-            let configured = i.configured();
+            }
             slots.push(EngineSlot {
                 id: i.id.clone(),
                 kind: i.kind.as_str().to_owned(),
                 library: None,
-                configured,
+                configured: i.configured(),
             });
-            if let Some(base) = i.url.clone().filter(|_| configured) {
-                let (out, id, key) = (out.clone(), i.id.clone(), i.secret.clone());
-                upkeeps.push(service.connect(i.id.clone(), move |path| match &key {
-                    Some(key) => out.api_key_endpoint(&id, &base, path, key),
-                    None => out.feed_endpoint(format!("{base}{path}"), None),
-                }));
-            }
+            upkeeps.extend(super::upkeep::connect(i, out));
         }
         let mut set = EngineSet::new(arrs, download_clients, slots)
             .with_request_sites(request_sites)
@@ -875,7 +858,7 @@ pub async fn statuses(pool: &PgPool, set: &EngineSet) -> AppResult<Vec<EngineSta
 /// or `worker`. `None` for a type that processes nothing.
 pub fn processing_role(kind: IntegrationType) -> Option<&'static str> {
     match kind {
-        IntegrationType::Hush => Some(super::hush::ROLE),
+        IntegrationType::Bridge => Some(super::bridge::ROLE),
         IntegrationType::Tdarr => Some(super::tdarr::ROLE),
         _ => None,
     }
@@ -1203,6 +1186,18 @@ mod tests {
         assert!(allow.check_call(Method::Post, &url, &body).is_err());
         switch.set_actions(["request"]);
         assert!(allow.check_call(Method::Post, &url, &body).is_ok());
+
+        // Asking for a title does not allow changing who may ask, nor the other way round.
+        let rights = format!(
+            "{}/api/v1/user/11/settings/permissions",
+            config().seerr[0].url
+        );
+        let fewer =
+            crate::core::outbound::Body::Json(serde_json::json!({"permissions":0}).to_string());
+        assert!(allow.check_call(Method::Post, &rights, &fewer).is_err());
+        switch.set_actions(["pause-requests"]);
+        assert!(allow.check_call(Method::Post, &rights, &fewer).is_ok());
+        assert!(allow.check_call(Method::Post, &url, &body).is_err());
     }
 
     #[test]
@@ -1214,9 +1209,14 @@ mod tests {
             .map(|(_, r)| r.clone())
             .expect("the Seerr integration is listed");
         assert!(rule.read_only && rule.reads.is_empty());
-        assert_eq!(rule.acts.len(), 2);
-        assert!(rule.acts.iter().all(|call| call.action == "request"));
-        assert!(!rule.access.allows("request"));
+        // A request in two shapes, and turning asking off: each its own permission.
+        assert_eq!(rule.acts.len(), 4);
+        assert!(
+            rule.acts
+                .iter()
+                .all(|call| ["request", "pause-requests"].contains(&call.action))
+        );
+        assert!(!rule.access.allows("request") && !rule.access.allows("pause-requests"));
         assert_eq!(rule.label, "seerr");
         for method in [Method::Post, Method::Put, Method::Delete] {
             assert!(
@@ -1324,11 +1324,22 @@ mod tests {
                         .iter()
                         .map(|c| (c.action, c.method, c.path.as_str()))
                         .collect::<Vec<_>>(),
-                    vec![("request", Method::Post, "/api/v1/request"); 2],
+                    vec![
+                        ("request", Method::Post, "/api/v1/request"),
+                        ("request", Method::Post, "/api/v1/request"),
+                        // Who may ask: a person's rights, and those of new accounts.
+                        (
+                            "pause-requests",
+                            Method::Post,
+                            "/api/v1/user/{id}/settings/permissions"
+                        ),
+                        ("pause-requests", Method::Post, "/api/v1/settings/main"),
+                    ],
                     "{origin}"
                 );
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
                 assert!(!rule.access.allows("request"));
+                assert!(!rule.access.allows("pause-requests"));
             } else {
                 assert!(rule.acts.is_empty(), "{origin} must take no act");
             }
@@ -1848,7 +1859,7 @@ mod tests {
         let e = BTreeMap::from([
             ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
             ("TDARR_URL", "http://10.0.0.60:8265"),
-            ("HUSH_URL", "http://10.0.0.60:8787/"),
+            ("BRIDGE_URL", "http://10.0.0.60:8787/"),
             ("PROWLARR_URL", "http://10.0.0.62:9696"),
             ("PROWLARR_API_KEY", "k9"),
         ]);
@@ -1856,7 +1867,7 @@ mod tests {
         let allow = allowlist(&config).unwrap();
         for (origin, label) in [
             ("http://10.0.0.60:8265", "tdarr"),
-            ("http://10.0.0.60:8787", "hush"),
+            ("http://10.0.0.60:8787", "bridge"),
         ] {
             let rule = allow
                 .hosts()
@@ -1968,7 +1979,7 @@ mod tests {
         // The bridge has one act and no read beyond GET.
         let bridge = allow
             .hosts()
-            .find(|(_, r)| r.label == "hush")
+            .find(|(_, r)| r.label == "bridge")
             .map(|(_, r)| r.clone())
             .unwrap();
         assert!(bridge.reads.is_empty());
@@ -2007,26 +2018,30 @@ mod tests {
         let out = Outbound::new(allow, Duration::from_secs(5)).unwrap();
         let set = EngineSet::from_config(&config, &out);
         let ids: Vec<&str> = set.processors.iter().map(|p| p.id()).collect();
-        assert_eq!(ids, vec!["tdarr", "hush"]);
+        assert_eq!(ids, vec!["tdarr", "bridge"]);
         assert_eq!(
             (
-                set.processor("hush").unwrap().kind(),
-                set.processor("hush").unwrap().role(),
+                set.processor("bridge").unwrap().kind(),
+                set.processor("bridge").unwrap().role(),
                 set.processor("tdarr").unwrap().role()
             ),
-            ("hush", "bridge", "worker")
+            ("bridge", "bridge", "worker")
         );
-        let slot = set.slot("hush").unwrap();
+        let slot = set.slot("bridge").unwrap();
         assert_eq!(
             (slot.kind.as_str(), slot.library.as_deref(), slot.configured),
-            ("hush", None, true)
+            ("bridge", None, true)
         );
-        assert!(!set.arr_ids().iter().any(|id| id == "hush" || id == "tdarr"));
+        assert!(
+            !set.arr_ids()
+                .iter()
+                .any(|id| id == "bridge" || id == "tdarr")
+        );
         // Both are read, so they report health like every other integration.
         let view = integration_view(
-            config.integration("hush").unwrap(),
+            config.integration("bridge").unwrap(),
             None,
-            &set.access.of("hush"),
+            &set.access.of("bridge"),
         );
         assert_eq!(
             (
@@ -2045,7 +2060,7 @@ mod tests {
             serde_json::to_value(&view.actions).unwrap(),
             serde_json::json!([{"id": "send", "label": "Send a file to a flow", "access": "read"}])
         );
-        assert!(set.access.of("hush").editable() && set.access.of("tdarr").editable());
+        assert!(set.access.of("bridge").editable() && set.access.of("tdarr").editable());
         assert_eq!(
             set.access.of("tdarr").access,
             crate::core::outbound::Access::Read
@@ -2072,8 +2087,8 @@ mod tests {
         let e = BTreeMap::from([
             ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
             ("TDARR_URL", "http://10.0.0.60:8265"),
-            ("HUSH_URL", "http://10.0.0.60:8787/"),
-            ("HUSH_ACCESS", "act"),
+            ("BRIDGE_URL", "http://10.0.0.60:8787/"),
+            ("BRIDGE_ACCESS", "act"),
             ("TDARR_ACCESS", "act"),
         ]);
         let config = Config::from(&e).unwrap();
@@ -2083,7 +2098,7 @@ mod tests {
             set.access.acting(),
             vec![
                 ("tdarr".to_string(), "Tdarr".to_string()),
-                ("hush".to_string(), "HUSH".to_string())
+                ("bridge".to_string(), "Bridge".to_string())
             ]
         );
         let allow = out.allowlist();
@@ -2105,9 +2120,9 @@ mod tests {
             );
         }
         let view = integration_view(
-            config.integration("hush").unwrap(),
+            config.integration("bridge").unwrap(),
             None,
-            &set.access.of("hush"),
+            &set.access.of("bridge"),
         );
         assert_eq!(
             (view.access.as_str(), view.access_source.as_str()),
@@ -2306,7 +2321,7 @@ mod tests {
             ("TAUTULLI_URL", "http://10.0.1.11:8181"),
             ("TAUTULLI_API_KEY", "a-key"),
             ("TDARR_URL", "http://10.0.1.12:8265"),
-            ("HUSH_URL", "http://10.0.1.13:8787"),
+            ("BRIDGE_URL", "http://10.0.1.13:8787"),
             ("SEERR_URL", "http://10.0.1.14:5055"),
             ("SEERR_API_KEY", "a-key"),
         ]);

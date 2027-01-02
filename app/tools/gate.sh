@@ -21,10 +21,6 @@
 # changes without a gate. No PostgreSQL. It ends with
 # `QUICK_OK` or `QUICK_FAILED`, never with GATE_OK: it is no gate.
 #
-# Extra features (SINGULARR_GATE_FEATURES): clippy over every target with them on, then the
-# tests again. For bridge-parity, only the tests of what the feature changes run again: the
-# feature reaches the files in PARITY_FILES alone, and a step fails when another file names it.
-#
 # PostgreSQL: when SINGULARR_TEST_DATABASE_URL is not set and the server binaries are found
 # (SINGULARR_GATE_PG_BIN, default /usr/lib/postgresql/18/bin, which the check stage installs),
 # a server is started for the length of the gate: its data in SINGULARR_GATE_PG_DIR (a tmpfs
@@ -50,7 +46,6 @@ PG_BIN="${SINGULARR_GATE_PG_BIN:-/usr/lib/postgresql/18/bin}"
 PG_DIR="${SINGULARR_GATE_PG_DIR:-/run/singularr-pg}"
 PG_PORT="${SINGULARR_GATE_PG_PORT:-55432}"
 PG_STARTED=0
-FEATURES="${SINGULARR_GATE_FEATURES:-}"
 
 # Each step's output, kept for the summary, and the list of steps.
 GATE_LOGS="$(mktemp -d)"
@@ -184,55 +179,6 @@ openapi_pin() {
 }
 if [ "$MODE" = quick ]; then
   step test "the OpenAPI pin" openapi_pin
-fi
-# bridge-parity changes the app in these files and nowhere else. The feature's tests below are the
-# tests of these files. A file that names the feature, or READS_WORKER_FLOWS (whether the build
-# reads the bridge's worker flows), and is not in this list fails the step below until its tests
-# join the feature's tests and it joins the list.
-PARITY_FILES="server/src/api/processing_flows.rs server/src/engines/hush_flows.rs server/src/engines/mod.rs
-server/src/processing/flows.rs server/tests/flows_db.rs server/tests/flows_parity.rs"
-parity_footprint() {
-  local f bad=0
-  while IFS= read -r f; do
-    case " $(printf '%s' "$PARITY_FILES" | tr '\n' ' ') " in
-      *" $f "*) ;;
-      *)
-        echo "bridge-parity reaches $f: add the tests of what it changes there to the bridge-parity steps of tools/gate.sh, and the file to PARITY_FILES" >&2
-        bad=1
-        ;;
-    esac
-  done < <(grep -rlE --include='*.rs' 'bridge-parity|READS_WORKER_FLOWS' server/src server/tests crates | sort)
-  return "$bad"
-}
-# The app's features beyond the public tree's (SINGULARR_GATE_FEATURES, comma separated, which a
-# tree that has them sets): clippy over every target with them on, and the app's tests again. The
-# steps above are the build without them, as the public tree makes it.
-if [ -n "$FEATURES" ]; then
-  # A feature's own module that `cargo fmt` skips because the public tree lacks its file.
-  if [ -f server/src/engines/hush_flows.rs ]; then
-    step fmt "fmt (bridge-parity module)" rustfmt --edition 2024 --check server/src/engines/hush_flows.rs
-  fi
-  step build "clippy (ssr, $FEATURES, all targets)" \
-    cargo clippy --locked -p singularr --all-targets --no-default-features \
-    --features "ssr,$FEATURES" -- -D warnings
-  if [ "$FEATURES" = bridge-parity ]; then
-    # Only the tests of what the feature changes run again with it on: the unit tests of the
-    # flows modules, and the test files of the flows and of the processing controller, which read
-    # the flows' parity. Every other test gives the same result with or without the feature.
-    step other "bridge-parity reaches only the files of its tests" parity_footprint
-    BP=(-p singularr --no-default-features --features "ssr,bridge-parity")
-    BP_FILES=(--test flows_parity --test flows_db --test controller_db --test controller_runs_db)
-    if [ "$MODE" = quick ]; then
-      step build "tests build (ssr, bridge-parity: the flows' tests)" \
-        cargo test --locked --no-run "${BP[@]}" --lib "${BP_FILES[@]}"
-    else
-      tests "ssr, bridge-parity: the flows modules" "${BP[@]}" --lib \
-        -- engines::hush_flows processing::flows api::processing_flows
-      tests "ssr, bridge-parity: the flows' test files" "${BP[@]}" "${BP_FILES[@]}"
-    fi
-  else
-    tests "ssr, $FEATURES" -p singularr --no-default-features --features "ssr,$FEATURES"
-  fi
 fi
 # The SDK alone, with no feature: what a connector built on it compiles against. Each connector
 # alone, with its own features.

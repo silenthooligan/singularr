@@ -5,6 +5,9 @@
 //! `/settings/main` (default permissions and quotas alone), `/movie/{tmdbId}`, `/tv/{tmdbId}`, `/discover/trending`, `/discover/movies`,
 //! `/discover/tv` and `/discover/movies/upcoming`.
 //!
+//! The second action takes the permission to ask from everyone but its administrators, and gives
+//! back exactly what each had (`pause`).
+//!
 //! A submission uses POST /request and a separate GET /request/{id} for verification.
 //! The requester is read by id and display name only. Seerr's own `displayName` falls back to the
 //! account's email address when the account has no user name, so a name that holds an `@` is
@@ -21,8 +24,10 @@
 
 #![forbid(unsafe_code)]
 
+mod pause;
 mod submit;
 use chrono::{DateTime, Utc};
+pub use pause::PAUSE_REQUESTS;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use singularr_sdk::async_trait;
@@ -35,8 +40,12 @@ use singularr_sdk::kinds::{
 use singularr_sdk::manifest::{CountWords, Group, Kind, Manifest, Maturity, PassSpec, SecretSpec};
 use singularr_sdk::model::{DiscoverList, RatingSource, TitleKind};
 use singularr_sdk::read::{lenient, null_as_default, plain_text};
+use singularr_sdk::upkeep::Pausable;
 use std::sync::Arc;
-pub use submit::calls;
+
+pub fn calls() -> Calls {
+    pause::calls(submit::calls())
+}
 
 /// `PLEXSEERR` is the older name of `SEERR` and keeps working.
 pub const MANIFEST: Manifest = Manifest {
@@ -67,10 +76,16 @@ pub const MANIFEST: Manifest = Manifest {
     web_url: false,
     default_address: "http://seerr:5055",
     max_instances: Some(1),
-    actions: &[singularr_sdk::manifest::Action {
-        id: "request",
-        label: "Submit a movie or whole seasons for the requester",
-    }],
+    actions: &[
+        singularr_sdk::manifest::Action {
+            id: "request",
+            label: "Submit a movie or whole seasons for the requester",
+        },
+        singularr_sdk::manifest::Action {
+            id: pause::PAUSE_REQUESTS,
+            label: "Turn asking there off and on",
+        },
+    ],
     passes: &[PassSpec {
         field: "syncEvery",
         label: "Sync interval",
@@ -127,6 +142,9 @@ pub trait Endpoint: Send + Sync {
         body: &serde_json::Value,
         check: &dyn SendCheck,
     ) -> Result<OutResponse, EngineError>;
+    /// One call of [`PAUSE_REQUESTS`], sent once: a POST of `body`.
+    async fn pause(&self, path: &str, body: &serde_json::Value)
+    -> Result<OutResponse, EngineError>;
 }
 
 pub struct Connection {
@@ -144,7 +162,7 @@ pub struct Registration {
 
 pub const REGISTRATION: Registration = Registration {
     manifest: &MANIFEST,
-    calls: submit::calls,
+    calls,
     connect: |connection| {
         Arc::new(Seerr {
             id: connection.id,
@@ -186,6 +204,53 @@ impl Seerr {
     ) -> Result<T, EngineError> {
         let res = self.endpoint.get(path, Read::Standard).await?;
         self.decode(what, &res.body)
+    }
+
+    /// Every account with what it may do, and its name. All or nothing.
+    async fn members(&self) -> Result<Vec<(SiteMember, String)>, EngineError> {
+        let unread = |message: &str| EngineError::Decode {
+            engine: self.id.clone(),
+            what: "accounts",
+            message: message.to_string(),
+        };
+        let mut members: Vec<(SiteMember, String)> = Vec::new();
+        loop {
+            let skip = members.len() as u32;
+            let page: RawRequestPage = self
+                .get(
+                    "accounts",
+                    &format!("/user?take={MEMBERS_PAGE}&skip={skip}&sort=created"),
+                )
+                .await?;
+            let total = page
+                .page_info
+                .and_then(|p| p.results)
+                .ok_or_else(|| unread("the list has no total"))?;
+            if total > i64::from(MEMBERS_MAX) {
+                return Err(unread("the list is too long"));
+            }
+            let listed = page.results.len();
+            for value in page.results {
+                let raw: RawUser = serde_json::from_value(value.clone()).unwrap_or_default();
+                let member = serde_json::from_value::<RawMember>(value)
+                    .ok()
+                    .and_then(RawMember::member)
+                    .ok_or_else(|| unread("an account could not be read"))?;
+                if members
+                    .iter()
+                    .any(|(m, _)| m.seerr_user_id == member.seerr_user_id)
+                {
+                    return Err(unread("the list changed while it was read"));
+                }
+                members.push((member, display_name(&raw)));
+            }
+            if members.len() as i64 >= total {
+                return Ok(members);
+            }
+            if listed == 0 {
+                return Err(unread("the list ended early"));
+            }
+        }
     }
 }
 
@@ -876,50 +941,13 @@ impl RequestSite for Seerr {
         })
     }
 
+    fn pausable(&self) -> Option<&dyn Pausable> {
+        Some(self)
+    }
+
     async fn household(&self) -> Result<SiteHousehold, EngineError> {
-        let unread = |message: &str| EngineError::Decode {
-            engine: self.id.clone(),
-            what: "accounts",
-            message: message.to_string(),
-        };
         let main: RawMain = self.get("settings", "/settings/main").await?;
-        let mut members: Vec<SiteMember> = Vec::new();
-        loop {
-            let skip = members.len() as u32;
-            let page: RawRequestPage = self
-                .get(
-                    "accounts",
-                    &format!("/user?take={MEMBERS_PAGE}&skip={skip}&sort=created"),
-                )
-                .await?;
-            let total = page
-                .page_info
-                .and_then(|p| p.results)
-                .ok_or_else(|| unread("the list has no total"))?;
-            if total > i64::from(MEMBERS_MAX) {
-                return Err(unread("the list is too long"));
-            }
-            let listed = page.results.len();
-            for value in page.results {
-                let member = serde_json::from_value::<RawMember>(value)
-                    .ok()
-                    .and_then(RawMember::member)
-                    .ok_or_else(|| unread("an account could not be read"))?;
-                if members
-                    .iter()
-                    .any(|m| m.seerr_user_id == member.seerr_user_id)
-                {
-                    return Err(unread("the list changed while it was read"));
-                }
-                members.push(member);
-            }
-            if members.len() as i64 >= total {
-                break;
-            }
-            if listed == 0 {
-                return Err(unread("the list ended early"));
-            }
-        }
+        let members = self.members().await?.into_iter().map(|(m, _)| m).collect();
         Ok(SiteHousehold {
             default_permissions: main.default_permissions,
             movies: main.default_quotas.movie.into(),

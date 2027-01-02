@@ -3,6 +3,7 @@
 //! only, and the rules it judges releases by. A record's address, login and key are never read
 //! into a value.
 use super::*;
+use singularr_sdk::upkeep::{Pausable, Work};
 
 /// A manager's indexers are switched together: this path, the ids and the two switches.
 pub(super) const INDEXERS_PATH: &str = "/api/v3/indexer/bulk";
@@ -32,6 +33,17 @@ pub struct IndexerSwitch {
 impl IndexerSwitch {
     pub fn on(&self) -> bool {
         self.rss || self.search
+    }
+
+    /// As it was set, or switched off.
+    fn of(work: &Work, on: bool) -> Option<IndexerSwitch> {
+        let was = |key: &str| on && work.set[key] == json!(true);
+        Some(IndexerSwitch {
+            id: work.id.parse().ok()?,
+            name: work.name.clone(),
+            rss: was("rss"),
+            search: was("search"),
+        })
     }
 }
 
@@ -185,5 +197,43 @@ impl ArrClient {
             }
         }
         self.indexer_switches().await
+    }
+}
+
+/// Its own searching, indexer by indexer. Another service that searches through it is off too.
+#[async_trait]
+impl Pausable for ArrClient {
+    fn action(&self) -> &'static str {
+        PAUSE_SEARCH
+    }
+
+    async fn work(&self) -> Result<Vec<Work>, EngineError> {
+        Ok(self
+            .indexer_switches()
+            .await?
+            .into_iter()
+            .map(|i| Work {
+                id: i.id.to_string(),
+                on: i.on(),
+                also: None,
+                set: json!({"rss": i.rss, "search": i.search}),
+                name: i.name,
+            })
+            .collect())
+    }
+
+    async fn turn(&self, of: &[Work], on: bool) -> Result<Vec<String>, EngineError> {
+        let want: Vec<IndexerSwitch> = of.iter().filter_map(|w| IndexerSwitch::of(w, on)).collect();
+        let now = self.switch_indexers(&want).await?;
+        let so = |w: &IndexerSwitch| {
+            now.iter()
+                .find(|n| n.id == w.id)
+                .is_none_or(|n| (n.rss, n.search) == (w.rss, w.search))
+        };
+        Ok(want
+            .into_iter()
+            .filter(|w| !so(w))
+            .map(|w| w.name)
+            .collect())
     }
 }

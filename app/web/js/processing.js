@@ -65,6 +65,9 @@
   let cached;
   /* The last summary read, for words that need a service's name without waiting. */
   let known = {};
+  /* A run stays when its service is gone from the settings: it then reads as an earlier service's, never by a raw id. */
+  const OWN = { singularr: 'Singularr', tdarr: 'Tdarr' };
+  const serviceName = (id, none = '') => !id ? none : known.services?.find(x => x.id === id)?.name || OWN[id] || 'Earlier service';
   /** The processing summary: services, workers, counts, flows, open and recent runs. null when the installation has no processing service (or its server does not read one yet). */
   const summary = (includeEmpty = false) => (cached ||= (MQ.live
     ? MQ.api('/processing').then(j => (Array.isArray(j?.services) ? j : null))
@@ -101,7 +104,7 @@
       carries them) and, for an open run, where the file stands there. */
   function inWorkerBlock(r) {
     const w = r.inWorker; if (!w || (!w.library && !w.flow && !w.state)) return '';
-    const name = known.services?.find(x => x.id === w.service)?.name || fmt.cap(w.service || 'Worker');
+    const name = serviceName(w.service, 'Worker');
     const st = w.state ? WORKER[w.state] || [fmt.cap(w.state), 'mute'] : null;
     const steps = w.flow?.steps || [];
     return html`<h4>In ${name}</h4>
@@ -193,7 +196,7 @@
         <h4>Run</h4>
         ${MQ.kv([
           ['Flow', html`${flowOf(r)}${r.flowLabel && r.flow && r.flowLabel !== r.flow ? html` <code class="mq-proc-id">${r.flow}</code>` : ''}`],
-          ['Started by', r.trigger ? html`${r.trigger.label}${r.trigger.raw && r.trigger.raw !== r.trigger.label ? html` <code class="mq-proc-id">${r.trigger.raw}</code>` : ''}` : ''],
+          ['Started by', r.trigger ? html`${r.trigger.label}${r.trigger.raw && r.trigger.kind !== 'other' && r.trigger.raw !== r.trigger.label ? html` <code class="mq-proc-id">${r.trigger.raw}</code>` : ''}` : ''],
           ['Started', fmt.datetime(r.at)], ['Finished', r.finished ? fmt.datetime(r.finished) : ''], ['Duration', r.took != null ? span(r.took) : ''],
           ['Size', change(r)],
         ])}
@@ -209,7 +212,7 @@
         ${r.events?.length ? html`<h4>Steps</h4><ol class="mq-timeline">${r.events.map(e => html`<li><time>${fmt.datetime(e.at)}</time><div data-tone="${e.event === 'failed' || e.event === 'refused' ? 'bad' : e.event === 'promoted' ? 'ok' : 'mute'}"><b>${fmt.cap(String(e.event || '').replace(/_/g, ' '))}</b><p>${MQ.join([e.actor, e.note], ' · ')}</p></div></li>`)}</ol>` : ''}
         <div id="proc-controller"></div>
         <h4>Record</h4>
-        <p class="mq-proc-src">${MQ.join([svc?.name || fmt.cap(r.service || ''), html`<code class="mq-proc-id">${String(r.id).split(':').slice(1).join(':') || r.id}</code>`], ' · ')}</p>`,
+        <p class="mq-proc-src">${MQ.join([svc?.name || serviceName(r.service), html`<code class="mq-proc-id">${String(r.id).split(':').slice(1).join(':') || r.id}</code>`], ' · ')}</p>`,
       foot: html`${MQ.live ? html`<a class="mq-btn" href="/api/v1/processing/runs/${encodeURIComponent(r.id)}" target="_blank" rel="noopener">${icon('api', 'mq-icon--sm')}Open API record</a>` : ''}<span class="mq-spacer"></span><a class="mq-btn mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">All runs${icon('right', 'mq-icon--sm')}</a>`,
       onClose: () => { if (!replacing) opts.onClose?.(); },
     });

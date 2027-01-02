@@ -2,14 +2,14 @@
  "radarr": {
   "tags": [
    "dirtyhippie",
-   "hush-audio",
-   "hush-av1",
-   "hush-downscale",
-   "hush-dual-audio",
-   "hush-dual-encode",
-   "hush-encode",
-   "hush-hevc",
-   "hush-keep",
+   "house-audio",
+   "house-av1",
+   "house-downscale",
+   "house-dual-audio",
+   "house-dual-encode",
+   "house-encode",
+   "house-hevc",
+   "house-keep",
    "odyssey-mockbusters",
    "open-matte"
   ],
@@ -2018,11 +2018,11 @@
    },
    {
     "id": 81,
-    "name": "HUSH SHR",
+    "name": "House SHR",
     "includeWhenRenaming": false,
     "specs": [
      {
-      "name": "HUSH SHR",
+      "name": "House SHR",
       "type": "ReleaseTitleSpecification",
       "negate": false,
       "required": false,
@@ -2543,7 +2543,7 @@
    },
    {
     "id": 93,
-    "name": "HUSH SHH",
+    "name": "House SHH",
     "includeWhenRenaming": false,
     "specs": [
      {
@@ -2571,7 +2571,7 @@
    },
    {
     "id": 95,
-    "name": "HUSH SHA",
+    "name": "House SHA",
     "includeWhenRenaming": false,
     "specs": [
      {
@@ -2585,7 +2585,7 @@
    },
    {
     "id": 96,
-    "name": "HUSH SHT",
+    "name": "House SHT",
     "includeWhenRenaming": false,
     "specs": [
      {
@@ -3378,15 +3378,15 @@
      "WEB Tier 03": 300,
      "WEB Tier 02": 400,
      "WEB Tier 01": 1000,
-     "HUSH SHT": 2000,
-     "HUSH SHA": 500,
+     "House SHT": 2000,
+     "House SHA": 500,
      "Executable Malware": -10000,
-     "HUSH SHH": 500,
+     "House SHH": 500,
      "TRiToN": 1600,
      "HDR10+ Boost": 100,
      "FGT": 1300,
      "CiNEPHiLES": 1650,
-     "HUSH SHR": 3000,
+     "House SHR": 3000,
      "REBORN": -700,
      "OK Releases": 300,
      "Repack/Proper": 200,
@@ -3445,10 +3445,10 @@
      "2160p"
     ],
     "scores": {
-     "HUSH SHT": 2000,
-     "HUSH SHA": 600,
+     "House SHT": 2000,
+     "House SHA": 600,
      "Executable Malware": -10000,
-     "HUSH SHH": 600,
+     "House SHH": 600,
      "TRiToN": 500,
      "DirtyHippie": 1000,
      "HDR10+ Boost": 50,
@@ -3472,7 +3472,7 @@
      "HDR10": 25,
      "HDR": 10,
      "Criterion Collection": 10,
-     "HUSH SHR": 3000,
+     "House SHR": 3000,
      "CiNEPHiLES": 255,
      "FGT": 225
     }
@@ -3527,14 +3527,14 @@
  },
  "sonarr": {
   "tags": [
-   "hush-audio",
-   "hush-av1",
-   "hush-downscale",
-   "hush-dual-audio",
-   "hush-dual-encode",
-   "hush-encode",
-   "hush-hevc",
-   "hush-keep"
+   "house-audio",
+   "house-av1",
+   "house-downscale",
+   "house-dual-audio",
+   "house-dual-encode",
+   "house-encode",
+   "house-hevc",
+   "house-keep"
   ],
   "customFormats": [
    {
@@ -4001,11 +4001,11 @@
    },
    {
     "id": 17,
-    "name": "HUSH SHR",
+    "name": "House SHR",
     "includeWhenRenaming": false,
     "specs": [
      {
-      "name": "HUSH SHR",
+      "name": "House SHR",
       "type": "ReleaseTitleSpecification",
       "negate": false,
       "required": false,
@@ -5541,7 +5541,7 @@
    },
    {
     "id": 43,
-    "name": "HUSH SHK",
+    "name": "House SHK",
     "includeWhenRenaming": false,
     "specs": [
      {
@@ -5569,7 +5569,7 @@
    },
    {
     "id": 45,
-    "name": "HUSH SHH",
+    "name": "House SHH",
     "includeWhenRenaming": false,
     "specs": [
      {
@@ -5583,7 +5583,7 @@
    },
    {
     "id": 46,
-    "name": "HUSH SHA",
+    "name": "House SHA",
     "includeWhenRenaming": false,
     "specs": [
      {
@@ -5597,11 +5597,11 @@
    },
    {
     "id": 47,
-    "name": "HUSH SHT",
+    "name": "House SHT",
     "includeWhenRenaming": false,
     "specs": [
      {
-      "name": "HUSH SHT",
+      "name": "House SHT",
       "type": "ReleaseGroupSpecification",
       "negate": false,
       "required": true,
@@ -6050,11 +6050,11 @@
      "ATVP": 100,
      "AMZN": 100,
      "afm72": 1500,
-     "HUSH SHT": 2000,
-     "HUSH SHA": 450,
-     "HUSH SHH": 500,
+     "House SHT": 2000,
+     "House SHA": 450,
+     "House SHH": 500,
      "Language: Not Original": -10000,
-     "HUSH SHK": 3000,
+     "House SHK": 3000,
      "Executable Malware": -10000,
      "6.1 Surround": 50,
      "7.1 Surround": 50,
@@ -6062,7 +6062,7 @@
      "WEB Tier 03": 300,
      "WEB Tier 02": 400,
      "WEB Tier 01": 1000,
-     "HUSH SHR": 3000,
+     "House SHR": 3000,
      "d3g": 1000,
      "RGzsRutracker": -1000,
      "SM737": 1500,
@@ -6091,9 +6091,9 @@
      "2160p"
     ],
     "scores": {
-     "HUSH SHT": 900,
-     "HUSH SHA": 400,
-     "HUSH SHH": 400,
+     "House SHT": 900,
+     "House SHA": 400,
+     "House SHH": 400,
      "Language: Not Original": -10000,
      "Executable Malware": -10000,
      "6.1 Surround": 10,
@@ -6116,7 +6116,7 @@
      "TrueHD ATMOS": 50,
      "DD+": 50,
      "DD": 25,
-     "HUSH SHR": 1000,
+     "House SHR": 1000,
      "d3g": 20,
      "FLUX": 20,
      "UTR": 25,

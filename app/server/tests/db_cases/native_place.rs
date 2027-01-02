@@ -2671,7 +2671,7 @@ async fn replacement_honors_unread_protecting_tags_even_if_the_catalog_arrives_l
         "upgrade_late_tag",
         &[
             ("SINGULARR_PLACEMENT_SOCKET", &socket),
-            ("HUSH_URL", super::HUSH),
+            ("BRIDGE_URL", super::BRIDGE),
         ],
     )
     .await
@@ -2693,7 +2693,7 @@ async fn replacement_honors_unread_protecting_tags_even_if_the_catalog_arrives_l
     sqlx::raw_sql("INSERT INTO titles(ext_key,kind,title,sort_title,tmdb_id,year) VALUES ('movie:tmdb:4242','movie','Fixture Film','fixture film',4242,1999);
         INSERT INTO engine_state(engine,kind) VALUES ('plex-a','plex');
         INSERT INTO libraries(id,name,kind,integration,section_key,machine_id) VALUES ('s1','Cinema','movie','plex-a','1','m1');
-        INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,tags) SELECT 'radarr',44,id,'s1','{hush-keep}' FROM titles WHERE tmdb_id=4242;")
+        INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,tags) SELECT 'radarr',44,id,'s1','{bridge-keep}' FROM titles WHERE tmdb_id=4242;")
         .execute(fx.pool()).await.unwrap();
     let response = upgrade_request(&fx, Value::Null, StatusCode::BAD_REQUEST).await;
     assert!(response.to_string().contains("protected"), "{response}");

@@ -12680,7 +12680,7 @@
           {
             "name": "mode",
             "in": "query",
-            "description": "`tiers` (the default): groups with close points in every profile share a list, with\ntheir mean points. `exact`: one list per distinct points vector, as the file scores.",
+            "description": "`exact` (the default): one list per distinct points vector, as the file scores. `tiers`:\ngroups with close points in every profile share a list, with their mean points.",
             "required": false,
             "schema": {
               "type": "string"
@@ -13697,56 +13697,6 @@
               "application/toml": {
                 "schema": {
                   "type": "string"
-                }
-              }
-            }
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/processing/flows/{key}/parity": {
-      "get": {
-        "tags": [
-          "processing"
-        ],
-        "summary": "The flow's settings against the flows of the worker libraries it replaces: for each library,\nevery setting of either side for the height and kind of its files, each difference with\nboth values and the flow's reason.",
-        "description": "**Grant:** none. The owner and every key may call it.",
-        "operationId": "flows_parity",
-        "parameters": [
-          {
-            "name": "key",
-            "in": "path",
-            "description": "The flow's key",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ParityAnswer"
                 }
               }
             }
@@ -24098,7 +24048,7 @@
           "settings"
         ],
         "summary": "Which connected Bazarr, Maintainerr and Cleanuparr do their job by themselves, asked of each now.",
-        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's own permission for it: pause-search, pause-work or pause-requests. A key with `full` counts as the owner.",
         "operationId": "working",
         "responses": {
           "200": {
@@ -24140,7 +24090,7 @@
           "settings"
         ],
         "summary": "What a connected Radarr or Sonarr holds and still does by itself. It is read, not changed.",
-        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's own permission for it: pause-search, pause-work or pause-requests. A key with `full` counts as the owner.",
         "operationId": "outline",
         "parameters": [
           {
@@ -24208,8 +24158,8 @@
         "tags": [
           "settings"
         ],
-        "summary": "Turn off the service's own searching: new releases and automatic searches, on every indexer.\nWhat it is downloading it finishes. What was on is kept for the way back.",
-        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "summary": "Turn off what the service does by itself: Radarr's and Sonarr's searching, Bazarr's sources,\nMaintainerr's rules, Cleanuparr's cleaners, who may ask in Seerr. What was on is kept for the\nway back.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's own permission for it: pause-search, pause-work or pause-requests. A key with `full` counts as the owner.",
         "operationId": "pause",
         "parameters": [
           {
@@ -24222,12 +24172,28 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TakeoverPause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TakeoverOutline"
+                  "$ref": "#/components/schemas/TakeoverWork"
                 }
               }
             }
@@ -24269,7 +24235,7 @@
             }
           },
           "502": {
-            "description": "The service does not answer, or still searches",
+            "description": "The service does not answer, or still does it",
             "content": {
               "application/json": {
                 "schema": {
@@ -24287,7 +24253,7 @@
           "settings"
         ],
         "summary": "How a connected Bazarr, Maintainerr, Cleanuparr or Tautulli is set, and what it did lately. It is\nread, not changed.",
-        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's own permission for it: pause-search, pause-work or pause-requests. A key with `full` counts as the owner.",
         "operationId": "plan",
         "parameters": [
           {
@@ -24355,8 +24321,8 @@
         "tags": [
           "settings"
         ],
-        "summary": "Take quality profiles of a connected Radarr or Sonarr over: qualities, upgrade limits, language,\ncustom formats with their exact points, and the words its release profiles refuse or need. The\nservice is read, not changed. A profile taken over before stays as it is here.",
-        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "summary": "Take quality profiles of a connected Radarr or Sonarr over: qualities, upgrade limits, language,\ncustom formats with their exact points, and the words its release profiles refuse or need. The\nservice is read, not changed. A profile taken over before stays as it is here, unless `exact`\nasks for its points again.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's own permission for it: pause-search, pause-work or pause-requests. A key with `full` counts as the owner.",
         "operationId": "service_import",
         "parameters": [
           {
@@ -24452,8 +24418,8 @@
         "tags": [
           "settings"
         ],
-        "summary": "Turn on again what the pause turned off, on each indexer the service still has.",
-        "description": "**Grant:** the owner alone. Pause and resume require the service's pause-search action. A key with `full` counts as the owner.",
+        "summary": "Turn on again what the pause turned off, as it was set, where the service still has it.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's own permission for it: pause-search, pause-work or pause-requests. A key with `full` counts as the owner.",
         "operationId": "resume",
         "parameters": [
           {
@@ -24471,7 +24437,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TakeoverOutline"
+                  "$ref": "#/components/schemas/TakeoverWork"
                 }
               }
             }
@@ -24481,6 +24447,134 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The service does not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/takeovers/{id}/scores": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Whether the files of a connected Radarr or Sonarr score here as they do there. The service is\nnot asked: its scores are the ones it gave at the last read.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's own permission for it: pause-search, pause-work or pause-requests. A key with `full` counts as the owner.",
+        "operationId": "scores",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service's integration id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverScores"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/takeovers/{id}/work": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "What a connected service does by itself, part by part, asked of it now, and what of it\nSingularr turned off.",
+        "description": "**Grant:** the owner alone. Pause and resume require the service's own permission for it: pause-search, pause-work or pause-requests. A key with `full` counts as the owner.",
+        "operationId": "work",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service's integration id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverWork"
                 }
               }
             }
@@ -34180,7 +34274,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`radarr`, `sonarr`, a download client's (`qbittorrent`, `transmission`, `deluge`,\n`sabnzbd`, `nzbget`), `seerr`, `plex`, `jellyfin`, `emby`, `tdarr`, `hush` or\n`tautulli`."
+            "description": "`radarr`, `sonarr`, a download client's (`qbittorrent`, `transmission`, `deluge`,\n`sabnzbd`, `nzbget`), `seerr`, `plex`, `jellyfin`, `emby`, `tdarr` or\n`tautulli`."
           },
           "last_error": {
             "type": [
@@ -40365,7 +40459,7 @@
           },
           "type": {
             "type": "string",
-            "description": "`plex`, `radarr`, `sonarr`, the download clients `qbittorrent`,\n`transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `jackett`, `tdarr`, `hush`,\n`seerr`, `tautulli`, and the metadata providers `tmdb`, `tvdb`."
+            "description": "`plex`, `radarr`, `sonarr`, the download clients `qbittorrent`,\n`transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `jackett`, `tdarr`,\n`seerr`, `tautulli`, and the metadata providers `tmdb`, `tvdb`."
           },
           "version": {
             "type": [
@@ -40541,7 +40635,7 @@
           },
           "type": {
             "type": "string",
-            "description": "`plex`, `radarr`, `sonarr`, a download client's (`qbittorrent`,\n`transmission`, `deluge`, `sabnzbd`, `nzbget`), `prowlarr`, `jackett`, `tdarr`, `hush`,\n`seerr` or `tautulli`."
+            "description": "`plex`, `radarr`, `sonarr`, a download client's (`qbittorrent`,\n`transmission`, `deluge`, `sabnzbd`, `nzbget`), `prowlarr`, `jackett`, `tdarr`,\n`seerr` or `tautulli`."
           },
           "version": {
             "type": [
@@ -42813,70 +42907,6 @@
             "type": "integer",
             "format": "int64",
             "description": "The number of libraries."
-          }
-        }
-      },
-      "LibraryParity": {
-        "type": "object",
-        "description": "One worker library a flow replaces, its flow, and the settings compared for its files.",
-        "required": [
-          "folder",
-          "settings",
-          "differences",
-          "unexplained"
-        ],
-        "properties": {
-          "differences": {
-            "type": "integer",
-            "description": "The settings that differ, and of those the ones the flow does not explain.",
-            "minimum": 0
-          },
-          "flow": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/Named"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "folder": {
-            "type": "string"
-          },
-          "height": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "`1080p` or `2160p`."
-          },
-          "kind": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "`movie` or `episode`: what the library's files are."
-          },
-          "library": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/Named"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "settings": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Compared"
-            }
-          },
-          "unexplained": {
-            "type": "integer",
-            "minimum": 0
           }
         }
       },
@@ -49216,62 +49246,6 @@
           }
         }
       },
-      "ParityAnswer": {
-        "type": "object",
-        "description": "`GET /api/v1/processing/flows/{key}/parity`.",
-        "required": [
-          "key",
-          "read",
-          "compared",
-          "libraries",
-          "differences",
-          "unexplained"
-        ],
-        "properties": {
-          "compared": {
-            "type": "boolean",
-            "description": "This build reads the worker's flows. `false`: there are no worker flows to compare."
-          },
-          "differences": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "key": {
-            "type": "string"
-          },
-          "libraries": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/LibraryParity"
-            }
-          },
-          "read": {
-            "type": "boolean",
-            "description": "The worker's configuration was read."
-          },
-          "unexplained": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "version": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
-          },
-          "worker": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/Named"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        }
-      },
       "ParseNote": {
         "type": "object",
         "description": "One piece of evidence: which token of the name set which field.",
@@ -53808,6 +53782,13 @@
               "type": "string"
             },
             "description": "What has to be true, in words."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its part of the service's own work ([`Work::id`]). None: it is turned off there alone."
           },
           "idleDays": {
             "type": [
@@ -62621,6 +62602,50 @@
           }
         }
       },
+      "TakeoverPart": {
+        "type": "object",
+        "description": "A part of a service's own work.",
+        "required": [
+          "id",
+          "name",
+          "on"
+        ],
+        "properties": {
+          "also": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What else stops or is lost when it is turned off."
+          },
+          "id": {
+            "type": "string",
+            "description": "Names it to `pause`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          }
+        }
+      },
+      "TakeoverPause": {
+        "type": "object",
+        "description": "Which parts of its work to turn off. Without a body: every one that is on.",
+        "properties": {
+          "parts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "TakeoverPlan": {
         "type": "object",
         "description": "How a connected Bazarr, Maintainerr, Cleanuparr or Tautulli is set, and what it did lately, read\nfrom it now.",
@@ -62724,6 +62749,7 @@
           "name",
           "titles",
           "brought",
+          "exact",
           "rules",
           "left",
           "qualitiesLeft"
@@ -62732,6 +62758,10 @@
           "brought": {
             "type": "boolean",
             "description": "That one came from the service, with its rules."
+          },
+          "exact": {
+            "type": "boolean",
+            "description": "That one has the qualities, limits, rules and points this one has in the service now."
           },
           "left": {
             "type": "array",
@@ -62811,6 +62841,10 @@
           "profiles"
         ],
         "properties": {
+          "exact": {
+            "type": "boolean",
+            "description": "Write each over the profile that stands for it here, so that its titles score as in the\nservice now. That profile keeps its name and what it refuses by your own word. Without it, one\nthat is not here yet comes beside the others."
+          },
           "profiles": {
             "type": "array",
             "items": {
@@ -62837,6 +62871,136 @@
           "version": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "TakeoverScored": {
+        "type": "object",
+        "description": "A file that scores differently here, with both scores and what only one side counts.",
+        "required": [
+          "title",
+          "episodes",
+          "there",
+          "here",
+          "onlyThere",
+          "onlyHere"
+        ],
+        "properties": {
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "here": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "onlyHere": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "onlyThere": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Custom formats of the service with no like in Singularr's profile. With none on either side,\nboth count the same with other points."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "there": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "TakeoverScores": {
+        "type": "object",
+        "description": "The files the service scored, beside their scores here.",
+        "required": [
+          "files",
+          "same",
+          "waiting",
+          "others"
+        ],
+        "properties": {
+          "files": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "others": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverScored"
+            },
+            "description": "The largest differences."
+          },
+          "same": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files not scored again since the quality profiles last changed."
+          }
+        }
+      },
+      "TakeoverWork": {
+        "type": "object",
+        "description": "What a service does by itself, and what of it Singularr turned off.",
+        "required": [
+          "service",
+          "action",
+          "mayPause",
+          "parts",
+          "kept"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "The action Singularr needs to turn it off and on."
+          },
+          "kept": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What Singularr turned off and has not turned on again, by name."
+          },
+          "mayPause": {
+            "type": "boolean",
+            "description": "The owner allows that."
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverPart"
+            },
+            "description": "An indexer it searches, a rule, a source, a cleaner, a person who may ask."
+          },
+          "pausedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When Singularr last turned some of it off. Absent: nothing is off by Singularr."
+          },
+          "service": {
+            "type": "string"
           }
         }
       },

@@ -117,7 +117,7 @@ mod tests {
                 }),
                 held: Some(RefusalSide {
                     score: Some(600),
-                    formats: ["5.1 Surround", "HUSH SHH", "Opus", "x265 (HD)"]
+                    formats: ["5.1 Surround", "House SHH", "Opus", "x265 (HD)"]
                         .map(String::from)
                         .to_vec(),
                 }),

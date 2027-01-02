@@ -397,7 +397,7 @@ fn tagged(tags: &[&str]) -> Value {
     film
 }
 
-/// The choice HUSH made for the same tracks of a Japanese film, case by case: the tags, a language
+/// The choice Bridge made for the same tracks of a Japanese film, case by case: the tags, a language
 /// kept beside the original, what is said in each track, the tracks kept with their languages, the
 /// ones dropped with why, and the ones listened to.
 #[test]

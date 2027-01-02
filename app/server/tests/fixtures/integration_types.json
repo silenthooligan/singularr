@@ -687,50 +687,6 @@
     },
     {
       "available": true,
-      "description": "Processing runs, their results and imports",
-      "fields": [
-        {
-          "help": "As reached from the server",
-          "key": "address",
-          "label": "Address",
-          "part": "connection",
-          "placeholder": "http://hush",
-          "type": "url"
-        },
-        {
-          "help": "Needed only when the service requires a key",
-          "key": "apiKey",
-          "label": "API key",
-          "part": "connection",
-          "placeholder": null,
-          "type": "secret"
-        },
-        {
-          "help": "Set in the environment, per integration type",
-          "key": "syncEvery",
-          "label": "Sync interval",
-          "part": "schedule",
-          "placeholder": null,
-          "type": "duration"
-        }
-      ],
-      "group": "processing",
-      "label": "HUSH",
-      "max": null,
-      "reads": [
-        "Runs: flow, trigger, state, source, output and result",
-        "Run events",
-        "Ledger and watcher status",
-        "Flow options for a file"
-      ],
-      "selectsConnected": false,
-      "type": "hush",
-      "writes": [
-        "Send a file to a flow"
-      ]
-    },
-    {
-      "available": true,
       "description": "Requests made in Seerr",
       "fields": [
         {
@@ -772,7 +728,8 @@
       "selectsConnected": false,
       "type": "seerr",
       "writes": [
-        "Submit a movie or whole seasons for the requester"
+        "Submit a movie or whole seasons for the requester",
+        "Turn asking there off and on"
       ]
     },
     {
@@ -847,7 +804,9 @@
       ],
       "selectsConnected": false,
       "type": "bazarr",
-      "writes": []
+      "writes": [
+        "Turn its subtitle sources off and on"
+      ]
     },
     {
       "available": true,
@@ -880,7 +839,9 @@
       ],
       "selectsConnected": false,
       "type": "maintainerr",
-      "writes": []
+      "writes": [
+        "Turn its rules off and on"
+      ]
     },
     {
       "available": true,
@@ -912,7 +873,9 @@
       ],
       "selectsConnected": false,
       "type": "cleanuparr",
-      "writes": []
+      "writes": [
+        "Turn its queue and download cleaners off and on"
+      ]
     },
     {
       "available": true,

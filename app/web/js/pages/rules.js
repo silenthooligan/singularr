@@ -70,11 +70,10 @@
         if (e.target.closest('[data-history]')) history();
       });
 
-      /* Import reads the file into the model. Tiers: groups whose points are close in every profile
-         share a list, at their mean points. Exact import: one list per distinct points, as the file
-         scores. Before the owner confirms, the library's files are ranked both ways (a dry run). */
+      /* Import reads the file into the model. Exact: one list per distinct points, as the file scores.
+         Tiers: groups whose points are close in every profile share a list, at their mean points. Before the owner confirms, the library's files are ranked both ways (a dry run). */
       function importFile() {
-        let mode = 'tiers';
+        let mode = 'exact';
         let seq = 0;
         const dlg = MQ.dialog({
           title: 'Import the policy file?', wide: true,
@@ -86,8 +85,8 @@
         const names = Object.fromEntries((ctx.profiles.profiles || []).map(p => [p.id, p.name]));
         const place = n => n == null ? 'Not taken' : fmt.num(n);
         $('.rl-import-mode', dlg.el).append(MQ.seg([
-          { id: 'tiers', label: 'Tiers', tip: 'Groups with close points in every profile share a list, at their mean points' },
-          { id: 'exact', label: 'Exact import', tip: 'One list per distinct points, as the file scores' },
+          { id: 'exact', label: 'Exact points', tip: 'Every release scores as in the file' },
+          { id: 'tiers', label: 'Fewer lists', tip: 'Release groups with close points share a list and its mean points. Some releases then score differently, and files you have may be replaced' },
         ], mode, v => { mode = v; compare(); }, 'Lists'));
         async function compare() {
           const n = ++seq;

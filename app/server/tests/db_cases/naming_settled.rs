@@ -290,7 +290,7 @@ async fn a_saved_convention_is_never_replaced_by_a_manager_s() {
             subject: "naming:movieFolder",
             actor: "user:owner@example.com",
         },
-        || saved::imported(&in_force.policy, &fx.st.config, None),
+        || saved::imported(&in_force, &fx.st.config, None),
         |m| {
             m.naming = vec![Convention {
                 kind: NameKind::MovieFolder,

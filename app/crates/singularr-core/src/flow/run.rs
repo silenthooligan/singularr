@@ -682,7 +682,7 @@ pub struct RunFile<'a> {
     pub original_language: Option<&'a str>,
     /// The queue file's name in the run folder: the library file's own name.
     pub file: &'a str,
-    /// Where `place` moves a source, beside the queue root: `<hush root>/_discard/<day>/recycle`
+    /// Where `place` moves a source, beside the queue root: `<processing root>/_discard/<day>/recycle`
     /// (the toolkit adds the run id). Only for an output that recycles its source.
     pub recycle: Option<&'a str>,
 }

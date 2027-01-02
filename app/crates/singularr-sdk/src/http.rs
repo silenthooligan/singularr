@@ -325,6 +325,8 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "make-subtitles"
             | "translate-subtitles"
             | "remove-download"
+            | "pause-work"
+            | "pause-requests"
     )
 }
 
@@ -972,6 +974,9 @@ pub struct ActCall {
     pub parts: Option<Vec<String>>,
     /// The part that is a file. With it, `parts` are the fields that may be beside it.
     pub file: Option<String>,
+    /// The only field of a form body, at least once and as often as it likes: a list as a form
+    /// writes one. `None`: the body is no matter of this rule.
+    pub form: Option<String>,
 }
 
 impl ActCall {
@@ -1011,9 +1016,14 @@ impl ActCall {
             }
             (Some(_), _) => false,
         };
+        let form_holds = self.form.as_ref().is_none_or(|name| {
+            matches!(body, Body::Form(fields)
+                if !fields.is_empty() && fields.iter().all(|(key, _)| key == name))
+        });
         self.method == method
             && path_is(&self.path, url.path())
             && parts_hold
+            && form_holds
             && self.body.as_ref().is_none_or(|said| said.allows(body))
             && self.query.as_ref().is_none_or(|rules| {
                 url.query_pairs()
@@ -1172,6 +1182,7 @@ impl Calls {
             query: None,
             parts: None,
             file: None,
+            form: None,
         });
         self
     }
@@ -1188,6 +1199,7 @@ impl Calls {
             query: Some(Vec::new()),
             parts: None,
             file: None,
+            form: None,
         });
         self
     }
@@ -1210,6 +1222,7 @@ impl Calls {
             query: None,
             parts: None,
             file: None,
+            form: None,
         });
         self
     }
@@ -1236,6 +1249,7 @@ impl Calls {
             ),
             parts: None,
             file: None,
+            form: None,
         });
         self
     }
@@ -1263,6 +1277,7 @@ impl Calls {
             ),
             parts: None,
             file: None,
+            form: None,
         });
         self
     }
@@ -1286,6 +1301,30 @@ impl Calls {
             query: Some(Vec::new()),
             parts: Some(parts.iter().map(|p| p.to_string()).collect()),
             file: None,
+            form: None,
+        });
+        self
+    }
+
+    /// The act `action` with a form body of this one field, as often as it likes and no other, and
+    /// no query: for a service that takes any of its settings at one path.
+    pub fn act_form(
+        mut self,
+        action: &'static str,
+        method: Method,
+        path: &str,
+        field: &str,
+    ) -> Calls {
+        self.acts.push(ActCall {
+            record_only: false,
+            action,
+            method,
+            path: path.to_string(),
+            body: None,
+            query: Some(Vec::new()),
+            parts: None,
+            file: None,
+            form: Some(field.to_string()),
         });
         self
     }
@@ -1309,6 +1348,7 @@ impl Calls {
             query: None,
             parts: Some(fields.iter().map(|p| p.to_string()).collect()),
             file: Some(file.to_string()),
+            form: None,
         });
         self
     }

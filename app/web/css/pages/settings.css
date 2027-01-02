@@ -546,6 +546,9 @@
   .tk-swaps thead th:first-child { inline-size: 24%; }
   .tk-swaps tbody th { font-weight: 600; }
   .tk-swaps small { display: block; color: var(--text-2); font-weight: 400; }
+  .tk-scores :is(th, td):is(:nth-child(2), :nth-child(3)) { inline-size: 9rem; text-align: end; font-variant-numeric: tabular-nums; }
+  .tk-scores thead th:first-child { inline-size: 32%; }
+  .tk-scores :is(th, td):nth-child(4) { padding-inline-start: 24px; }
   .tk-left { margin-block-start: 12px; }
   .tk-left summary { cursor: pointer; inline-size: fit-content; }
   .tk-left ul { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; max-block-size: 320px; overflow: auto; }
@@ -559,6 +562,9 @@
   .tk-who .tk-option { align-items: start; }
   .tk-who input { margin-block-start: 4px; }
   .tk-who small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
+  .tk-choice { align-items: start; margin-block: 16px; }
+  .tk-choice input { margin-block-start: 4px; }
+  .tk-choice small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
   .tk-counts { display: flex; flex-wrap: wrap; gap: 12px 40px; margin: 0; }
   .tk-counts dt { color: var(--text-2); font-size: var(--fs-sm); }
   .tk-counts dd { margin: 0; font-size: 1.35rem; font-weight: 600; font-variant-numeric: tabular-nums; }

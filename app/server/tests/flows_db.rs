@@ -460,7 +460,7 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["code"], "singularr.flows_folder");
 
-    // Its versions, its file form, the flow in Tdarr and its parity.
+    // Its versions, its file form and the flow in Tdarr.
     let (status, _, versions) = call(
         &app,
         "GET",
@@ -511,20 +511,6 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
         "singularr-convert-hevc-media"
     );
     assert_eq!(tdarr["read"], false);
-    let (status, _, parity) = call(
-        &app,
-        "GET",
-        "/api/v1/processing/flows/convert-hevc/parity",
-        &[OWNER],
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        (&parity["read"], &parity["differences"]),
-        (&json!(false), &json!(0))
-    );
-    assert_eq!(parity["compared"], json!(flows::READS_WORKER_FLOWS));
 
     // Import: every file of the folder as its next version, and the saved flows the source.
     let (status, _, imported) = call(
@@ -731,7 +717,7 @@ to = "in_place"
         ("tdarr:r1", "imported", 1, true),
         ("tdarr:r2", "failed", 2, true),
         ("tdarr:r3", "imported", 40, true),
-        ("hush:r4", "imported", 1, false),
+        ("bridge:r4", "imported", 1, false),
     ] {
         sqlx::query(
             "INSERT INTO processing_runs (id, integration, job_id, flow, state, created_at, raw,

@@ -158,7 +158,7 @@ The authoring model compiles to the engine's policy. Scoring, verdict traces and
 ## Storage
 
 - Profiles, lists and naming conventions are Singularr's own data. Every change is in the journal. Earlier versions are kept for comparison and undo.
-- An installation can still pin its policy in a file. The pages then show the policy read-only with its source and offer to import it. Import turns a file's traits into this model. Traits that only name groups become lists (groups with the same points in every profile go into the same list). Attribute traits become stances. The rest become advanced rules.
+- An installation can still pin its policy in a file. The pages then show the policy read-only with its source and offer to import it. Import turns a file's traits into this model. Traits that only name groups become lists (groups with the same points in every profile go into the same list), so every release scores exactly as in the file. **Fewer lists** also puts groups with close points together and gives them their average. That is easier to read, but a release then scores near the file's points instead of at them, and a file the old points would have kept can be replaced. Attribute traits become stances. The rest become advanced rules.
 - Export returns the same file form.
 
 ## Effects

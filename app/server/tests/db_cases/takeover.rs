@@ -1,5 +1,5 @@
-//! The guide that takes a job over from Radarr or Sonarr: what it reads there, and the service's
-//! own searching turned off and on again (#834).
+//! The guide that takes a job over from the service that did it: what it reads there (#834), and the
+//! service's own work turned off and on again (#844).
 use super::*;
 
 const OUTLINE: &str = "/api/v1/takeovers/radarr";
@@ -148,9 +148,9 @@ async fn the_guide_reads_what_a_manager_holds_and_changes_nothing() {
             serde_json::json!({
                 "manager": "radarr", "name": "Radarr", "kind": "radarr",
                 "titles": 3,
-                "profiles": [{"name": "HD-1080p", "titles": 2, "suggested": "movies-hd", "brought": false,
+                "profiles": [{"name": "HD-1080p", "titles": 2, "suggested": "movies-hd", "brought": false, "exact": false,
                         "rules": 0, "left": [], "qualitiesLeft": [], "problem": null},
-                    {"name": "Made by hand", "titles": 1, "suggested": null, "brought": false,
+                    {"name": "Made by hand", "titles": 1, "suggested": null, "brought": false, "exact": false,
                         "rules": 2, "left": [{"name": "Something new", "points": 7,
                             "reason": "Unknown specification: FutureSpecification"}],
                         "qualitiesLeft": ["Unknown"], "problem": null}],
@@ -231,9 +231,115 @@ async fn a_managers_profile_comes_over_with_its_points_and_its_language() {
     assert_eq!(status, StatusCode::OK, "{made}");
     let text = made.to_string();
     assert!(text.contains("radarr:Made by hand"), "{text}");
+    assert_eq!(view["profiles"][0]["exact"], true);
     // Asked again, it stays as it is.
     let (_, _, again) = call(&app, "POST", path, OWNER, one).await;
     assert_eq!(again["profiles"][0]["changed"], false, "{again}");
+    assert!(changes(&recorded).is_empty());
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn files_score_as_in_the_manager_once_its_points_are_written_over_the_profile_here() {
+    let Some(t) = TestDb::new("takeover_scores").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    radarr(&recorded);
+    let st = state_on(
+        &t.pool,
+        Journal::new(),
+        &[("RADARR_API_KEY", "test-key")],
+        recorded.clone(),
+    );
+    sqlx::raw_sql(
+        "INSERT INTO engine_state(engine,kind) VALUES ('radarr','radarr') ON CONFLICT DO NOTHING;
+         INSERT INTO libraries(id,name,kind,integration) VALUES ('radarr','Movies','movie','radarr')
+           ON CONFLICT DO NOTHING;
+         INSERT INTO titles(id,ext_key,kind,title,sort_title,tmdb_id) VALUES
+           (1,'fixture-a','movie','First','a',510), (2,'fixture-b','movie','Second','b',511),
+           (3,'fixture-c','movie','Third','c',512);
+         INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,monitored,profile) VALUES
+           ('radarr',10,1,'radarr',true,'Made by hand'), ('radarr',11,2,'radarr',true,'Made by hand'),
+           ('radarr',12,3,'radarr',true,'Made by hand');
+         INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,lane,relative_path,
+             release_name,scene_name,name_source,parsed,held,arr_score,mq_score,assessed_with,arr_only_formats,mq_only_traits)
+         VALUES (1,'radarr','radarr',10,1,'movies-hd','A/a.mkv','A.2024.1080p.WEB-DL-GOOD','A.2024.1080p.WEB-DL-GOOD','scene_name','{}','{}',40,40,'old',
+                 '{}','{}'),
+             (2,'radarr','radarr',11,2,'movies-hd','B/b.mkv','B.2024.1080p.WEB-DL-GOOD','B.2024.1080p.WEB-DL-GOOD','scene_name','{}','{}',40,15,'old',
+                 '{Good group}','{}'),
+             (3,'radarr','radarr',12,3,'movies-hd','C/c.mkv','C.2024.1080p.WEB-DL-GOOD','C.2024.1080p.WEB-DL-GOOD','scene_name','{}','{}',40,null,'old',
+                 '{}','{}');",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (part, _) = granted(&st, "settings", vec![Grant::whole(Area::Settings)]).await;
+    let app = routes::router(st.clone());
+    let scores = "/api/v1/takeovers/radarr/scores";
+    let refused = call(&app, "GET", scores, &[("authorization", &part)], None).await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(&app, "GET", "/api/v1/takeovers/plex/scores", OWNER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, view) = call(&app, "GET", scores, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    // The one without a score here is not compared, and nothing was scored under these profiles yet.
+    assert_eq!(
+        view,
+        serde_json::json!({"files": 2, "same": 1, "waiting": 2, "others": [{"title": "Second",
+            "season": null, "episodes": [], "there": 40, "here": 15, "onlyThere": ["Good group"],
+            "onlyHere": []}]})
+    );
+
+    // A profile of Singularr's own stands for Radarr's.
+    let (status, _, said) = call(
+        &app,
+        "POST",
+        "/api/v1/profiles",
+        OWNER,
+        Some(r#"{"name":"Mine","target":{"kind":"movie","resolution":"1080p"},"managerProfiles":["radarr:Made by hand"]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{said}");
+    let (_, _, view) = call(&app, "GET", OUTLINE, OWNER, None).await;
+    assert_eq!(view["profiles"][0]["suggested"], said["id"], "{view}");
+    assert_eq!(view["profiles"][0]["exact"], false);
+    let over = Some(r#"{"profiles":["Made by hand"],"exact":true}"#);
+    let path = "/api/v1/takeovers/radarr/profiles";
+    let (status, _, made) = call(&app, "POST", path, OWNER, over).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(
+        made["profiles"],
+        serde_json::json!([{"name": "Made by hand", "id": said["id"], "label": "Mine",
+            "changed": true, "rules": 2}])
+    );
+    let (_, _, view) = call(&app, "GET", OUTLINE, OWNER, None).await;
+    assert_eq!(view["profiles"][0]["suggested"], said["id"]);
+    assert_eq!(view["profiles"][0]["exact"], true, "{view}");
+    // The library's own reading of a file counts before what the service tells of it.
+    let hash = st.policy.current().hash.clone();
+    sqlx::query(
+        "INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,lane,relative_path,
+             release_name,scene_name,name_source,parsed,held,mq_score,assessed_with)
+         VALUES (2,'radarr','singularr',2,22,'mine','Movies/B/b.mkv','B.2024.1080p.WEB-DL-GOOD','B.2024.1080p.WEB-DL-GOOD','scene_name','{}','{}',40,$1)",
+    )
+    .bind(format!("{}:list:build", &hash[..16]))
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    // The files are scored again in the background; until then the answer says how many wait.
+    let mut view = serde_json::Value::Null;
+    for _ in 0..200 {
+        (_, _, view) = call(&app, "GET", scores, OWNER, None).await;
+        if view["waiting"] == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        view,
+        serde_json::json!({"files": 3, "same": 3, "waiting": 0, "others": []})
+    );
     assert!(changes(&recorded).is_empty());
     t.drop_db().await;
 }
@@ -284,8 +390,14 @@ async fn a_manager_s_own_searching_goes_off_and_comes_back_as_it_was() {
     recorded.answer(Method::Get, "/api/v3/indexer", 200, &indexers(ALL_OFF));
     let (status, _, view) = post(PAUSE).await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["searches"], false);
-    assert!(view["pausedAt"].is_string());
+    assert_eq!(
+        view["parts"],
+        serde_json::json!([{"id": "1", "name": "Indexer 1", "on": false, "also": null},
+            {"id": "2", "name": "Indexer 2", "on": false, "also": null},
+            {"id": "3", "name": "Indexer 3", "on": false, "also": null}])
+    );
+    assert_eq!(view["kept"], serde_json::json!(["Indexer 1", "Indexer 2"]));
+    assert!(view["pausedAt"].is_string() && view["mayPause"] == true);
     assert_eq!(
         changes(&recorded),
         [serde_json::json!({"ids": [1, 2], "enableRss": false, "enableAutomaticSearch": false})]
@@ -306,7 +418,7 @@ async fn a_manager_s_own_searching_goes_off_and_comes_back_as_it_was() {
         [serde_json::json!({"ids": [3], "enableRss": false, "enableAutomaticSearch": false})]
     );
     let kept: serde_json::Value =
-        sqlx::query_scalar("SELECT indexers FROM service_pauses WHERE integration='radarr'")
+        sqlx::query_scalar("SELECT kept FROM service_pauses WHERE integration='radarr'")
             .fetch_one(&t.pool)
             .await
             .unwrap();
@@ -322,8 +434,14 @@ async fn a_manager_s_own_searching_goes_off_and_comes_back_as_it_was() {
     );
     let (status, _, view) = post(RESUME).await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["searches"], true);
-    assert!(view["pausedAt"].is_null());
+    assert!(
+        view["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["on"] == true)
+    );
+    assert!(view["pausedAt"].is_null() && view["kept"] == serde_json::json!([]));
     assert_eq!(
         changes(&recorded)[2..],
         [
@@ -333,11 +451,11 @@ async fn a_manager_s_own_searching_goes_off_and_comes_back_as_it_was() {
     );
     assert_eq!(post(RESUME).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(
-        actors_of(&t.pool, "service_search_paused").await,
+        actors_of(&t.pool, "service_work_paused").await,
         ["user:owner@example.com", "user:owner@example.com"]
     );
     assert_eq!(
-        actors_of(&t.pool, "service_search_resumed").await,
+        actors_of(&t.pool, "service_work_resumed").await,
         ["user:owner@example.com"]
     );
     t.drop_db().await;
@@ -365,7 +483,7 @@ async fn an_answer_lost_on_the_way_loses_nothing() {
     allow(&app).await;
     let kept = || async {
         sqlx::query_scalar::<_, i64>(
-            "SELECT coalesce(sum(jsonb_array_length(indexers)),0) FROM service_pauses",
+            "SELECT coalesce(sum(jsonb_array_length(kept)),0) FROM service_pauses",
         )
         .fetch_one(&t.pool)
         .await
@@ -382,7 +500,10 @@ async fn an_answer_lost_on_the_way_loses_nothing() {
     let (status, _, said) = call(&app, "POST", PAUSE, OWNER, None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(
-        said["detail"].as_str().unwrap().contains("still searches"),
+        said["detail"]
+            .as_str()
+            .unwrap()
+            .contains("did not turn off Indexer 1 and Indexer 2"),
         "{said}"
     );
     assert_eq!(kept().await, 2);
@@ -406,6 +527,372 @@ async fn an_answer_lost_on_the_way_loses_nothing() {
     sqlx::raw_sql("ROLLBACK").execute(&mut *db).await.unwrap();
     assert!(error.to_string().contains("still paused"), "{error}");
     drop(db);
+    t.drop_db().await;
+}
+
+/// One service with a job of Singularr's: what it reads like while it works and once it is off, and
+/// how often one look at its work and one change read each answer.
+struct Worker {
+    id: &'static str,
+    action: &'static str,
+    env: Vec<(&'static str, &'static str)>,
+    /// A path, its answer on and off, and how often a pause reads it before the change.
+    answers: Vec<(&'static str, serde_json::Value, serde_json::Value, usize)>,
+    /// Each change: method, end of the path, and what it carries, off and on again.
+    off: Vec<(Method, &'static str, &'static str)>,
+    on: Vec<(Method, &'static str, &'static str)>,
+    kept: &'static [&'static str],
+}
+
+fn workers() -> Vec<Worker> {
+    let providers = |list: serde_json::Value| serde_json::json!({"general": {"enabled_providers": list}, "auth": {"apikey": "a-service-key"}});
+    let cleaner = |on: bool, more: serde_json::Value| {
+        let mut all = serde_json::json!({"enabled": on, "cronExpression": "0 0 * * * ?",
+            "useAdvancedScheduling": false});
+        all.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        all
+    };
+    let rule = |on: bool| {
+        serde_json::json!([{"id": 1, "name": "Watched", "isActive": on, "collectionId": 7,
+            "dataType": "movie", "collection": {"arrAction": 0, "deleteAfterDays": 3}, "rules": []}])
+    };
+    let same = |v: serde_json::Value| (v.clone(), v);
+    let collections = same(serde_json::json!([{"id": 7, "title": "Watched", "mediaCount": 2}]));
+    let none = same(serde_json::json!([]));
+    let people = |ask: u32| {
+        serde_json::json!({"pageInfo": {"results": 3}, "results": [
+            {"id": 1, "permissions": 2, "plexUsername": "Owner", "email": "owner@example.com"},
+            {"id": 2, "permissions": 2, "plexUsername": "Helper", "email": "helper@example.com"},
+            {"id": 3, "permissions": 128 + ask, "plexUsername": "Guest", "email": "guest@example.com"}]})
+    };
+    let main = |ask: u32| serde_json::json!({"apiKey": "a-service-key", "defaultPermissions": ask, "defaultQuotas": {}});
+    vec![
+        Worker {
+            id: "bazarr",
+            action: "pause-work",
+            env: vec![
+                ("BAZARR_URL", "http://subtitles.test:6767"),
+                ("BAZARR_API_KEY", "k"),
+            ],
+            answers: vec![(
+                "/api/system/settings",
+                providers(serde_json::json!(["opensubtitlescom", "whisperai"])),
+                providers(serde_json::json!([])),
+                2,
+            )],
+            off: vec![(
+                Method::Post,
+                "/api/system/settings",
+                "settings-general-enabled_providers=",
+            )],
+            on: vec![(
+                Method::Post,
+                "/api/system/settings",
+                "settings-general-enabled_providers=opensubtitlescom&settings-general-enabled_providers=whisperai",
+            )],
+            kept: &["OpenSubtitles.com", "Whisper"],
+        },
+        Worker {
+            id: "maintainerr",
+            action: "pause-work",
+            env: vec![("MAINTAINERR_URL", "http://cleanup.test:6246")],
+            answers: vec![
+                ("/api/rules", rule(true), rule(false), 2),
+                ("/api/collections", collections.0, collections.1, 0),
+            ],
+            off: vec![(Method::Get, "/api/collections/deactivate/7", "")],
+            on: vec![(Method::Get, "/api/collections/activate/7", "")],
+            kept: &["Watched"],
+        },
+        Worker {
+            id: "cleanuparr",
+            action: "pause-work",
+            env: vec![
+                ("CLEANUPARR_URL", "http://downloads.test:11011"),
+                ("CLEANUPARR_API_KEY", "k"),
+            ],
+            answers: vec![
+                (
+                    "/api/configuration/queue_cleaner",
+                    cleaner(true, serde_json::json!({"failedImport": {"maxStrikes": 3}})),
+                    cleaner(
+                        false,
+                        serde_json::json!({"failedImport": {"maxStrikes": 3}}),
+                    ),
+                    4,
+                ),
+                (
+                    "/api/configuration/download_cleaner",
+                    cleaner(true, serde_json::json!({"clients": []})),
+                    cleaner(false, serde_json::json!({"clients": []})),
+                    4,
+                ),
+                ("/api/queue-rules/stall", none.0.clone(), none.1.clone(), 0),
+                ("/api/queue-rules/slow", none.0, none.1, 0),
+            ],
+            off: vec![
+                (
+                    Method::Put,
+                    "/api/configuration/queue_cleaner",
+                    r#"{"cronExpression":"0 0 * * * ?","enabled":false,"failedImport":{"maxStrikes":3},"useAdvancedScheduling":false}"#,
+                ),
+                (
+                    Method::Put,
+                    "/api/configuration/download_cleaner",
+                    r#"{"cronExpression":"0 0 * * * ?","enabled":false,"useAdvancedScheduling":false}"#,
+                ),
+            ],
+            on: vec![
+                (
+                    Method::Put,
+                    "/api/configuration/queue_cleaner",
+                    r#"{"cronExpression":"0 0 * * * ?","enabled":true,"failedImport":{"maxStrikes":3},"useAdvancedScheduling":false}"#,
+                ),
+                (
+                    Method::Put,
+                    "/api/configuration/download_cleaner",
+                    r#"{"cronExpression":"0 0 * * * ?","enabled":true,"useAdvancedScheduling":false}"#,
+                ),
+            ],
+            kept: &["Failed, stalled and slow downloads", "Finished downloads"],
+        },
+        Worker {
+            id: "seerr",
+            action: "pause-requests",
+            env: vec![
+                ("SEERR_URL", "http://requests.test:5055"),
+                ("SEERR_API_KEY", "k"),
+            ],
+            answers: vec![
+                ("/api/v1/user?", people(32), people(0), 2),
+                ("/api/v1/settings/main", main(32 + 1024), main(0), 2),
+            ],
+            off: vec![
+                (
+                    Method::Post,
+                    "/api/v1/user/3/settings/permissions",
+                    r#"{"permissions":128}"#,
+                ),
+                (
+                    Method::Post,
+                    "/api/v1/settings/main",
+                    r#"{"defaultPermissions":0}"#,
+                ),
+            ],
+            on: vec![
+                (
+                    Method::Post,
+                    "/api/v1/user/3/settings/permissions",
+                    r#"{"permissions":160}"#,
+                ),
+                (
+                    Method::Post,
+                    "/api/v1/settings/main",
+                    r#"{"defaultPermissions":1056}"#,
+                ),
+            ],
+            kept: &["Guest", "People who sign in for the first time"],
+        },
+    ]
+}
+
+/// The changes sent: everything but the reads the worker lists.
+fn sent(recorded: &Recorded, w: &Worker) -> Vec<(Method, String, String)> {
+    use singularr_sdk::http::Body;
+    let base = w.env[0].1;
+    recorded
+        .calls_sent()
+        .iter()
+        .filter(|r| r.method != Method::Get || r.url.contains("activate/"))
+        .map(|r| {
+            let body = match &r.body {
+                Body::None => String::new(),
+                Body::Json(text) => text.clone(),
+                Body::Form(f) => f
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+                _ => panic!("another body"),
+            };
+            (
+                r.method,
+                r.url.strip_prefix(base).unwrap().to_string(),
+                body,
+            )
+        })
+        .collect()
+}
+
+fn planned(changes: &[(Method, &str, &str)]) -> Vec<(Method, String, String)> {
+    changes
+        .iter()
+        .map(|(m, p, b)| (*m, (*p).to_string(), (*b).to_string()))
+        .collect()
+}
+
+/// Bazarr, Maintainerr, Cleanuparr and Seerr: what each does is listed, goes off once the owner
+/// allows it, and comes back as it was.
+#[tokio::test]
+async fn each_service_s_own_work_goes_off_and_comes_back() {
+    let Some(t) = TestDb::new("takeover_work").await else {
+        return;
+    };
+    for w in workers() {
+        let recorded = Recorded::new();
+        for (path, on, off, before) in &w.answers {
+            for _ in 0..*before + 1 {
+                recorded.answer_once(Method::Get, path, 200, &on.to_string(), &[]);
+            }
+            recorded.answer(Method::Get, path, 200, &off.to_string());
+        }
+        for (method, path, _) in &w.off {
+            recorded.answer(*method, path, 200, r#"{"apiKey":"a-service-key"}"#);
+        }
+        for (method, path, _) in &w.on {
+            recorded.answer(*method, path, 200, "{}");
+        }
+        let out = reaching(&w.env, recorded.clone());
+        let st = state_with_instance(&t.pool, Journal::new(), &w.env, &out, None);
+        let app = routes::router(st);
+        let at = |end: &str| format!("/api/v1/takeovers/{}/{end}", w.id);
+
+        let refused = call(&app, "POST", &at("pause"), OWNER, None).await;
+        assert_eq!(refused.0, StatusCode::FORBIDDEN, "{}", w.id);
+        let said = refused.2["detail"].as_str().unwrap().to_string();
+        assert!(said.contains("first: Turn "), "{said}");
+        assert!(sent(&recorded, &w).is_empty());
+
+        let (status, _, view) = call(&app, "GET", &at("work"), OWNER, None).await;
+        assert_eq!(status, StatusCode::OK, "{}: {view}", w.id);
+        assert_eq!(
+            (&view["action"], &view["mayPause"]),
+            (&w.action.into(), &false.into())
+        );
+        let names: Vec<&str> = view["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["on"] == true)
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, w.kept, "{}", w.id);
+        assert!(view["pausedAt"].is_null());
+
+        let grant = format!(r#"{{"actions":{{"{}":"act"}}}}"#, w.action);
+        let path = format!("/api/v1/integrations/{}", w.id);
+        let (status, _, said) = call(&app, "PATCH", &path, OWNER, Some(&grant)).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+
+        let (status, _, view) = call(&app, "POST", &at("pause"), OWNER, None).await;
+        assert_eq!(status, StatusCode::OK, "{}: {view}", w.id);
+        assert_eq!(sent(&recorded, &w), planned(&w.off), "{}", w.id);
+        assert_eq!(view["kept"], serde_json::json!(w.kept), "{}", w.id);
+        assert!(view["pausedAt"].is_string() && view["mayPause"] == true);
+        assert!(!view.to_string().contains("a-service-key"));
+        let kept: String =
+            sqlx::query_scalar("SELECT kept::text FROM service_pauses WHERE integration=$1")
+                .bind(w.id)
+                .fetch_one(&t.pool)
+                .await
+                .unwrap();
+        assert!(
+            !kept.contains("a-service-key") && !kept.contains("@example.com"),
+            "{kept}"
+        );
+
+        // Off already: nothing more is sent, and what was on stays kept.
+        let (status, _, _) = call(&app, "POST", &at("pause"), OWNER, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sent(&recorded, &w).len(), w.off.len());
+
+        for (path, on, off, _) in &w.answers {
+            recorded.answer_once(Method::Get, path, 200, &off.to_string(), &[]);
+            recorded.answer(Method::Get, path, 200, &on.to_string());
+        }
+        let (status, _, view) = call(&app, "POST", &at("resume"), OWNER, None).await;
+        assert_eq!(status, StatusCode::OK, "{}: {view}", w.id);
+        assert_eq!(
+            sent(&recorded, &w)[w.off.len()..],
+            planned(&w.on),
+            "{}",
+            w.id
+        );
+        assert!(view["pausedAt"].is_null() && view["kept"] == serde_json::json!([]));
+        let again = call(&app, "POST", &at("resume"), OWNER, None).await;
+        assert_eq!(again.0, StatusCode::BAD_REQUEST);
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM service_pauses")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(actors_of(&t.pool, "service_work_resumed").await.len(), 4);
+    t.drop_db().await;
+}
+
+/// Only the parts named go off. A change the service refuses is not called a lost answer, and it
+/// leaves nothing that looks turned off.
+#[tokio::test]
+async fn a_part_goes_off_alone_and_a_refused_change_is_said() {
+    let Some(t) = TestDb::new("takeover_part").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    radarr(&recorded);
+    recorded.answer(Method::Put, "/indexer/bulk", 401, "{}");
+    let st = state_on(
+        &t.pool,
+        Journal::new(),
+        &[("RADARR_API_KEY", "test-key")],
+        recorded.clone(),
+    );
+    let app = routes::router(st);
+    allow(&app).await;
+    for body in ["{", r#"{"indexers":["1"]}"#, r#"{"parts":"1"}"#] {
+        let (status, _, _) = call(&app, "POST", PAUSE, OWNER, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    // A part it does not have: nothing to do, and nothing is sent.
+    let none = Some(r#"{"parts":["9"]}"#);
+    assert_eq!(
+        call(&app, "POST", PAUSE, OWNER, none).await.0,
+        StatusCode::OK
+    );
+    assert!(changes(&recorded).is_empty());
+
+    let one = Some(r#"{"parts":["2"]}"#);
+    let (status, _, said) = call(&app, "POST", PAUSE, OWNER, one).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(
+        said["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("Radarr did not take the change"),
+        "{said}"
+    );
+    let path = "/api/v1/takeovers/radarr/work";
+    let (_, _, view) = call(&app, "GET", path, OWNER, None).await;
+    assert!(
+        view["pausedAt"].is_null() && view["kept"] == serde_json::json!([]),
+        "{view}"
+    );
+
+    recorded.answer(Method::Put, "/indexer/bulk", 202, "[]");
+    for _ in 0..2 {
+        recorded.answer_once(Method::Get, "/api/v3/indexer", 200, &indexers(AS_SET), &[]);
+    }
+    let after = indexers([(true, true), (false, false), (false, false)]);
+    recorded.answer(Method::Get, "/api/v3/indexer", 200, &after);
+    let (status, _, view) = call(&app, "POST", PAUSE, OWNER, one).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["kept"], serde_json::json!(["Indexer 2"]));
+    assert_eq!(
+        changes(&recorded).last().unwrap(),
+        &serde_json::json!({"ids": [2], "enableRss": false, "enableAutomaticSearch": false})
+    );
     t.drop_db().await;
 }
 

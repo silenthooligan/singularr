@@ -57,9 +57,8 @@ The release milestone covers both installation paths. A new owner should be able
 
 The milestone also includes the existing processing, metadata and platform work.
 
-- The Tdarr controller, second half: processing rules start runs and take over from the processing
-  bridge one flow at a time, each after a week in shadow; batches; protection. The processing bridge
-  is retired then ([#43](https://github.com/silenthooligan/singularr/issues/43)).
+- The Tdarr controller, second half: processing rules start runs; batches; protection
+  ([#43](https://github.com/silenthooligan/singularr/issues/43)).
 - Import checks as Singularr rules, each in shadow before it acts: wrong movie, folder follows
   profile, release profile tags, 4K request
   ([#40](https://github.com/silenthooligan/singularr/issues/40)).

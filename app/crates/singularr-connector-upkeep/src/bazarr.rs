@@ -1,14 +1,15 @@
-//! Bazarr 1.6: languages, scores and sources, and the subtitles it fetched.
-use crate::{Service, key};
+//! Bazarr 1.6: languages, scores and sources, and the subtitles it fetched. Its work is its
+//! sources: with none switched on it looks nowhere, whatever its schedule says.
+use crate::{PAUSE_WORK, Service, key};
 use serde::Deserialize;
-use singularr_sdk::async_trait;
-use singularr_sdk::http::HttpProfile;
+use singularr_sdk::http::{Body, Calls, HttpProfile, Method};
 use singularr_sdk::kinds::{EngineError, EngineInfo};
-use singularr_sdk::manifest::{Group, Kind, Manifest, Maturity};
+use singularr_sdk::manifest::{Action, Group, Kind, Manifest, Maturity};
 use singularr_sdk::upkeep::{
-    SubtitlePlan, SubtitleProfile, SubtitleScope, SubtitleWish, Upkeep, UpkeepAct, UpkeepKind,
-    UpkeepPlan,
+    Pausable, SubtitlePlan, SubtitleProfile, SubtitleScope, SubtitleWish, Upkeep, UpkeepAct,
+    UpkeepKind, UpkeepPlan, Work,
 };
+use singularr_sdk::{Value, async_trait};
 use std::collections::HashMap;
 
 pub const MANIFEST: Manifest = Manifest {
@@ -30,7 +31,10 @@ pub const MANIFEST: Manifest = Manifest {
     web_url: false,
     default_address: "http://bazarr:6767",
     max_instances: Some(1),
-    actions: &[],
+    actions: &[Action {
+        id: PAUSE_WORK,
+        label: "Turn its subtitle sources off and on",
+    }],
     passes: &[],
     counts: &[],
     maturity: Maturity::Stable,
@@ -56,6 +60,13 @@ pub const PATHS: &[&str] = &[
     MOVIE_HISTORY,
     EPISODE_HISTORY,
 ];
+
+/// The one setting changed there. The path takes any of them, and only this field passes.
+const SOURCES: &str = "settings-general-enabled_providers";
+
+pub fn acts(calls: Calls) -> Calls {
+    calls.act_form(PAUSE_WORK, Method::Post, SETTINGS, SOURCES)
+}
 
 /// Bazarr keeps "never" as a hundred years of hours.
 const NEVER: f64 = 876_000.0;
@@ -226,6 +237,10 @@ fn wish(item: &Item) -> SubtitleWish {
 pub struct Bazarr(pub(crate) Service);
 
 impl Bazarr {
+    async fn general(&self) -> Result<General, EngineError> {
+        Ok(self.0.read::<Settings>(SETTINGS, &[]).await?.general)
+    }
+
     /// How many titles use each list of languages, and how many use none.
     async fn used(&self, path: &str) -> Result<(HashMap<i64, u32>, u32), EngineError> {
         let (mut used, mut without) = (HashMap::new(), 0);
@@ -258,6 +273,7 @@ impl Bazarr {
         kind: UpkeepKind,
         path: &str,
         profiles: &[Profile],
+        looks: bool,
         (every, least, missing): (f64, f64, i64),
     ) -> Result<SubtitleScope, EngineError> {
         let (used, without) = self.used(path).await?;
@@ -274,12 +290,66 @@ impl Bazarr {
         mine.sort_by_key(|p| std::cmp::Reverse(p.titles));
         Ok(SubtitleScope {
             kind,
-            working: searches(every),
+            working: looks && searches(every),
             least: percent(least),
             missing: u32::try_from(missing).unwrap_or_default(),
             profiles: mine,
             without,
         })
+    }
+}
+
+#[async_trait]
+impl Pausable for Bazarr {
+    fn action(&self) -> &'static str {
+        PAUSE_WORK
+    }
+
+    async fn work(&self) -> Result<Vec<Work>, EngineError> {
+        let on = self.general().await?.enabled_providers;
+        Ok(on
+            .into_iter()
+            .map(|id| Work {
+                name: source(&id),
+                id,
+                on: true,
+                also: None,
+                set: Value::Null,
+            })
+            .collect())
+    }
+
+    async fn turn(&self, of: &[Work], on: bool) -> Result<Vec<String>, EngineError> {
+        let now = self.general().await?.enabled_providers;
+        let asked = |id: &String| of.iter().any(|w| w.id == *id);
+        let mut want: Vec<String> = now.clone();
+        if on {
+            want.extend(
+                of.iter()
+                    .map(|w| w.id.clone())
+                    .filter(|id| !now.contains(id)),
+            );
+        } else {
+            want.retain(|id| !asked(id));
+        }
+        if want != now {
+            // A form has no empty list: one empty value is how Bazarr's own page sends it.
+            let values = if want.is_empty() {
+                vec![String::new()]
+            } else {
+                want
+            };
+            let form = values.into_iter().map(|v| (SOURCES.to_string(), v));
+            self.0
+                .change(Method::Post, SETTINGS, Body::Form(form.collect()))
+                .await?;
+        }
+        let now = self.general().await?.enabled_providers;
+        Ok(of
+            .iter()
+            .filter(|w| now.contains(&w.id) != on)
+            .map(|w| w.name.clone())
+            .collect())
     }
 }
 
@@ -298,13 +368,15 @@ impl Upkeep for Bazarr {
     }
 
     async fn working(&self) -> Result<bool, EngineError> {
-        let g = self.0.read::<Settings>(SETTINGS, &[]).await?.general;
-        Ok(g.use_radarr && searches(g.wanted_search_frequency_movie)
-            || g.use_sonarr && searches(g.wanted_search_frequency))
+        let g = self.general().await?;
+        Ok(!g.enabled_providers.is_empty()
+            && (g.use_radarr && searches(g.wanted_search_frequency_movie)
+                || g.use_sonarr && searches(g.wanted_search_frequency)))
     }
 
     async fn plan(&self) -> Result<UpkeepPlan, EngineError> {
-        let g = self.0.read::<Settings>(SETTINGS, &[]).await?.general;
+        let g = self.general().await?;
+        let looks = !g.enabled_providers.is_empty();
         let profiles: Vec<Profile> = self.0.read(PROFILES, &[]).await?;
         let missing: Badges = self.0.read(BADGES, &[]).await?;
         let mut scopes = Vec::new();
@@ -315,13 +387,16 @@ impl Upkeep for Bazarr {
                 missing.movies,
             );
             scopes.push(
-                self.scope(UpkeepKind::Movie, MOVIES, &profiles, set)
+                self.scope(UpkeepKind::Movie, MOVIES, &profiles, looks, set)
                     .await?,
             );
         }
         if g.use_sonarr {
             let set = (g.wanted_search_frequency, g.minimum_score, missing.episodes);
-            scopes.push(self.scope(UpkeepKind::Show, SERIES, &profiles, set).await?);
+            scopes.push(
+                self.scope(UpkeepKind::Show, SERIES, &profiles, looks, set)
+                    .await?,
+            );
         }
         Ok(UpkeepPlan {
             working: scopes.iter().any(|s| s.working),

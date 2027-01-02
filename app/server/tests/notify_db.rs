@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-const HUSH: &str = "http://10.0.0.60:8787";
+const BRIDGE: &str = "http://10.0.0.60:8787";
 const SLACK: &str = "https://hooks.slack.com/services/T000/B000/slack-secret-token";
 const HOOK: &str = "https://hooks.example.com/singularr/hook-path-secret";
 const SIGNING: &str = "fixture-signing-key-with-at-least-32-bytes";
@@ -110,7 +110,7 @@ impl TestDb {
 fn way_out(recorded: Arc<Recorded>) -> Outbound {
     let mut allow = Allowlist::default();
     allow
-        .allow_integration("hush", HUSH, singularr::engines::hush::calls())
+        .allow_integration("bridge", BRIDGE, singularr::engines::bridge::calls())
         .unwrap();
     Outbound::with_transport(allow, recorded)
 }
@@ -209,7 +209,7 @@ async fn the_dispatcher_follows_the_journal_once_per_channel_and_event() {
     assert_eq!(errors["settings.url"], "Required");
     let errors = invalid(
         n.create(
-            &input(json!({"type": "webhook", "name": " ", "settings": {"url": format!("{HUSH}/hook")}, "events": ["file.renamed"]})),
+            &input(json!({"type": "webhook", "name": " ", "settings": {"url": format!("{BRIDGE}/hook")}, "events": ["file.renamed"]})),
             OWNER,
         )
         .await,
@@ -755,11 +755,11 @@ async fn processing_runs_that_close_or_stick_are_journaled_once() {
     let out = way_out(recorded.clone());
     let env = BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
-        ("HUSH_URL", HUSH),
+        ("BRIDGE_URL", BRIDGE),
     ]);
     let config = Config::from(&env).unwrap();
     let engines = Arc::new(EngineSet::from_config(&config, &out));
-    let bridge = engines.processor("hush").unwrap().clone();
+    let bridge = engines.processor("bridge").unwrap().clone();
     let deps = processing::ProcessingDeps {
         pool: t.pool.clone(),
         journal: journal.clone(),
@@ -771,14 +771,14 @@ async fn processing_runs_that_close_or_stick_are_journaled_once() {
         flows: None,
         starter: Default::default(),
     };
-    let ledger = fixture("hush_history.json");
+    let ledger = fixture("bridge_history.json");
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/health"),
+        &format!("{BRIDGE}/health"),
         200,
-        &fixture("hush_health.json"),
+        &fixture("bridge_health.json"),
     );
-    recorded.answer(Method::Get, &format!("{HUSH}/history.json"), 200, &ledger);
+    recorded.answer(Method::Get, &format!("{BRIDGE}/history.json"), 200, &ledger);
     let first = processing::pass(&t.pool, &bridge, processing::Read::Whole)
         .await
         .unwrap();
@@ -800,7 +800,7 @@ async fn processing_runs_that_close_or_stick_are_journaled_once() {
     .unwrap();
     assert_eq!(stuck.len(), 2);
     for e in &stuck {
-        assert_eq!(e.actor, "sync:hush");
+        assert_eq!(e.actor, "sync:bridge");
         assert!(e.body["open_for"].as_i64().unwrap() > 86_400);
         assert_eq!(
             singularr::notify::model::event_of(&e.kind, &e.body),
@@ -819,7 +819,7 @@ async fn processing_runs_that_close_or_stick_are_journaled_once() {
     }
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/history.json"),
+        &format!("{BRIDGE}/history.json"),
         200,
         &changed.to_string(),
     );
@@ -836,11 +836,11 @@ async fn processing_runs_that_close_or_stick_are_journaled_once() {
         closed,
         [
             (
-                "hush:20261111T214740Z-e90af04d".to_string(),
+                "bridge:20261111T214740Z-e90af04d".to_string(),
                 "failed".to_string()
             ),
             (
-                "hush:20261115T001015Z-cb34e7ec".to_string(),
+                "bridge:20261115T001015Z-cb34e7ec".to_string(),
                 "imported".to_string()
             ),
         ]
@@ -873,11 +873,11 @@ async fn processing_runs_that_close_or_stick_are_journaled_once() {
         [
             (
                 "processing_failed".to_string(),
-                "hush:20261111T214740Z-e90af04d".to_string()
+                "bridge:20261111T214740Z-e90af04d".to_string()
             ),
             (
                 "processing_finished".to_string(),
-                "hush:20261115T001015Z-cb34e7ec".to_string()
+                "bridge:20261115T001015Z-cb34e7ec".to_string()
             ),
         ]
     );

@@ -1503,13 +1503,25 @@ mod tests {
 
     #[test]
     fn a_request_hashes_the_same_whatever_the_order_of_its_keys() {
-        let a = request_hash("hush", "send", &json!({"path": "/a.mkv", "flow": "audio"}));
-        let b = request_hash("hush", "send", &json!({"flow": "audio", "path": "/a.mkv"}));
+        let a = request_hash(
+            "bridge",
+            "send",
+            &json!({"path": "/a.mkv", "flow": "audio"}),
+        );
+        let b = request_hash(
+            "bridge",
+            "send",
+            &json!({"flow": "audio", "path": "/a.mkv"}),
+        );
         assert_eq!(a, b);
         assert_eq!(a.len(), 64);
         assert_ne!(
             a,
-            request_hash("hush", "send", &json!({"path": "/b.mkv", "flow": "audio"}))
+            request_hash(
+                "bridge",
+                "send",
+                &json!({"path": "/b.mkv", "flow": "audio"})
+            )
         );
         assert_ne!(
             a,

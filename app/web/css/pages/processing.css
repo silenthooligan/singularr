@@ -46,19 +46,19 @@
 /* Cards of one row share its height, so the row reads as one band. */
 .pr-cards { align-items: stretch; }
 /* Documents and flows side by side: Tdarr against what was written, a flow against the bridge's. */
-.pr-parity { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); margin-bottom: 8px; }
-.pr-parity > summary { padding: 10px 16px; cursor: pointer; display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
-.pr-parity-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-.pr-parity-table th, .pr-parity-table td { text-align: left; padding: 6px 16px; border-top: 1px solid var(--line); vertical-align: top; }
-.pr-parity-table th { background: var(--head); font-weight: 600; color: var(--text-2); }
-.pr-parity-table tr.pr-same td { color: var(--text-3); }
+.pr-diff { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); margin-bottom: 8px; }
+.pr-diff > summary { padding: 10px 16px; cursor: pointer; display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.pr-diff-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.pr-diff-table th, .pr-diff-table td { text-align: left; padding: 6px 16px; border-top: 1px solid var(--line); vertical-align: top; }
+.pr-diff-table th { background: var(--head); font-weight: 600; color: var(--text-2); }
+.pr-diff-table tr.pr-same td { color: var(--text-3); }
 /* A file of the flows folder not in force, one after another in the callout. */
 .pr-problem + .pr-problem::before { content: ' \00B7  '; }
 
 /* ------------------------------------------------------------ the Flows table */
 .fl-listhead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-end: var(--s3); }
 .fl-listhead h2 { display: flex; align-items: baseline; gap: 10px; font-size: var(--fs-xl); }
-.fl-listhead .mq-count, .fl-section .mq-count, .fl-compare .mq-count { color: var(--text-2); font-size: var(--fs-md); font-weight: 400; }
+.fl-listhead .mq-count, .fl-section .mq-count { color: var(--text-2); font-size: var(--fs-md); font-weight: 400; }
 .fl-pinned { margin: 0 0 var(--s3); color: var(--text-2); font-size: var(--fs-md); }
 .fl-pinned code { color: var(--text); }
 .fl-name { font-weight: 550; }
@@ -161,9 +161,6 @@ button.fl-cell:hover { background: var(--head); }
 .fl-needed { color: var(--warn); font-weight: 600; }
 #fl-runs .mq-tablebox + .mq-tablebox { margin-block-start: var(--s5); }
 .fl-section > h3 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: 14px; }
-.fl-compare { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); }
-.fl-compare > summary { display: flex; align-items: baseline; gap: 10px; padding: 12px 16px; cursor: pointer; font-weight: 600; }
-.fl-compare > .pr-parity { margin: 0 12px 8px; background: var(--head); }
 .fl-diff { inline-size: 100%; border-collapse: collapse; font-size: var(--fs-md); }
 .fl-diff th, .fl-diff td { padding: 6px 10px; border-block-start: 1px solid var(--line); text-align: start; vertical-align: top; }
 .fl-diff th { background: var(--head); color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; }

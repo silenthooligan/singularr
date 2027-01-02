@@ -478,7 +478,7 @@ pub struct EngineStatus {
     /// The integration id.
     pub engine: String,
     /// `radarr`, `sonarr`, a download client's (`qbittorrent`, `transmission`, `deluge`,
-    /// `sabnzbd`, `nzbget`), `seerr`, `plex`, `jellyfin`, `emby`, `tdarr`, `hush` or
+    /// `sabnzbd`, `nzbget`), `seerr`, `plex`, `jellyfin`, `emby`, `tdarr` or
     /// `tautulli`.
     pub kind: String,
     pub library: Option<String>,
@@ -605,7 +605,7 @@ mod tests {
         let merged = normalized(vec![
             Grant::only(Area::Settings, &[(SINGULARR, &["settings"])]),
             Grant::only(Area::Processing, &[("tdarr", &["pause", " limits"])]),
-            Grant::only(Area::Processing, &[("tdarr", &["pause"]), ("hush", &[])]),
+            Grant::only(Area::Processing, &[("tdarr", &["pause"]), ("bridge", &[])]),
             Grant::whole(Area::Library),
             Grant::only(Area::Library, &[(SINGULARR, &["scans"])]),
         ]);

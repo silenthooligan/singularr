@@ -1440,7 +1440,7 @@ mod tests {
         ] {
             assert!(!lies_in(path, folder), "{path} in {folder}");
         }
-        assert!(owned("singularr-a") && !owned("singularr-") && !owned("hush_a"));
+        assert!(owned("singularr-a") && !owned("singularr-") && !owned("bridge_a"));
         assert_eq!(plan_of(ENQUEUE).resend, Resend::Never);
         assert_eq!(plan_of(FLOW_WRITE).resend, Resend::WhenAbsent);
         // No act is confirmed by its answer alone: a read finds what Tdarr holds.

@@ -329,7 +329,7 @@ fn number(act: &Act, key: &str) -> Option<i64> {
     act.request.get(key).and_then(Value::as_i64)
 }
 
-/// What an act does, as a label: `Pause of Tdarr-Node-5090`, `Scan of TV - HUSH HEVC 1080p`.
+/// What an act does, as a label: `Pause of Tdarr-Node-5090`, `Scan of TV - Bridge HEVC 1080p`.
 pub fn label(act: &Act) -> String {
     let node = || {
         text(act, "node_name")
@@ -913,8 +913,8 @@ mod tests {
         let watch = act_of(
             Change::watch(
                 "tdarr",
-                "HushShowHEVC_1080",
-                "TV - HUSH HEVC 1080p",
+                "BridgeShowHEVC_1080",
+                "TV - Bridge HEVC 1080p",
                 "/media",
                 false,
             )
@@ -922,7 +922,7 @@ mod tests {
         );
         assert_eq!(
             label(&watch),
-            "Folder watching off for TV - HUSH HEVC 1080p"
+            "Folder watching off for TV - Bridge HEVC 1080p"
         );
     }
 }

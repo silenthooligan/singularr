@@ -138,20 +138,27 @@ fn an_instance_file_lists_more_integrations_and_names_their_secrets() {
 fn processing_integrations_come_from_their_addresses() {
     let mut e = env();
     e.insert("TDARR_URL", "http://10.0.0.60:8265/");
-    e.insert("HUSH_URL", "http://10.0.0.60:8787");
+    e.insert("BRIDGE_URL", "http://10.0.0.60:8787");
     let c = Config::from(&e).unwrap();
     let ids: Vec<&str> = c.integrations.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(
         ids,
-        vec!["radarr", "sonarr", "qbittorrent", "tdarr", "hush", "seerr"]
+        vec![
+            "radarr",
+            "sonarr",
+            "qbittorrent",
+            "tdarr",
+            "bridge",
+            "seerr"
+        ]
     );
-    let hush = c.integration("hush").unwrap();
+    let bridge = c.integration("bridge").unwrap();
     assert_eq!(
-        (hush.kind, hush.name.as_str(), hush.role.as_str()),
-        (IntegrationType::Hush, "HUSH", "processing")
+        (bridge.kind, bridge.name.as_str(), bridge.role.as_str()),
+        (IntegrationType::Bridge, "Bridge", "processing")
     );
-    assert!(hush.configured() && hush.missing().is_none());
-    assert!(hush.kind.secret_optional() && hush.kind.processes());
+    assert!(bridge.configured() && bridge.missing().is_none());
+    assert!(bridge.kind.secret_optional() && bridge.kind.processes());
     // Tdarr and the bridge run without a key; the address alone configures them.
     let tdarr = c.integration("tdarr").unwrap();
     assert!(tdarr.configured() && tdarr.kind.secret_optional() && tdarr.kind.processes());
@@ -162,21 +169,24 @@ fn processing_integrations_come_from_their_addresses() {
     );
     assert_eq!(
         (c.processors[1].kind, c.processors[1].api_key.as_deref()),
-        (ProcessorKind::Hush, None)
+        (ProcessorKind::Bridge, None)
     );
     assert_eq!(c.sync.processing, Duration::from_secs(60));
     let text = c.to_string();
     assert!(
-        text.contains("HUSH_API_KEY unset; from the environment"),
+        text.contains("BRIDGE_API_KEY unset; from the environment"),
         "{text}"
     );
     // A bridge that wants a key for the calls that change something is given one. The key
     // alone lists the integration, as every secret does, and is never printed.
-    e.insert("HUSH_API_KEY", "bridge-key-value");
+    e.insert("BRIDGE_API_KEY", "bridge-key-value");
     let c = Config::from(&e).unwrap();
     assert_eq!(c.processors[1].api_key.as_deref(), Some("bridge-key-value"));
     let text = c.to_string();
-    assert!(text.contains("HUSH_API_KEY set (16 characters)"), "{text}");
+    assert!(
+        text.contains("BRIDGE_API_KEY set (16 characters)"),
+        "{text}"
+    );
     assert!(!text.contains("bridge-key-value"));
     // Listed without an address, a processing integration is not asked.
     let mut e = env();
@@ -519,19 +529,19 @@ fn every_download_client_comes_from_its_variables_torrents_and_usenet_alike() {
 fn what_singularr_may_do_with_an_integration_can_be_fixed_in_the_configuration() {
     // Left out, the configuration says nothing: the access is the saved one, else `read`.
     let mut e = env();
-    e.insert("HUSH_URL", "http://10.0.0.60:8787");
+    e.insert("BRIDGE_URL", "http://10.0.0.60:8787");
     let c = Config::from(&e).unwrap();
-    let hush = c.integration("hush").unwrap();
+    let bridge = c.integration("bridge").unwrap();
     assert_eq!(
-        (hush.access.clone(), hush.access_var.as_str()),
-        (None, "HUSH_ACCESS")
+        (bridge.access.clone(), bridge.access_var.as_str()),
+        (None, "BRIDGE_ACCESS")
     );
     assert_eq!(c.integration("radarr").unwrap().access, None);
     // The environment form: one variable per type, in any case.
-    e.insert("HUSH_ACCESS", " Act ");
+    e.insert("BRIDGE_ACCESS", " Act ");
     e.insert("RADARR_ACCESS", "read");
     let c = Config::from(&e).unwrap();
-    assert_eq!(c.integration("hush").unwrap().access, Some(Grant::Act));
+    assert_eq!(c.integration("bridge").unwrap().access, Some(Grant::Act));
     assert_eq!(c.integration("radarr").unwrap().access, Some(Grant::Read));
     assert_eq!(c.integration("sonarr").unwrap().access, None);
     // A list of the type's actions grants those alone. An id it does not declare is left
@@ -551,29 +561,34 @@ fn what_singularr_may_do_with_an_integration_can_be_fixed_in_the_configuration()
         c2.warnings
     );
     let text = c.to_string();
-    assert!(text.contains("HUSH_API_KEY unset, access act;"), "{text}");
+    assert!(text.contains("BRIDGE_API_KEY unset, access act;"), "{text}");
     // A word that is neither gives no more than reading, and says so.
-    e.insert("HUSH_ACCESS", "yes");
+    e.insert("BRIDGE_ACCESS", "yes");
     let c = Config::from(&e).unwrap();
-    assert_eq!(c.integration("hush").unwrap().access, Some(Grant::Read));
+    assert_eq!(c.integration("bridge").unwrap().access, Some(Grant::Read));
     assert!(
         c.warnings
             .iter()
-            .any(|w| w.starts_with("HUSH_ACCESS=\"yes\" is neither read nor act")),
+            .any(|w| w.starts_with("BRIDGE_ACCESS=\"yes\" is neither read nor act")),
         "{:?}",
         c.warnings
     );
     // The variable alone lists no integration.
     let mut alone = env();
-    alone.insert("HUSH_ACCESS", "act");
-    assert!(Config::from(&alone).unwrap().integration("hush").is_none());
+    alone.insert("BRIDGE_ACCESS", "act");
+    assert!(
+        Config::from(&alone)
+            .unwrap()
+            .integration("bridge")
+            .is_none()
+    );
 
     // The instance file: `access` on the integration. The variable of the environment
     // form says nothing about an integration of the file.
     let file = r#"
             [[integration]]
             id = "bridge"
-            type = "hush"
+            type = "bridge"
             url = "http://10.0.0.60:8787"
             access = "act"
 
@@ -592,12 +607,12 @@ fn what_singularr_may_do_with_an_integration_can_be_fixed_in_the_configuration()
     assert_eq!(bridge.secret_var, "BRIDGE_API_KEY");
     assert_eq!(c.integration("worker").unwrap().access, None);
     // A word that is neither is an error there, as every typo in the file is.
-    let bad = "[[integration]]\nid = \"b\"\ntype = \"hush\"\naccess = \"write\"\n";
+    let bad = "[[integration]]\nid = \"b\"\ntype = \"bridge\"\naccess = \"write\"\n";
     match Config::with_instance(&env(), Some(("/x/i.toml", bad))) {
         Err(ConfigError::Instance { message, .. }) => {
             assert!(
                 message.contains(
-                    "`access` takes `read`, `act` or a list of HUSH's actions (send). `write` is"
+                    "`access` takes `read`, `act` or a list of Bridge's actions (send). `write` is"
                 ),
                 "{message}"
             )

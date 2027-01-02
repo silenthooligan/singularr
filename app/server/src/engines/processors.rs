@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub(super) fn registration(kind: ProcessorKind) -> &'static Registration {
     match kind {
         ProcessorKind::Tdarr => &WORKER,
-        ProcessorKind::Hush => &BRIDGE,
+        ProcessorKind::Bridge => &BRIDGE,
     }
 }
 
@@ -125,7 +125,7 @@ mod tests {
 
     #[tokio::test]
     async fn configured_types_use_the_same_registration_for_status_and_calls() {
-        let kinds = [ProcessorKind::Hush, ProcessorKind::Tdarr];
+        let kinds = [ProcessorKind::Bridge, ProcessorKind::Tdarr];
         assert_eq!(ALL.len(), kinds.len());
         for kind in kinds {
             let entry = registration(kind);
@@ -155,7 +155,10 @@ mod tests {
             assert_eq!(engine.kind(), entry.manifest.type_id);
             engine.status().await.unwrap();
             let sent = recorded.calls_sent();
-            assert_eq!(sent.len(), if kind == ProcessorKind::Hush { 1 } else { 2 });
+            assert_eq!(
+                sent.len(),
+                if kind == ProcessorKind::Bridge { 1 } else { 2 }
+            );
             for call in sent {
                 assert!(
                     call.url
@@ -168,7 +171,7 @@ mod tests {
                     .filter(|(_, v)| v.contains("fixture-key"))
                     .collect();
                 match kind {
-                    ProcessorKind::Hush => assert!(keys.is_empty()),
+                    ProcessorKind::Bridge => assert!(keys.is_empty()),
                     ProcessorKind::Tdarr => {
                         assert_eq!(keys.len(), 1);
                         assert_eq!(keys[0].0, "x-api-key");
@@ -210,7 +213,7 @@ mod tests {
     #[tokio::test]
     async fn the_hosts_own_service_cannot_act_as_a_processor_with_the_same_label() {
         let base = "https://processing.example.org/service";
-        for kind in [ProcessorKind::Hush, ProcessorKind::Tdarr] {
+        for kind in [ProcessorKind::Bridge, ProcessorKind::Tdarr] {
             let config = ProcessorConfig {
                 id: "meilisearch".into(),
                 kind,
@@ -230,7 +233,7 @@ mod tests {
             let endpoint = endpoint(&config, &out).unwrap();
             let response = match kind {
                 ProcessorKind::Tdarr => endpoint.get("/api/v2/status", Status::Success).await,
-                ProcessorKind::Hush => {
+                ProcessorKind::Bridge => {
                     endpoint
                         .post("/stage", &serde_json::json!({}), Status::Any)
                         .await
@@ -281,7 +284,7 @@ mod tests {
                 "/api/v2/status",
             ),
             (ProcessorKind::Tdarr, base, "/api/v2/status"),
-            (ProcessorKind::Hush, base, "/stage"),
+            (ProcessorKind::Bridge, base, "/stage"),
         ] {
             let config = ProcessorConfig {
                 id: "primary".to_string(),
@@ -303,7 +306,7 @@ mod tests {
             let endpoint = endpoint(&config, &out).unwrap();
             let response = match kind {
                 ProcessorKind::Tdarr => endpoint.get(path, Status::Success).await,
-                ProcessorKind::Hush => {
+                ProcessorKind::Bridge => {
                     endpoint
                         .post(path, &serde_json::json!({}), Status::Any)
                         .await

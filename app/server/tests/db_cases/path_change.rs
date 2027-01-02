@@ -309,7 +309,7 @@ async fn attach(pool: &PgPool) {
         (
             "INSERT INTO processing_runs (id, integration, job_id, flow, state, created_at, raw,
                                           title_id)
-             VALUES ('hush:path-change', 'hush', 'path-change', 'remux', 'imported', now(), '{}',
+             VALUES ('bridge:path-change', 'bridge', 'path-change', 'remux', 'imported', now(), '{}',
                      $1)",
             movie,
         ),
@@ -326,7 +326,7 @@ async fn attach(pool: &PgPool) {
             "INSERT INTO processing_rule_log (rule_id, rule_version, title_id, path, service, flow,
                                               outcome)
              VALUES ((SELECT id FROM processing_rules WHERE name = 'Path change'), 1, $1,
-                     '/media/movies/2 Fast 2 Furious.mkv', 'hush', 'remux', 'sent')",
+                     '/media/movies/2 Fast 2 Furious.mkv', 'bridge', 'remux', 'sent')",
             movie,
         ),
         (
@@ -359,7 +359,7 @@ async fn attach(pool: &PgPool) {
             sqlx::query(
                 "INSERT INTO processing_rules (name, enabled, run_on, service, flow, created_by,
                                                updated_by)
-                 VALUES ('Path change', true, 'import', 'hush', 'remux', 'user:o', 'user:o')",
+                 VALUES ('Path change', true, 'import', 'bridge', 'remux', 'user:o', 'user:o')",
             )
             .execute(pool)
             .await

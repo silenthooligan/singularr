@@ -323,9 +323,164 @@ pub fn taken_id(manager: &str, key: &str) -> String {
     service(manager, "").id(key)
 }
 
+/// What the owner refuses by a word of their own: a list, a rule or a built-in option that is
+/// never taken, without the points an import gives. An option every new profile refuses is not one.
+fn refusals(p: &Profile) -> Vec<(Option<Group>, Pick)> {
+    let plain = Profile::new("plain", "Plain", p.target.clone());
+    let own = |x: &&Pick| x.stance == Stance::Block && x.points.is_none();
+    let options = Group::ALL.into_iter().flat_map(|group| {
+        let usual = plain.picks(group);
+        p.picks(group)
+            .iter()
+            .filter(own)
+            .filter(move |x| {
+                !usual
+                    .iter()
+                    .any(|u| u.key == x.key && u.stance == Stance::Block)
+            })
+            .map(move |x| (Some(group), x.clone()))
+    });
+    let rules = p.more.rules.iter().filter(own).map(|x| (None, x.clone()));
+    options.chain(rules).collect()
+}
+
+/// Write a manager's profile over the one `id` here: its qualities, limits, language, formats and
+/// points, each as it is there now. What stays is the profile's id, its name, the profiles it
+/// stands for and what the owner refuses by a word of their own.
+fn write_over(
+    model: &mut Model,
+    from: &Origin,
+    held: &ServiceProfiles,
+    g: &QualityProfile,
+    id: &str,
+) -> Result<Imported, String> {
+    // Read into a model of its own, so that neither an older copy nor an edited rule holds it back.
+    let mut fresh = Model::default();
+    let mut made = profile_from(&mut fresh, from, &held.catalog, held.app, g)?;
+    let mut new = fresh
+        .profiles
+        .pop()
+        .ok_or("The profile could not be read")?;
+    let mut changed = false;
+    for rule in fresh.rules {
+        match model.rules.iter_mut().find(|r| r.id == rule.id) {
+            Some(r) if r.when != rule.when || r.name != rule.name => {
+                (r.when, r.name) = (rule.when, rule.name);
+                r.rev += 1;
+                changed = true;
+            }
+            Some(_) => {}
+            None => {
+                model.rules.push(rule);
+                changed = true;
+            }
+        }
+    }
+    let bare = Model {
+        profiles: Vec::new(),
+        ..model.clone()
+    };
+    let old = model
+        .profiles
+        .iter_mut()
+        .find(|p| p.id == id && p.target.kind == kind(held.app))
+        .ok_or_else(|| format!("There is no quality profile {id} for this media type"))?;
+    for (group, pick) in refusals(old) {
+        let picks = match group {
+            Some(group) => new.picks_mut(group),
+            None => &mut new.more.rules,
+        };
+        match picks.iter_mut().find(|x| x.key == pick.key) {
+            Some(x) => *x = pick,
+            None => picks.push(pick),
+        }
+    }
+    for pick in &old.lists.ranked {
+        if pick.stance == Stance::Block && pick.points.is_none() {
+            new.lists.ranked.push(pick.clone());
+        }
+    }
+    new.id.clone_from(&old.id);
+    new.name.clone_from(&old.name);
+    new.manager_profiles.clone_from(&old.manager_profiles);
+    new.rev = old.rev;
+    new.fill(&bare);
+    let mut now = old.clone();
+    now.fill(&bare);
+    if !alike(&now, &new) {
+        new.rev += 1;
+        *old = new;
+        changed = true;
+    }
+    made.id = id.to_owned();
+    made.changed = changed;
+    Ok(made)
+}
+
+/// Whether two profiles score every release the same. The order of what has points of its own says
+/// nothing.
+fn alike(a: &Profile, b: &Profile) -> bool {
+    let plain = |p: &Profile| {
+        let mut p = p.clone();
+        let sort = |picks: &mut Vec<Pick>| picks.sort_by(|a, b| a.key.cmp(&b.key));
+        let fixed = |picks: &[Pick]| {
+            picks
+                .iter()
+                .all(|x| x.points.is_some() || matches!(x.stance, Stance::Allow | Stance::Block))
+        };
+        for group in Group::ALL {
+            if fixed(p.picks(group)) {
+                sort(p.picks_mut(group));
+            }
+        }
+        if fixed(&p.lists.ranked) {
+            sort(&mut p.lists.ranked);
+        }
+        if fixed(&p.more.rules) {
+            sort(&mut p.more.rules);
+        }
+        p
+    };
+    plain(a) == plain(b)
+}
+
+/// The profile here that stands for the manager's `name`.
+fn standing(model: &Model, app: App, manager: &str, name: &str) -> Option<String> {
+    let key = format!("{manager}:{name}");
+    let stands = |p: &&Profile| {
+        p.target.kind == kind(app)
+            && p.manager_profiles
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&key))
+    };
+    model.profiles.iter().find(stands).map(|p| p.id.clone())
+}
+
+/// Whether the profile that stands for the manager's `name` scores as that one does there now:
+/// writing it over again would change nothing.
+pub fn stands_exactly(model: &Model, held: &ServiceProfiles, manager: &str, name: &str) -> bool {
+    let profile = held
+        .profiles
+        .iter()
+        .find(|p| p.name == name && p.problem.is_none())
+        .and_then(|p| {
+            held.catalog
+                .get(Some(held.app), Kind::QualityProfile, &p.key)
+        })
+        .and_then(|e| e.profile());
+    let id = standing(model, held.app, manager, name);
+    profile.zip(id).is_some_and(|(g, id)| {
+        let mut next = model.clone();
+        write_over(&mut next, &service(manager, ""), held, g, &id).is_ok_and(|made| !made.changed)
+    })
+}
+
 /// Take quality profiles of a connected manager over, by their names there, each with its custom
 /// formats and their exact points. A profile taken over before stays as it is now. Each stands for
 /// its original from then on (`manager_profiles`), so the manager's titles find it.
+///
+/// With `over`, one that has a profile standing for it here is written over that one instead, so
+/// the titles and libraries of that profile have the manager's points: see [`write_over`].
 ///
 /// Mutates a candidate model, like [`apply`].
 pub fn take_over(
@@ -334,6 +489,7 @@ pub fn take_over(
     manager: &str,
     manager_name: &str,
     names: &[String],
+    over: bool,
 ) -> Result<Vec<Imported>, String> {
     let from = service(manager, manager_name);
     let unique: BTreeSet<_> = names.iter().collect();
@@ -361,7 +517,13 @@ pub fn take_over(
             .filter(|p| p.target.kind == kind(held.app))
             .map(|p| p.name.to_lowercase())
             .collect();
-        let mut made = profile_from(model, &from, &held.catalog, held.app, g)?;
+        let onto = over
+            .then(|| standing(model, held.app, manager, name))
+            .flatten();
+        let mut made = match &onto {
+            Some(id) => write_over(model, &from, held, g, id)?,
+            None => profile_from(model, &from, &held.catalog, held.app, g)?,
+        };
         let key = format!("{manager}:{name}");
         for p in &mut model.profiles {
             let stands = p
@@ -369,7 +531,7 @@ pub fn take_over(
                 .iter()
                 .any(|m| m.eq_ignore_ascii_case(&key));
             if p.id == made.id {
-                if made.changed && taken.contains(&p.name.to_lowercase()) {
+                if onto.is_none() && made.changed && taken.contains(&p.name.to_lowercase()) {
                     p.name = format!("{name} ({manager_name})");
                 }
                 if !stands {

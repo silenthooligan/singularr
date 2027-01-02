@@ -8,13 +8,13 @@ const DAMSEL: i64 = 763215;
 const KINGDOM: i64 = 1495;
 const AVATAR: i64 = 82452;
 
-/// The recorded catalog with a processing service whose protecting tag is `hush-keep`.
+/// The recorded catalog with a processing service whose protecting tag is `bridge-keep`.
 async fn protecting(name: &str) -> Option<(TestDb, AppState)> {
     let t = TestDb::new(name).await?;
     let recorded = Recorded::new();
     let journal = Journal::new();
     ledger_catalog(&t.pool, &journal, &recorded).await;
-    let st = state_on(&t.pool, journal, &[("HUSH_URL", HUSH)], recorded);
+    let st = state_on(&t.pool, journal, &[("BRIDGE_URL", BRIDGE)], recorded);
     Some((t, st))
 }
 
@@ -90,7 +90,7 @@ async fn the_tag_read_waits_for_every_manager_catalog() {
         pool,
         journal.clone(),
         &[
-            ("HUSH_URL", HUSH),
+            ("BRIDGE_URL", BRIDGE),
             ("RADARR_API_KEY", "k"),
             ("SONARR_API_KEY", "k"),
         ],
@@ -99,10 +99,10 @@ async fn the_tag_read_waits_for_every_manager_catalog() {
     let read = || protections::read_ready_tags(pool, &st.engines);
     let unread = || protections::unread(pool, &st.engines);
     assert_eq!(read().await.unwrap(), 0);
-    assert_eq!(unread().await.unwrap(), ["hush-keep"]);
+    assert_eq!(unread().await.unwrap(), ["bridge-keep"]);
     ledger_catalog(pool, &journal, &recorded).await;
-    tag(pool, KINGDOM, "{hush-keep}").await;
-    tag(pool, DAMSEL, "{hush-keep}").await;
+    tag(pool, KINGDOM, "{bridge-keep}").await;
+    tag(pool, DAMSEL, "{bridge-keep}").await;
     let king = title_with_tmdb(pool, KINGDOM).await;
     let clear = title_with_tmdb(pool, DAMSEL).await;
     // The test catalog reads its files without the job that marks a full pass.
@@ -164,14 +164,14 @@ async fn the_tag_read_protects_the_tagged_titles_once_and_keeps_a_persons_clear(
     };
     let pool = &t.pool;
     let app = routes::router(st.clone());
-    tag(pool, KINGDOM, "{hush-keep}").await;
+    tag(pool, KINGDOM, "{bridge-keep}").await;
     // The tag as its owner typed it in the manager: case and spaces do not matter.
-    tag(pool, DAMSEL, "{\" Hush-Keep\"}").await;
+    tag(pool, DAMSEL, "{\" Bridge-Keep\"}").await;
     let kingdom = title_with_tmdb(pool, KINGDOM).await;
     let damsel = title_with_tmdb(pool, DAMSEL).await;
     let avatar = title_with_tmdb(pool, AVATAR).await;
     let unread = protections::unread(pool, &st.engines).await.unwrap();
-    assert_eq!(unread, vec!["hush-keep".to_string()]);
+    assert_eq!(unread, vec!["bridge-keep".to_string()]);
     // Before the read, the tag stands for the protection of a title with no row.
     for (title, held) in [(kingdom, true), (damsel, true), (avatar, false)] {
         assert_eq!(
@@ -209,7 +209,7 @@ async fn the_tag_read_protects_the_tagged_titles_once_and_keeps_a_persons_clear(
         .unwrap()
         .expect("the clear kept the row");
     assert!(!cleared.holds());
-    assert_eq!(cleared.set_by, "tag:hush-keep");
+    assert_eq!(cleared.set_by, "tag:bridge-keep");
     assert!(!protections::protected(pool, damsel, &unread).await.unwrap());
 
     let row = singularr::processing::store::one(pool, "worker:tagged")
@@ -231,12 +231,12 @@ async fn the_tag_read_protects_the_tagged_titles_once_and_keeps_a_persons_clear(
     assert!(read.holds());
     assert_eq!(
         (read.set_by.as_str(), read.reason.as_deref()),
-        ("tag:hush-keep", Some("Tag hush-keep"))
+        ("tag:bridge-keep", Some("Tag bridge-keep"))
     );
     let marker = singularr::core::markers::get(pool, "processing", protections::TAGS_READ)
         .await
         .unwrap();
-    assert_eq!(marker, Some(serde_json::json!({"tags": ["hush-keep"]})));
+    assert_eq!(marker, Some(serde_json::json!({"tags": ["bridge-keep"]})));
     // Read again: nothing changes, and the tag is read.
     assert_eq!(protections::read_tags(pool, &unread).await.unwrap(), 0);
     assert!(
@@ -254,7 +254,7 @@ async fn the_tag_read_protects_the_tagged_titles_once_and_keeps_a_persons_clear(
     );
 
     // After the read, only Singularr's mark is honored: a tag put on later protects nothing.
-    tag(pool, AVATAR, "{hush-keep}").await;
+    tag(pool, AVATAR, "{bridge-keep}").await;
     let unread = protections::unread(pool, &st.engines).await.unwrap();
     assert!(unread.is_empty());
     assert!(!protections::protected(pool, avatar, &unread).await.unwrap());
@@ -273,7 +273,7 @@ async fn the_tag_read_protects_the_tagged_titles_once_and_keeps_a_persons_clear(
         .execute(pool)
         .await
         .unwrap();
-    let all = vec!["hush-keep".to_string()];
+    let all = vec!["bridge-keep".to_string()];
     assert_eq!(protections::read_tags(pool, &all).await.unwrap(), 0);
     assert!(
         !protections::of(pool, "movie", DAMSEL)
@@ -296,7 +296,7 @@ async fn the_tag_read_protects_the_tagged_titles_once_and_keeps_a_persons_clear(
         .iter()
         .map(|p| (p["title"].as_str().unwrap(), p["by"].as_str().unwrap()))
         .collect();
-    assert_eq!(titles, vec![("movie-1495", "tag:hush-keep")]);
+    assert_eq!(titles, vec![("movie-1495", "tag:bridge-keep")]);
 }
 
 /// Setting and clearing a protection needs the `processing` grant's `protections`: a key without

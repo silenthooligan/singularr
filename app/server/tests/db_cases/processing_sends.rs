@@ -16,21 +16,21 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     ledger_catalog(&t.pool, &journal, &recorded).await;
     let damsel = title_with_tmdb(&t.pool, 763215).await;
     let kingdom = title_with_tmdb(&t.pool, 1495).await;
-    record_processing(&recorded, "hush_health_live.json");
+    record_processing(&recorded, "bridge_health_live.json");
     // What the bridge says it would do with a file: its real answer for the first movie.
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/stage?path="),
+        &format!("{BRIDGE}/stage?path="),
         200,
-        &fixture("hush_stage_movie_live.json"),
+        &fixture("bridge_stage_movie_live.json"),
     );
     let out = outbound(recorded.clone());
-    let services = [("HUSH_URL", HUSH), ("TDARR_URL", TDARR)];
+    let services = [("BRIDGE_URL", BRIDGE), ("TDARR_URL", TDARR)];
     let st = state_over(&t.pool, journal.clone(), &services, &out);
     let app = routes::router(st.clone());
     let acts = acts_runtime(&st);
     let session: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
-    let bridge = st.engines.processor("hush").unwrap().clone();
+    let bridge = st.engines.processor("bridge").unwrap().clone();
     let worker = st.engines.processor("tdarr").unwrap().clone();
     // One whole pass of each: the ledger is in the table. The worker's libraries and flows are
     // in memory.
@@ -59,7 +59,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
             .cloned()
             .unwrap_or_else(|| panic!("{flow} is among the options"))
     };
-    let read_only = "Send a file to a flow is read-only on HUSH.";
+    let read_only = "Send a file to a flow is read-only on Bridge.";
 
     // The options, while Singularr may only read the bridge. The path is the server's: the
     // title's folder as its manager names it, then the file's name.
@@ -71,7 +71,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     );
     assert_eq!(
         options["service"],
-        json!({"id": "hush", "name": "HUSH", "access": "read", "offers": true})
+        json!({"id": "bridge", "name": "Bridge", "access": "read", "offers": true})
     );
     assert_eq!(
         (&options["canSend"], &options["why"]),
@@ -84,7 +84,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (asked.method, asked.url.as_str()),
         (
             Method::Get,
-            format!("{HUSH}/stage?path={}", encode_component(&damsel_path)).as_str()
+            format!("{BRIDGE}/stage?path={}", encode_component(&damsel_path)).as_str()
         )
     );
     // The flows that fit the file and have runs first (most runs first), then the ones that
@@ -140,15 +140,15 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (&hevc["worker"]["service"], &hevc["worker"]["library"]),
         (
             &json!("tdarr"),
-            &json!({"id": "HushMovHEVC_1080", "name": "Movies - HUSH HEVC 1080p"})
+            &json!({"id": "BridgeMovHEVC_1080", "name": "Movies - Bridge HEVC 1080p"})
         )
     );
     let flow = &hevc["worker"]["flow"];
     assert_eq!(
         (&flow["id"], &flow["name"]),
         (
-            &json!("hush_movie_hevc_1080_v1"),
-            &json!("HUSH Movie HEVC 1080p (SHH)")
+            &json!("bridge_movie_hevc_1080_v1"),
+            &json!("Bridge Movie HEVC 1080p (SHH)")
         )
     );
     assert_eq!(flow["steps"].as_array().map(Vec::len), Some(6));
@@ -171,7 +171,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     );
     assert_eq!(
         downscale["worker"]["library"]["name"],
-        "Movies - HUSH 4K Downscale"
+        "Movies - Bridge 4K Downscale"
     );
     let audio = option(&options, "audio");
     assert_eq!(
@@ -180,7 +180,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     );
     assert_eq!(
         audio["worker"]["library"]["name"],
-        "Movies - HUSH 1080p Audio"
+        "Movies - Bridge 1080p Audio"
     );
     // A queue no worker library holds, and a flow without a queue folder.
     let av1 = option(&options, "av1");
@@ -284,7 +284,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     let (status, _, allowed) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &session,
         Some(r#"{"access": "act"}"#),
     )
@@ -316,7 +316,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
             StatusCode::NOT_FOUND,
         ),
         (
-            json!({"title": "movie-763215", "file": DAMSEL_FILE, "flow": "uhd-audio", "service": "hush"}),
+            json!({"title": "movie-763215", "file": DAMSEL_FILE, "flow": "uhd-audio", "service": "bridge"}),
             StatusCode::BAD_REQUEST,
         ),
         (
@@ -346,15 +346,15 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     // and the run is stored before the answer.
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         201,
-        &fixture("hush_stage_staged.json"),
+        &fixture("bridge_stage_staged.json"),
     );
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?ids=20261123T160500Z-0a1b2c3d"),
+        &format!("{BRIDGE}/jobs?ids=20261123T160500Z-0a1b2c3d"),
         200,
-        &fixture("hush_jobs_by_id.json"),
+        &fixture("bridge_jobs_by_id.json"),
     );
     let (status, _, sent) = send_click(&app, &send_damsel).await;
     assert_eq!(status, StatusCode::CREATED, "{sent}");
@@ -367,7 +367,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         ),
         (
             &json!(true),
-            &json!("hush"),
+            &json!("bridge"),
             &json!("audio"),
             &json!("audio")
         )
@@ -376,7 +376,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     assert_eq!(
         (&run["id"], &run["state"], &run["flow"], &run["flowLabel"]),
         (
-            &json!("hush:20261123T160500Z-0a1b2c3d"),
+            &json!("bridge:20261123T160500Z-0a1b2c3d"),
             &json!("staged"),
             &json!("audio"),
             &json!("Rebuild audio")
@@ -392,7 +392,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     );
     assert_eq!(
         run["inWorker"]["library"]["name"],
-        "Movies - HUSH 1080p Audio"
+        "Movies - Bridge 1080p Audio"
     );
     // What left for the bridge: one POST with the path the server worked out, the flow and
     // who asks. No key is configured, so none is sent.
@@ -400,9 +400,9 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     let calls = recorded.calls_sent();
     let stage = calls
         .iter()
-        .rfind(|c| c.method == Method::Post && c.url.starts_with(HUSH))
+        .rfind(|c| c.method == Method::Post && c.url.starts_with(BRIDGE))
         .unwrap();
-    assert_eq!(stage.url, format!("{HUSH}/stage"));
+    assert_eq!(stage.url, format!("{BRIDGE}/stage"));
     let Sent::Json(text) = &stage.body else {
         panic!("{:?}", stage.body)
     };
@@ -417,7 +417,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
             .any(|(n, _)| n.eq_ignore_ascii_case("authorization"))
     );
     // The run is in the table, linked to its title, and on the pages at once.
-    let stored = processing_store::one(&t.pool, "hush:20261123T160500Z-0a1b2c3d")
+    let stored = processing_store::one(&t.pool, "bridge:20261123T160500Z-0a1b2c3d")
         .await
         .unwrap()
         .expect("the run was stored before the answer");
@@ -435,7 +435,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| r["id"] == "hush:20261123T160500Z-0a1b2c3d"),
+            .any(|r| r["id"] == "bridge:20261123T160500Z-0a1b2c3d"),
         "the run is among the open ones"
     );
     // The journal has it: about the title, by the person, with the file, the flow, the mode,
@@ -452,7 +452,9 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (
             &json!("processing.sent"),
             &json!("processing_sent"),
-            &json!(format!("Accepted by HUSH for Rebuild audio: {DAMSEL_FILE}"))
+            &json!(format!(
+                "Accepted by Bridge for Rebuild audio: {DAMSEL_FILE}"
+            ))
         )
     );
     assert_eq!(
@@ -477,9 +479,9 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
             &json!(DAMSEL_FILE),
             &json!("audio"),
             &json!("audio"),
-            &json!("hush"),
+            &json!("bridge"),
             &json!("20261123T160500Z-0a1b2c3d"),
-            &json!("hush:20261123T160500Z-0a1b2c3d")
+            &json!("bridge:20261123T160500Z-0a1b2c3d")
         )
     );
 
@@ -487,7 +489,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     // with no run to show yet.
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         202,
         r#"{"staged": true, "flow": "strip", "mode": "strip"}"#,
     );
@@ -507,7 +509,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         |job: &str| json!({"staged": false, "reason": "already_staged", "job": job}).to_string();
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         409,
         &already("20261123T160500Z-0a1b2c3d"),
     );
@@ -517,21 +519,21 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (&taken["code"], &taken["detail"]),
         (
             &json!("singularr.already_staged"),
-            &json!("HUSH already has this file in run hush:20261123T160500Z-0a1b2c3d.")
+            &json!("Bridge already has this file in run bridge:20261123T160500Z-0a1b2c3d.")
         )
     );
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         409,
         &already("20261111T150853Z-4cec4841"),
     );
     let (status, _, taken) = send_click(&app, &send_damsel).await;
     assert_eq!(status, StatusCode::CONFLICT, "{taken}");
-    assert_eq!(taken["detail"], "HUSH already has this file in a queue.");
+    assert_eq!(taken["detail"], "Bridge already has this file in a queue.");
     // The options say the same, flow by flow: a file that lies in a queue is taken for no
     // flow that has a queue, each names the job, and the run is given where it is open.
-    let kingdom_stage = format!("{HUSH}/stage?path={}", encode_component(&kingdom_path));
+    let kingdom_stage = format!("{BRIDGE}/stage?path={}", encode_component(&kingdom_path));
     let in_queue = |job: &str| {
         let taken = |flow: &str| {
             json!({"flow": flow, "mode": flow, "would_stage": false,
@@ -561,7 +563,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
             (
                 &json!(false),
                 &json!("already_staged"),
-                &json!("hush:20261115T001015Z-cb34e7ec")
+                &json!("bridge:20261115T001015Z-cb34e7ec")
             ),
             "{flow}"
         );
@@ -569,7 +571,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     // The queue folder alone places the file with its worker library.
     assert_eq!(
         option(&options, "audio")["worker"]["library"]["name"],
-        "Movies - HUSH 1080p Audio"
+        "Movies - Bridge 1080p Audio"
     );
     let strip = option(&options, "strip");
     assert_eq!(
@@ -602,9 +604,9 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         json!({"title": "movie-1495", "file": KINGDOM_FILE, "flow": "hevc"}).to_string();
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         422,
-        r#"{"staged": false, "reason": "refused", "detail": "hushq: no such queue"}"#,
+        r#"{"staged": false, "reason": "refused", "detail": "bridgeq: no such queue"}"#,
     );
     let (status, _, refused) = send_click(&app, &send_kingdom).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
@@ -612,21 +614,21 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         (&refused["code"], &refused["detail"]),
         (
             &json!("singularr.refused"),
-            &json!("HUSH refused the file: hushq: no such queue")
+            &json!("Bridge refused the file: bridgeq: no such queue")
         )
     );
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         422,
         r#"{"staged": false, "reason": "outside_roots"}"#,
     );
     let (status, _, refused) = send_click(&app, &send_kingdom).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(refused["detail"], "HUSH refused the file: outside_roots");
+    assert_eq!(refused["detail"], "Bridge refused the file: outside_roots");
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         404,
         r#"{"staged": false, "reason": "not_found"}"#,
     );
@@ -634,7 +636,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         500,
         r#"{"staged": false, "reason": "error", "detail": "ledger locked"}"#,
     );
@@ -643,17 +645,17 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     assert_eq!(failed["code"], "singularr.upstream");
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         401,
         r#"{"staged": false, "reason": "unauthorized"}"#,
     );
     let (status, _, unkeyed) = send_click(&app, &send_kingdom).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{unkeyed}");
-    let unclear = "HUSH gave no clear answer and may have taken the file.";
+    let unclear = "Bridge gave no clear answer and may have taken the file.";
     let before = staged_calls(&recorded);
     recorded.fail(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         singularr::core::outbound::TIMED_OUT,
     );
     let (status, _, timed_out) = send_click(&app, &send_kingdom).await;
@@ -686,7 +688,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     // The bridge's own word that it gave up waiting reads the same.
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         504,
         r#"{"staged": false, "reason": "timeout"}"#,
     );
@@ -700,7 +702,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     let before = staged_calls(&recorded);
     recorded.fail(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         "connection reset by peer",
     );
     let (status, _, broke) = send_click(&app, &send_kingdom).await;
@@ -710,7 +712,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     assert_eq!(status, StatusCode::OK);
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         502,
         "<html>Bad Gateway</html>",
     );
@@ -795,17 +797,17 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         .unwrap();
     recorded.answer(
         Method::Post,
-        &format!("{HUSH}/stage"),
+        &format!("{BRIDGE}/stage"),
         201,
-        &fixture("hush_stage_staged.json"),
+        &fixture("bridge_stage_staged.json"),
     );
     recorded.answer(
         Method::Get,
         &kingdom_stage,
         200,
-        &fixture("hush_stage_movie_live.json"),
+        &fixture("bridge_stage_movie_live.json"),
     );
-    let protected = "Protected by tag hush-keep";
+    let protected = "Protected by tag bridge-keep";
     let options = get_ok(&app, &options_of("movie-1495", KINGDOM_FILE)).await;
     assert_eq!(
         (&options["canSend"], &options["why"]),
@@ -819,7 +821,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     );
     assert_eq!(
         hevc["worker"]["library"]["name"],
-        "Movies - HUSH HEVC 1080p"
+        "Movies - Bridge HEVC 1080p"
     );
     let before = recorded.calls_sent().len();
     let (status, _, kept) = send_click(&app, &send_kingdom).await;
@@ -841,7 +843,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     // are delivered by a process over that bridge.
     acts.stop().await;
     let old = Recorded::new();
-    record_processing(&old, "hush_health.json");
+    record_processing(&old, "bridge_health.json");
     let old_out = outbound(old.clone());
     let old_st = state_over(&t.pool, journal.clone(), &services, &old_out);
     assert_eq!(old_st.engines.access.load(&t.pool).await.unwrap(), 1);
@@ -850,11 +852,11 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     let options = get_ok(&old_app, &options_of("movie-763215", DAMSEL_FILE)).await;
     assert_eq!(
         options["service"],
-        json!({"id": "hush", "name": "HUSH", "access": "act", "offers": false})
+        json!({"id": "bridge", "name": "Bridge", "access": "act", "offers": false})
     );
     assert_eq!(
         (&options["canSend"], &options["why"]),
-        (&json!(false), &json!("Sending not supported by HUSH"))
+        (&json!(false), &json!("Sending not supported by Bridge"))
     );
     let hevc = option(&options, "hevc");
     assert_eq!(
@@ -876,14 +878,14 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
         )
     );
     // Without the bridge's word, the open run that was staged from the file is the table's.
-    assert_eq!(hevc["openRun"], "hush:20261123T160500Z-0a1b2c3d");
+    assert_eq!(hevc["openRun"], "bridge:20261123T160500Z-0a1b2c3d");
     let (status, _, not_offered) = send_click(&old_app, &send_damsel).await;
     assert_eq!(status, StatusCode::CONFLICT, "{not_offered}");
     assert_eq!(
         (&not_offered["code"], &not_offered["detail"]),
         (
             &json!("singularr.not_offered"),
-            &json!("Sending not supported by HUSH.")
+            &json!("Sending not supported by Bridge.")
         )
     );
     assert!(
@@ -903,7 +905,7 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     let (status, _, _) = call(
         &app,
         "PATCH",
-        "/api/v1/integrations/hush",
+        "/api/v1/integrations/bridge",
         &session,
         Some(r#"{"access": "read"}"#),
     )
@@ -938,19 +940,19 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     let recorded = Recorded::new();
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/health"),
+        &format!("{BRIDGE}/health"),
         200,
-        &fixture("hush_health_live.json"),
+        &fixture("bridge_health_live.json"),
     );
-    let ledger = fixture("hush_history.json");
-    recorded.answer(Method::Get, &format!("{HUSH}/history.json"), 200, &ledger);
+    let ledger = fixture("bridge_history.json");
+    recorded.answer(Method::Get, &format!("{BRIDGE}/history.json"), 200, &ledger);
     let st = state_on(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH)],
+        &[("BRIDGE_URL", BRIDGE)],
         recorded.clone(),
     );
-    let bridge = st.engines.processor("hush").unwrap().clone();
+    let bridge = st.engines.processor("bridge").unwrap().clone();
     let mut reader = processing::Reader::new(bridge.clone());
     let start = std::time::Instant::now();
     let minute = Duration::from_secs(60);
@@ -964,7 +966,7 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     let state_of = |job: &'static str| {
         let pool = t.pool.clone();
         async move {
-            processing_store::one(&pool, &format!("hush:{job}"))
+            processing_store::one(&pool, &format!("bridge:{job}"))
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!("{job} is stored"))
@@ -985,7 +987,7 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     newest["jobs"].as_array_mut().unwrap().truncate(5);
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/history.json?limit=60"),
+        &format!("{BRIDGE}/history.json?limit=60"),
         200,
         &newest.to_string(),
     );
@@ -995,13 +997,13 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     closed["updated"] = json!("2026-11-23T16:20:00Z");
     closed["events"].as_array_mut().unwrap().push(json!({
         "ts": "2026-11-23T16:20:00Z", "event": "failed", "state": "failed",
-        "actor": "hush-api", "error": "the worker gave up"
+        "actor": "bridge-api", "error": "the worker gave up"
     }));
     let still_open = all["jobs"][7].clone();
     assert_eq!(still_open["id"], "20261111T214740Z-e90af04d");
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?ids="),
+        &format!("{BRIDGE}/jobs?ids="),
         200,
         &json!({"jobs": [closed, still_open], "missing": []}).to_string(),
     );
@@ -1035,7 +1037,7 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     // bridge has no record of any more stays as the table has it.
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?ids="),
+        &format!("{BRIDGE}/jobs?ids="),
         200,
         r#"{"jobs": [], "missing": ["20261111T214740Z-e90af04d"]}"#,
     );
@@ -1047,7 +1049,7 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     );
     assert_eq!(state_of("20261111T214740Z-e90af04d").await.state, "staged");
     // A bridge that fails that question is not down: the pass says what it could not ask.
-    recorded.answer(Method::Get, &format!("{HUSH}/jobs?ids="), 503, "");
+    recorded.answer(Method::Get, &format!("{BRIDGE}/jobs?ids="), 503, "");
     let partial = reader.pass(&t.pool, start + 3 * minute).await.unwrap();
     assert!(
         partial
@@ -1070,7 +1072,7 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         json!({
             "id": id_of(n), "created": at, "updated": at, "mode": "hevc",
-            "trigger": "hush_rules", "state": "promoted",
+            "trigger": "bridge_rules", "state": "promoted",
             "source": {"path": format!("/media/elsewhere/A Show/Season 01/A Show - S01E{:02} - {n}.mkv", n % 90 + 1), "size": 1000 + n}
         })
     };
@@ -1078,42 +1080,42 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     let long = Recorded::new();
     long.answer(
         Method::Get,
-        &format!("{HUSH}/health"),
+        &format!("{BRIDGE}/health"),
         200,
-        &fixture("hush_health_live.json"),
+        &fixture("bridge_health_live.json"),
     );
     long.answer(
         Method::Get,
-        &format!("{HUSH}/history.json"),
+        &format!("{BRIDGE}/history.json"),
         200,
         &json!({"jobs": listing}).to_string(),
     );
     long.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?before={}", id_of(1999)),
+        &format!("{BRIDGE}/jobs?before={}", id_of(1999)),
         200,
         &json!({"jobs": [job(2000), job(2001), job(2002)], "next": id_of(2002), "scanned": 3})
             .to_string(),
     );
     long.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?before={}", id_of(2002)),
+        &format!("{BRIDGE}/jobs?before={}", id_of(2002)),
         200,
         &json!({"jobs": [job(2003), job(2004)], "next": null, "scanned": 2}).to_string(),
     );
     long.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?ids="),
+        &format!("{BRIDGE}/jobs?ids="),
         200,
         r#"{"jobs": [], "missing": ["20261111T214740Z-e90af04d"]}"#,
     );
     let long_st = state_on(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH)],
+        &[("BRIDGE_URL", BRIDGE)],
         long.clone(),
     );
-    let long_bridge = long_st.engines.processor("hush").unwrap().clone();
+    let long_bridge = long_st.engines.processor("bridge").unwrap().clone();
     let whole = processing::pass(&t.pool, &long_bridge, processing::Read::Whole)
         .await
         .unwrap();
@@ -1165,33 +1167,33 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     let endless = Recorded::new();
     endless.answer(
         Method::Get,
-        &format!("{HUSH}/health"),
+        &format!("{BRIDGE}/health"),
         200,
-        &fixture("hush_health_live.json"),
+        &fixture("bridge_health_live.json"),
     );
     endless.answer(
         Method::Get,
-        &format!("{HUSH}/history.json"),
+        &format!("{BRIDGE}/history.json"),
         200,
         &json!({"jobs": listing}).to_string(),
     );
     endless.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?ids="),
+        &format!("{BRIDGE}/jobs?ids="),
         200,
         r#"{"jobs": [], "missing": []}"#,
     );
     let older = |page: u32| format!("20000101T0000{page:02}Z-00000000");
     endless.answer(
         Method::Get,
-        &format!("{HUSH}/jobs?before={}", id_of(1999)),
+        &format!("{BRIDGE}/jobs?before={}", id_of(1999)),
         200,
         &json!({"jobs": [], "next": older(0)}).to_string(),
     );
     for page in 0..12 {
         endless.answer(
             Method::Get,
-            &format!("{HUSH}/jobs?before={}", older(page)),
+            &format!("{BRIDGE}/jobs?before={}", older(page)),
             200,
             &json!({"jobs": [], "next": older(page + 1)}).to_string(),
         );
@@ -1199,10 +1201,10 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     let endless_st = state_on(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH)],
+        &[("BRIDGE_URL", BRIDGE)],
         endless.clone(),
     );
-    let endless_bridge = endless_st.engines.processor("hush").unwrap().clone();
+    let endless_bridge = endless_st.engines.processor("bridge").unwrap().clone();
     let capped = processing::pass(&t.pool, &endless_bridge, processing::Read::Whole)
         .await
         .unwrap();
@@ -1214,23 +1216,23 @@ async fn open_runs_are_followed_by_id_and_a_full_listing_is_read_on() {
     let short = Recorded::new();
     short.answer(
         Method::Get,
-        &format!("{HUSH}/health"),
+        &format!("{BRIDGE}/health"),
         200,
-        &fixture("hush_health.json"),
+        &fixture("bridge_health.json"),
     );
     short.answer(
         Method::Get,
-        &format!("{HUSH}/history.json"),
+        &format!("{BRIDGE}/history.json"),
         200,
         &json!({"jobs": listing}).to_string(),
     );
     let short_st = state_on(
         &t.pool,
         journal.clone(),
-        &[("HUSH_URL", HUSH)],
+        &[("BRIDGE_URL", BRIDGE)],
         short.clone(),
     );
-    let short_bridge = short_st.engines.processor("hush").unwrap().clone();
+    let short_bridge = short_st.engines.processor("bridge").unwrap().clone();
     let full = processing::pass(&t.pool, &short_bridge, processing::Read::Whole)
         .await
         .unwrap();
@@ -1256,22 +1258,22 @@ async fn a_run_is_working_while_a_worker_runs_a_flow_on_a_copy_of_its_file() {
     use serde_json::json;
     let journal = Journal::new();
     let recorded = Recorded::new();
-    record_processing(&recorded, "hush_health.json");
+    record_processing(&recorded, "bridge_health.json");
     // The bridge's job: staged days ago, waiting at its queue path.
     let queue = "/media/processing/queue/movies/audio_4k/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv";
     let job = json!({
         "id": "20261120T100000Z-0f0e0d0c", "created": "2026-11-20T10:00:00Z",
-        "updated": "2026-11-20T10:00:05Z", "mode": "uhd-audio", "trigger": "tag:hush-audio",
+        "updated": "2026-11-20T10:00:05Z", "mode": "uhd-audio", "trigger": "tag:bridge-audio",
         "state": "staged", "queue_path": queue,
         "source": {
             "path": "/media/4kmovies/Tron (1982) {tmdb-97}/Tron (1982) {imdb-tt0084827} [Remux-2160p Proper][DV HDR10][TrueHD Atmos 7.1][HEVC]-TRiToN.mkv",
             "size": 48_307_947_000_i64
         },
-        "events": [{"ts": "2026-11-20T10:00:05Z", "event": "staged", "actor": "hushq"}]
+        "events": [{"ts": "2026-11-20T10:00:05Z", "event": "staged", "actor": "bridgeq"}]
     });
     recorded.answer(
         Method::Get,
-        &format!("{HUSH}/history.json"),
+        &format!("{BRIDGE}/history.json"),
         200,
         &json!({"jobs": [job]}).to_string(),
     );
@@ -1287,14 +1289,14 @@ async fn a_run_is_working_while_a_worker_runs_a_flow_on_a_copy_of_its_file() {
         200,
         &fixture("tdarr_file_working_live.json"),
     );
-    let env = [("HUSH_URL", HUSH), ("TDARR_URL", TDARR)];
+    let env = [("BRIDGE_URL", BRIDGE), ("TDARR_URL", TDARR)];
     let st = state_on(&t.pool, journal.clone(), &env, recorded.clone());
-    let bridge = st.engines.processor("hush").unwrap().clone();
+    let bridge = st.engines.processor("bridge").unwrap().clone();
     let read = processing::pass(&t.pool, &bridge, processing::Read::Whole)
         .await
         .unwrap();
     assert_eq!((read.report.listed, read.report.open), (1, 1));
-    let run_id = "hush:20261120T100000Z-0f0e0d0c";
+    let run_id = "bridge:20261120T100000Z-0f0e0d0c";
     let total = |app: &axum::Router, state: &'static str| {
         let app = app.clone();
         async move {

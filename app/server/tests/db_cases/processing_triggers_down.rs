@@ -20,10 +20,10 @@ const DOWN: &str = concat!(
 const RULES: &str = r#"
     INSERT INTO processing_rules (id, name, enabled, run_on, service, flow, created_by, updated_by)
         VALUES (1, 'Convert H.264', true, 'import', 'singularr', 'convert-hevc', 'user:o', 'user:o'),
-               (2, 'Atmos', true, 'import', 'hush', 'audio', 'user:o', 'user:o');
+               (2, 'Atmos', true, 'import', 'bridge', 'audio', 'user:o', 'user:o');
     INSERT INTO processing_rule_log (rule_id, rule_version, path, service, flow, outcome, run_id)
         VALUES (1, 1, '/media/movies/A (2001)/A.mkv', 'singularr', 'convert-hevc', 'queued', '7'),
-               (2, 1, '/media/movies/B (2002)/B.mkv', 'hush', 'audio', 'sent', 'job-1');
+               (2, 1, '/media/movies/B (2002)/B.mkv', 'bridge', 'audio', 'sent', 'job-1');
     INSERT INTO processing_protections (kind, tmdb_id, reason, set_by)
         VALUES ('movie', 603, 'Kept as released', 'user:o');
 "#;
@@ -156,7 +156,7 @@ async fn the_down_script_of_0085_gives_back_the_schema_before_it_and_the_upgrade
     // The claim index of 0028 holds again: a second sent entry for the same file is refused.
     let twice = sqlx::query(
         "INSERT INTO processing_rule_log (rule_id, rule_version, path, service, flow, outcome)
-         VALUES (2, 1, '/media/movies/A (2001)/A.mkv', 'hush', 'audio', 'sent')",
+         VALUES (2, 1, '/media/movies/A (2001)/A.mkv', 'bridge', 'audio', 'sent')",
     )
     .execute(p)
     .await;

@@ -1,6 +1,10 @@
 //! A manager's own profiles taken over: the points, the qualities, the language and what is left.
 
-use super::{App, import::take_over, service};
+use super::{
+    App,
+    import::{stands_exactly, take_over},
+    service,
+};
 use crate::{
     policy::{Action, EvalContext, Policy, decide},
     profile::{self, Model, Stance},
@@ -63,7 +67,7 @@ fn profile_json() -> Value {
             {"format": 5, "name": "Broken", "score": -50}, {"format": 99, "name": "Gone", "score": 5}]})
 }
 fn take(model: &mut Model, held: &service::ServiceProfiles, name: &str) -> Policy {
-    take_over(model, held, "radarr", "Radarr", &[name.to_owned()]).unwrap();
+    take_over(model, held, "radarr", "Radarr", &[name.to_owned()], false).unwrap();
     profile::compile(model, "1").unwrap()
 }
 fn action(policy: &Policy, name: &str, original: &str) -> Action {
@@ -191,11 +195,136 @@ fn a_second_takeover_keeps_what_was_changed_since_and_names_stay_apart() {
         vec![spec("ReleaseGroupSpecification", json!("^(OTHER)$"))],
     );
     let held = service::read(App::Radarr, &later, &[profile_json()], &[]);
-    let again = take_over(&mut model, &held, "radarr", "Radarr", &["Everyday".into()]).unwrap();
+    let again = take_over(
+        &mut model,
+        &held,
+        "radarr",
+        "Radarr",
+        &["Everyday".into()],
+        false,
+    )
+    .unwrap();
     assert!(!again[0].changed);
     assert_eq!(named(&model, "from-radarr-p7").scores.minimum, Some(33));
     assert_eq!(model.rules.len(), rules);
-    assert!(take_over(&mut model, &held, "radarr", "Radarr", &["Nothing".into()]).is_err());
+    assert!(
+        take_over(
+            &mut model,
+            &held,
+            "radarr",
+            "Radarr",
+            &["Nothing".into()],
+            false
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_profile_written_over_scores_as_the_managers_and_keeps_its_place_and_refusals() {
+    let held = service::read(App::Radarr, &formats(), &[profile_json()], &[]);
+    // A profile of its own that stands for it, with points from another day.
+    let mut model = Model::default();
+    let mut list = profile::List::default();
+    (list.id, list.name) = ("near".into(), "Near".into());
+    list.members = vec!["GOOD".into(), "WEAK".into()];
+    model.lists.push(list);
+    let refused = profile::Rule {
+        id: "never-odd".into(),
+        name: "Never odd".into(),
+        when: crate::policy::Condition {
+            name: Some("(?i)odd".into()),
+            ..Default::default()
+        },
+        why: "By hand".into(),
+        category: "other".into(),
+        rev: 1,
+    };
+    model.rules.push(refused);
+    let target = profile::Target {
+        resolution: crate::release::Quality::from_label("WEBDL-1080p")
+            .unwrap()
+            .resolution,
+        ..Default::default()
+    };
+    let mut own = profile::Profile::new("movies-hd", "Movies, 1080p", target);
+    own.manager_profiles = vec!["radarr:everyday".into(), "other:Everyday".into()];
+    own.rev = 6;
+    let mut near = profile::Pick::new("near", Stance::Prefer);
+    near.points = Some(210);
+    own.lists.ranked.push(near);
+    own.more
+        .rules
+        .push(profile::Pick::new("never-odd", Stance::Block));
+    own.more
+        .release
+        .iter_mut()
+        .find(|p| p.key == "3d")
+        .unwrap()
+        .stance = Stance::Block;
+    model.profiles.push(own);
+    model.fill();
+    assert!(!stands_exactly(&model, &held, "radarr", "Everyday"));
+
+    let over = |model: &mut Model, held: &service::ServiceProfiles| {
+        take_over(model, held, "radarr", "Radarr", &["Everyday".into()], true).unwrap()
+    };
+    let made = over(&mut model, &held);
+    assert!(made[0].changed);
+    assert_eq!(made[0].id, "movies-hd");
+    assert_eq!(model.profiles.len(), 1);
+    let now = &model.profiles[0];
+    assert_eq!((now.name.as_str(), now.rev), ("Movies, 1080p", 7));
+    assert_eq!(now.manager_profiles, ["radarr:everyday", "other:Everyday"]);
+    assert_eq!(
+        (
+            now.scores.minimum,
+            now.scores.cutoff,
+            now.scores.upgrade_step
+        ),
+        (Some(10), Some(500), Some(25))
+    );
+    assert!(stands_exactly(&model, &held, "radarr", "Everyday"));
+    let policy = profile::compile(&model, "1").unwrap();
+    let lane = policy.lane_for_arr("radarr", "Everyday").unwrap();
+    let ctx = EvalContext::default();
+    let score = |name: &str| {
+        decide(&policy, lane, None, &parse(name), &ctx)
+            .candidate
+            .score
+    };
+    // The two groups shared a list and its points. Now each has its own again.
+    assert_eq!(score("A.Movie.2024.1080p.WEB-DL.H.264-GOOD"), 400);
+    assert_eq!(score("A.Movie.2024.1080p.WEB-DL.H.264-WEAK"), 20);
+    for never in [
+        "A.Movie.2024.ODD.1080p.WEB-DL.H.264-GOOD",
+        "A.Movie.2024.3D.HSBS.1080p.BluRay.x264-GOOD",
+    ] {
+        assert_eq!(action(&policy, never, "English"), Action::Hold, "{never}");
+    }
+
+    // Again with nothing new: nothing changes. With new points there, or a rule edited here: the
+    // manager's hold.
+    assert!(!over(&mut model, &held)[0].changed);
+    assert_eq!(model.profiles[0].rev, 7);
+    let mut p = profile_json();
+    p["formatItems"][0]["score"] = json!(450);
+    let later = service::read(App::Radarr, &formats(), &[p], &[]);
+    assert!(!stands_exactly(&model, &later, "radarr", "Everyday"));
+    assert!(over(&mut model, &later)[0].changed);
+    assert!(stands_exactly(&model, &later, "radarr", "Everyday"));
+    let rule = model
+        .rules
+        .iter_mut()
+        .find(|r| r.name == "Good Group")
+        .unwrap();
+    rule.when = Default::default();
+    assert!(!stands_exactly(&model, &later, "radarr", "Everyday"));
+    assert!(over(&mut model, &later)[0].changed);
+    assert!(stands_exactly(&model, &later, "radarr", "Everyday"));
+    // One that nothing stands for comes beside, as without the wish.
+    let mut empty = Model::default();
+    assert_eq!(over(&mut empty, &held)[0].id, "from-radarr-p7");
 }
 
 #[test]
@@ -269,6 +398,7 @@ fn an_answer_of_any_shape_is_read_without_a_panic() {
             "sonarr",
             "Sonarr",
             std::slice::from_ref(&p.name),
+            false,
         );
     }
 }

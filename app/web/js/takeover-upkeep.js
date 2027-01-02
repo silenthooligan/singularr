@@ -1,11 +1,11 @@
 /* The guides for the smaller jobs (takeover.js draws them): subtitles from Bazarr, the library cleanup from Maintainerr,
    the download cleanup from Cleanuparr and the play history from Tautulli. Singularr reads how the service is set,
-   sets itself the same way and says what it has nothing like. It changes nothing in the service: where the job is
-   turned off there stands in the guide, and the guide sees when it is. */
+   sets itself the same way and says what it has nothing like. The switch turns off in the service what Singularr does
+   from then on, each part as chosen, and the way back turns it on again there. */
 (() => {
   'use strict';
   const { html, icon, raw, fmt } = MQ;
-  const { Stop, must, get, num, many, words, choice, chosen, run, row, button, pick, some, check, missing, permissions, granting } = MQ.takeover.kit;
+  const { Stop, must, get, num, many, words, choice, chosen, run, row, button, pick, some, check, missing, permissions, granting, work, parts, going, switching, offList, turnOff, turnOn } = MQ.takeover.kit;
   const verb = (n, one, more) => (n === 1 ? one : more);
   const at = id => encodeURIComponent(id);
   const plan = id => get(`/takeovers/${at(id)}/plan`);
@@ -18,11 +18,11 @@
   /* The libraries Singularr manages, with what is saved for this job. f.said is what the service told of itself; it is
      null where the service no longer answers but Singularr already does the job: somebody turned it off. */
   async function scheduled(f, path, what) {
-    const [said, set] = await Promise.all([plan(f.id), get(path)]);
+    const [said, set, own] = await Promise.all([plan(f.id), get(path), work(f.id)]);
     if (!set.ok) return { problem: `Singularr's own ${what} could not be read. ${set.data?.detail || 'Try again.'}` };
     const libraries = set.data.libraries || [], used = libraries.filter(l => l.mode !== 'off');
     if (!said.ok && !used.length) return { problem: said.data?.detail || `${f.name} did not answer.` };
-    return { said: said.ok ? said.data : null, working: !!said.data?.plan?.working, set: set.data, libraries, used,
+    return { said: said.ok ? said.data : null, working: !!said.data?.plan?.working, work: own, set: set.data, libraries, used,
       copied: used.length > 0, live: used.length > 0 && used.every(l => l.mode === 'on') };
   }
   const chosenOf = (f, c) => f.libraries.filter(l => c.on[l.library]);
@@ -42,9 +42,18 @@
     must(await MQ.send('PUT', `${path}/${at(library)}`, { revision: l.revision, ...Object.fromEntries(keys.map(k => [k, l[k]])), ...change }));
   }
   const modes = (f, path, keys, mode, label) => f.used.filter(l => l.mode !== mode).map(l => ({ label: label(l), work: () => save(path, l.library, keys, { mode }) }));
-  /* Whether the service still does the job by itself. It holds nothing up: both can work side by side. */
-  const off = (f, how, both) => ({ id: 'off', ok: !f.working, yes: f.said ? `${f.name} no longer does this by itself` : `${f.name} does not answer, so it does nothing here`,
-    no: html`${f.name} still does this by itself${both ? `, ${both}` : ''}. ${how}` });
+  /* Whether the service still does by itself what Singularr does (pre: which of its parts that is). It holds nothing
+     up: both can work side by side. */
+  const both = (f, pre) => (f.work ? parts(f).some(pre) : f.working);
+  const quiet = (f, pre, text) => check({ id: 'off', ok: !both(f, pre), yes: !f.said ? `${f.name} does not answer, so it does nothing here` : f.work?.kept.length ? `Turned off in ${f.name}: ${some(f.work.kept)}` : `${f.name} does not do this by itself`,
+    no: `${f.name} still does this by itself${text ? `, ${text}` : ''}.${f.work ? '' : ' Turn it off there.'}` });
+  /* After the switch, while the service still does it too: the same list, with a button of its own. */
+  const late = (f, c, pre, text, note, why) => ({ body: () => html`<ul class="tk-checks">${quiet(f, pre, text)}</ul>${parts(f).length ? offList(f, c, pre, note, why) : ''}${permissions(missing(going(f, c, pre).length ? [switching(f)] : []))}`,
+    foot: () => html`${parts(f).length ? button('off', `Turn it off in ${f.name}`, true, !going(f, c, pre).length) : ''}${button('again', 'Read again')}` });
+  const offNow = (f, c, pre) => { const list = going(f, c, pre); return run(f, `Turning it off in ${f.name}`, [...granting(missing([switching(f)])), ...turnOff(f, list)], () => `${some(list.map(p => p.name))} ${verb(list.length, 'is', 'are')} off in ${f.name}.`); };
+  /* What the last line of a switch says of the service. */
+  const rest = (f, list) => { const left = parts(f).filter(p => !list.includes(p)).map(p => p.name); return left.length ? ` ${f.name} goes on with: ${some(left)}.` : f.work ? ` ${f.name} no longer does this by itself.` : f.working ? ` ${f.name} still does it too: turn it off there.` : ''; };
+  const again = f => (f.work?.kept.length ? `Singularr first turns on again in ${f.name}: ${some(f.work.kept)}.` : f.said && !f.working ? `Singularr turned nothing off in ${f.name}: turn it on there first.` : '');
   const service = f => ({ id: 'connect', title: f.said ? `${f.name} is connected` : `${f.name} does not answer`, state: 'done',
     short: f.said ? (f.working ? 'It does this by itself' : 'It no longer does this by itself') : 'Nothing below needs it any more, apart from the way back' });
   const problems = f => f.used.filter(l => l.problem).map(l => html`<p class="tk-note" data-why>${l.name}: ${l.problem}</p>`);
@@ -64,6 +73,10 @@
   const scope = (f, kind) => scopes(f).find(s => s.kind === kind);
   const profile = (f, c, kind) => scope(f, kind)?.profiles[c.profile[kind] || 0];
 
+  const allOf = () => true;
+  /* A part of the service's work, ticked or not. */
+  const ticked = (c, t) => { if (t.dataset.off === undefined) return false; (c.off ||= {})[t.dataset.off] = t.checked; return 'draw'; };
+
   const bazarr = {
     read: f => scheduled(f, SUBS, 'subtitle settings'),
     draft: f => ({ on: tick(f), profile: {}, whisper: !!f.said?.plan?.subtitles?.sources.includes('Whisper') && !f.set.whisperNeeds }),
@@ -81,7 +94,8 @@
       const tests = [
         { id: 'source', ok: source || (whisper && !set.whisperNeeds), yes: `They come from ${words([source ? 'OpenSubtitles.com' : '', whisper ? 'Whisper' : ''].filter(Boolean))}`, no: 'No subtitle source is connected', href: connect('opensubtitles'), label: 'Connect OpenSubtitles.com' },
         { id: 'write', ok: !!worker && worker.state !== 'down', yes: 'They are written beside your videos', no: worker ? 'The import worker does not answer, so nothing can be written' : 'The import worker is not set up, so nothing can be written', href: '#tab=integrations&role=import', label: 'Importing' }];
-      const stops = off(f, `In ${f.name}: Settings, Scheduler, set the two searches and the upgrades to Manually, or stop it.`, 'so both could fetch the same one');
+      const twice = 'so both could fetch the same one', hand = `While its sources are off, searching by hand in ${f.name} finds nothing either.`, offs = going(f, c, allOf);
+      const foreign = p => (['OpenSubtitles.com', 'Whisper'].includes(p.name) ? '' : 'Singularr does not search this one');
       const stuck = tests.some(t => !t.ok);
       const body = () => (!f.libraries.length ? homeless(f) : html`<p>Singularr reads this from ${f.name} and sets itself the same way. ${f.name} is not changed and keeps working.</p>
         <div class="tk-groups">
@@ -111,12 +125,12 @@
           body: () => html`<p>${started(f)} Singularr notes what it would take and downloads nothing.</p>${problems(f)}
             <dl class="tk-counts">${figure('Videos read', `${num(count(f, 'read'))} of ${num(count(f, 'videos'))}`)}${figure('Missing here', num(count(f, 'missing')))}${f.said ? figure(`Missing in ${f.name}`, num(lost)) : ''}${figure('Would fetch now', num(count(f, 'trial')))}</dl>`,
           foot: () => html`<a class="mq-btn" href="${SUB_PAGE}">See what it would fetch</a>${button('again', 'Read again')}` },
-        live ? { id: 'switch', title: 'Singularr fetches the subtitles', state: f.working ? 'now' : 'done', stay: f.working, short: f.working ? '' : 'It searches, downloads and writes them by itself',
-          body: () => html`<ul class="tk-checks">${check(stops)}</ul>`, foot: () => button('again', 'Read again') }
+        live ? { id: 'switch', title: 'Singularr fetches the subtitles', state: both(f, allOf) ? 'now' : 'done', stay: both(f, allOf), short: both(f, allOf) ? '' : 'It searches, downloads and writes them by itself',
+          ...late(f, c, allOf, twice, hand, foreign) }
           : { id: 'switch', title: 'Switch to Singularr', state: copied ? 'now' : 'later', short: copied ? '' : 'Singularr fetches what is missing by itself',
-            body: () => html`<ul class="tk-checks">${tests.map(check)}${check(stops)}</ul>${permissions(perms)}`,
+            body: () => html`<ul class="tk-checks">${tests.map(check)}${parts(f).length ? '' : quiet(f, allOf, twice)}</ul>${parts(f).length ? offList(f, c, allOf, hand, foreign) : ''}${permissions([...perms, ...missing(offs.length ? [switching(f)] : [])])}`,
             foot: () => html`${button('switch', 'Switch to Singularr', true, stuck)}${stuck ? html`<span>First set right what is marked above.</span>${button('again', 'Read again')}` : ''}` },
-        back(f, `Singularr stops looking for subtitles. Those it wrote stay beside the videos. ${f.name} was never changed: turn its searches on again there if you turned them off.`),
+        back(f, `${again(f)} Singularr stops looking for subtitles. Those it wrote stay beside the videos.`),
       ];
     },
     acts: {
@@ -126,14 +140,15 @@
           whisper: !c.whisper ? 'off' : l.whisper !== 'off' ? l.whisper : 'translate' });
         return wants(list);
       } })), () => `The trial is running. ${f.name} was not changed.`),
-      async switch(f) {
-        const perms = bazarrNeeds(f);
-        if (!await MQ.ask('Switch to Singularr?', `Singularr fetches the missing subtitles of ${words(f.used.map(l => l.name))} from now on and writes them beside the videos. You can go back later.`, 'Switch to Singularr')) return;
-        await run(f, 'Switching to Singularr', [...granting(perms), ...modes(f, SUBS, SUB_KEYS, 'on', l => `Turn on ${l.name}`)], () => `Singularr fetches the subtitles now.${f.working ? ` ${f.name} still does too: turn it off there.` : ''}`);
+      async switch(f, c) {
+        const list = going(f, c, allOf), perms = [...bazarrNeeds(f), ...missing(list.length ? [switching(f)] : [])];
+        if (!await MQ.ask('Switch to Singularr?', `Singularr fetches the missing subtitles of ${words(f.used.map(l => l.name))} from now on and writes them beside the videos.${list.length ? ` ${some(list.map(p => p.name))} ${verb(list.length, 'goes', 'go')} off in ${f.name}.` : ''} You can go back later.`, 'Switch to Singularr')) return;
+        await run(f, 'Switching to Singularr', [...granting(perms), ...modes(f, SUBS, SUB_KEYS, 'on', l => `Turn on ${l.name}`), ...turnOff(f, list)], () => `Singularr fetches the subtitles now.${rest(f, list)}`);
       },
+      off: (f, c) => offNow(f, c, allOf),
       async back(f) {
-        if (!await MQ.ask(`Give the subtitles back to ${f.name}?`, 'Singularr stops looking for them. The ones it wrote stay.', 'Give them back')) return;
-        await run(f, 'Giving the subtitles back', modes(f, SUBS, SUB_KEYS, 'off', l => `Turn off ${l.name}`), () => `Singularr no longer fetches subtitles. Check that ${f.name} does.`);
+        if (!await MQ.ask(`Give the subtitles back to ${f.name}?`, [again(f), 'Singularr stops looking for them. The ones it wrote stay.'].filter(Boolean).join(' '), 'Give them back')) return;
+        await run(f, 'Giving the subtitles back', [...turnOn(f), ...modes(f, SUBS, SUB_KEYS, 'off', l => `Turn off ${l.name}`)], () => `Singularr no longer fetches subtitles.${f.work?.kept.length ? ` ${f.name} does again.` : ` Check that ${f.name} does.`}`);
         chosen.delete(f.id);
       },
     },
@@ -141,7 +156,7 @@
       if (t.dataset.library !== undefined) c.on[t.dataset.library] = t.checked;
       else if (t.dataset.profile !== undefined) c.profile[t.dataset.profile] = Number(t.value);
       else if (t.dataset.whisper !== undefined) c.whisper = t.checked;
-      else return false;
+      else return ticked(c, t);
       return 'draw';
     },
   };
@@ -180,6 +195,10 @@
   const inWords = v => words([v.watchedDays != null ? (v.watchedDays ? `${many(v.watchedDays, 'day')} after it was watched` : 'once it was watched') : '',
     v.unplayedDays != null ? `after ${many(v.unplayedDays, 'day')} without a play` : ''].filter(Boolean)).replace(' and ', ' or ');
 
+  /* Its rules that Singularr does in the libraries chosen go off with the switch. The others go on there. */
+  const doubled = f => { const ids = new Map(rules(f).map(r => [r.id, r])); return p => { const r = ids.get(p.id); return !!r && comes(r) && f.used.some(l => l.kind === r.kind); }; };
+  const staying = f => { const ids = new Map(rules(f).map(r => [r.id, r])); return p => { const r = ids.get(p.id); return !r || comes(r) ? '' : stays(r); }; };
+
   const maintainerr = {
     read: f => scheduled(f, RULES, 'cleanup rules'),
     draft: f => ({ on: Object.fromEntries(f.libraries.map(l => [l.library, l.mode !== 'off' || (l.linked && rules(f).some(r => r.kind === l.kind && comes(r)))])),
@@ -195,7 +214,7 @@
       const tests = [
         { id: 'linked', ok: !unlinked.length, yes: 'The media server says what was played', no: `${words(unlinked.map(l => l.name))} ${verb(unlinked.length, 'has', 'have')} no linked media server library, so nobody knows what was played`, href: '#tab=libraries', label: 'Libraries' },
         { id: 'remove', ok: !!worker && worker.state !== 'down', yes: 'Removed files can be restored', no: worker ? 'The import worker does not answer, so nothing can be removed' : 'The import worker is not set up, so nothing can be removed', href: '#tab=integrations&role=import', label: 'Importing' }];
-      const stops = off(f, `In ${f.name}: Rules, turn each rule off, or stop it.`, 'so a title leaves on whichever day comes first');
+      const twice = 'so a title leaves on whichever day comes first', pre = doubled(f), offs = going(f, c, pre);
       const stuck = tests.some(t => !t.ok), gone = all.filter(comes), waiting = gone.reduce((n, r) => n + r.waiting, 0);
       const number = (l, key, label, small) => { const [least, most, empty] = LIMIT[key]; return html`<label class="mq-field"><span>${label}</span>
         <input class="mq-input" type="number" inputmode="numeric" min="${least}" max="${most}"${raw(empty ? '' : ' required')} data-rule="${l.library}:${key}" value="${c.set[l.library][key] ?? ''}">${small ? html`<small>${small}</small>` : ''}</label>`; };
@@ -219,13 +238,13 @@
           body: () => html`<p>${started(f)} Singularr lists what would leave and removes nothing.</p>${problems(f)}
             <dl class="tk-counts">${figure('On the list here', `${num(count(f, 'leaving'))}${count(f, 'leavingBytes') ? ` (${fmt.size(count(f, 'leavingBytes'))})` : ''}`)}${f.said ? figure(`On ${f.name}'s list`, num(waiting)) : ''}${figure('Kept', num(count(f, 'kept')))}</dl>`,
           foot: () => html`<a class="mq-btn" href="${LIST}">See the list</a>${button('again', 'Read again')}` },
-        live ? { id: 'switch', title: 'Singularr does the cleanup', state: f.working ? 'now' : 'done', stay: f.working, short: f.working ? '' : 'It lists a title first, then removes it',
-          body: () => html`<ul class="tk-checks">${check(stops)}</ul>`, foot: () => button('again', 'Read again') }
+        live ? { id: 'switch', title: 'Singularr does the cleanup', state: both(f, pre) ? 'now' : 'done', stay: both(f, pre), short: both(f, pre) ? '' : `It lists a title first, then removes it${parts(f).length ? `. ${f.name} goes on with: ${some(parts(f).map(p => p.name))}` : ''}`,
+          ...late(f, c, pre, twice, '', staying(f)) }
           : { id: 'switch', title: 'Switch to Singularr', state: copied ? 'now' : 'later', short: copied ? '' : 'Singularr removes what its list says, after the notice',
-            body: () => html`<ul class="tk-checks">${tests.map(check)}${check(stops)}
-              <li data-check="notice">${icon('info', 'mq-icon--sm')}<span>Every title gets its whole notice again after the switch. You can keep any title from the list.</span></li></ul>${permissions(perms)}`,
+            body: () => html`<ul class="tk-checks">${tests.map(check)}${parts(f).length ? '' : quiet(f, pre, twice)}
+              <li data-check="notice">${icon('info', 'mq-icon--sm')}<span>Every title gets its whole notice again after the switch. You can keep any title from the list.</span></li></ul>${parts(f).length ? offList(f, c, pre, '', staying(f)) : ''}${permissions([...perms, ...missing(offs.length ? [switching(f)] : [])])}`,
             foot: () => html`${button('switch', 'Switch to Singularr', true, stuck)}${stuck ? html`<span>First set right what is marked above.</span>${button('again', 'Read again')}` : ''}` },
-        back(f, `Singularr removes nothing more and its list goes. What it removed can be restored from the cleanup page while it is kept. ${f.name} was never changed: turn its rules on again there if you turned them off.`),
+        back(f, `${again(f)} Singularr removes nothing more and its list goes. What it removed can be restored from the cleanup page while it is kept.`),
       ];
     },
     acts: {
@@ -245,20 +264,21 @@
             } }] : [])];
         }), () => `The trial is running. ${f.name} was not changed.`);
       },
-      async switch(f) {
-        const leaving = count(f, 'leaving'), perms = missing([[type(f, 'placement'), 'delete-files']]);
-        if (!await MQ.ask('Let Singularr remove titles?', `${f.used.map(l => `${l.name}: ${l.scope === 'requested' ? 'what others asked for' : 'everything'}, ${inWords(l)}, at most ${num(l.dailyLimit)} a day`).join('. ')}. ${leaving ? `${many(leaving, 'title is', 'titles are')} on the list now, and ${verb(leaving, 'gets its', 'get their')} whole notice first. ` : ''}Removed files can be restored.`, 'Switch to Singularr', { danger: true })) return;
-        await run(f, 'Switching to Singularr', [...granting(perms), ...modes(f, RULES, RULE_KEYS, 'on', l => `Turn on ${l.name}`)], () => `Singularr does the cleanup now.${f.working ? ` ${f.name} still does too: turn it off there.` : ''}`);
+      async switch(f, c) {
+        const leaving = count(f, 'leaving'), list = going(f, c, doubled(f)), perms = missing([[type(f, 'placement'), 'delete-files'], ...(list.length ? [switching(f)] : [])]);
+        if (!await MQ.ask('Let Singularr remove titles?', `${f.used.map(l => `${l.name}: ${l.scope === 'requested' ? 'what others asked for' : 'everything'}, ${inWords(l)}, at most ${num(l.dailyLimit)} a day`).join('. ')}. ${leaving ? `${many(leaving, 'title is', 'titles are')} on the list now, and ${verb(leaving, 'gets its', 'get their')} whole notice first. ` : ''}Removed files can be restored.${list.length ? ` In ${f.name}, ${some(list.map(p => p.name))} ${verb(list.length, 'goes', 'go')} off.` : ''}`, 'Switch to Singularr', { danger: true })) return;
+        await run(f, 'Switching to Singularr', [...granting(perms), ...modes(f, RULES, RULE_KEYS, 'on', l => `Turn on ${l.name}`), ...turnOff(f, list)], () => `Singularr does the cleanup now.${rest(f, list)}`);
       },
+      off: (f, c) => offNow(f, c, doubled(f)),
       async back(f) {
-        if (!await MQ.ask(`Give the cleanup back to ${f.name}?`, 'Singularr removes nothing more, and its list goes. The titles you keep stay kept.', 'Give it back')) return;
-        await run(f, 'Giving the cleanup back', modes(f, RULES, RULE_KEYS, 'off', l => `Turn off ${l.name}`), () => `Singularr removes nothing more. Check that ${f.name} does.`);
+        if (!await MQ.ask(`Give the cleanup back to ${f.name}?`, [again(f), 'Singularr removes nothing more, and its list goes. The titles you keep stay kept.'].filter(Boolean).join(' '), 'Give it back')) return;
+        await run(f, 'Giving the cleanup back', [...turnOn(f), ...modes(f, RULES, RULE_KEYS, 'off', l => `Turn off ${l.name}`)], () => `Singularr removes nothing more.${f.work?.kept.length ? ` ${f.name} does again.` : ` Check that ${f.name} does.`}`);
         chosen.delete(f.id);
       },
     },
     change(f, c, t) {
       if (t.dataset.library !== undefined) { c.on[t.dataset.library] = t.checked; return 'draw'; }
-      if (t.dataset.rule === undefined) return false;
+      if (t.dataset.rule === undefined) return ticked(c, t);
       const [library, key] = t.dataset.rule.split(/:(?=[a-zA-Z]+$)/), to = c.set[library];
       if (key === 'scope') to.scope = t.value;
       else if (t.value === '' && LIMIT[key][2] && !t.validity.badInput) to[key] = null;
@@ -277,14 +297,18 @@
   const managers = f => f.services.filter(i => ['radarr', 'sonarr'].includes(i.type));
   const clearing = f => missing(clients(f).map(i => [i, 'remove-download', `remove downloads from ${i.name}`]));
 
+  /* Each of its cleaners goes off with a job of it that Singularr does, unless a manager's downloads need it. */
+  const CLEANER = { queue_cleaner: ['removeFailed', 'giveUp'], download_cleaner: ['removeFinished'] };
+  const cleared = (f, c) => p => !managers(f).length && (CLEANER[p.id] || []).some(k => c[k]);
+
   const cleanuparr = {
     async read(f) {
-      const [said, set] = await Promise.all([plan(f.id), get('/settings')]);
+      const [said, set, own] = await Promise.all([plan(f.id), get('/settings'), work(f.id)]);
       if (!set.ok || !Array.isArray(set.data?.sections)) return { problem: `Singularr's own settings could not be read. ${set.data?.detail || 'Try again.'}` };
       const fields = set.data.sections.flatMap(s => s.groups || []).flatMap(g => g.fields || []).filter(x => String(x.key).startsWith(DOWNLOADS));
       const now = Object.fromEntries(fields.map(x => [x.key.slice(DOWNLOADS.length), x.value])), on = Object.values(JOBS).filter(k => now[k]);
       if (!said.ok && !on.length) return { problem: said.data?.detail || `${f.name} did not answer.` };
-      return { said: said.ok ? said.data : null, working: !!said.data?.plan?.working, now, copied: on.length > 0, live: on.length > 0 };
+      return { said: said.ok ? said.data : null, working: !!said.data?.plan?.working, work: own, now, copied: on.length > 0, live: on.length > 0 };
     },
     draft(f) {
       const d = f.said?.plan?.downloads, does = id => !!d?.jobs.find(j => j.id === id)?.working;
@@ -300,8 +324,9 @@
       const number = (key, label, least, most, small) => html`<label class="mq-field"><span>${label}</span><input class="mq-input" type="number" inputmode="numeric" min="${least}" max="${most}" required data-number="${key}" value="${c[key] ?? ''}"><small>${small}</small></label>`;
       const option = (key, label, small) => html`<label class="tk-option"><input type="checkbox" data-job="${key}"${raw(c[key] ? ' checked' : '')}> <span>${label}<small>${small}</small></span></label>`;
       const shared = (d?.jobs || []).filter(j => j.shared), own = (d?.jobs || []).filter(j => !j.shared && j.working);
-      const stops = still.length ? { id: 'off', ok: true, yes: `${f.name} goes on with the downloads of ${words(still.map(i => i.name))}` }
-        : off(f, `No manager is connected, so you can turn it off after the switch.`, '');
+      const pre = cleared(f, c), offs = going(f, c, pre), twice = 'so a download can go before Singularr is done with it';
+      /* While a manager is connected, its downloads are cleared there. */
+      const theirs = still.length ? check({ id: 'theirs', ok: true, yes: `${f.name} clears the downloads of ${words(still.map(i => i.name))}. Leave it on there for as long as one of them downloads` }) : '';
       const now = f.now, done = words([now.removeFinished ? 'finished' : '', now.removeFailed ? 'failed' : '', now.giveUp ? 'stalled' : ''].filter(Boolean));
       return [
         { ...service(f), short: f.said ? (f.working ? 'It clears downloads by itself' : 'It clears nothing by itself') : 'Nothing below needs it any more' },
@@ -317,27 +342,30 @@
               <div class="tk-fields tk-five">${c.giveUp ? number('giveUpHours', 'Hours without progress', 1, 720, 'Then it is given up') : ''}
               ${c.removeFinished ? html`${number('seedDays', 'Days to share', 0, 365, '0: not longer than the import')}${number('seedRatio', 'Or up to this ratio', 0, 100, '0: only the days count')}` : ''}</div></section>` },
         { id: 'trial', title: 'No trial is needed', state: 'done', short: 'Singularr touches only downloads it added itself, and a finished one only after its import' },
-        live ? { id: 'switch', title: 'Singularr clears its downloads', state: 'done', stay: true, short: still.length ? '' : `It clears ${done} downloads by itself`,
-          body: () => html`<ul class="tk-checks">${check(stops)}</ul>`, foot: () => html`<a class="mq-btn" href="${QUEUE}">Change how it clears them</a>` }
+        live ? { id: 'switch', title: 'Singularr clears its downloads', state: both(f, pre) ? 'now' : 'done', stay: true, short: still.length || parts(f).length ? '' : `It clears ${done} downloads by itself`,
+          body: () => html`<ul class="tk-checks">${theirs}${still.length && parts(f).length ? '' : quiet(f, pre, twice)}</ul>${parts(f).length ? offList(f, c, pre) : ''}${permissions(missing(offs.length ? [switching(f)] : []))}`,
+          foot: () => html`${parts(f).length ? button('off', `Turn it off in ${f.name}`, !still.length, !offs.length) : ''}<a class="mq-btn" href="${QUEUE}">Change how it clears them</a>` }
           : { id: 'switch', title: 'Switch to Singularr', state: 'now',
-            body: () => html`<ul class="tk-checks">${check({ id: 'client', ok: list.some(i => i.state !== 'down'), yes: `It clears ${words(list.map(i => i.name))}`, no: list.length ? 'The download client does not answer' : 'No download client is connected', href: '#tab=integrations&role=downloads', label: 'Download client' })}${check(stops)}</ul>${permissions(perms)}`,
+            body: () => html`<ul class="tk-checks">${check({ id: 'client', ok: list.some(i => i.state !== 'down'), yes: `It clears ${words(list.map(i => i.name))}`, no: list.length ? 'The download client does not answer' : 'No download client is connected', href: '#tab=integrations&role=downloads', label: 'Download client' })}${theirs}${parts(f).length || still.length ? '' : quiet(f, pre, twice)}</ul>${parts(f).length ? offList(f, c, pre) : ''}${permissions([...perms, ...missing(offs.length ? [switching(f)] : [])])}`,
             foot: () => html`${button('switch', 'Switch to Singularr', true, !any || !list.some(i => i.state !== 'down'))}${any ? '' : html`<span>Choose at least one job above.</span>`}` },
-        back(f, `Singularr leaves its downloads in the client until you remove them. ${f.name} was never changed.`),
+        back(f, `${f.work?.kept.length ? again(f) : ''} Singularr leaves its downloads in the client until you remove them.`),
       ];
     },
     acts: {
       async switch(f, c) {
-        const perms = clearing(f);
-        if (!await MQ.ask('Switch to Singularr?', `Singularr removes its own ${words([c.removeFinished ? 'finished' : '', c.removeFailed ? 'failed' : '', c.giveUp ? 'stalled' : ''].filter(Boolean))} downloads from the client with their files. What was imported stays in the library.`, 'Switch to Singularr')) return;
+        const list = going(f, c, cleared(f, c)), perms = [...clearing(f), ...missing(list.length ? [switching(f)] : [])];
+        if (!await MQ.ask('Switch to Singularr?', `Singularr removes its own ${words([c.removeFinished ? 'finished' : '', c.removeFailed ? 'failed' : '', c.giveUp ? 'stalled' : ''].filter(Boolean))} downloads from the client with their files. What was imported stays in the library.${list.length ? ` ${some(list.map(p => p.name))} ${verb(list.length, 'goes', 'go')} off in ${f.name}.` : ''}`, 'Switch to Singularr')) return;
         const keys = [...Object.values(JOBS), ...(c.giveUp ? ['giveUpHours'] : []), ...(c.removeFinished ? ['seedDays', 'seedRatio'] : [])];
         await run(f, 'Switching to Singularr', [...granting(perms),
           { label: 'Set how downloads are cleared', work: async () => { must(await MQ.send('PATCH', '/settings', { values: Object.fromEntries(keys.map(k => [DOWNLOADS + k, c[k]])) })); } },
-        ], () => 'Singularr clears its own downloads now.');
+          ...turnOff(f, list),
+        ], () => `Singularr clears its own downloads now.${f.work ? rest(f, list) : ''}`);
       },
+      off: (f, c) => offNow(f, c, cleared(f, c)),
       async back(f) {
-        if (!await MQ.ask(`Give the download cleanup back to ${f.name}?`, 'Singularr no longer removes downloads from the client.', 'Give it back')) return;
-        await run(f, 'Giving the download cleanup back', [{ label: 'Stop clearing downloads', work: async () => { must(await MQ.send('PATCH', '/settings', { values: Object.fromEntries(Object.values(JOBS).map(k => [DOWNLOADS + k, false])) })); } }],
-          () => 'Singularr no longer clears downloads.');
+        if (!await MQ.ask(`Give the download cleanup back to ${f.name}?`, [f.work?.kept.length ? again(f) : '', 'Singularr no longer removes downloads from the client.'].filter(Boolean).join(' '), 'Give it back')) return;
+        await run(f, 'Giving the download cleanup back', [...turnOn(f), { label: 'Stop clearing downloads', work: async () => { must(await MQ.send('PATCH', '/settings', { values: Object.fromEntries(Object.values(JOBS).map(k => [DOWNLOADS + k, false])) })); } }],
+          () => `Singularr no longer clears downloads.${f.work?.kept.length ? ` ${f.name} does again.` : ''}`);
         chosen.delete(f.id);
       },
     },
@@ -346,7 +374,7 @@
       else if (t.dataset.number !== undefined) {
         if (!t.checkValidity() || t.value === '') { t.reportValidity(); t.value = c[t.dataset.number] ?? ''; return false; }
         c[t.dataset.number] = Number(t.value);
-      } else return false;
+      } else return ticked(c, t);
       return 'draw';
     },
   };

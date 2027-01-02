@@ -1,8 +1,8 @@
 """The guides for the smaller jobs: subtitles from Bazarr, the library cleanup from Maintainerr, the download cleanup from
 Cleanuparr and the play history from Tautulli, each from the connected service to the way back.
 
-A disposable installation answers as the server does and keeps what the page changes. Nothing is ever sent to the
-services themselves: the guide says what to turn off there, and sees when it is off.
+A disposable installation answers as the server does and keeps what the page changes. The switch turns off in the service
+what Singularr does from then on, part by part as chosen, and the way back turns it on again there.
 """
 import json
 import os
@@ -17,7 +17,7 @@ from integrations_fixture import home_answer, job_answers, replies, workspace_ro
 from test_desktop_navigation import SIZES
 from test_management_paths import QuietFiles, QuietServer
 from test_native_first import no_sideways, open_page
-from test_takeover import GUIDE, SERVICES, agree, ends, save, state, step
+from test_takeover import GUIDE, SERVICES, OwnWork, agree, ends, save, state, step
 
 WISH = lambda language, form="full": dict(language=language, form=form)
 RULE = dict(active=True, kind="show", conditions=[], action="Delete", removes=True, reason=None, requested=False, idleDays=None,
@@ -40,7 +40,7 @@ class Installation:
         for ident, name, group in (("bazarr", "Bazarr", "upkeep"), ("maintainerr", "Maintainerr", "upkeep"), ("cleanuparr", "Cleanuparr", "upkeep"),
                                    ("opensubtitles", "OpenSubtitles.com", "subtitles"), ("placement", "Placement worker", "placement")):
             rows.append(dict(rows[0], id=ident, type=ident, group=group, name=name, role=name, detail="Online", counts={}, source="saved",
-                             actions=act(*dict(opensubtitles=["download-subtitles"], placement=["write-subtitles", "delete-files"]).get(ident, []))))
+                             actions=act(*dict(opensubtitles=["download-subtitles"], placement=["write-subtitles", "delete-files"]).get(ident, ["pause-work"]))))
         self.answers["workspace"]["integrations"] = workspace_rows([i for i in rows if i["id"] != "placement"])
         self.answers["home"] = home_answer()
         self.libraries = [dict(id="films", name="Movies", kind="movie", management="native", manager=None, titles=900),
@@ -56,15 +56,21 @@ class Installation:
         self.downloads = dict(giveUp=False, giveUpHours=12, removeFailed=False, removeFinished=False, seedDays=7, seedRatio=0)
         self.plays = dict(there=5200, here=1300, since="2023-02-01T00:00:00Z", wholeAt=None)
         self.working = dict(bazarr=True, maintainerr=True, cleanuparr=True)
+        self.work = dict(
+            bazarr=OwnWork("pause-work", ("opensubtitlescom", "OpenSubtitles.com", True, None), ("whisperai", "Whisper", True, None), ("podnapisi", "Podnapisi", True, None)),
+            maintainerr=OwnWork("pause-work", ("1", "Friend requests, watched", True, "Its collection on the media server goes"), ("2", "Never played", True, None),
+                                ("3", "Low ratings", True, None)),
+            cleanuparr=OwnWork("pause-work", ("queue_cleaner", "Failed, stalled and slow downloads", True, None),
+                               ("download_cleaner", "Finished downloads", True, "Singularr has nothing like: dead torrents")))
         self.plans = dict(
             bazarr=dict(subtitles=dict(upgradeDays=None, embedded="text", sources=["OpenSubtitles.com", "Whisper", "Podnapisi"], scopes=[
                 dict(kind="movie", working=True, least=80, missing=105, without=3, profiles=[
                     dict(name="English", titles=880, wants=[WISH("en")]), dict(name="Spanish too", titles=17, wants=[WISH("en"), WISH("es", "sdh")])]),
                 dict(kind="show", working=True, least=65, missing=80, without=0, profiles=[dict(name="English", titles=40, wants=[WISH("en")])])])),
             maintainerr=dict(removals=dict(kept=[dict(serverItem="1", tmdb=603), dict(serverItem="2", tmdb=604)], rules=[
-                dict(RULE, name="Friend requests, watched", conditions=["Requested by somebody", "Watched by who asked"], reason="watched", requested=True, waiting=1),
-                dict(RULE, name="Never played", conditions=["Requested by somebody", "Not played for 120 days"], reason="unplayed", requested=True, idleDays=120, waitDays=7),
-                dict(RULE, name="Low ratings", kind="movie", conditions=["Rated below 5"], leftOut=["Rated below 5"], reason="unplayed", idleDays=90)])),
+                dict(RULE, id="1", name="Friend requests, watched", conditions=["Requested by somebody", "Watched by who asked"], reason="watched", requested=True, waiting=1),
+                dict(RULE, id="2", name="Never played", conditions=["Requested by somebody", "Not played for 120 days"], reason="unplayed", requested=True, idleDays=120, waitDays=7),
+                dict(RULE, id="3", name="Low ratings", kind="movie", conditions=["Rated below 5"], leftOut=["Rated below 5"], reason="unplayed", idleDays=90)])),
             cleanuparr=dict(downloads=dict(seedHours=60, seedRatio=1.5, jobs=[
                 dict(id="finished", name="Finished downloads", working=True, detail="After 60 hours or a ratio of 1.5", shared=True),
                 dict(id="failed", name="Failed imports", working=True, detail="After 3 strikes", shared=True),
@@ -116,10 +122,13 @@ class Installation:
                                if any(i["id"] == k for i in self.answers["integrations"]["integrations"])])
         if path.startswith("takeovers/"):
             _, ident, what = path.split("/")
-            assert what == "plan" and method == "GET", path
             if ident in self.silent:
                 return reply(502, dict(title="No answer", detail=f"{ident.capitalize()} did not answer. Check its connection and try again."))
-            return reply(200, self.plan(ident))
+            if what == "plan" and method == "GET":
+                return reply(200, self.plan(ident))
+            status, data = self.work[ident].answer(ident, self.service(ident)["name"], self.may(ident, "pause-work"), method, what, body)
+            self.working[ident] = self.work[ident].working()
+            return reply(status, data)
         if path == "acquire/subtitles/schedules":
             return reply(200, dict(libraries=self.subtitles, canDownload=self.may("opensubtitles", "download-subtitles"), canWrite=self.may("placement", "write-subtitles"),
                                    canMake=False, canTranslate=False, whisperNeeds="Connect Whisper first.", aiNeeds="Connect an AI service first.",
@@ -193,18 +202,51 @@ def subtitles(browser, base, width, theme):
     steps(page, "done", "done", "open", "now", "open")
     expect(step(page, "trial").locator(".tk-counts")).to_contain_text("185")
     switch = step(page, "switch")
-    expect(switch.locator('[data-check="off"]')).to_contain_text("Bazarr still does this by itself, so both could fetch the same one")
-    for text in ("download subtitles from OpenSubtitles.com", "write subtitles beside your videos"):
+    # Every source of Bazarr goes off with the switch, unless a person leaves one on. Nothing is asked for twice.
+    offs = switch.get_by_role("group", name="Turn off in Bazarr")
+    expect(offs.locator("input:checked")).to_have_count(3)
+    expect(offs).to_contain_text("Singularr does not search this one")
+    for text in ("download subtitles from OpenSubtitles.com", "write subtitles beside your videos", "turn Bazarr's own work off, and on again on the way back"):
         expect(switch.locator(".tk-allow")).to_contain_text(text)
+    for box in offs.locator("input").all():
+        box.uncheck()
+    expect(offs.locator("input").last).to_be_focused()
+    expect(switch.locator(".tk-allow")).not_to_contain_text("turn Bazarr's own work off")
+    for box in offs.locator("input").all()[:2]:
+        box.check()
     save(page, "bazarr-2-trial", width, theme)
+    assert not world.work["bazarr"].calls
+    switch.get_by_role("button", name="Switch to Singularr").click()
+    expect(page.get_by_role("dialog")).to_contain_text("OpenSubtitles.com and Whisper go off in Bazarr.")
+    agree(page, "Switch to Singularr")
+    ends(page, "Singularr fetches the subtitles now. Bazarr goes on with: Podnapisi.")
+    assert [r["mode"] for r in world.subtitles] == ["on", "on"] and world.may("placement", "write-subtitles") and not world.may("placement", "delete-files")
+    assert world.work["bazarr"].calls == [("off", ["opensubtitlescom", "whisperai"])], world.work["bazarr"].calls
+    # Singularr does its job before the old one stops: no time without either.
+    order = [p for m, p, _ in world.sent if m in ("PUT", "POST")][-3:]
+    assert order[-1] == "takeovers/bazarr/pause" and order[0].startswith("acquire/subtitles/schedules/"), order
+    # What was left on there is said, with a button for it.
+    steps(page, "done", "done", "done", "now", "open")
+    expect(switch.locator('[data-check="off"]')).to_contain_text("Bazarr still does this by itself, so both could fetch the same one.")
+    switch.get_by_role("button", name="Turn it off in Bazarr").click()
+    ends(page, "Podnapisi is off in Bazarr.")
+    steps(page, "done", "done", "done", "done", "open")
+    # The way back turns on there what Singularr turned off, before Singularr stops.
+    expect(step(page, "back")).to_contain_text("Singularr first turns on again in Bazarr: OpenSubtitles.com, Whisper and Podnapisi.")
+    page.get_by_role("button", name="Give it back to Bazarr").click()
+    agree(page, "Give them back")
+    ends(page, "Singularr no longer fetches subtitles. Bazarr does again.")
+    assert world.work["bazarr"].calls[-1] == ("on", ["opensubtitlescom", "whisperai", "podnapisi"]), world.work["bazarr"].calls
+    assert [p for m, p, _ in world.sent if m in ("PUT", "POST")][-3] == "takeovers/bazarr/resume", world.sent[-3:]
+    assert [r["mode"] for r in world.subtitles] == ["off", "off"]
+    # Somebody stops Bazarr after the switch: the guide still stands, and there is nothing left to do.
+    step(page, "bring").get_by_role("button", name="Copy and start the trial").click()
+    ends(page, "The trial is running. Bazarr was not changed.")
     switch.get_by_role("button", name="Switch to Singularr").click()
     agree(page, "Switch to Singularr")
-    ends(page, "Singularr fetches the subtitles now. Bazarr still does too: turn it off there.")
-    assert [r["mode"] for r in world.subtitles] == ["on", "on"] and world.may("placement", "write-subtitles") and not world.may("placement", "delete-files")
-    steps(page, "done", "done", "done", "now", "open")
-    # Somebody stops Bazarr: the guide still stands, and there is nothing left to do.
+    ends(page, "Singularr fetches the subtitles now. Bazarr no longer does this by itself.")
     world.silent.add("bazarr")
-    step(page, "switch").get_by_role("button", name="Read again").click()
+    page.reload()
     steps(page, "done", "done", "done", "done", "open")
     expect(step(page, "connect")).to_contain_text("Bazarr does not answer")
     save(page, "bazarr-3-done", width, theme)
@@ -260,19 +302,25 @@ def cleanup(browser, base, width, theme):
     steps(page, "done", "done", "open", "now", "open")
     expect(step(page, "trial").locator(".tk-counts")).to_contain_text("On Maintainerr's list")
     save(page, "maintainerr-2-trial", width, theme)
+    # The rules that came over go off there. The one Singularr has nothing like goes on.
+    offs = step(page, "switch").get_by_role("group", name="Turn off in Maintainerr")
+    for n, on in enumerate((True, True, False)):
+        expect(offs.locator("input").nth(n)).to_be_checked(checked=on)
+    expect(offs).to_contain_text("Its collection on the media server goes")
+    expect(offs).to_contain_text("Singularr has nothing like: Rated below 5")
     step(page, "switch").get_by_role("button", name="Switch to Singularr").click()
     dialog = page.get_by_role("dialog")
     expect(dialog).to_contain_text("Movies: everything, after 365 days without a play, at most 5 a day")
     expect(dialog).to_contain_text("4 titles are on the list now, and get their whole notice first")
     agree(page, "Switch to Singularr")
-    ends(page, "Singularr does the cleanup now. Maintainerr still does too: turn it off there.")
+    ends(page, "Singularr does the cleanup now. Maintainerr goes on with: Low ratings.")
     assert [r["mode"] for r in world.retention] == ["on", "on"] and world.may("placement", "delete-files")
-    world.working["maintainerr"] = False
-    step(page, "switch").get_by_role("button", name="Read again").click()
     steps(page, "done", "done", "done", "done", "open")
+    expect(step(page, "switch")).to_contain_text("Maintainerr goes on with: Low ratings")
     page.get_by_role("button", name="Give it back to Maintainerr").click()
     agree(page, "Give it back")
-    ends(page, "Singularr removes nothing more. Check that Maintainerr does.")
+    ends(page, "Singularr removes nothing more. Maintainerr does again.")
+    assert world.work["maintainerr"].calls == [("off", ["1", "2"]), ("on", ["1", "2"])], world.work["maintainerr"].calls
     assert [r["mode"] for r in world.retention] == ["off", "off"]
     assert not errors, errors
     page.close()
@@ -298,16 +346,24 @@ def downloads(browser, base, width, theme):
     expect(bring.get_by_label("Hours without progress")).to_have_value("12")
     no_sideways(page)
     save(page, "cleanuparr-1-read", width, theme)
+    # Each cleaner goes off with a job of it that Singularr does.
+    offs = step(page, "switch").get_by_role("group", name="Turn off in Cleanuparr")
+    expect(offs.locator("input:checked")).to_have_count(2)
+    bring.locator('[data-job="removeFinished"]').uncheck()
+    expect(offs.locator("input:checked")).to_have_count(1)
+    bring.locator('[data-job="removeFinished"]').check()
+    expect(offs).to_contain_text("Singularr has nothing like: dead torrents")
     step(page, "switch").get_by_role("button", name="Switch to Singularr").click()
     agree(page, "Switch to Singularr")
-    ends(page, "Singularr clears its own downloads now.")
+    ends(page, "Singularr clears its own downloads now. Cleanuparr no longer does this by itself.")
     assert world.downloads == dict(giveUp=True, giveUpHours=12, removeFailed=True, removeFinished=True, seedDays=3, seedRatio=2), world.downloads
     assert world.may("qbittorrent", "remove-download")
     steps(page, "done", "done", "done", "done", "open")
     expect(step(page, "bring")).to_contain_text("It clears finished, failed and stalled downloads")
     page.get_by_role("button", name="Give it back to Cleanuparr").click()
     agree(page, "Give it back")
-    ends(page, "Singularr no longer clears downloads.")
+    ends(page, "Singularr no longer clears downloads. Cleanuparr does again.")
+    assert world.work["cleanuparr"].calls == [(x, ["queue_cleaner", "download_cleaner"]) for x in ("off", "on")], world.work["cleanuparr"].calls
     assert not any(world.downloads[k] for k in ("giveUp", "removeFailed", "removeFinished"))
     assert not errors, errors
     page.close()

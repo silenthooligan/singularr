@@ -75,7 +75,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     recorded.answer(Method::Delete, &format!("{RADARR}/api/v3/queue/"), 200, "");
 
     // The refused download, as the downloads pass stores it: Radarr's, for Damsel, stuck.
-    let message = "Not a Custom Format upgrade for existing movie file(s). New: [5.1 Surround, Bluray, DD+, Open Matte, x264] (300) do not improve on Existing: [5.1 Surround, HUSH SHH, Opus, x265 (HD)] (600)";
+    let message = "Not a Custom Format upgrade for existing movie file(s). New: [5.1 Surround, Bluray, DD+, Open Matte, x264] (300) do not improve on Existing: [5.1 Surround, House SHH, Opus, x265 (HD)] (600)";
     let torrent = singularr::engines::ClientDownload {
         id: REFUSED_HASH.to_ascii_lowercase(),
         download_id: REFUSED_HASH.to_string(),
@@ -176,7 +176,7 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
             "by": "Radarr",
             "reason": "Not a custom format upgrade",
             "new": {"score": 300, "formats": ["5.1 Surround", "Bluray", "DD+", "Open Matte", "x264"]},
-            "held": {"score": 600, "formats": ["5.1 Surround", "HUSH SHH", "Opus", "x265 (HD)"]}
+            "held": {"score": 600, "formats": ["5.1 Surround", "House SHH", "Opus", "x265 (HD)"]}
         })
     );
     assert_eq!(

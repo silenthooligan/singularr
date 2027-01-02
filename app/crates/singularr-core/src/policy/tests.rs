@@ -76,8 +76,8 @@ allow = { edition = ["Open Matte"] }
 [[protections]]
 id = "keep"
 label = "this title is kept exactly as it is"
-why = "The tag hush-keep says so."
-tags = ["hush-keep"]
+why = "The tag house-keep says so."
+tags = ["house-keep"]
 "#;
 
 fn policy() -> Policy {
@@ -369,7 +369,7 @@ fn a_score_alone_is_not_worth_a_search() {
 fn a_copy_kept_whatever_comes_is_told_from_one_that_may_give_way() {
     let policy = policy();
     let web = parse("Movie.2019.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX");
-    assert!(policy.keeps(&web, &tagged("Hush-Keep")));
+    assert!(policy.keeps(&web, &tagged("House-Keep")));
     assert!(!policy.keeps(&web, &tagged("other")));
     // Another open matte copy may still replace one.
     let matte = parse("Movie.2019.Open.Matte.1080p.WEB-DL.H.264-GRP");
@@ -532,7 +532,7 @@ fn dirtyhippie_is_replaced_only_by_its_own_remux() {
 fn a_kept_title_is_never_replaced() {
     let policy = policy();
     let lane = policy.lane("hd-1080p").unwrap();
-    let c = tagged("hush-keep");
+    let c = tagged("house-keep");
     let held = parse("Movie.2003.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-GRP");
     for candidate in [
         "Movie (2003) {tmdb-1} [Remux-1080p][Opus 5.1][HEVC 10bit HUSH]-[SHR].mkv",
@@ -682,7 +682,7 @@ fn each_edition_is_upgraded_on_its_own() {
         ["Nothing is held for this title in this lane."]
     );
     // Protections still apply inside an edition.
-    let kept = tagged("hush-keep");
+    let kept = tagged("house-keep");
     let held = [(&theatrical, &kept)];
     let d = decide_edition(
         &policy,

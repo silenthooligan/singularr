@@ -737,7 +737,7 @@ fn service_runs(runs: Vec<Run>) -> HashMap<(i64, String), ServiceDid> {
         let (Some(title), Some(source)) = (r.title_id, r.source_path.as_deref()) else {
             continue;
         };
-        if r.trigger.starts_with(crate::engines::hush::API_TRIGGER) {
+        if r.trigger.starts_with(crate::engines::bridge::API_TRIGGER) {
             continue;
         }
         out.entry((title, file_name(source).to_string()))

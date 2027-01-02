@@ -51,11 +51,11 @@
      }
     ],
     "detail": "Ledger on, tag watcher running",
-    "id": "hush",
-    "name": "HUSH",
+    "id": "bridge",
+    "name": "Bridge",
     "role": "processing",
     "state": "ok",
-    "type": "hush",
+    "type": "bridge",
     "version": null
    }
   ],
@@ -162,8 +162,8 @@
   "mode": "act",
   "acting": [
    {
-    "id": "hush",
-    "name": "HUSH"
+    "id": "bridge",
+    "name": "Bridge"
    }
   ],
   "signOut": "/oauth2/sign_out",

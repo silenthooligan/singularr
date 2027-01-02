@@ -47,7 +47,7 @@ async fn each_manifest_builds_the_processor_that_answers_its_status_call() {
                 ("/api/v2/status", r#"{"version":"3.10.00"}"#),
                 ("/api/v2/get-nodes", "{}"),
             ],
-            "hush" => vec![("/health", r#"{"history":{"ledger":true}}"#)],
+            "bridge" => vec![("/health", r#"{"history":{"ledger":true}}"#)],
             unknown => panic!("missing contract for {unknown}"),
         };
         let fixture = Arc::new(Fixture(Mutex::new(steps.into())));
@@ -66,5 +66,5 @@ async fn each_manifest_builds_the_processor_that_answers_its_status_call() {
         }
         assert!(fixture.0.lock().unwrap().is_empty());
     }
-    assert_eq!(seen, BTreeSet::from(["tdarr", "hush"]));
+    assert_eq!(seen, BTreeSet::from(["tdarr", "bridge"]));
 }

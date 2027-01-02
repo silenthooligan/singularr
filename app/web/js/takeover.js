@@ -2,8 +2,9 @@
    connected, what comes over, try it beside the service, switch, way back. This file is what all guides share; each
    guide (takeover-libraries.js, takeover-requests.js) says what its service holds and what its steps do.
    Where each step stands is read from what is there and never remembered here, so a reload, another browser or a stop
-   half way goes on from where things are. Nothing of the service is changed before the switch, and the switch has a
-   way back. Desktop, for the owner. */
+   half way goes on from where things are. Nothing of the service is changed before the switch. The switch turns off
+   there what Singularr does from then on, part by part as chosen, and the way back turns on what it turned off.
+   Desktop, for the owner. */
 (() => {
   'use strict';
   const { $, html, icon, raw, fmt } = MQ;
@@ -73,6 +74,21 @@
     for (const [id, actions] of asks) must(await MQ.send('PATCH', '/integrations/' + encodeURIComponent(id), { actions }));
   } }] : []);
 
+  /* ---- What the service does by itself: turned off there with the switch, and on again on the way back ---- */
+
+  const own = id => `/takeovers/${encodeURIComponent(id)}`;
+  /* Its parts, what Singularr turned off of them and the permission for that. null: it does not answer. */
+  const work = async id => { const r = await get(own(id) + '/work'); return r.ok ? r.data : null; };
+  const parts = f => (f.work?.parts || []).filter(p => p.on);
+  /* Those the switch turns off: what the guide proposes (pre), until a person ticks or unticks one. */
+  const going = (f, c, pre) => parts(f).filter(p => c.off?.[p.id] ?? pre(p));
+  const switching = f => [f.service, f.work?.action, `turn ${f.name}'s own work off, and on again on the way back`];
+  const offList = (f, c, pre, note, why = () => '') => html`<fieldset class="tk-who tk-off"><legend>Turn off in ${f.name}</legend>${parts(f).map(p => { const more = [why(p), p.also].filter(Boolean).join('. '); return html`<label class="tk-option">
+    <input type="checkbox" data-off="${p.id}"${raw(c.off?.[p.id] ?? pre(p) ? ' checked' : '')}> <span>${p.name}${more ? html`<small>${more}</small>` : ''}</span></label>`; })}${note ? html`<p>${note}</p>` : ''}</fieldset>`;
+  const turnOff = (f, list, label = `Turn off in ${f.name}: ${some(list.map(p => p.name))}`) => (list.length ? [{ label, work: async () => { must(await MQ.send('POST', own(f.id) + '/pause', { parts: list.map(p => p.id) })); } }] : []);
+  const turnOn = (f, label = `Turn on again in ${f.name}: ${some(f.work?.kept || [])}`) => (f.work?.kept?.length ? [...granting(missing([switching(f)]), `Give Singularr the permission in ${f.name}`),
+    { label, work: async () => { must(await MQ.send('POST', own(f.id) + '/resume')); } }] : []);
+
   /* One run: its parts one after the other, each shown with how it went. A part that fails stops the run; what is
      done stays done, and the same button goes on from there. */
   async function run(f, title, parts, done) {
@@ -104,6 +120,8 @@
       removeEventListener('beforeunload', stay);
       runs.delete(f.id);
     }
+    /* What was ticked for this run is settled: what is still on there is proposed anew. */
+    delete chosen.get(f.id)?.off;
     said.set(f.id, { failed, text: failed ? `Stopped. What is ticked below is done and stays.` : done(), parts: r.parts, left: r.left });
     dispatchEvent(new CustomEvent('mq:takeover', { detail: f.id }));
   }
@@ -231,5 +249,6 @@
     };
   }
   MQ.takeover = { mount, href, may, takes, notice, remember, add, running: id => runs.has(id),
-    kit: { Stop, must, get, num, many, words, by, missing, permissions, granting, choice, chosen, run, row, button, pick, some, check } };
+    kit: { Stop, must, get, num, many, words, by, missing, permissions, granting, choice, chosen, run, row, button, pick, some, check,
+      work, parts, going, switching, offList, turnOff, turnOn } };
 })();

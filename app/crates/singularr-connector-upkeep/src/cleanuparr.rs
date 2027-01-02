@@ -1,12 +1,16 @@
-//! Cleanuparr 2: which downloads it clears and when, and what it cleared.
-use crate::{Service, count, key, moment};
+//! Cleanuparr 2: which downloads it clears and when, and what it cleared. Its work is two
+//! cleaners, each with a switch. The malware check and the searches are no job of Singularr's and
+//! are left alone.
+use crate::{PAUSE_WORK, Service, count, key, moment, not_so};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use singularr_sdk::async_trait;
-use singularr_sdk::http::HttpProfile;
+use singularr_sdk::http::{Body, BodyRule, Calls, HttpProfile, Method};
 use singularr_sdk::kinds::{EngineError, EngineInfo};
-use singularr_sdk::manifest::{Group, Kind, Manifest, Maturity};
-use singularr_sdk::upkeep::{DownloadJob, DownloadPlan, Upkeep, UpkeepAct, UpkeepPlan};
+use singularr_sdk::manifest::{Action, Group, Kind, Manifest, Maturity};
+use singularr_sdk::upkeep::{
+    DownloadJob, DownloadPlan, Pausable, Upkeep, UpkeepAct, UpkeepPlan, Work,
+};
 
 pub const MANIFEST: Manifest = Manifest {
     type_id: "cleanuparr",
@@ -23,7 +27,10 @@ pub const MANIFEST: Manifest = Manifest {
     web_url: false,
     default_address: "http://cleanuparr:11011",
     max_instances: Some(1),
-    actions: &[],
+    actions: &[Action {
+        id: PAUSE_WORK,
+        label: "Turn its queue and download cleaners off and on",
+    }],
     passes: &[],
     counts: &[],
     maturity: Maturity::Stable,
@@ -41,6 +48,43 @@ const EVENTS: &str = "/api/events";
 
 pub const PATHS: &[&str] = &[
     STATUS, QUEUE, STALL, SLOW, DOWNLOADS, MALWARE, SEEKER, EVENTS,
+];
+
+/// The settings of a cleaner that are not its clients' or rules'.
+const CLEANER: [&str; 4] = [
+    "enabled",
+    "cronExpression",
+    "useAdvancedScheduling",
+    "ignoredDownloads",
+];
+
+/// The queue cleaner's settings are one record, sent back whole. The download cleaner's clients
+/// and their rules have paths of their own and are not touched.
+pub fn acts(calls: Calls) -> Calls {
+    let switch = || {
+        BodyRule::new()
+            .flag("/enabled")
+            .text("/cronExpression")
+            .flag("/useAdvancedScheduling")
+    };
+    calls
+        .act_with(PAUSE_WORK, Method::Put, QUEUE, switch())
+        .act_with(
+            PAUSE_WORK,
+            Method::Put,
+            DOWNLOADS,
+            switch().only("", &CLEANER),
+        )
+}
+
+/// The two cleaners, each by its path, its name and the jobs Singularr has nothing like.
+const CLEANERS: [(&str, &str, &[&str]); 2] = [
+    (QUEUE, "Failed, stalled and slow downloads", &["slow"]),
+    (
+        DOWNLOADS,
+        "Finished downloads",
+        &["unlinked", "dead", "orphaned"],
+    ),
 ];
 
 #[derive(Deserialize)]
@@ -163,6 +207,59 @@ fn shared_for(rules: &[&Seeding]) -> (Option<u32>, Option<f64>) {
 }
 
 pub struct Cleanuparr(pub(crate) Service);
+
+impl Cleanuparr {
+    async fn switched(&self, path: &str) -> Result<bool, EngineError> {
+        Ok(self.0.read::<Switch>(path, &[]).await?.enabled)
+    }
+}
+
+#[async_trait]
+impl Pausable for Cleanuparr {
+    fn action(&self) -> &'static str {
+        PAUSE_WORK
+    }
+
+    async fn work(&self) -> Result<Vec<Work>, EngineError> {
+        let jobs = self.plan().await?.downloads.unwrap_or_default().jobs;
+        let mut all = Vec::new();
+        for (path, name, alone) in CLEANERS {
+            let lost: Vec<String> = jobs
+                .iter()
+                .filter(|j| j.working && alone.contains(&j.id.as_str()))
+                .map(|j| j.name.to_lowercase())
+                .collect();
+            all.push(Work {
+                id: path.rsplit('/').next().unwrap_or(path).into(),
+                name: name.into(),
+                on: self.switched(path).await?,
+                also: (!lost.is_empty())
+                    .then(|| format!("Singularr has nothing like: {}", lost.join(", "))),
+                set: Value::Null,
+            });
+        }
+        Ok(all)
+    }
+
+    async fn turn(&self, of: &[Work], on: bool) -> Result<Vec<String>, EngineError> {
+        for (path, ..) in CLEANERS {
+            if !of.iter().any(|w| path.ends_with(&format!("/{}", w.id))) {
+                continue;
+            }
+            let mut set: Map<String, Value> = self.0.read(path, &[]).await?;
+            if set.get("enabled") == Some(&json!(on)) {
+                continue;
+            }
+            set.insert("enabled".into(), json!(on));
+            if path == DOWNLOADS {
+                set.retain(|key, _| CLEANER.contains(&key.as_str()));
+            }
+            let body = Body::Json(Value::Object(set).to_string());
+            self.0.change(Method::Put, path, body).await?;
+        }
+        Ok(not_so(of, &self.work().await?, on))
+    }
+}
 
 #[async_trait]
 impl Upkeep for Cleanuparr {

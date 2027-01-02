@@ -984,7 +984,7 @@ pub const CLAIM_RUN_WITHIN_SECS: f64 = 86_400.0;
 /// The run that answers for a send, as SQL over the send's act `a` and a run `r`: the run the
 /// send could have opened. It is a run of the act's service and flow whose source is the act's
 /// file. Singularr's send started it through the bridge's route
-/// ([`crate::engines::hush::sent_trigger`]). The service made it from
+/// ([`crate::engines::bridge::sent_trigger`]). The service made it from
 /// [`CLAIM_CLOCK_ALLOWANCE_SECS`] before the act to [`CLAIM_RUN_WITHIN_SECS`] after it. `$2`, `$3`
 /// and `$4` bind the trigger, the allowance and the window.
 const SEND_RUN: &str = "r.integration = a.integration AND r.source_path = a.request->>'path'
@@ -1002,7 +1002,7 @@ pub async fn run_of_send(
          WHERE a.id = $1 ORDER BY r.created_at, r.id LIMIT 1"
     )))
     .bind(act.id)
-    .bind(crate::engines::hush::sent_trigger())
+    .bind(crate::engines::bridge::sent_trigger())
     .bind(CLAIM_CLOCK_ALLOWANCE_SECS)
     .bind(CLAIM_RUN_WITHIN_SECS)
     .fetch_optional(pool)
@@ -1023,7 +1023,7 @@ pub async fn sends_with_runs(
          ORDER BY a.id"
     )))
     .bind(service)
-    .bind(crate::engines::hush::sent_trigger())
+    .bind(crate::engines::bridge::sent_trigger())
     .bind(CLAIM_CLOCK_ALLOWANCE_SECS)
     .bind(CLAIM_RUN_WITHIN_SECS)
     .fetch_all(pool)
