@@ -17,7 +17,7 @@ fn check_notes(p: &ParsedRelease) {
     }
     let has = |field: &str| p.notes.iter().any(|n| n.field == field);
     let count = |field: &str| p.notes.iter().filter(|n| n.field == field).count();
-    let set: [(&str, bool); 21] = [
+    let set: [(&str, bool); 22] = [
         ("kind", p.kind != MediaKind::Unknown),
         ("title", p.title.is_some()),
         ("year", p.year.is_some()),
@@ -34,6 +34,7 @@ fn check_notes(p: &ParsedRelease) {
         ("service", p.service.is_some()),
         ("fps", p.fps.is_some()),
         ("ai_upscaled", p.ai_upscaled),
+        ("sign_language", p.sign_language),
         ("proper", p.proper),
         ("repack", p.repack),
         ("group", p.group.is_some()),
@@ -384,6 +385,67 @@ fn interpolated_and_upscaled() {
     let p = read("Movie.2021.IMAX.Enhanced.1080p.DSNP.WEB-DL.DDP5.1.Atmos.H.264-GRP");
     assert!(!p.ai_upscaled);
     assert!(p.has_edition("IMAX") && p.has_edition("IMAX Enhanced"));
+}
+
+#[test]
+fn a_sign_language_version_is_read_behind_the_title_and_never_in_it() {
+    // The name, its title, and what else must still be read.
+    for (name, title) in [
+        (
+            "House of the Dragon S01E10 The Black Queen with ASL 1080p AMZN WEB-DL DDP5 1 H 264-Kitsune",
+            "House of the Dragon",
+        ),
+        (
+            "House.of.the.Dragon.with.ASL.S01E10.1080p.MAX.WEB-DL.DDP5.1.H.264-GRP",
+            "House of the Dragon",
+        ),
+        (
+            "Dune Part Two 2024 in American Sign Language 1080p MAX WEB-DL DDP5 1 H 264-FLUX",
+            "Dune Part Two",
+        ),
+        (
+            "Barbie.with.ASL.2023.1080p.MAX.WEB-DL.DDP5.1.H.264-GRP",
+            "Barbie",
+        ),
+        (
+            "Sinners.with.Black.American.Sign.Language.2025.2160p.MAX.WEB-DL.DV.H.265-GRP",
+            "Sinners",
+        ),
+        ("Barbie.with.ASL.1080p.WEB-DL.H.264-GRP", "Barbie"),
+        ("barbie.2023.asl.1080p.web.h264-grp", "barbie"),
+        (
+            "Doctor Who S14E01 BSL 1080p iP WEB-DL AAC2 0 H 264-NTb",
+            "Doctor Who",
+        ),
+        (
+            "Doctor.Who.S14E01.Space.Babies.BSL.Version.1080p.iP.WEB-DL.AAC2.0.H.264-NTb",
+            "Doctor Who",
+        ),
+        ("Movie.2024.1080p.WEB-DL.Sign.Language.H.264-GRP", "Movie"),
+        ("Movie.2024.Signed.Version.1080p.WEB-DL.H.264-GRP", "Movie"),
+        ("Movie (2024) [1080p] [WEB-DL] [ASL]", "Movie"),
+    ] {
+        let p = read(name);
+        assert!(p.sign_language, "{name}");
+        assert_eq!(p.title.as_deref(), Some(title), "{name}");
+        assert!(p.resolution.is_some(), "{name}");
+        assert!(p.editions.is_empty(), "{name}: {:?}", p.editions);
+    }
+    // A title, a group, an episode's own title, a person's name: none of them.
+    for name in [
+        "House of the Dragon S01E10 The Black Queen 1080p AMZN WEB-DL DDP5 1 H 264-Kitsune",
+        "Hasl 2020 1080p WEB-DL DDP5 1 H 264-ASL",
+        "ASL.2021.1080p.WEB-DL.DDP5.1.H.264-GRP",
+        "The.ASL.Story.2019.1080p.WEB-DL.DDP5.1.H.264-GRP",
+        "Learn.American.Sign.Language.2015.1080p.WEB-DL.H.264-GRP",
+        "Sign.Language.2010.1080p.BluRay.x264-GRP",
+        "Show.S02E05.Sign.Language.1080p.WEB-DL.H.264-GRP",
+        "Show.S02E05.Signed.Sealed.Delivered.1080p.WEB-DL.H.264-GRP",
+        "Movie.2024.1080p.WEB-DL.DDP5.1.H.264-BSL",
+        "Asl Kahraman 2019 1080p WEB-DL H.264-GRP",
+    ] {
+        assert!(!read(name).sign_language, "{name}");
+    }
 }
 
 #[test]

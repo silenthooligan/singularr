@@ -10,6 +10,10 @@
 # Conditions: every key must match. `any` needs one of its entries, `not` inverts. Picture and
 # sound keys read the release name first and the file probe where the name is silent.
 #
+# A version with a sign language interpreter in the picture is refused unless a trait here names
+# it, `when = { sign_language = true }`: with points it is preferred or avoided, without any it
+# is taken like every other release.
+#
 # `arr_profiles` ties a lane to a quality profile of a Radarr or Sonarr integration, written
 # `<integration id>:<profile name>`. The names below are the profiles a new Radarr and Sonarr
 # ship with; rename them here when yours differ.

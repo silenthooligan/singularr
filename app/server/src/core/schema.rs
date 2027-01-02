@@ -51,6 +51,8 @@ pub struct ParsedReleaseDoc {
     pub editions: Vec<String>,
     pub fps: Option<u16>,
     pub ai_upscaled: bool,
+    /// An interpreter signs in the picture.
+    pub sign_language: bool,
     pub proper: bool,
     pub repack: bool,
     pub group: Option<String>,

@@ -903,6 +903,22 @@ fn selected_guide_formats_and_profiles_become_executable_saved_policy() {
         "default",
     )
     .unwrap();
+    // The guide has no format for a sign language version, and its profile still takes none.
+    let policy = singularr_core::profile::compile(&model, "1").unwrap();
+    let lane = policy.lane(&out[0].id).unwrap();
+    let action = |name: &str| {
+        let ctx = EvalContext::default();
+        singularr_core::policy::decide(&policy, lane, None, &parse(name), &ctx).action
+    };
+    use singularr_core::policy::Action;
+    assert_eq!(
+        action("A.Movie.2024.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb"),
+        Action::Grab
+    );
+    assert_eq!(
+        action("A.Movie.2024.with.ASL.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb"),
+        Action::Hold
+    );
     assert!(out[0].changed && out[0].formats > 1);
     let added = model.profiles.iter().find(|p| p.id == out[0].id).unwrap();
     assert!(added.scores.ladder.as_ref().unwrap().len() > 1 && added.manager_profiles.is_empty());

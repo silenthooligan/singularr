@@ -100,6 +100,10 @@ pub struct Condition {
     pub min_fps: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_upscaled: Option<bool>,
+    /// An interpreter signs in the picture. A policy no rule of which names this takes no such
+    /// release: see [`SIGNED`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_language: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prerelease: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -432,6 +436,13 @@ impl Condition {
             && r.ai_upscaled != a
         {
             return None;
+        }
+        if let Some(s) = self.sign_language {
+            if r.sign_language != s {
+                return None;
+            }
+            let said = r.notes.iter().find(|n| n.field == "sign_language");
+            evidence.extend(said.map(|n| n.token.clone()));
         }
         if let Some(pre) = self.prerelease
             && r.source.is_some_and(Source::is_prerelease) != pre
@@ -766,6 +777,34 @@ pub struct Verdict {
     pub matched_unscored: Vec<String>,
 }
 
+/// Points at or below this are a refusal, not a price.
+const NEVER: i32 = -10_000;
+
+/// The id of the rule that refuses sign language versions.
+pub const SIGNED: &str = "release.sign-language";
+
+/// What a sign language version costs where no rule of the policy is about them: an interpreter
+/// stands in the picture for good, so nobody gets one without having asked for it. A rule of the
+/// policy's own (`when = { sign_language = true }`) decides instead, and takes them without points.
+fn signed_by_default(policy: &Policy, r: &ParsedRelease, ctx: &EvalContext) -> Option<TraceItem> {
+    fn names(c: &Condition) -> bool {
+        c.sign_language.is_some() || c.any.iter().any(names) || c.not.as_deref().is_some_and(names)
+    }
+    let when = Condition {
+        sign_language: Some(true),
+        ..Condition::default()
+    };
+    let evidence = when.matches(r, ctx)?;
+    (!policy.traits.iter().any(|t| names(&t.when))).then(|| TraceItem {
+        trait_id: SIGNED.to_string(),
+        label: "Sign language version".to_string(),
+        category: "penalty".to_string(),
+        points: crate::profile::BLOCK,
+        why: "An interpreter stands in the picture.".to_string(),
+        evidence,
+    })
+}
+
 /// Score one release in one lane.
 pub fn evaluate(policy: &Policy, lane: &Lane, r: &ParsedRelease, ctx: &EvalContext) -> Verdict {
     let mut trace = Vec::new();
@@ -786,6 +825,7 @@ pub fn evaluate(policy: &Policy, lane: &Lane, r: &ParsedRelease, ctx: &EvalConte
             _ => unscored.push(t.id.clone()),
         }
     }
+    trace.extend(signed_by_default(policy, r, ctx));
     trace.sort_by_key(|t| std::cmp::Reverse(t.points.abs()));
     let quality = r.quality();
     Verdict {
@@ -874,11 +914,16 @@ pub fn compare(
         return hold(vec![reason], None, cv, hv);
     };
     if cv.score < lane.min_score {
+        // One thing that no other can make up for says more than the sum.
+        let never = cv.trace.iter().find(|t| t.points <= NEVER);
         return hold(
-            vec![format!(
-                "It scores {}, below the lane's minimum of {}.",
-                cv.score, lane.min_score
-            )],
+            vec![match never {
+                Some(t) => format!("{}: {} never takes it.", t.label, lane.label),
+                None => format!(
+                    "It scores {}, below the lane's minimum of {}.",
+                    cv.score, lane.min_score
+                ),
+            }],
             None,
             cv,
             hv,

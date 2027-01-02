@@ -116,7 +116,7 @@ A **quality profile** consists of the answers to five questions. Each question i
 4. **Release groups and services.** The lists, ranked by dragging. A higher list means a stronger preference. A list can also be set to Avoid or Block. Releases from no list rank between the last preferred list and the first avoided one.
 5. **Size and upgrades.** A size range per hour of runtime on a two-handle slider; **Upgrade until** (the Stop at marker); **Upgrade when** (any better release, or only a clearly better one); and whether a smaller file wins a tie.
 
-Every other property of a release (an edition, a repack, an AI upscale, a hardcoded subtitle, a sample) has a default stance. These properties are listed under **More** in the same four-stance form. More is closed by default.
+Every other property of a release (an edition, a repack, an AI upscale, a hardcoded subtitle, a sample) has a default stance. These properties are listed under **More** in the same four-stance form. More is closed by default. A sign language version, with an interpreter in the picture, is blocked unless you choose otherwise, in every profile you make or import.
 
 A profile has a one-line summary made from these answers. Its card shows the summary: "1080p, Remux to WEB-DL, prefers Dolby Vision and Atmos, tier 1 groups first, 4 to 30 GB per hour".
 

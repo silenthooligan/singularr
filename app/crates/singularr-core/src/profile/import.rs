@@ -11,8 +11,8 @@
 
 use super::compile::{list_trait, option_trait, rule_trait};
 use super::{
-    CHOICES, Group, List, ListKind, Model, Pick, Profile, Rule, STRIP, Scores, Stance, Target,
-    TitleKind, choices, condition_of, slug, unique_id,
+    CHOICES, Group, List, ListKind, Model, Pick, Profile, Rule, SIGNED_KEY, STRIP, Scores, Stance,
+    Target, TitleKind, choices, condition_of, slug, unique_id,
 };
 use crate::policy::{Condition, EvalContext, Lane, Policy, Trait, Verdict, evaluate};
 use crate::release::{ParsedRelease, Quality, Resolution, Source};
@@ -92,6 +92,7 @@ fn canon(c: &Condition) -> Condition {
         title_tag: sorted(&c.title_tag),
         min_fps: c.min_fps,
         ai_upscaled: c.ai_upscaled,
+        sign_language: c.sign_language,
         prerelease: c.prerelease,
         proper_or_repack: c.proper_or_repack,
         min_size_gb: c.min_size_gb,
@@ -581,8 +582,14 @@ pub fn import_as(policy: &Policy, kind_of: impl Fn(&Lane) -> TitleKind, mode: Im
                     let found = options
                         .iter()
                         .find(|o| o.group == group && o.key == c.key)
-                        .and_then(|o| o.points[i]);
-                    imported_pick(c.key, found)
+                        .map(|o| o.points[i]);
+                    // What the file says nothing of is allowed, except what it refuses unsaid.
+                    match found {
+                        None if group == Group::Release && c.key == SIGNED_KEY => {
+                            Pick::new(c.key, Stance::Block)
+                        }
+                        _ => imported_pick(c.key, found.flatten()),
+                    }
                 })
                 .collect();
             order(&mut picks);

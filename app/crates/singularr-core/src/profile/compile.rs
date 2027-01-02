@@ -9,10 +9,10 @@
 //! from an import) wins over its position.
 
 use super::{
-    CHOICES, Choice, Crossing, Group, ListKind, Model, ModelError, Pick, Profile, Stance,
-    UpgradeWhen, condition_of,
+    CHOICES, Choice, Crossing, Group, ListKind, Model, ModelError, Pick, Profile, SIGNED_KEY,
+    Stance, UpgradeWhen, condition_of,
 };
-use crate::policy::{Condition, Lane, Policy, Trait};
+use crate::policy::{Condition, Lane, Policy, SIGNED, Trait};
 use crate::release::{Quality, Source};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -120,6 +120,15 @@ fn lane_of(p: &Profile, lists: &[&str], unlisted: bool) -> (Lane, Vec<Trait>) {
                 group: Some(group),
             });
         }
+    }
+    let unasked = Pick::new(SIGNED_KEY, Stance::Block);
+    if !p.more.release.iter().any(|x| x.key == SIGNED_KEY) {
+        small.push(Scored {
+            id: option_trait(Group::Release, SIGNED_KEY),
+            pick: &unasked,
+            points: BLOCK,
+            group: Some(Group::Release),
+        });
     }
     for (pick, points) in p.more.rules.iter().zip(weigh(&p.more.rules)) {
         small.push(Scored {
@@ -384,7 +393,9 @@ pub fn compile(model: &Model, version: &str) -> Result<Policy, ModelError> {
         .collect();
     for c in CHOICES {
         let id = option_trait(c.group, c.key);
-        if !scored.contains(&id) {
+        // Written although every profile allows it: a policy that does not name sign language
+        // versions refuses them.
+        if !scored.contains(&id) && id != SIGNED {
             continue;
         }
         let Some(when) = condition_of(c.group, c.key) else {

@@ -149,7 +149,12 @@ async fn current(state: &AppState) -> Result<Current, Refused> {
     let origin = saved::origin(&state.settings);
     let latest = saved::latest(&state.pool).await.map_err(save_failed)?;
     let model = match (&latest, origin) {
-        (Some(s), Origin::Saved) => s.model.clone(),
+        (Some(s), Origin::Saved) => {
+            // A version saved before an option existed answers it with the option's default.
+            let mut m = s.model.clone();
+            m.fill();
+            m
+        }
         _ => {
             // The policy in force read into the model; the naming as saved.
             let active = state.policy.current();

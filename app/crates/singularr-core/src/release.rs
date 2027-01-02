@@ -292,6 +292,9 @@ pub struct ParsedRelease {
     /// Frames per second when the name states it (60 for the interpolated releases).
     pub fps: Option<u16>,
     pub ai_upscaled: bool,
+    /// An interpreter signs in the picture: "with ASL", "in British Sign Language".
+    #[serde(default)]
+    pub sign_language: bool,
     pub proper: bool,
     pub repack: bool,
     pub group: Option<String>,

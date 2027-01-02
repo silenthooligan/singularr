@@ -147,6 +147,65 @@ fn block_rejects() {
 }
 
 #[test]
+fn a_profile_takes_a_sign_language_version_only_when_it_says_so() {
+    let signed = "Movie.2020.in.American.Sign.Language.1080p.WEB-DL.DDP5.1.H.264-AAA";
+    let taken = |m: &Model| {
+        let policy = compile(m, "1").unwrap();
+        let lane = policy.lane("movies").unwrap();
+        let d = decide(&policy, lane, None, &parse(signed), &EvalContext::default());
+        (d.action == Action::Grab, d.reasons)
+    };
+    let refused = (
+        false,
+        vec!["Sign language version: Movies, 1080p never takes it.".to_string()],
+    );
+    let mut m = model();
+    assert_eq!(taken(&m), refused);
+
+    // A version saved before the option existed, as it is and filled.
+    m.profiles[0].more.release.retain(|p| p.key != SIGNED_KEY);
+    assert_eq!(taken(&m), refused);
+    m.fill();
+    let answer = |m: &Model| {
+        let p = m.profiles[0].more.release.iter();
+        p.clone().find(|p| p.key == SIGNED_KEY).unwrap().stance
+    };
+    assert_eq!(answer(&m), Stance::Block);
+
+    // A household that wants them, and its choice after an export and an import.
+    for stance in [Stance::Allow, Stance::Prefer] {
+        let picks = &mut m.profiles[0].more.release;
+        picks
+            .iter_mut()
+            .find(|p| p.key == SIGNED_KEY)
+            .unwrap()
+            .stance = stance;
+        assert!(taken(&m).0, "{stance:?}");
+        let file = Policy::from_toml(&export(&m, "1").unwrap()).unwrap();
+        let mut back = import(&file, guess_kind);
+        back.fill();
+        assert_eq!(answer(&back), stance);
+        assert!(taken(&back).0, "{stance:?}, imported");
+    }
+    // A policy file that says nothing of them still refuses them once imported.
+    let silent = Policy {
+        traits: Vec::new(),
+        lanes: compile(&m, "1")
+            .unwrap()
+            .lanes
+            .into_iter()
+            .map(|l| Lane {
+                points: Default::default(),
+                ..l
+            })
+            .collect(),
+        ..compile(&m, "1").unwrap()
+    };
+    let back = import(&silent, guess_kind);
+    assert_eq!(answer(&back), Stance::Block);
+}
+
+#[test]
 fn accept_from_and_stop_at_become_the_minimum_and_the_cutoff() {
     let m = model();
     let policy = compile(&m, "1").unwrap();

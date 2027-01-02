@@ -261,6 +261,11 @@ impl Out {
         self.note(c, "edition", i, k, name);
     }
 
+    fn sign_language(&mut self, c: &Ctx, i: usize, k: usize) {
+        self.p.sign_language = true;
+        self.note(c, "sign_language", i, k, "Sign language version");
+    }
+
     fn hdr(&mut self, c: &Ctx, at: usize, end: usize, format: HdrFormat, read_as: &str) {
         if !self.p.hdr.contains(&format) {
             self.p.hdr.push(format);
@@ -678,6 +683,60 @@ fn read_named_editions(c: &Ctx, o: &mut Out, from: usize, to: usize) {
             .join(" ");
         o.edition(c, j, i - j + 1, &name);
     }
+}
+
+/// The names of sign languages that say nothing else in a release name when written like this.
+const SIGN_LANGUAGES: &[&str] = &["ASL", "BSL", "BASL", "AUSLAN", "Auslan", "LSF"];
+
+/// The words from token `i` that say an interpreter signs in the picture.
+struct Signed {
+    /// How many tokens they take.
+    len: usize,
+    /// They cannot be a title of their own: "with ASL", "BSL Version", not "Sign Language".
+    sure: bool,
+}
+
+fn signed_at(c: &Ctx, i: usize) -> Option<Signed> {
+    let closing = |j: usize| {
+        matches!(
+            c.lower(j),
+            "version" | "edition" | "interpreted" | "interpreter" | "interpretation"
+        )
+    };
+    let lead = usize::from(matches!(c.lower(i), "with" | "in"));
+    let mut k = lead;
+    while k < lead + 2
+        && matches!(
+            c.lower(i + k),
+            "black" | "american" | "british" | "australian" | "irish"
+        )
+    {
+        k += 1;
+    }
+    let (word, next) = (c.lower(i + k), c.lower(i + k + 1));
+    let plain = k == lead;
+    let short = plain
+        && (SIGN_LANGUAGES.contains(&c.text(i + k))
+            || (matches!(word, "asl" | "bsl" | "auslan")
+                && (lead == 1 || closing(i + 1) || c.raw == c.raw.to_lowercase())));
+    k += match (word, next) {
+        _ if short => 1,
+        ("sign", "language") => 2,
+        ("signed", _) if plain && closing(i + k + 1) => 1,
+        ("gebärdensprache" | "gebaerdensprache" | "gebardensprache", _) if plain => 1,
+        _ => return None,
+    };
+    let closed = closing(i + k);
+    Some(Signed {
+        len: k + usize::from(closed),
+        sure: lead == 1 || closed,
+    })
+}
+
+/// Where those words start when they stand between the title and what follows it at `end`:
+/// "Barbie with ASL 2023", "Show in American Sign Language S01E10".
+fn signed_before(c: &Ctx, first: usize, end: usize) -> Option<usize> {
+    (first + 1..end).find(|&i| signed_at(c, i).is_some_and(|s| s.sure && i + s.len == end))
 }
 
 /// Where the edition starts in "Title Extended Cut 2005", the year at `y`. Only words that end no
@@ -1439,6 +1498,11 @@ pub(super) fn parse(name: &str) -> ParsedRelease {
         .filter(|_| marker.is_none())
         .and_then(|y| edition_before_year(&c, first, y));
     let title_end = cut_at.or(year_at).unwrap_or(boundary);
+    let signed_from = signed_before(&c, first, title_end).filter(|_| title_end < n);
+    if let Some(i) = signed_from {
+        o.sign_language(&c, i, title_end - i);
+    }
+    let title_end = signed_from.unwrap_or(title_end);
     if title_end > first {
         let (a, b) = (toks[first].at, toks[title_end - 1].end);
         let title = title_text(&raw[a..b]);
@@ -1540,6 +1604,20 @@ pub(super) fn parse(name: &str) -> ParsedRelease {
         }
     }
     let in_group = |t: &Tok| group.is_some_and(|(a, b)| t.at >= a && t.end <= b);
+
+    // A sign language version, anywhere behind the title. Before the first technical word an
+    // episode's own title stands ("Sign Language"), so there only what cannot be one counts.
+    let mut i = marker.as_ref().map_or(read_from, |m| m.at + m.len);
+    while i < n {
+        let found = signed_at(&c, i).filter(|s| {
+            toks[i..i + s.len].iter().all(|t| !in_group(t))
+                && (s.sure || i >= read_from || c.lower(i + s.len - 1) != "language")
+        });
+        if let Some(s) = &found {
+            o.sign_language(&c, i, s.len);
+        }
+        i += found.map_or(1, |s| s.len);
+    }
 
     if let (Some(from), Some(y)) = (cut_at, year_at) {
         let mut i = from;

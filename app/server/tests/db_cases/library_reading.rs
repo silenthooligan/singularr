@@ -579,6 +579,88 @@ async fn a_file_keeps_its_row_under_another_name_and_leaves_when_it_is_deleted()
     fx.db.drop_db().await;
 }
 
+/// Listing a library takes a while. What an import changes in the meantime is seen as it is, and
+/// so is what somebody deletes.
+#[tokio::test]
+async fn what_changes_while_a_library_is_listed_is_seen_as_it_is() {
+    let Some(fx) = two_films("read_meanwhile").await else {
+        return;
+    };
+    let films = fx.movies.join("Films");
+    let before = copies(&fx, "films").await;
+    // An import has its turn to write what is known of the library.
+    let mut import = fx.pool().begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('singularr.library.files:films', 0))",
+    )
+    .execute(&mut *import)
+    .await
+    .unwrap();
+    let deps = reader(&fx);
+    let pass = tokio::spawn(async move { reading::pass(&deps).await.unwrap() });
+    // The reading has listed the folders and waits.
+    let mut waits = false;
+    for _ in 0..200 {
+        waits = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+        )
+        .fetch_one(fx.pool())
+        .await
+        .unwrap();
+        if waits {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(waits, "the reading did not get to its turn");
+    // One file gets another name, another comes beside it, and the second film is deleted, each on
+    // the disk and in what is known.
+    let fixture = films.join("Fixture Film (1999) {tmdb-4242}");
+    std::fs::rename(fixture.join("one.mkv"), fixture.join("better.mkv")).unwrap();
+    sqlx::query("UPDATE library_files SET path = replace(path, 'one.mkv', 'better.mkv')")
+        .execute(&mut *import)
+        .await
+        .unwrap();
+    let cut = fixture.join("cut.mkv");
+    held(&cut, 12);
+    sqlx::query(
+        "INSERT INTO library_files (library_id, path, folder, size_bytes, modified_at)
+         VALUES ('films', $1, $2, $3, date_trunc('microseconds', to_timestamp($4)))",
+    )
+    .bind(cut.to_str().unwrap())
+    .bind(fixture.to_str().unwrap())
+    .bind(i64::try_from(cut.metadata().unwrap().len()).unwrap())
+    .bind(
+        cut.metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64(),
+    )
+    .execute(&mut *import)
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(films.join("Long Film (1999) {tmdb-4244}")).unwrap();
+    sqlx::query("DELETE FROM library_files WHERE path LIKE '%Long Film%'")
+        .execute(&mut *import)
+        .await
+        .unwrap();
+    import.commit().await.unwrap();
+    let report = pass.await.unwrap();
+    assert_eq!((report.files, report.errors.len()), (2, 0), "{report:?}");
+    let after = copies(&fx, "films").await;
+    let names: Vec<&str> = after
+        .iter()
+        .map(|c| c.2.rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(names, ["better.mkv", "cut.mkv"]);
+    assert_eq!(after[0].0, before[0].0, "the same row");
+    fx.db.drop_db().await;
+}
+
 #[tokio::test]
 async fn a_linked_section_hands_its_files_over_and_keeps_the_plays() {
     let Some(fx) = fixture_with("read_takeover", &[]).await else {
