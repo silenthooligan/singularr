@@ -113,6 +113,7 @@ pub(crate) fn held_file(row: store::CopyRow, editions: &EditionList, tags: &[Str
             .read_text(&row.edition_label)
             .unwrap_or_else(|| editions.unmarked()),
         ctx: held_context(
+            &row.relative_path,
             row.size_bytes,
             tags,
             row.original_language.as_deref(),

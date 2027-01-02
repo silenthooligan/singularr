@@ -6,9 +6,9 @@
 //!   else the library file name, parsed as it stands. The shadow comparison puts this next
 //!   to what the arr recorded.
 //! - **The release as held.** The arr's own record comes first: its release group, its
-//!   quality (source and resolution), its proper or repack mark and its edition. The parsed
-//!   name fills what the record does not say. This is what is scored, with the title's
-//!   tags, its original language, the languages on record and the probe of the file. About
+//!   quality (source and resolution), its proper or repack mark, its languages and its edition.
+//!   The parsed name fills what the record does not say. This is what is scored, with the name
+//!   the file has now, the title's tags, its original language and the probe of the file. About
 //!   930 files carry a name from one library's encode pipeline whose group is stale; the
 //!   record is right about them.
 //!
@@ -122,6 +122,10 @@ pub fn as_recorded(parsed: &ParsedRelease, file: &FileFacts) -> ParsedRelease {
     }
     held.proper |= file.arr_proper;
     held.repack |= file.arr_repack;
+    let languages = file.scored_languages();
+    if !languages.is_empty() {
+        held.languages = languages;
+    }
     if let Some(edition) = set(&file.arr_edition) {
         for name in editions_from_text(edition) {
             if !held.has_edition(&name) {
@@ -364,10 +368,11 @@ impl Assess for Assessor {
             (None, None) => {}
         }
         let ctx = held_context(
+            &file.relative_path,
             file.size_bytes,
             title.tags,
             title.original_language,
-            &file.languages,
+            &file.scored_languages(),
             file.media_info.as_ref(),
             file.indexer_flags.as_deref(),
         );
@@ -461,6 +466,7 @@ mod tests {
             arr_custom_formats: vec![],
             arr_score: None,
             languages: vec![],
+            recorded_languages: vec![],
             indexer_flags: None,
             media_info: None,
         }
@@ -477,6 +483,25 @@ mod tests {
     }
 
     const LIBRARY: &str = "10 Cloverfield Lane (2016) {imdb-tt1179933} [Bluray-1080p Proper][DV HDR10][EAC3 Atmos 5.1][x265]-SM737.mkv";
+
+    #[test]
+    fn what_a_manager_recorded_counts_beside_the_tracks() {
+        let of = |tracks: &[&str], recorded: &[&str]| {
+            let names = |all: &[&str]| all.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+            let file = FileFacts {
+                languages: names(tracks),
+                recorded_languages: names(recorded),
+                ..file(None, None, LIBRARY)
+            };
+            as_recorded(&release::parse(LIBRARY), &file).languages
+        };
+        assert_eq!(of(&["Hawaiian"], &["English"]), ["Hawaiian", "English"]);
+        assert_eq!(
+            of(&["English"], &["French", "English"]),
+            ["English", "French"]
+        );
+        assert_eq!(of(&["Danish"], &[]), ["Danish"]);
+    }
 
     /// Kingdom of Heaven, 3:13:55 long: the length says which cut it is, where neither the name nor
     /// the record nor the owner does.

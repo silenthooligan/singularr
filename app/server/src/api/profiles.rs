@@ -708,6 +708,7 @@ async fn title_number(state: &AppState, title: &str) -> Result<Option<i64>, Refu
 fn held_release(f: &HeldFile) -> (ParsedRelease, EvalContext) {
     let release: ParsedRelease = serde_json::from_value(f.held.clone()).unwrap_or_default();
     let ctx = held_context(
+        &f.relative_path,
         f.size_bytes,
         &f.tags,
         f.original_language.as_deref(),

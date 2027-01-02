@@ -154,6 +154,12 @@ fn worded(r: &Value, at: usize) -> Vec<(String, Rule)> {
         .collect()
 }
 
+/// Whether the rule of this key is a release profile's: a manager reads its words in a release's
+/// name only, never in the name of a file it holds.
+pub(super) fn refuses_by_words(key: &str) -> bool {
+    key.starts_with('r') && ["-ignored-", "-required-"].iter().any(|w| key.contains(w))
+}
+
 fn entry(app: App, kind: Kind, key: &str, file: &Value) -> Entry {
     let path = format!("{}/{key}.json", app.key());
     let read = item::read(Some(app), kind, &path, file.to_string().as_bytes());

@@ -4,6 +4,7 @@
 //! One task per engine calls into here, so an engine's rows have a single writer. That lets
 //! the comparison and the assessments (the slow part) run before the transaction opens.
 
+use super::file_releases::Names;
 use super::ingest::{self, Assess, Assessment, EngineRef, FileFacts, TitleContext, TitleFacts};
 use super::store::{self, CopyKey, CopyRow, CopyWrite, LinkRow};
 use crate::core::journal::{Journal, JournalTx, NewEvent, event};
@@ -466,6 +467,7 @@ pub(crate) async fn apply_titles_with_rules(
         });
     }
     let keys = store::copy_keys(pool, &engine.id, None).await?;
+    let names = Names::of(pool, &engine.id).await?;
     let stamp = assess.stamp();
     let default_edition = assess.default_edition();
 
@@ -488,7 +490,11 @@ pub(crate) async fn apply_titles_with_rules(
             let title_changed = link
                 .as_ref()
                 .is_none_or(|l| l.facts_hash != ingest::title_facts_hash(&facts));
-            let mut files = match facts.files.take() {
+            let named = facts.files.take().map(|mut files| {
+                names.fill(facts.engine_title_id, &mut files);
+                files
+            });
+            let mut files = match named {
                 Some(files) => plan_files(
                     &existing,
                     files,
@@ -702,7 +708,7 @@ pub async fn apply_files(
     engine: &EngineRef,
     engine_title_id: i64,
     file_count: i32,
-    files: Vec<FileFacts>,
+    mut files: Vec<FileFacts>,
     assess: Arc<dyn Assess>,
 ) -> Result<ApplyReport, SyncError> {
     let mut report = ApplyReport::default();
@@ -715,6 +721,8 @@ pub async fn apply_files(
         return Ok(report);
     };
     let existing = store::copy_keys(pool, &engine.id, Some(engine_title_id)).await?;
+    let names = Names::of(pool, &engine.id).await?;
+    names.fill(engine_title_id, &mut files);
     let stamp = assess.stamp();
     let default_edition = assess.default_edition();
     let episodes: Vec<(i32, Vec<i32>, Option<String>)> = files

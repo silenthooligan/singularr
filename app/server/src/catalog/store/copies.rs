@@ -87,6 +87,7 @@ pub struct CopyRow {
     pub arr_custom_formats: Vec<String>,
     pub arr_score: Option<i32>,
     pub languages: Vec<String>,
+    pub recorded_languages: Vec<String>,
     pub indexer_flags: Option<Vec<String>>,
     pub media_info: Option<serde_json::Value>,
     pub parsed: serde_json::Value,
@@ -163,6 +164,7 @@ impl CopyRow {
             indexer_flags: self.indexer_flags.clone(),
             arr_score: self.arr_score,
             languages: self.languages.clone(),
+            recorded_languages: self.recorded_languages.clone(),
             media_info: self.media_info.clone(),
         }
     }
@@ -239,7 +241,7 @@ pub(super) const COPY_SELECT: &str =
         c.engine_title_id, c.engine_file_id, c.lane, c.season_number, c.episode_numbers,
         c.relative_path, c.scene_name, c.original_path, c.release_name, c.name_source,
         c.size_bytes, c.date_added, c.arr_quality, c.arr_group, c.arr_edition,
-        c.arr_custom_formats, c.arr_score, c.languages, c.indexer_flags, c.media_info, c.parsed, c.verdict,
+        c.arr_custom_formats, c.arr_score, c.languages, c.recorded_languages, c.indexer_flags, c.media_info, c.parsed, c.verdict,
         c.mq_quality, c.mq_group, c.mq_edition, c.mq_score, c.diff_quality, c.diff_group,
         c.diff_edition, c.diff_score, c.protections, c.assessed_with, c.edition_tag, c.first_seen_at, c.updated_at,
         c.held, c.arr_only_formats, c.mq_only_traits, c.arr_proper, c.arr_repack,
@@ -390,6 +392,7 @@ pub struct SimRow {
     pub library_id: String,
     pub lane: Option<String>,
     pub release_name: String,
+    pub relative_path: String,
     pub size_bytes: i64,
     pub held: serde_json::Value,
     pub indexer_flags: Option<Vec<String>>,
@@ -401,9 +404,9 @@ pub struct SimRow {
 
 pub async fn sim_rows(pool: &PgPool) -> Result<Vec<SimRow>, sqlx::Error> {
     sqlx::query_as::<_, SimRow>(
-        "SELECT c.id, c.title_id, t.title, c.library_id, c.lane, c.release_name, c.size_bytes,
-                c.held, c.indexer_flags, c.media_info, c.languages, t.original_language,
-                COALESCE(te.tags, title_tags_of(c.title_id)) AS tags
+        "SELECT c.id, c.title_id, t.title, c.library_id, c.lane, c.release_name, c.relative_path,
+                c.size_bytes, c.held, c.indexer_flags, c.media_info, c.languages,
+                t.original_language, COALESCE(te.tags, title_tags_of(c.title_id)) AS tags
          FROM copies c
          JOIN titles t ON t.id = c.title_id
          LEFT JOIN title_engines te

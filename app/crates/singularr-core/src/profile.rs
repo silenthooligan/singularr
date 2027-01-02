@@ -202,6 +202,10 @@ pub struct Pick {
     /// file's numbers here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<i32>,
+    /// It counts for a release alone, never for a file held now: what a manager's profile refuses
+    /// by language or by a release profile's words.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub releases_only: bool,
 }
 
 impl Pick {
@@ -211,6 +215,7 @@ impl Pick {
             stance,
             required: false,
             points: None,
+            releases_only: false,
         }
     }
 }

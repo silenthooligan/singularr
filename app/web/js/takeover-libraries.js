@@ -60,7 +60,8 @@
   /* The profiles here that do not have the service's points as they are there now. */
   const inexact = f => (f.fixed ? [] : f.outline.profiles.filter(p => p.suggested && !p.exact && !p.problem));
   /* Replacing by itself is proposed while at most one file in a hundred has other points. */
-  const replaces = (f, c) => c.replace ?? (!differ(f) || differ(f) * 100 <= f.scores.files);
+  const lower = f => f.scores?.lower || 0;
+  const replaces = (f, c) => c.replace ?? lower(f) * 100 <= (f.scores?.files || 0);
 
   /* A quality profile is the id of one of Singularr's, or + and the name of one of the service's that comes over as it is.
      That is what each starts as; one that is here already, or cannot come, is the one that stands for it. */
@@ -275,17 +276,18 @@
 
   /* Whether files have the points the service gives them. One that has fewer here is replaced by what the service leaves alone. */
   function scoring(f) {
-    const s = f.scores, n = differ(f), off = inexact(f), step = { id: 'scores', title: `Points as in ${f.name}` };
+    const s = f.scores, n = differ(f), less = lower(f), off = inexact(f), step = { id: 'scores', title: `Points as in ${f.name}` };
     const again = button('again', 'Read again'), take = button('exact', `Take ${f.name}'s points over exactly`, true);
     if (!f.home) return { ...step, state: 'later', short: 'So that only a better file replaces one you have' };
     if (!s) return { ...step, state: 'open', short: 'Not compared', body: () => html`<p>Singularr could not compare the points of your files.</p>`, foot: () => again };
     if (s.waiting) return { ...step, state: 'open', short: `${num(s.waiting)} of ${many(s.files, 'file')} are being scored again`, body: () => html`<p>The quality profiles changed. Singularr scores your files with them now.</p>`, foot: () => again };
     if (!n && !off.length) return { ...step, state: 'done', short: s.files ? `${s.files === 1 ? 'Your file scores' : `All ${num(s.files)} files score`} the same here` : 'No file to compare yet' };
+    if (!less && !off.length) return { ...step, state: 'done', short: `No file has fewer points here, ${num(n)} ${n === 1 ? 'has' : 'have'} more` };
     const why = r => [r.onlyThere.length ? `${words(r.onlyThere)} only in ${f.name}` : '', r.onlyHere.length ? `${words(r.onlyHere)} only in Singularr` : ''].filter(Boolean).join('. ') || 'The same rules with other points';
-    return { ...step, state: off.length ? 'now' : 'open', short: n ? `${num(n)} of ${many(s.files, 'file')} score differently here` : 'Your files score the same, other rules or limits differ',
-      body: () => html`<p>${n ? `A file with fewer points here than in ${f.name} may be replaced by a release ${f.name} would leave alone.` : `A rule or a limit that none of your files meets is not the same as in ${f.name}.`}
+    return { ...step, state: off.length ? 'now' : 'open', short: n ? `Of ${many(s.files, 'file')}, ${[less ? `${num(less)} ${less === 1 ? 'has' : 'have'} fewer points here` : '', n > less ? `${num(n - less)} ${less ? 'more' : n - less === 1 ? 'has more points here' : 'have more points here'}` : ''].filter(Boolean).join(' and ')}` : 'Your files score the same, other rules or limits differ',
+      body: () => html`<p>${less ? `A file with fewer points here than in ${f.name} may be replaced by a release ${f.name} would leave alone.` : n ? `No file has fewer points here than in ${f.name}.` : `A rule or a limit that none of your files meets is not the same as in ${f.name}.`}
           ${off.length ? '' : f.fixed ? "Singularr reads its quality profiles from a file, so the points cannot be changed here." : `The quality profiles are as in ${f.name}. What is left comes from rules that cannot come over, or from titles with a quality profile of Singularr's own.`}</p>
-        ${s.others.length ? html`<div class="tk-swaps tk-scores"><h4>${s.others.length === n ? many(n, 'difference') : s.others.length === 1 ? 'The largest difference' : `The ${num(s.others.length)} largest differences`}</h4>
+        ${s.others.length ? html`<div class="tk-swaps tk-scores"><h4>${s.others.length === n ? many(n, 'difference') : `The largest of ${many(n, 'difference')}`}${less && n > less ? ', those with fewer points first' : ''}</h4>
           <table><thead><tr><th scope="col">${f.k.kind === 'show' ? 'Episode' : 'Movie'}</th><th scope="col">In ${f.name}</th><th scope="col">In Singularr</th><th scope="col">Why</th></tr></thead>
           <tbody>${s.others.map(r => html`<tr><th scope="row">${r.title}${r.season == null ? '' : html`<small>${r.episodes.map(e => MQ.fmt.ep(r.season, e)).join(', ') || MQ.fmt.ep(r.season)}</small>`}</th>
             <td>${num(r.there)}</td><td>${num(r.here)}</td><td>${why(r)}</td></tr>`)}</tbody></table></div>` : ''}${n && !off.length ? leftover(f) : ''}`,
@@ -322,7 +324,7 @@
           <ul class="tk-checks">${tests.map(check)}
             ${o.queue ? html`<li data-check="queue">${icon('download', 'mq-icon--sm')}<span>${f.name} finishes its ${many(o.queue, 'download')} by itself. ${o.queue === 1 ? 'That title comes' : 'Those titles come'} over when you copy again.</span></li>` : ''}
             ${f.left ? html`<li data-check="left">${icon('info', 'mq-icon--sm')}<span>${many(f.left, f.k.one, n)} not copied yet. The switch tries again.</span><button type="button" class="mq-link" data-act="why">See why</button></li>` : ''}
-            ${differ(f) ? html`<li data-check="scores">${icon('info', 'mq-icon--sm')}<span>${many(differ(f), 'file')} ${differ(f) === 1 ? 'has' : 'have'} other points here than in ${f.name}, so Singularr may replace what ${f.name} keeps.</span>
+            ${lower(f) ? html`<li data-check="scores">${icon('info', 'mq-icon--sm')}<span>${many(lower(f), 'file')} ${lower(f) === 1 ? 'has' : 'have'} fewer points here than in ${f.name}, so Singularr may replace what ${f.name} keeps.</span>
               ${inexact(f).length ? html`<button type="button" class="mq-link" data-act="exact">Take ${f.name}'s points over</button>` : ''}</li>` : ''}</ul>
           ${permissions(list)}
           ${f.canReplace || list.some(x => x.action === 'replace-import') ? html`<label class="tk-option"><input type="checkbox" data-replace${raw(replaces(f, c) ? ' checked' : '')}> Replace a file with a better one by itself, as ${f.name} does. The old file is kept for 7 days.</label>` : ''}`),
@@ -362,7 +364,7 @@
         ...(target ? [] : [{ label: `Make the library ${c.name.trim()}`, work: async () => { target = await makeLibrary(f, c); } }]),
         ...(f.outline.exclusions ? [{ label: 'Copy the titles that are never added again', work: async () => {
           const r = must(await MQ.send('POST', '/acquire/title-exclusions/import', { manager: f.id }));
-          return `${many(r.added, 'title')} added${r.unmatched?.length ? `, ${num(r.unmatched.length)} without a match` : ''}`;
+          return `${r.added ? `${many(r.added, 'title')} added` : 'All of them are here already'}${r.unmatched?.length ? `, ${num(r.unmatched.length)} without a match` : ''}`;
         } }] : []),
         copyPart(f, c, () => target, `Copy the ${f.k.many} and what you follow`, own.id),
         { label: 'Start the trial', work: () => schedule(target, { mode: 'trial' }) },
@@ -419,7 +421,7 @@
       { label: `Turn ${f.name}'s own searching on as it was`, work: async () => { must(await MQ.send('POST', `/takeovers/${encodeURIComponent(f.id)}/resume`)); } },
     ], () => `${f.name} searches by itself again.`),
     async back(f) {
-      if (!await MQ.ask(`Give the ${f.k.many} back to ${f.name}?`, `Singularr stops searching for them and forgets what it copied. Files stay. A batch whose choices you changed since stays in Singularr.`, 'Give it back')) return;
+      if (!await MQ.ask(`Give the ${f.k.many} back to ${f.name}?`, `Singularr stops searching for them and forgets what it copied. Files stay. What you changed here since the copy stays in Singularr, with what was copied in the same step.`, 'Give it back')) return;
       const mine = [...f.receipts.get(f.home.id)].sort((a, b) => b.id - a.id), total = mine.reduce((n, r) => n + r.count, 0);
       await run(f, `Giving the ${f.k.many} back`, [
         { label: "Turn off Singularr's searching", work: () => schedule(f.home.id, { mode: 'off' }) },

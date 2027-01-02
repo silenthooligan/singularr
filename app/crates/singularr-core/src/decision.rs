@@ -762,7 +762,7 @@ pub fn score(policy: &Policy, lane: &Lane, r: &ParsedRelease, ctx: &EvalContext)
     verdict.score = verdict.trace.iter().map(|t| t.points).sum();
     let mut undecided = Vec::new();
     for t in &policy.traits {
-        let Some(&points) = lane.points.get(&t.id) else {
+        let Some(points) = lane.points_of(&t.id, ctx) else {
             continue;
         };
         if points >= 0 || verdict.trace.iter().any(|x| x.trait_id == t.id) {

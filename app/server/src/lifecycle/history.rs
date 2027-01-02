@@ -74,7 +74,7 @@ pub async fn keep(
 }
 
 /// Store records of a manager. A record kept before its title was in the catalog takes the title
-/// now. Returns how many were not kept yet.
+/// now, one kept before 0177 the file it was of and the name that file had. Returns how many were not kept yet.
 async fn store(
     conn: &mut sqlx::PgConnection,
     manager: &str,
@@ -86,20 +86,26 @@ async fn store(
     let new: Vec<bool> = sqlx::query_scalar(
         "INSERT INTO manager_history AS h (manager, record_id, at, kind, event, engine_title_id,
                 tmdb_id, title, year, season, episode, episode_title, release, quality,
-                release_group, size, indexer, reason, path)
+                release_group, size, indexer, reason, path, file_id, source_file)
          SELECT DISTINCT ON (r.id, r.at) $1, r.id, r.at, $2, r.event, r.engine_title_id, t.tmdb_id,
                 t.title, t.year, r.season, r.episode, r.episode_title, r.release, r.quality,
-                r.release_group, r.size, r.indexer, r.reason, r.path
+                r.release_group, r.size, r.indexer, r.reason, r.path, r.file_id, r.source_file
            FROM UNNEST($3::bigint[], $4::timestamptz[], $5::text[], $6::bigint[], $7::int[],
                        $8::int[], $9::text[], $10::text[], $11::text[], $12::text[], $13::bigint[],
-                       $14::text[], $15::text[], $16::text[])
+                       $14::text[], $15::text[], $16::text[], $17::bigint[], $18::text[])
                 AS r (id, at, event, engine_title_id, season, episode, episode_title, release,
-                      quality, release_group, size, indexer, reason, path)
+                      quality, release_group, size, indexer, reason, path, file_id, source_file)
            LEFT JOIN title_engines e ON e.engine = $1 AND e.engine_title_id = r.engine_title_id
            LEFT JOIN titles t ON t.id = e.title_id
              ON CONFLICT (manager, record_id, at) DO UPDATE
-            SET tmdb_id = EXCLUDED.tmdb_id, title = EXCLUDED.title, year = EXCLUDED.year
+            SET tmdb_id = CASE WHEN h.title IS NULL THEN EXCLUDED.tmdb_id ELSE h.tmdb_id END,
+                title = coalesce(h.title, EXCLUDED.title),
+                year = CASE WHEN h.title IS NULL THEN EXCLUDED.year ELSE h.year END,
+                file_id = coalesce(h.file_id, EXCLUDED.file_id),
+                source_file = coalesce(h.source_file, EXCLUDED.source_file)
           WHERE h.title IS NULL AND EXCLUDED.title IS NOT NULL
+             OR h.file_id IS NULL AND EXCLUDED.file_id IS NOT NULL
+             OR h.source_file IS NULL AND EXCLUDED.source_file IS NOT NULL
          RETURNING (h.xmax = 0)",
     )
     .bind(manager)
@@ -123,6 +129,8 @@ async fn store(
     .bind(of(|e| e.indexer.clone()))
     .bind(of(|e| e.reason.clone()))
     .bind(of(|e| e.imported_path.clone()))
+    .bind(entries.iter().map(|e| e.file_id).collect::<Vec<_>>())
+    .bind(of(|e| e.source_file.clone()))
     .fetch_all(conn)
     .await?;
     Ok(new.into_iter().filter(|n| *n).count() as u64)

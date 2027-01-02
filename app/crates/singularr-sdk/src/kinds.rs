@@ -175,6 +175,10 @@ pub struct HistoryEntry {
     pub reason: Option<String>,
     /// Where an import put the file.
     pub imported_path: Option<String>,
+    /// The manager's id of the file an import brought.
+    pub file_id: Option<i64>,
+    /// The name an imported file had in its download, without its folders.
+    pub source_file: Option<String>,
 }
 
 /// One entry of a manager's wanted list: a monitored movie or episode it is missing, or

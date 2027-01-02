@@ -151,6 +151,157 @@ async fn the_history_names_the_release_of_a_file() {
     t.drop_db().await;
 }
 
+/// A file is read by the name it had in its download, which only the history knows. History kept
+/// before that name was is read once more for it, and the manager's own file takes the name too.
+#[tokio::test]
+async fn a_file_is_named_as_it_came_in_its_download() {
+    let Some(t) = TestDb::new("history_sources").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    // Radarr names no release of its files.
+    let mut movies: Value = serde_json::from_str(&fixture("radarr_movie.json")).unwrap();
+    let mut files: Value = serde_json::from_str(&fixture("radarr_moviefile.json")).unwrap();
+    let lists = [&mut movies, &mut files];
+    for row in lists.into_iter().flat_map(|l| l.as_array_mut().unwrap()) {
+        let file = match row.get("movieFile").is_some() {
+            true => &mut row["movieFile"],
+            false => row,
+        };
+        file["sceneName"] = Value::Null;
+        file["originalFilePath"] = Value::Null;
+    }
+    record_radarr(&recorded, RADARR, &movies.to_string(), &files.to_string());
+    let with = [
+        ("RADARR_API_KEY", "test-key"),
+        ("SINGULARR_SYNC_JITTER_SECS", "0"),
+    ];
+    let st = state_on(&t.pool, Journal::new(), &with, recorded.clone());
+    let (jobs, sync) = start_sync_jobs(&st).await;
+    run(&t.pool, "radarr:titles").await;
+    let (file, movie): (i64, i64) = sqlx::query_as(
+        "SELECT c.engine_file_id, c.engine_title_id FROM copies c JOIN titles t ON t.id=c.title_id
+          WHERE c.engine='radarr' AND t.tmdb_id IS NOT NULL ORDER BY c.id LIMIT 1",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let came = "A.Film.2011.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP.mkv";
+    let record = |n: i64, id: i64, name: &str| {
+        let at = DateTime::from_timestamp(1_790_000_000 + n * 60, 0).unwrap();
+        json!({"id": n, "movieId": movie, "sourceTitle": "A.Film.2011.Pack.1080p.WEB-DL-GRP",
+            "quality": {"quality": {"name": "WEBDL-1080p"}}, "date": at.to_rfc3339(),
+            "eventType": "downloadFolderImported",
+            "data": {"fileId": id.to_string(), "droppedPath": format!("/downloads/A Pack/{name}"),
+                "importedPath": "/movies/A Film/As it was called then.mkv"}})
+    };
+    let records = [
+        record(9, file + 9_000, "A.Film.2011.2160p.NF.WEB-DL-GRP.mkv"),
+        record(8, file, came),
+    ];
+    for (page, size) in [(1, 500), (1, 100)] {
+        answer(&recorded, page, size, &records);
+    }
+    // As if each title's files had been read.
+    sqlx::query("UPDATE title_engines SET files_synced_at=now()")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let named = async || {
+        let sql = "SELECT release_name FROM file_releases WHERE release_name IS NOT NULL";
+        let names: Vec<String> = sqlx::query_scalar(sql).fetch_all(&t.pool).await.unwrap();
+        names
+    };
+    run(&t.pool, "radarr:history").await;
+    assert_eq!(named().await, [came]);
+    let sql = "SELECT engine_title_id FROM title_engines WHERE files_synced_at IS NULL";
+    let again: Vec<i64> = sqlx::query_scalar(sql).fetch_all(&t.pool).await.unwrap();
+    assert_eq!(
+        again,
+        [movie],
+        "its files alone are read again for the name"
+    );
+
+    // Kept by the version before, and then the migration.
+    for sql in [
+        "UPDATE manager_history SET file_id=NULL, source_file=NULL",
+        "DELETE FROM file_releases",
+        "DELETE FROM markers WHERE name='history.kept'",
+    ] {
+        sqlx::query(sql).execute(&t.pool).await.unwrap();
+    }
+    let rows = kept(&t.pool).await;
+    run(&t.pool, "radarr:history").await;
+    assert_eq!(
+        (kept(&t.pool).await, named().await),
+        (rows, vec![came.into()])
+    );
+
+    run(&t.pool, "radarr:titles").await;
+    let of_file: (Option<String>, String) =
+        sqlx::query_as("SELECT scene_name, release_name FROM copies WHERE engine_file_id=$1")
+            .bind(file)
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(of_file, (Some(came.into()), came.into()));
+    jobs.stop().await;
+    sync.stop();
+    t.drop_db().await;
+}
+
+/// The languages a manager recorded stay with the file: while the manager holds it, when it lets the
+/// file go, and under the file's next name.
+#[tokio::test]
+async fn a_managers_languages_stay_with_the_file() {
+    let Some(t) = TestDb::new("history_languages").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_radarr(
+        &recorded,
+        RADARR,
+        &fixture("radarr_movie.json"),
+        &fixture("radarr_moviefile.json"),
+    );
+    let with = [
+        ("RADARR_API_KEY", "test-key"),
+        ("SINGULARR_SYNC_JITTER_SECS", "0"),
+    ];
+    let st = state_on(&t.pool, Journal::new(), &with, recorded.clone());
+    let (jobs, sync) = start_sync_jobs(&st).await;
+    run(&t.pool, "radarr:titles").await;
+    jobs.stop().await;
+    sync.stop();
+    let (id, title, file): (i64, i64, String) = sqlx::query_as(
+        "UPDATE copies SET languages='{French,English}', arr_score=0
+          WHERE id=(SELECT min(id) FROM copies WHERE engine='radarr')
+          RETURNING id, title_id, regexp_replace(relative_path,'^.*/','')",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let mut conn = t.pool.acquire().await.unwrap();
+    let of = async |conn: &mut sqlx::PgConnection, file: &str| {
+        let known = singularr::catalog::file_releases::of_titles(conn, &[title]).await;
+        known.unwrap()[&title][file].languages.clone()
+    };
+    let both = ["French", "English"];
+    assert_eq!(of(&mut conn, &file).await, both);
+    sqlx::query("DELETE FROM copies WHERE id=$1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(of(&mut conn, &file).await, both, "the manager let it go");
+    singularr::catalog::file_releases::renamed(&mut conn, title, &file, "Next.mkv")
+        .await
+        .unwrap();
+    assert_eq!(of(&mut conn, "Next.mkv").await, both);
+    drop(conn);
+    t.drop_db().await;
+}
+
 /// With the manager gone the page lists the same records: the titles, the upgrade as one row, the
 /// times and the sizes. A title that left the catalog keeps its name and its link.
 #[tokio::test]

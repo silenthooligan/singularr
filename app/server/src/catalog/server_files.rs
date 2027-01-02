@@ -312,6 +312,7 @@ pub fn file_facts(f: &ServerFile, released: Released) -> FileFacts {
         arr_custom_formats: Vec::new(),
         arr_score: None,
         languages: languages(&f.audio_languages),
+        recorded_languages: released.languages,
         media_info: media_info(f),
     }
 }

@@ -48,7 +48,7 @@ class Installation:
         self.brought = {"radarr": {}, "sonarr": {}}
         # Singularr's own profiles stand for theirs with other points, until theirs are written over them.
         self.exact = {"radarr": set(), "sonarr": set()}
-        self.scores = {"radarr": dict(files=1140, same=1140, waiting=0, others=[]), "sonarr": dict(files=230, same=230, waiting=0, others=[])}
+        self.scores = {"radarr": dict(files=1140, same=1140, lower=0, waiting=0, others=[]), "sonarr": dict(files=230, same=230, lower=0, waiting=0, others=[])}
         self.queue = {"radarr": 2, "sonarr": 0}
         self.fail = {}
         self.reading = None
@@ -166,7 +166,7 @@ class Installation:
                     if body.get("exact"):
                         self.exact[ident].update(body["profiles"])
                         files = self.scores[ident]["files"]
-                        self.scores[ident] = dict(files=files, same=files - 2, waiting=files, others=OTHERS[1:2])
+                        self.scores[ident] = dict(files=files, same=files - 2, lower=1, waiting=files, others=OTHERS[1:2])
                         ours = {"HD-1080p": "movies-hd", "Ultra-HD": "movies-uhd"}
                         return reply(200, dict(version=3, profiles=[dict(name=n, id=ours[n], label=n, changed=True, rules=54) for n in body["profiles"]]))
                     ids = {"HD-1080p": f"from-{ident}-p1", "Ultra-HD": f"from-{ident}-p2"}
@@ -457,12 +457,12 @@ def scores_as_there(browser, base, width, theme):
     page.locator('.tk-into [data-set="profile"]').select_option("movies-hd")
     page.get_by_label("Singularr profile for HD-1080p").select_option("")
     page.get_by_label("Singularr profile for Ultra-HD").select_option("movies-uhd")
-    world.scores["radarr"] = dict(files=1140, same=595, waiting=0, others=OTHERS)
+    world.scores["radarr"] = dict(files=1140, same=595, lower=500, waiting=0, others=OTHERS)
     page.get_by_role("button", name="Copy and start the trial").click()
     ends(page, "Copied. Radarr was not changed, and the trial is running.")
     state(page, "scores", "now")
     scores = step(page, "scores")
-    expect(scores).to_contain_text("545 of 1,140 files score differently here")
+    expect(scores).to_contain_text("Of 1,140 files, 500 have fewer points here and 45 more")
     rows = scores.locator(".tk-scores tbody tr")
     expect(rows).to_have_count(2)
     expect(rows.nth(0)).to_contain_text("The same rules with other points")
@@ -470,7 +470,7 @@ def scores_as_there(browser, base, width, theme):
         expect(rows.nth(0)).to_contain_text(text)
     expect(rows.nth(1)).to_contain_text("Opus and AMZN only in Radarr. 5.1 only in Singularr")
     switch = step(page, "switch")
-    expect(switch.locator('[data-check="scores"]')).to_contain_text("545 files have other points here than in Radarr")
+    expect(switch.locator('[data-check="scores"]')).to_contain_text("500 files have fewer points here than in Radarr")
     expect(switch.locator("[data-replace]")).not_to_be_checked()
     expect(switch.get_by_role("button", name="Switch to Singularr")).to_be_enabled()
     no_sideways(page)
@@ -481,7 +481,7 @@ def scores_as_there(browser, base, width, theme):
     assert [b for _, p, b in world.sent if p == "takeovers/radarr/profiles"] == [dict(profiles=["HD-1080p", "Ultra-HD"], exact=True)]
     # What is left cannot be taken over: the guide says why, and has no button for it.
     state(page, "scores", "open")
-    expect(scores).to_contain_text("2 of 1,140 files score differently here")
+    expect(scores).to_contain_text("Of 1,140 files, 1 has fewer points here and 1 more")
     expect(scores).to_contain_text("rules that cannot come over")
     expect(scores.locator(".tk-left summary")).to_contain_text("2 things in them cannot come over")
     expect(scores.get_by_role("button", name="Take Radarr's points over exactly")).to_have_count(0)

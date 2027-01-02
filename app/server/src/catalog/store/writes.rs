@@ -422,10 +422,10 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
                              diff_score, protections, assessed_with, facts_hash, held,
                              arr_only_formats, mq_only_traits, arr_proper, arr_repack,
                              edition_key, edition_label, edition_marked, edition_rank, indexer_flags,
-                             edition_tag)
+                             edition_tag, recorded_languages)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
                  $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35,
-                 $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46)
+                 $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47)
          ON CONFLICT (engine, engine_file_id) DO UPDATE SET
              title_id = EXCLUDED.title_id, engine_title_id = EXCLUDED.engine_title_id,
              lane = EXCLUDED.lane, season_number = EXCLUDED.season_number,
@@ -436,6 +436,7 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
              arr_quality = EXCLUDED.arr_quality, arr_group = EXCLUDED.arr_group,
              arr_edition = EXCLUDED.arr_edition, arr_custom_formats = EXCLUDED.arr_custom_formats,
              indexer_flags = EXCLUDED.indexer_flags, arr_score = EXCLUDED.arr_score, languages = EXCLUDED.languages,
+             recorded_languages = EXCLUDED.recorded_languages,
              media_info = EXCLUDED.media_info, parsed = EXCLUDED.parsed, verdict = EXCLUDED.verdict,
              mq_quality = EXCLUDED.mq_quality, mq_group = EXCLUDED.mq_group,
              mq_edition = EXCLUDED.mq_edition, mq_score = EXCLUDED.mq_score,
@@ -498,6 +499,7 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
     .bind(a.edition_rank)
     .bind(&f.indexer_flags)
     .bind(w.edition_tag)
+    .bind(&f.recorded_languages)
     .fetch_one(conn)
     .await
 }

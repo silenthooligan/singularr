@@ -373,7 +373,7 @@ mod tests {
             size: 6_000_000_000,
             edition: "Theatrical".to_string(),
             parsed,
-            ctx: held_context(6_000_000_000, &[], Some("English"), &[], None, None),
+            ctx: held_context(name, 6_000_000_000, &[], Some("English"), &[], None, None),
             manager: ManagerScore {
                 quality: Some("WEBDL-1080p".to_string()),
                 score: Some(600),

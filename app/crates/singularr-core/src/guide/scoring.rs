@@ -114,9 +114,12 @@ impl GuideTest {
     fn passes(&self, app: App, r: &ParsedRelease, ctx: &EvalContext) -> Option<bool> {
         let is_match = |p: &str, text: &str| self.regex(p).ok()?.is_match(text).ok();
         let matched = match &self.test {
+            // A held file matches by its release name or the name it has now.
             Test::ReleaseTitle(p) => {
                 let raw = r.raw.trim();
-                if app == App::Radarr
+                if let Some(file) = &ctx.file_name {
+                    is_match(p, raw)? || is_match(p, file)?
+                } else if app == App::Radarr
                     && let Some(note) = r.notes.iter().find(|n| n.field == "title")
                     && let Some((before, after)) = raw.split_at_checked(note.at)
                     && let Some(rest) = after.strip_prefix(&note.token)
@@ -179,20 +182,20 @@ impl GuideTest {
                 } else {
                     ctx.original_language.as_slice()
                 };
-                let found = match *value {
-                    -1 => true,
-                    -2 => {
-                        langs.is_empty()
-                            || langs.iter().any(|l| l == "Multi")
-                            || ctx
-                                .original_language
-                                .as_ref()
-                                .is_some_and(|o| langs.iter().any(|l| l.eq_ignore_ascii_case(o)))
-                    }
-                    _ => tables::language(app, *value)
-                        .is_some_and(|name| langs.iter().any(|l| l.eq_ignore_ascii_case(name))),
+                let original = ctx.original_language.as_deref();
+                let wanted = match *value {
+                    -2 => original,
+                    n => tables::language(app, n),
                 };
-                found != *except
+                let is = |l: &String| wanted.is_some_and(|w| l.eq_ignore_ascii_case(w));
+                if *except {
+                    // Any language besides this one. "Multi" names none.
+                    langs.iter().any(|l| l != "Multi" && !is(l))
+                } else {
+                    *value == -1
+                        || langs.iter().any(is)
+                        || *value == -2 && (langs.is_empty() || langs.iter().any(|l| l == "Multi"))
+                }
             }
             Test::Size { min, max } => ctx.size_bytes.is_some_and(|v| {
                 let gb = v as f64 / 1_073_741_824.0;

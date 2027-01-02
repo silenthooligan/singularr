@@ -292,7 +292,25 @@ pub struct FileFacts {
     pub arr_custom_formats: Vec<String>,
     pub arr_score: Option<i32>,
     pub languages: Vec<String>,
+    /// The languages the manager that imported the file recorded of it, where `languages` are
+    /// those of its tracks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recorded_languages: Vec<String>,
     pub media_info: Option<serde_json::Value>,
+}
+
+impl FileFacts {
+    /// The languages the file is scored by. What a manager recorded counts beside the tracks: a
+    /// file it holds to be in the title's original language does not fall when it is read here.
+    pub fn scored_languages(&self) -> Vec<String> {
+        let mut all = self.languages.clone();
+        for name in &self.recorded_languages {
+            if !all.contains(name) {
+                all.push(name.clone());
+            }
+        }
+        all
+    }
 }
 
 /// The outside lists Seerr serves on Discover, from TMDB.

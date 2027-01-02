@@ -55,7 +55,7 @@ The guide reads where things stand each time it is opened, so you can stop and g
 | Cleanuparr | Removing stalled, failed and finished downloads, with the time and ratio to share. Singularr clears only the downloads it added itself, so there is no trial |
 | Tautulli | The play history. Singularr records new plays by itself |
 
-With Radarr and Sonarr, the guide also compares points. It shows how many of your files score the same in Singularr, and the largest differences with both numbers. A file that scores lower here can be replaced by a release Radarr would have left alone, so the guide leaves replacing files by itself off while more than one file in a hundred differs. **Take Radarr's points over exactly** writes Radarr's points over the quality profile your library uses. The profile keeps its name and everything you blocked yourself.
+With Radarr and Sonarr, the guide also compares points. It shows how many of your files score the same in Singularr, and the largest differences with both numbers. A file that scores lower here can be replaced by a release Radarr would have left alone, so the guide leaves replacing files by itself off while more than one file in a hundred differs. **Take Radarr's points over exactly** writes Radarr's points over the quality profile your library uses. The profile keeps its name and everything you blocked yourself. [How a file you already have is scored](profiles.md#the-score-of-a-file-you-already-have)
 
 What the switch turns off, and the way back turns on again:
 

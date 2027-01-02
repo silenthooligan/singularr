@@ -9,10 +9,11 @@
 //! edition gives it to the file; one that came from outside and names none ends the search. An
 //! older file of another release says nothing of this one.
 //!
-//! The history also names the release of a file the manager keeps no scene name for
-//! ([`keep_names`]). Sonarr gives that name for about a third of its files, and a file's own name
-//! leaves out the streaming service and more, so such a file scored lower than in the manager, and
-//! its own release would have been taken as an upgrade of it.
+//! The history also names a file the manager gives no release name of ([`keep_names`]). Sonarr
+//! scores such a file by the name it had in its download, which only its history gives out, and it
+//! has no release name for more than half of its files. The name a file has now leaves out the
+//! streaming service and more: the file scored lower than in the manager, and its own release would
+//! have been taken as an upgrade of it.
 
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -170,27 +171,40 @@ pub async fn keep(
     Ok(count)
 }
 
-/// A file without a release name on its manager's record, and the release its history names.
+/// A file without a release name on its manager's record, and what its history calls it: its name in
+/// the download, and the release.
 #[derive(sqlx::FromRow)]
 struct Named {
     title_id: i64,
     file: String,
+    source_file: Option<String>,
     release: String,
+    kept: Option<String>,
 }
 
-/// Whether a release's name is worth reading a file by: one from outside that says what it is.
-fn says_more(release: &str) -> bool {
-    !from_a_library(release) && singularr_core::release::parse(release).quality().is_some()
+impl Named {
+    /// The name to read the file by: the one it had in its download, as the manager itself does,
+    /// else its release's. One that says no quality is no help, nor is a release that was made of a
+    /// library's own file.
+    fn name(&self) -> Option<&str> {
+        let says = |n: &&str| singularr_core::release::parse(n).quality().is_some();
+        let release = Some(self.release.as_str()).filter(|n| !from_a_library(n));
+        self.source_file
+            .as_deref()
+            .filter(says)
+            .or(release.filter(says))
+    }
 }
 
-/// Keep the release each file was imported from, where the manager's own record of the file names
-/// none: the newest import that made this file, by its name, else by its size. Returns how many
-/// files got one now.
+/// Keep the name each file came with, where the manager's own record of the file has none: from the
+/// newest import that made this file, by the manager's number of the file, else by its name, else
+/// by its size. Returns how many files got one now. The next titles pass reads the files of those
+/// titles again and scores them by it.
 pub async fn keep_names(pool: &PgPool, manager: &str) -> Result<usize, sqlx::Error> {
     let found: Vec<Named> = sqlx::query_as(
         "WITH lacking AS (
             SELECT DISTINCT ON (c.title_id, x.file) c.title_id, t.kind, t.tmdb_id, x.file,
-                   c.season_number AS season, c.size_bytes AS size
+                   c.season_number AS season, c.size_bytes AS size, c.engine_file_id AS id
               FROM copies c JOIN titles t ON t.id = c.title_id
              CROSS JOIN LATERAL (SELECT regexp_replace(c.relative_path, '^.*[/\\\\]', '')) x (file)
              WHERE c.engine = $1 AND t.tmdb_id IS NOT NULL AND x.file <> ''
@@ -198,39 +212,40 @@ pub async fn keep_names(pool: &PgPool, manager: &str) -> Result<usize, sqlx::Err
                AND coalesce(btrim(c.original_path), '') = ''
              ORDER BY c.title_id, x.file, c.id),
          imports AS (
-            SELECT h.kind, h.tmdb_id, h.season, h.release, h.size, h.at, h.record_id,
+            SELECT h.kind, h.tmdb_id, h.season, h.release, h.size, h.at, h.record_id, h.file_id,
+                   h.source_file,
                    regexp_replace(coalesce(h.path, ''), '^.*[/\\\\]', '') AS file
               FROM manager_history h
              WHERE h.manager = $1 AND h.tmdb_id IS NOT NULL AND h.release <> ''
                AND h.event IN ('downloadFolderImported', 'movieFolderImported')),
          named AS (
-            SELECT DISTINCT ON (l.title_id, l.file) l.title_id, l.file, i.release
+            SELECT DISTINCT ON (l.title_id, l.file) l.title_id, l.file, i.release, i.source_file
               FROM lacking l
               JOIN imports i ON i.kind = l.kind AND i.tmdb_id = l.tmdb_id
-                   AND (i.file = l.file
+                   AND (i.file_id = l.id OR i.file = l.file
                         OR (l.size > 0 AND i.size = l.size
                             AND i.season IS NOT DISTINCT FROM l.season))
-             ORDER BY l.title_id, l.file, (i.file = l.file) DESC, i.at DESC, i.record_id DESC)
-         SELECT n.title_id, n.file, n.release FROM named n
-           LEFT JOIN file_releases r ON r.title_id = n.title_id AND r.file = n.file
-          WHERE r.release_name IS DISTINCT FROM n.release",
+             ORDER BY l.title_id, l.file, (i.file_id IS NOT DISTINCT FROM l.id) DESC,
+                      (i.file = l.file) DESC, i.at DESC, i.record_id DESC)
+         SELECT n.title_id, n.file, n.source_file, n.release, r.release_name AS kept FROM named n
+           LEFT JOIN file_releases r ON r.title_id = n.title_id AND r.file = n.file",
     )
     .bind(manager)
     .fetch_all(pool)
     .await?;
-    let found: Vec<Named> = found
-        .into_iter()
-        .filter(|n| says_more(&n.release))
-        .collect();
-    if found.is_empty() {
-        return Ok(0);
-    }
     let (mut titles, mut files, mut releases) = (Vec::new(), Vec::new(), Vec::new());
     for n in found {
+        let Some(name) = n.name().filter(|name| n.kept.as_deref() != Some(name)) else {
+            continue;
+        };
         titles.push(n.title_id);
+        releases.push(name.to_string());
         files.push(n.file);
-        releases.push(n.release);
     }
+    if titles.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO file_releases (title_id, file, release_name)
          SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::text[])
@@ -239,8 +254,17 @@ pub async fn keep_names(pool: &PgPool, manager: &str) -> Result<usize, sqlx::Err
     .bind(&titles)
     .bind(&files)
     .bind(&releases)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    // A show's files are read when they change, and a name found here changes none of them.
+    sqlx::query(
+        "UPDATE title_engines SET files_synced_at = NULL WHERE engine = $1 AND title_id = ANY($2)",
+    )
+    .bind(manager)
+    .bind(&titles)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(titles.len())
 }
 
@@ -249,14 +273,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_release_from_outside_that_names_a_quality_says_more() {
-        assert!(says_more(
-            "Shrinking (2023) - S02E03 - A Title (1080p ATVP WEB-DL x265 GRP)"
-        ));
-        assert!(!says_more("8d1f5c0e2b"));
-        assert!(!says_more(
-            "A Film (2011) {tmdb-48988} [BluRay-1080p][HEVC]-[OWN]"
-        ));
+    fn a_file_is_read_by_the_name_it_came_with() {
+        let name = |source: Option<&str>, release: &str| {
+            let n = Named {
+                title_id: 1,
+                file: "now.mkv".into(),
+                source_file: source.map(str::to_string),
+                release: release.into(),
+                kept: None,
+            };
+            n.name().map(str::to_string)
+        };
+        let release = "Shrinking (2023) - S02E03 - A Title (1080p ATVP WEB-DL x265 GRP)";
+        let source = "A Show - S02E03 - A Title [1080p AMZN WEB-DL H265 GRP].mkv";
+        let own = "A Film (2011) {tmdb-48988} [BluRay-1080p][HEVC]-[OWN]";
+        assert_eq!(name(Some(source), release).as_deref(), Some(source));
+        assert_eq!(
+            name(Some("8d1f5c0e2b.mkv"), release).as_deref(),
+            Some(release)
+        );
+        assert_eq!(name(None, release).as_deref(), Some(release));
+        // The name in a download stands also where the library gave it; a release made of it not.
+        assert_eq!(name(Some(own), release).as_deref(), Some(own));
+        assert_eq!(name(None, own), None);
+        assert_eq!(name(Some("8d1f5c0e2b.mkv"), "8d1f5c0e2b"), None);
     }
 
     fn import(release: &str, group: &str, size: i64) -> Import {

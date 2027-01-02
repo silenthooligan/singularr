@@ -3,6 +3,8 @@
 use super::{
     App,
     import::{stands_exactly, take_over},
+    item::Test,
+    scoring::GuideMatch,
     service,
 };
 use crate::{
@@ -99,6 +101,9 @@ fn a_managers_profile_comes_over_with_its_points_and_says_what_does_not() {
     let made = &model.profiles[0];
     assert_eq!(made.id, "from-radarr-p7");
     assert_eq!(made.manager_profiles, ["radarr:Everyday"]);
+    // Each rule stands for its format there, by the name it has there.
+    let like = policy.traits_for_arr_format("radarr", "Good Group");
+    assert!(matches!(&like[..], [t] if t.id.starts_with("rule.from-radarr-f1-")));
     assert_eq!(
         made.scores.ladder.as_deref().unwrap(),
         [
@@ -375,6 +380,114 @@ fn release_profiles_for_every_title_become_rules_and_others_are_named() {
         ("A.Movie.2024.1080p.WEB-DL.H.264-ELSE", Action::Hold),
     ] {
         assert_eq!(action(&policy, name, "English"), want, "{name}");
+    }
+}
+
+/// A file held now, by the release it was and the name it has.
+fn held_as(file: &str) -> EvalContext {
+    EvalContext {
+        original_language: Some("English".into()),
+        file_name: Some(file.into()),
+        ..Default::default()
+    }
+}
+
+/// What a manager's profile refuses is a release: a file it holds keeps its score.
+#[test]
+fn a_refusal_counts_for_a_release_and_never_for_a_held_file() {
+    let releases = [
+        json!({"id": 1, "name": "Words", "enabled": true, "required": [], "ignored": ["BAD.WORD"],
+        "indexerId": 0, "tags": []}),
+    ];
+    let score = |p: Value, name: &str, ctx: &EvalContext| {
+        let held = service::read(App::Radarr, &formats(), &[p], &releases);
+        let policy = take(&mut Model::default(), &held, "Everyday");
+        let lane = policy.lane_for_arr("radarr", "Everyday").unwrap();
+        crate::policy::evaluate(&policy, lane, &parse(name), ctx).score
+    };
+    let release = EvalContext {
+        original_language: Some("English".into()),
+        ..Default::default()
+    };
+    let held = held_as("A Movie (2024) [WEBDL-1080p][h264]-GOOD.mkv");
+    let mut french = profile_json();
+    french["language"] = json!({"id": 2, "name": "French"});
+    for (profile, name) in [
+        (
+            profile_json(),
+            "A.Movie.2024.BAD.WORD.1080p.WEB-DL.H.264-GOOD",
+        ),
+        (
+            profile_json(),
+            "A.Movie.2024.iTALiAN.1080p.WEB-DL.H.264-GOOD",
+        ),
+        (french, "A.Movie.2024.1080p.WEB-DL.H.264-GOOD"),
+    ] {
+        assert!(score(profile.clone(), name, &release) < -5_000, "{name}");
+        assert_eq!(score(profile, name, &held), 400, "{name}");
+    }
+}
+
+/// Radarr and Sonarr read a held file's release name and the name it has now: a word in either is
+/// there, one is missing only from both. Radarr takes the title out of a release's name alone.
+#[test]
+fn a_word_of_a_held_file_is_in_its_release_name_or_its_own() {
+    let matches = |app: App, negate: bool, word: &str, name: &str, ctx: &EvalContext| {
+        let rule: GuideMatch = serde_json::from_value(json!({"app": app, "groups": [{
+            "required": false,
+            "tests": [{"test": Test::ReleaseTitle(word.into()), "negate": negate}]}]}))
+        .unwrap();
+        rule.matches(&parse(name), ctx)
+    };
+    let release = EvalContext::default();
+    let held = held_as("Extended Night (2024) [WEBDL-1080p][EAC3 5.1][h264]-GRP.mkv");
+    let name = "Extended.Night.2024.1080p.AMZN.WEB-DL.H.264-GRP";
+    for app in [App::Radarr, App::Sonarr] {
+        for (word, as_release, as_held) in [
+            ("AMZN", true, true),
+            (r"EAC3\W5\.1", false, true),
+            ("x265", false, false),
+        ] {
+            assert_eq!(matches(app, false, word, name, &release), as_release);
+            assert_eq!(matches(app, false, word, name, &held), as_held, "{word}");
+            assert_eq!(matches(app, true, word, name, &held), !as_held, "{word}");
+        }
+    }
+    assert!(!matches(App::Radarr, false, "extended", name, &release));
+    assert!(matches(App::Radarr, false, "extended", name, &held));
+}
+
+/// "Except English" is any language besides English, as the managers read it.
+#[test]
+fn except_a_language_holds_for_any_other_one() {
+    let matches = |except: bool, negate: bool, value: i64, languages: &[&str]| {
+        let rule: GuideMatch = serde_json::from_value(json!({"app": App::Radarr, "groups": [{
+            "required": false,
+            "tests": [{"test": Test::Language { value, except }, "negate": negate}]}]}))
+        .unwrap();
+        let ctx = EvalContext {
+            original_language: Some("Italian".into()),
+            languages: languages.iter().map(|l| l.to_string()).collect(),
+            ..Default::default()
+        };
+        rule.matches(&parse("A.Movie.2024.1080p.WEB-DL.H.264-GRP"), &ctx)
+    };
+    const ENGLISH: i64 = 1;
+    const ORIGINAL: i64 = -2;
+    for (value, languages, plain, except) in [
+        (ENGLISH, &["English"][..], true, false),
+        (ENGLISH, &["English", "Italian"], true, true),
+        (ENGLISH, &["Italian"], false, true),
+        (ORIGINAL, &["Italian"], true, false),
+        (ORIGINAL, &["English", "Italian"], true, true),
+        (ORIGINAL, &["English"], false, true),
+        // Nothing stated: the title's own language.
+        (ORIGINAL, &[], true, false),
+    ] {
+        assert_eq!(matches(false, false, value, languages), plain);
+        assert_eq!(matches(true, false, value, languages), except);
+        assert_eq!(matches(false, true, value, languages), !plain);
+        assert_eq!(matches(true, true, value, languages), !except);
     }
 }
 

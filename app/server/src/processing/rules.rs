@@ -356,6 +356,7 @@ impl RuleFile {
     pub fn of(row: RuleFileRow) -> RuleFile {
         let held: ParsedRelease = serde_json::from_value(row.held.clone()).unwrap_or_default();
         let ctx = held_context(
+            &row.relative_path,
             row.size_bytes,
             &row.tags,
             row.original_language.as_deref(),

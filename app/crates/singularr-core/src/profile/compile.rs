@@ -323,6 +323,11 @@ fn lane_of(p: &Profile, lists: &[&str], unlisted: bool) -> (Lane, Vec<Trait>) {
         cutoff_score: p.scores.cutoff.unwrap_or(top + ideal),
         cutoff_quality,
         arr_profiles: p.manager_profiles.clone(),
+        releases_only: small
+            .iter()
+            .filter(|s| s.pick.releases_only)
+            .map(|s| s.id.clone())
+            .collect(),
     };
     (lane, traits)
 }

@@ -321,9 +321,11 @@ mod loaded {
         ))
     }
 
-    /// What is known about a held copy beyond its name: its size, its title's tags and
-    /// original language, the languages the arr recorded, and the probe of the file.
+    /// What is known about a held copy beyond its release name: the name it has now (the last
+    /// segment of `path`), its size, its title's tags and original language, the languages the arr
+    /// recorded, and the probe of the file.
     pub fn held_context(
+        path: &str,
         size_bytes: i64,
         title_tags: &[String],
         original_language: Option<&str>,
@@ -338,6 +340,7 @@ mod loaded {
             languages: languages.to_vec(),
             indexer_flags: indexer_flags.map(<[String]>::to_vec),
             media: media_info.and_then(media_from_arr),
+            file_name: path.rsplit(['/', '\\']).next().map(str::to_string),
         }
     }
 

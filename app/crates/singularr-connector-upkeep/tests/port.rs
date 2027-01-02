@@ -478,10 +478,10 @@ async fn bazarr_says_what_it_fetches_and_for_how_many_titles() {
     let [movies, shows] = &subtitles.scopes[..] else {
         panic!("{:?}", subtitles.scopes)
     };
-    // A hundred years between two searches is how Bazarr writes "never".
+    // Its schedule for movies is off, and it still fetches for every new one.
     assert_eq!(
         (movies.kind, movies.working, movies.least, movies.missing),
-        (UpkeepKind::Movie, false, 80, 105)
+        (UpkeepKind::Movie, true, 80, 105)
     );
     assert!(shows.working && shows.least == 65);
     let names: Vec<(&str, u32)> = movies

@@ -38,6 +38,7 @@
     const now = f.rules.policy?.defaults || {}, set = f.rules.enabled && Object.keys(now).length > 0;
     return { seasons: set && now.seasons === 'automatic' && now.seasonsPerShow ? now.seasonsPerShow : 0, later: !set, admins: true, who: 'people', shut: true };
   }
+  const server = f => f.services.find(i => i.id === f.portal.server)?.name || f.portal.server;
   const settle = (f, c) => { if (c.who === 'everyone' && !(f.portal.server && f.portal.machine)) c.who = 'people'; };
   const input = (f, c) => ({ enable: true, samples: [], export: { ...f.source.export, useDefaults: c.later, approveAdmins: c.admins,
     bridge: c.seasons ? { seasonsPerShow: c.seasons, exemptUsers: [], approvePending: true } : null } });
@@ -177,7 +178,7 @@
         : { id: 'switch', title: 'Switch to Singularr', state: copied ? 'now' : 'later', short: copied ? '' : 'People ask in Singularr, and it goes on with the open requests',
           body: () => html`<fieldset class="tk-who"><legend>Who can ask</legend>
               <label class="tk-option"><input type="radio" name="tk-who" data-who="people"${raw(c.who === 'people' ? ' checked' : '')}> <span>The ${many(mine, 'person', 'people')} who can ask today<small>You allow anyone new yourself</small></span></label>
-              <label class="tk-option"><input type="radio" name="tk-who" data-who="everyone"${raw(c.who === 'everyone' ? ' checked' : '')}${raw(sure ? '' : ' disabled')}> <span>Everyone on ${sure ? f.portal.server : 'your Plex server'}<small>${sure ? 'Plex confirms them each time they sign in' : 'Connect Plex first'}</small></span></label></fieldset>
+              <label class="tk-option"><input type="radio" name="tk-who" data-who="everyone"${raw(c.who === 'everyone' ? ' checked' : '')}${raw(sure ? '' : ' disabled')}> <span>Everyone on ${sure ? server(f) : 'your Plex server'}<small>${sure ? 'Plex confirms them each time they sign in' : 'Connect Plex first'}</small></span></label></fieldset>
             <ul class="tk-checks">${tests.map(check)}
               ${open ? html`<li data-check="open">${icon('info', 'mq-icon--sm')}<span>${many(open, 'request')} ${verb(open, 'is', 'are')} still open in ${f.name}. Singularr goes on with those its libraries follow. The others stay as history and can be asked for again.</span></li>` : ''}
               <li data-check="sign-in">${icon('info', 'mq-icon--sm')}<span>Everyone signs in again, and ${f.name} gets nothing new from here.</span></li></ul>
@@ -220,7 +221,7 @@
     },
     async switch(f, c) {
       const all = c.who === 'everyone';
-      if (!await MQ.ask('Let Singularr take the requests?', `${all ? `Everyone on ${f.portal.server} can ask` : 'The people who can ask today still can'}, on ${new URL(f.site).host}. ${f.name} gets nothing new from here. Everyone signs in again.${c.shut && parts(f).length ? ` Asking in ${f.name} itself goes off.` : ''} You can go back later.`, 'Switch to Singularr')) return;
+      if (!await MQ.ask('Let Singularr take the requests?', `${all ? `Everyone on ${server(f)} can ask` : 'The people who can ask today still can'}, on ${new URL(f.site).host}. ${f.name} gets nothing new from here. Everyone signs in again.${c.shut && parts(f).length ? ` Asking in ${f.name} itself goes off.` : ''} You can go back later.`, 'Switch to Singularr')) return;
       const keep = all ? [] : f.inherited;
       await run(f, 'Switching to Singularr', [...granting(shutting(f, c.shut)),
         ...(keep.length ? [{ label: `Keep access for ${many(keep.length, 'person', 'people')}`, work: async progress => {

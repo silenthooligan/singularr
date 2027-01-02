@@ -142,6 +142,7 @@ fn file_name(path: &str) -> String {
 /// A file held now, from the catalog's row of it.
 fn held_of(row: CopyRow, tags: &[String]) -> Held {
     let ctx = held_context(
+        &row.relative_path,
         row.size_bytes,
         tags,
         row.original_language.as_deref(),

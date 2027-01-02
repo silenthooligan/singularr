@@ -63297,14 +63297,15 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Rules with points that matched here alone."
           },
           "onlyThere": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Custom formats of the service with no like in Singularr's profile. With none on either side,\nboth count the same with other points."
+            "description": "Custom formats the service matched and Singularr did not, without those that count nothing\nthere. With none on either side, both count the same with other points."
           },
           "season": {
             "type": [
@@ -63328,6 +63329,7 @@
         "required": [
           "files",
           "same",
+          "lower",
           "waiting",
           "others"
         ],
@@ -63336,12 +63338,17 @@
             "type": "integer",
             "format": "int64"
           },
+          "lower": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files with fewer points here: a release the service would leave alone may replace them."
+          },
           "others": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/TakeoverScored"
             },
-            "description": "The largest differences."
+            "description": "The largest differences, those with fewer points here first."
           },
           "same": {
             "type": "integer",

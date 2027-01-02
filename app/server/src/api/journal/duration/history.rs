@@ -172,6 +172,8 @@ mod tests {
             group: None,
             indexer: None,
             reason: None,
+            file_id: None,
+            source_file: None,
         };
         let grab = HistoryEntry {
             id: 9,

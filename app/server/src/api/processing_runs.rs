@@ -296,6 +296,7 @@ async fn read_copy(
         ),
     };
     let ctx = crate::policy::held_context(
+        &path,
         copy.size_bytes,
         &tags,
         original.as_deref(),

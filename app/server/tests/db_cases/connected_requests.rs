@@ -532,6 +532,20 @@ async fn a_new_season_counts_an_unsynced_confirmation_and_a_late_site_update() {
     let baseline = get_ok(&app, report).await["impact"]["mirroredOpen"]
         .as_i64()
         .unwrap();
+    // Two seasons that are there were asked for. The show has more, and the request is not open.
+    sqlx::query(
+        "INSERT INTO requests (site,seerr_id,kind,tmdb_id,is_4k,request_status,
+                    media_status,status,requested_by,requested_by_id,requested_at,seasons)
+                 VALUES ('plex',118,'show',1403,false,'completed','partially_available','available',
+                    'Viewer',7,now(),'{1,2}')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        get_ok(&app, report).await["impact"]["mirroredOpen"],
+        baseline
+    );
     let first = ask_show(&face, &cookie, &[1], None).await;
     delivery.process(&st.journal, &rules).await.unwrap();
     let act = act_for(&t.pool, first).await;
