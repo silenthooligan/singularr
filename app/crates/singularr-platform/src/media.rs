@@ -409,13 +409,58 @@ pub struct MeasuredTracks {
     pub audio_seconds: BTreeMap<u32, f64>,
 }
 
+/// The longest a sound packet without a stated duration can last. The packets of every audio
+/// codec are shorter, so a longer wait for the next one is a hole.
+const LONGEST_SOUND_PACKET: f64 = 0.1;
+/// What a packet before a hole counts for: the smallest step of a Matroska clock.
+const LAST_BEFORE_HOLE: f64 = 0.001;
+
+/// The time covered by one audio track. Its packets state how long they last, or none does, as in
+/// TrueHD: each then lasts until the next. A track that mixes the two is not reliable.
+#[derive(Default)]
+struct SoundCoverage {
+    covered: PacketCoverage,
+    /// In a track without durations, when the packet began that the next one ends.
+    open_since: Option<f64>,
+}
+
+impl SoundCoverage {
+    /// Adds a packet. `None` when the track's timing cannot be relied on.
+    fn record(&mut self, time: Option<f64>, duration: Option<f64>) -> Option<()> {
+        match (time, duration, self.open_since) {
+            (Some(time), Some(duration), None) => self.covered.record(time, duration).ok(),
+            (Some(time), None, None) if self.covered.packets == 0 => {
+                self.open_since = Some(time);
+                Some(())
+            }
+            (Some(time), None, Some(since)) => {
+                let lasts = time - since;
+                if lasts < 0.0 {
+                    return None;
+                }
+                if lasts > LONGEST_SOUND_PACKET {
+                    self.covered.record(since, LAST_BEFORE_HOLE).ok()?;
+                } else if lasts > 0.0 {
+                    self.covered.record(since, lasts).ok()?;
+                }
+                self.open_since = Some(time);
+                Some(())
+            }
+            // Without a time of its own it belongs to the stretch the packet before it opened.
+            (None, None, Some(_)) => Some(()),
+            _ => None,
+        }
+    }
+}
+
 /// Accumulate each stream separately. Never use a video frame rate to fill an audio gap.
-/// One untimed audio packet invalidates its stream without losing the picture measurement.
+/// An audio packet that cannot be placed invalidates its stream without losing the picture
+/// measurement.
 struct Timelines {
     video: u32,
     nominal_seconds: Option<f64>,
     picture: PacketCoverage,
-    audio: BTreeMap<u32, Option<PacketCoverage>>,
+    audio: BTreeMap<u32, Option<SoundCoverage>>,
 }
 
 impl Timelines {
@@ -425,12 +470,15 @@ impl Timelines {
         }
         let mut stream = None;
         let mut pts = None;
+        let mut dts = None;
         let mut duration = None;
         for field in line.split('|') {
             if let Some(index) = field.strip_prefix("stream_index=") {
                 stream = index.parse::<u32>().ok();
             } else if let Some(time) = field.strip_prefix("pts_time=") {
                 pts = time.parse::<f64>().ok().filter(|n| n.is_finite());
+            } else if let Some(time) = field.strip_prefix("dts_time=") {
+                dts = time.parse::<f64>().ok().filter(|n| n.is_finite());
             } else if let Some(time) = field.strip_prefix("duration_time=") {
                 duration = time
                     .parse::<f64>()
@@ -439,15 +487,16 @@ impl Timelines {
             }
         }
         let index = stream.ok_or_else(|| std::io::Error::other("missing packet stream"))?;
+        // VC-1 in Matroska states when a frame is decoded and, for many, not when it is shown.
+        let time = pts.or(dts);
         if index == self.video {
-            let pts = pts.ok_or_else(|| std::io::Error::other("missing video packet timestamp"))?;
+            let time =
+                time.ok_or_else(|| std::io::Error::other("missing video packet timestamp"))?;
             self.picture
-                .record(pts, duration.or(self.nominal_seconds).unwrap_or(0.0))?;
+                .record(time, duration.or(self.nominal_seconds).unwrap_or(0.0))?;
         } else if let Some(slot) = self.audio.get_mut(&index)
-            && let Some(coverage) = slot
-            && pts
-                .zip(duration)
-                .is_none_or(|(p, d)| coverage.record(p, d).is_err())
+            && let Some(sound) = slot
+            && sound.record(time, duration).is_none()
         {
             *slot = None;
         }
@@ -458,7 +507,8 @@ impl Timelines {
         self.audio
             .iter()
             .filter_map(|(&index, timeline)| {
-                timeline.as_ref()?.seconds().map(|seconds| (index, seconds))
+                let seconds = timeline.as_ref()?.covered.seconds()?;
+                Some((index, seconds))
             })
             .collect()
     }
@@ -555,7 +605,7 @@ async fn measure_streams(
         {
             timelines
                 .audio
-                .insert(audio.index, Some(PacketCoverage::default()));
+                .insert(audio.index, Some(SoundCoverage::default()));
         }
     }
     let mut args = words(&["-v", "error"]);
@@ -568,7 +618,7 @@ async fn measure_streams(
     args.extend(words(&[
         "-show_packets",
         "-show_entries",
-        "packet=stream_index,pts_time,duration_time:packet_side_data=",
+        "packet=stream_index,pts_time,dts_time,duration_time:packet_side_data=",
         "-of",
         "compact=p=0:nk=0",
     ]));
@@ -895,7 +945,7 @@ mod tests {
             nominal_seconds: Some(0.5),
             picture: PacketCoverage::default(),
             audio: (2..=6)
-                .map(|i| (i, Some(PacketCoverage::default())))
+                .map(|i| (i, Some(SoundCoverage::default())))
                 .collect(),
         };
         for pts in ["0.5", "0.0"] {
@@ -923,6 +973,72 @@ mod tests {
                 .is_err()
         );
         assert!(t.record("pts_time=0.5|duration_time=0.5").is_err());
+    }
+
+    /// The lines ffprobe prints for the picture (stream 0) and one sound track (stream 1).
+    fn measured(lines: impl IntoIterator<Item = String>) -> (Option<f64>, Option<f64>) {
+        let mut t = Timelines {
+            video: 0,
+            nominal_seconds: Some(1001.0 / 24000.0),
+            picture: PacketCoverage::default(),
+            audio: BTreeMap::from([(1, Some(SoundCoverage::default()))]),
+        };
+        for line in lines {
+            t.record(&line).unwrap();
+        }
+        (t.picture.seconds(), t.audio_seconds().get(&1).copied())
+    }
+
+    /// TrueHD as Matroska holds it: a packet every 1/1200 s, its time cut to a millisecond, and
+    /// no duration.
+    fn truehd(from: f64, to: f64) -> impl Iterator<Item = String> {
+        let (first, last) = ((from * 1200.0) as u32, (to * 1200.0) as u32);
+        (first..last).map(|n| {
+            let time = (f64::from(n) / 1.2).floor() / 1000.0;
+            format!("stream_index=1|pts_time={time:.6}|dts_time={time:.6}|duration_time=N/A")
+        })
+    }
+
+    fn close(seconds: Option<f64>, to: f64) -> bool {
+        seconds.is_some_and(|s| (s - to).abs() < 0.01)
+    }
+
+    #[test]
+    fn frames_without_a_display_time_are_placed_by_their_decode_time() {
+        // Two of three frames of a VC-1 file state when they are shown.
+        let frames = (0..720).map(|n| {
+            let time = f64::from(n) * 1001.0 / 24000.0;
+            let shown = if n % 3 == 0 {
+                "N/A".into()
+            } else {
+                format!("{time:.3}")
+            };
+            format!("stream_index=0|pts_time={shown}|dts_time={time:.3}|duration_time=0.041000")
+        });
+        let (picture, _) = measured(frames);
+        assert!(close(picture, 30.03), "{picture:?}");
+    }
+
+    #[test]
+    fn sound_packets_without_a_duration_last_until_the_next() {
+        let (_, whole) = measured(truehd(0.0, 60.0));
+        assert!(close(whole, 60.0), "{whole:?}");
+
+        // One packet without any time, as the second of a real file, changes nothing.
+        let untimed = "stream_index=1|pts_time=N/A|dts_time=N/A|duration_time=N/A".to_string();
+        let mut lines: Vec<String> = truehd(0.0, 60.0).collect();
+        lines[1] = untimed.clone();
+        assert!(close(measured(lines).1, 60.0));
+
+        // A hole is not sound, and neither is the end a cut-off track lacks.
+        let (_, holed) = measured(truehd(0.0, 20.0).chain(truehd(50.0, 60.0)));
+        assert!(close(holed, 30.0), "{holed:?}");
+        let (_, cut) = measured(truehd(0.0, 20.0));
+        assert!(close(cut, 20.0), "{cut:?}");
+
+        // Without a time on any packet, and going back in time, a track has no length.
+        assert_eq!(measured(vec![untimed; 50]).1, None);
+        assert_eq!(measured(truehd(5.0, 9.0).chain(truehd(0.0, 4.0))).1, None);
     }
 
     #[test]
