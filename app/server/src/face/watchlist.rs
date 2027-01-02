@@ -126,7 +126,7 @@ async fn pick(
     kind: TitleKind,
     id: i64,
 ) -> Option<()> {
-    let t = state.tmdb.details(kind, id).await.ok()??;
+    let t = state.tmdb().details(kind, id).await.ok()??;
     if t.kind != kind || t.tmdb_id != id {
         return None;
     }

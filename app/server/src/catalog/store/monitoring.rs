@@ -399,6 +399,20 @@ pub async fn native_section(pool: &PgPool, library: &str) -> Result<Option<Strin
         .await
 }
 
+/// Whether a library Singularr reads from its folders is still to be read: brought back, its files
+/// come with the next reading. A media server's list may stand in on its pages meanwhile, but it
+/// does not say what is missing.
+pub async fn native_being_read(pool: &PgPool, library: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM library_scans WHERE library_id=$1 AND last_ok_at IS NOT NULL)
+            AND NOT EXISTS(SELECT FROM libraries WHERE id=$1 AND integration=$2)",
+    )
+    .bind(library)
+    .bind(crate::core::model::SINGULARR)
+    .fetch_one(pool)
+    .await
+}
+
 /// Whether a Native library's section holds the title (`defined_plex_titles`).
 pub async fn native_holds(
     pool: &PgPool,

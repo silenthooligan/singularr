@@ -41,6 +41,8 @@ pub struct Within {
     pub public_url: String,
     /// Its routes alone.
     pub app: Router,
+    /// What those routes work with, to hand it another TMDB token.
+    pub face: FaceState,
     pub limits: http::ServeLimits,
     /// Its pool, as its role. It connects at its first use.
     pub pool: PgPool,
@@ -70,11 +72,13 @@ pub fn build(
         Outbound::new(allow.clone(), config.bootstrap.http_timeout).map_err(|e| e.to_string())?;
     let face = site.face(config, session_secret);
     let limits = routes::serve_limits(&face);
-    let app = routes::router(FaceState::new(face, pool.clone(), outbound));
+    let face = FaceState::new(face, pool.clone(), outbound);
+    let app = routes::router(face.clone());
     Ok(Within {
         listen: site.listen,
         public_url: site.public_url.clone(),
         app,
+        face,
         limits,
         pool,
         allow,

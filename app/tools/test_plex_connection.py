@@ -116,7 +116,7 @@ def check(browser, base, width, path):
     link = lambda text: page.get_by_role("link", name=text, exact=True)
     save = button("Save connection")
     expect(save).to_be_disabled()
-    expect(button("Continue without Plex")).to_be_visible()
+    expect(button("Continue without a media server")).to_be_visible()
     if directory := os.environ.get("PLAYWRIGHT_SCREENSHOTS"):
         page.screenshot(path=str(Path(directory) / f"plex-setup-{width}.png"), full_page=True)
     expect(token).to_have_attribute("type", "password")

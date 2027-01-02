@@ -156,6 +156,9 @@ impl IntegrationType {
     }
 }
 
+/// What the start says while nothing fetches downloads.
+pub const NO_DOWNLOAD_CLIENT: &str = "No download client";
+
 /// Where the parsing finds each type's manifest: the engines' table
 /// (`engines::manifests::MANIFESTS`).
 #[derive(Clone, Copy)]
@@ -2032,7 +2035,7 @@ impl Config {
             });
         }
         if downloads.is_empty() {
-            warnings.push("No download client".to_string());
+            warnings.push(NO_DOWNLOAD_CLIENT.to_string());
         }
         if of(IntegrationType::Seerr).count() > 1 {
             warnings

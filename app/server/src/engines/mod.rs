@@ -28,6 +28,8 @@ pub mod connection;
 pub mod deluge;
 pub mod feeds;
 #[cfg(feature = "ssr")]
+pub mod finder;
+#[cfg(feature = "ssr")]
 pub mod jellyfin;
 #[cfg(feature = "ssr")]
 pub mod manager_connection;

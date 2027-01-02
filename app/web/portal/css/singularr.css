@@ -1490,6 +1490,8 @@
 
   .mq-toasts { position: fixed; z-index: 100; inset-inline-end: 20px; inset-block-end: 20px; display: grid; gap: 8px; }
   .mq-toast { display: block; line-height: 1.5; max-inline-size: 420px; padding: 10px 14px; background: var(--raised); border: 1px solid var(--line-2); border-inline-start: 3px solid var(--tone, var(--accent)); border-radius: var(--r-lg); box-shadow: var(--shadow); font-size: var(--fs-md); animation: mq-slide 0.16s ease-out; }
+  /* An offer waits behind an open drawer or dialog: it would lie over its buttons. Services keeps it as a notice. */
+  body:has(.mq-drawer, .mq-dialog) .mq-toast:has(.mq-toast-act) { display: none; }
   .mq-toast-act { display: flex; gap: 8px; margin-block-start: 10px; }
   .mq-tip { position: fixed; z-index: 95; max-inline-size: 320px; padding: 6px 9px; background: var(--tip); border: 1px solid var(--line-2); border-radius: var(--r); color: var(--text); font-size: var(--fs-sm); line-height: 1.4; pointer-events: none; }
 }

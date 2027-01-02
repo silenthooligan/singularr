@@ -135,8 +135,8 @@ enum SiteState {
     Starting,
     /// It is to be served and is not: the words the start said.
     Failed(String),
-    /// Served: its pool, which the readiness asks.
-    Serving(sqlx::PgPool),
+    /// Served: its pool, which the readiness asks, and what its routes work with.
+    Serving(sqlx::PgPool, singularr::face::routes::FaceState),
 }
 
 impl SiteState {
@@ -147,9 +147,16 @@ impl SiteState {
             SiteState::Off => Ok(()),
             SiteState::Starting => Err("The request site is starting.".to_string()),
             SiteState::Failed(words) => Err(format!("request site: {words}")),
-            SiteState::Serving(pool) => singularr::requests::store::face_ready(pool)
+            SiteState::Serving(pool, _) => singularr::requests::store::face_ready(pool)
                 .await
                 .map_err(|e| format!("request site: {}", e.words())),
+        }
+    }
+
+    /// Titles are looked up with this TMDB token from now on.
+    fn use_token(&self, token: Option<String>) {
+        if let SiteState::Serving(_, face) = self {
+            face.use_token(token);
         }
     }
 }
@@ -218,7 +225,7 @@ async fn start_requests_site(
         within.listen,
         within.public_url
     );
-    let site_pool = within.pool.clone();
+    let (site_pool, face) = (within.pool.clone(), within.face.clone());
     let task = tokio::spawn(async move {
         let mut stop = stop;
         let served = http::serve(listener, within.app, within.limits, async move {
@@ -229,7 +236,7 @@ async fn start_requests_site(
             tracing::error!(error = %e, "the request site stopped");
         }
     });
-    (SiteState::Serving(site_pool), Some(task))
+    (SiteState::Serving(site_pool, face), Some(task))
 }
 
 async fn serve_owner() -> Result<(), String> {
@@ -337,6 +344,7 @@ async fn serve_owner() -> Result<(), String> {
     let first = effective_connection(&pool, &updates.bootstrap).await?;
     let (revision, trusted) = (first.revision, first.trusted);
     let mut loaded = (first.revision, first.services);
+    let token = first.config.tmdb_token.clone();
     let initial = owner_generation(
         first.config,
         revision,
@@ -402,6 +410,7 @@ async fn serve_owner() -> Result<(), String> {
     // The request site, on a port of its own, after the owner's listener has its address.
     let (site_state, mut site_serving) =
         start_requests_site(&updates.bootstrap, &pool, stopping.subscribe()).await;
+    site_state.use_token(token);
     *site.write().await = site_state;
     let mut shutdown = std::pin::pin!(http::shutdown_signal());
     let mut installed = Some(initial);
@@ -455,6 +464,7 @@ async fn serve_owner() -> Result<(), String> {
         let result = async {
             let next = effective_connection(&pool, &updates.bootstrap).await?;
             let saved = (next.revision, next.services);
+            let token = next.config.tmdb_token.clone();
             let generation = owner_generation(
                 next.config,
                 next.revision,
@@ -466,11 +476,12 @@ async fn serve_owner() -> Result<(), String> {
                 sign_in.clone(),
             )
             .await?;
-            Ok::<_, String>((saved, generation))
+            Ok::<_, String>((saved, generation, token))
         }
         .await;
         match result {
-            Ok((next, generation)) => {
+            Ok((next, generation, token)) => {
+                site.read().await.use_token(token);
                 *current.write().await = generation.routes();
                 let effective = generation.lease.is_some();
                 installed = Some(generation);

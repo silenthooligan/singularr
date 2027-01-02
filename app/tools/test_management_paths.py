@@ -310,9 +310,13 @@ def check(browser, base, width, locked):
     if not locked:
         assert not writes, writes
     page.get_by_role("link", name="Managers", exact=True).click()
-    expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=radarr")
-    expect(page.get_by_role("link", name="Tautulli", exact=True)).to_be_visible()
-    expect(page.get_by_role("link", name="Prowlarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=prowlarr")
+    # A second Radarr is added in Settings. What is not connected yet opens its form here.
+    if locked:
+        expect(page.get_by_role("link", name="Radarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=integrations#tab=integrations&configure=radarr")
+    else:
+        expect(page.get_by_role("button", name="Radarr", exact=True)).to_be_enabled()
+    expect(page.get_by_role("button", name="Tautulli", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Prowlarr", exact=True)).to_be_enabled()
     info = page.get_by_text("Indexer helpers", exact=True)
     info.click()
     group = info.locator("..")
@@ -339,7 +343,7 @@ def check(browser, base, width, locked):
         expect(page.get_by_role("link", name="Tdarr", exact=True)).to_have_count(0)
         expect(page.get_by_role("link", name="Tautulli", exact=True)).to_have_count(0)
         expect(page.get_by_text("Indexer helpers", exact=True)).to_be_visible()
-        expect(page.get_by_role("link", name="Prowlarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=indexers#tab=integrations&configure=prowlarr")
+        expect(page.get_by_role("button", name="Prowlarr", exact=True)).to_be_enabled()
         # Singularr saved, the Connected stack needs a configured manager first.
         page.goto(base + "/setup.html")
         expect(native).to_be_checked()
@@ -592,6 +596,9 @@ def onboarding(browser, base, width):
             if state["kind"] == "signed-out": return route.fulfill(status=401,json={})
             return route.fulfill(json={"kind": state["kind"], "name": "Taylor", "grants": []})
         if name == "integrations/plex/connection": return route.fulfill(status=404, json={})
+        if name == "service-connections/tmdb":
+            return route.fulfill(json={"id":"tmdb","source":"none","address":None,"user":None,"model":None,"keySet":False,
+                                       "passwordSet":False,"connected":False,"editable":True,"unreadable":False,"revision":0})
         if name == "setup":
             if state["legacy"]: return route.fulfill(status=404, json={})
             if state.get("fail_read"): return route.fulfill(status=500, json={})
@@ -698,8 +705,10 @@ def onboarding(browser, base, width):
     metadata = catalog.locator("button[data-type='tmdb']")
     expect(metadata).to_be_enabled()
     metadata.click()
-    expect(page.get_by_role("dialog")).to_contain_text("SINGULARR_TMDB_TOKEN")
-    page.get_by_role("dialog").get_by_role("button",name="Close",exact=True).last.click()
+    form = page.get_by_role("dialog", name="Connect TMDB")
+    expect(form.get_by_label("API Read Access Token")).to_be_focused()
+    expect(form.get_by_role("link", name="Get a token")).to_have_attribute("href", "https://www.themoviedb.org/settings/api")
+    form.get_by_role("button",name="Cancel",exact=True).click()
     state["plex"] = True
     page.get_by_role("link",name="Return to setup").click()
     expect(page.get_by_text("Studio Plex",exact=True)).to_be_visible()
@@ -744,14 +753,14 @@ def onboarding(browser, base, width):
     page.get_by_role("button",name="Retry review").click()
     expect(page.locator(".su-summary dt",has_text="Management path").locator("..").locator("dd")).to_have_text("Manage with Singularr")
     expect(page.get_by_role("heading",name="Review the setup")).to_be_visible()
-    expect(page.get_by_text("Plex failed the connection test",exact=True)).to_be_visible()
+    expect(page.get_by_text("Studio Plex failed the connection test",exact=True)).to_be_visible()
     expect(page.locator(".su-done")).to_have_attribute("data-tone","bad")
     state["probe"] = True
     page.get_by_role("link",name="Media server",exact=True).click()
     page.get_by_role("button",name="Test",exact=True).click()
     expect(page.get_by_text("Test passed",exact=True)).to_be_visible()
     page.get_by_role("link",name="Review",exact=True).click()
-    expect(page.get_by_text("Plex passed the connection test",exact=True)).to_be_visible()
+    expect(page.get_by_text("Studio Plex passed the connection test",exact=True)).to_be_visible()
     expect(page.locator(".su-done")).to_have_attribute("data-tone","ok")
     page.get_by_role("button",name="Finish setup").click()
     expect(page).to_have_url(re.compile(r"/$"))
@@ -769,7 +778,7 @@ def onboarding(browser, base, width):
     state.update(step="server", plex=False)
     page.goto(base+"/setup")
     page.get_by_role("link",name="Review",exact=True).click()
-    expect(page.get_by_text("Plex connection still needed",exact=True)).to_be_visible()
+    expect(page.get_by_text("No media server connected yet",exact=True)).to_be_visible()
     expect(page.locator(".su-done")).to_have_attribute("data-tone","info")
     expect(page.get_by_text("No libraries discovered",exact=True)).to_be_visible()
     # The path is Singularr by now: the review names what it needs from outside.

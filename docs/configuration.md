@@ -334,13 +334,15 @@ A library on Jellyfin or Emby differs in two points. A server that only plays fi
 
 ### Connect an external download client
 
-Open **Download clients** in the sidebar. Select a client in the installation guide or choose **Add download client** beside the heading. Use the instructions for the selected service. An existing connection keeps its queue identity, so edit it in place when changing credentials.
+Open **Download clients** in the sidebar and choose **Add download client** beside the heading. Enter its address as Singularr reaches it, with its user name and password or its API key, and select **Test and connect**. [What each service asks for](connected-services.md#connect-a-service) is listed with the other services. An existing connection keeps its queue identity, so edit it in place when changing credentials.
+
+The page connects one client of each kind. A second qBittorrent, for example, is added in the instance file.
 
 | What you want | Where to do it | How to check it |
 | --- | --- | --- |
-| Send a torrent or Usenet download | Run qBittorrent, Transmission or Deluge for torrents, SABnzbd or NZBGet for Usenet, and enable its web interface. Use an address reachable from Singularr. | Open the service under **Settings → Integrations** and run **Test**. |
+| Send a torrent or Usenet download | Run qBittorrent, Transmission or Deluge for torrents, SABnzbd or NZBGet for Usenet, and enable its web interface. Connect it on the page, then allow **Submit a release** under **Access**. | Open the service under **Settings → Integrations** and run **Test**. |
 | Read an existing queue | Choose the matching client and leave its actions off: Singularr shows the queue and sends nothing. | Confirm the service reports the expected queue. |
-| Configure a client on the server | Use **Copy configuration** for the example entry. Set the real address, uncomment the user line if needed and keep the credential in the workspace environment. Recreate the workspace with its usual Compose files. | Confirm the service appears with the expected ID. Test checks the connection. Send access is a separate choice. |
+| Configure a client on the server instead | Its variables are listed under [Integrations](#integrations), and a second client of a kind goes into the instance file. Set the real address, uncomment the user line if needed and keep the credential in the workspace environment. Recreate the workspace with its usual Compose files. | Confirm the service appears with the expected ID. Test checks the connection. Send access is a separate choice. |
 | Verify a Singularr library | Under **Who handles downloads?**, select the library. Check the protocol, category and completed folder. Review the import destination and placement worker. | Confirm that one importer owns the destination. Try a single approved release in an isolated library. |
 | Keep Radarr or Sonarr | Set up the download client in that manager. A direct Singularr connection can show the queue. | Check **Managed by** before enabling automation. |
 
@@ -859,8 +861,8 @@ License, Copyright (c) 2021 TRaSH.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `SINGULARR_TMDB_TOKEN` | unset | a TMDB API read token |
-| `SINGULARR_TVDB_KEY` | unset | a TVDB v4 API key |
+| `SINGULARR_TMDB_TOKEN` | unset | a TMDB API Read Access Token. It can be [connected on the page](connected-services.md#connect-a-service) instead. |
+| `SINGULARR_TVDB_KEY` | unset | a TVDB v4 API key. It can be connected on the page instead. |
 | `SINGULARR_OPENSUBTITLES_USER`, `SINGULARR_OPENSUBTITLES_PASSWORD`, `SINGULARR_OPENSUBTITLES_API_KEY` | unset | an OpenSubtitles.com account, to [find missing subtitles](native-subtitles.md#find-missing-subtitles), and an API key of your own if you want one. It can be [connected on the page](connected-services.md) instead, as can a Whisper and an AI service. |
 | `SINGULARR_WHISPER_URL` | unset | the address of your Whisper service, to [make missing subtitles](native-subtitles.md#make-subtitles-with-whisper) and to [confirm a track's language](#confirm-a-language-by-its-speech). The sound of the videos goes there. |
 | `SINGULARR_WHISPER_API_KEY` | unset | its key, if it asks for one |

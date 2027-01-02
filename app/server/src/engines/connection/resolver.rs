@@ -1,8 +1,8 @@
 use crate::core::config::forbidden_plex_ip;
 use crate::core::config::{Config, IntegrationType};
 use crate::core::outbound::{Allowlist, Outbound, OutboundError};
+use crate::engines::service_connection::has_own_address;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use singularr_sdk::subtitles::OPENSUBTITLES;
 use std::io;
 use std::net::SocketAddr;
 
@@ -19,12 +19,12 @@ pub(crate) fn direct(mut out: Outbound, config: &Config) -> Result<Outbound, Out
         .iter()
         .filter(|i| i.kind == IntegrationType::Plex && i.source == "saved")
         .map(|i| i.id.as_str());
-    // OpenSubtitles.com is at the address the program names, never at one that is typed in.
+    // A service with an address of its own is at the one the program names, never at one typed in.
     let services = config
         .saved_services
         .iter()
         .copied()
-        .filter(|id| *id != OPENSUBTITLES);
+        .filter(|id| !has_own_address(id));
     for id in plex.chain(services) {
         out = out.with_direct_resolver(id, config.bootstrap.http_timeout, SavedEndpointDns)?;
     }

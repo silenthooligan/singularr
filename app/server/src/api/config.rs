@@ -15,7 +15,7 @@ use super::panels::{
     self, CacheView, CheckEntry, IntegrationDetail, IntegrationPanel, IntegrationPanels,
     IntegrationTest, LibraryFacts, LibraryPanels, PeoplePanel, PersonView, ServiceView,
     SystemLinks, SystemPaths, SystemView, check, integration_name, integration_panel,
-    libraries_panel, provider_panel, schedule_view,
+    libraries_panel, schedule_view,
 };
 use super::state::AppState;
 use crate::catalog::folders;
@@ -286,15 +286,8 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
     }
     for p in state.metadata.list() {
         if matches!(p.id.as_str(), "tmdb" | "tvdb") && state.config.integration(&p.id).is_none() {
-            let panel = provider_panel(
-                &p.id,
-                &p.name,
-                p.configured,
-                p.needs.as_deref(),
-                &p.host,
-                &checks::recent().of(&p.id),
-            );
-            out.push(panel);
+            let checks = checks::recent().of(&p.id);
+            out.push(panels::metadata_panel(&state.config, &p, &checks));
         }
     }
     Ok(out)
@@ -666,6 +659,13 @@ fn service_fields(config: &Config, id: &str) -> Vec<FieldView> {
                 whisper.is_some_and(|w| w.key.is_some()),
             ),
         ],
+        "tmdb" => vec![(
+            "token",
+            "Read access token",
+            "TMDB_TOKEN",
+            config.tmdb_token.is_some(),
+        )],
+        "tvdb" => vec![("key", "API key", "TVDB_KEY", config.tvdb_key.is_some())],
         _ => vec![
             ("address", "Address", "AI_URL", ai.is_some()),
             (
@@ -770,31 +770,7 @@ async fn integration_detail(
         }
         // The services connected on the page, or named by the environment: each part, by its
         // variable where it has one there.
-        None if matches!(id, OPENSUBTITLES | WHISPER | AI) => service_fields(&state.config, id),
-        None => {
-            // A metadata provider: its key, from its variable.
-            let mut f = own_field(
-                id,
-                if id == "tmdb" { "token" } else { "key" },
-                if id == "tmdb" {
-                    "Read access token"
-                } else {
-                    "API key"
-                },
-                "secret",
-                "connection",
-            );
-            f.set = Some(panel.configured);
-            f.env = panel.env.clone();
-            f.source = if panel.configured {
-                "environment"
-            } else {
-                "default"
-            }
-            .to_string();
-            f.help = "Read from the environment".to_string();
-            vec![f]
-        }
+        None => service_fields(&state.config, id),
     };
     // The checks this process made, then the journal's changes between up and down from
     // before them.
@@ -1010,7 +986,7 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
                 .iter()
                 .any(|p| p.id == "tmdb" && p.configured)
             {
-                return Ok(refused("Not configured: SINGULARR_TMDB_TOKEN is not set"));
+                return Ok(refused("Not connected"));
             }
             state
                 .metadata
@@ -1021,7 +997,14 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
                 .map_err(|e| e.to_string())
         }
         None if id == "tvdb" => {
-            return Ok(refused("Not tested"));
+            if state.config.tvdb_key.is_none() {
+                return Ok(refused("Not connected"));
+            }
+            // A new sign-in: TVDB says to it whether the key is good.
+            crate::metadata::service::accepts(&state.config, &state.metadata.lists, "tvdb")
+                .await
+                .map(|()| (None, "TVDB".to_string()))
+                .map_err(|e| e.to_string())
         }
         // The provider of subtitles: a new sign-in, which spends no download.
         None if id == OPENSUBTITLES && state.config.integration(id).is_none() => {
@@ -1636,8 +1619,12 @@ async fn system_report(state: &AppState, include_backup: bool) -> AppResult<Syst
 
 // Resolve only known service fields from the already loaded configuration. Never interpret
 // input as a variable name, follow a path or include an installation or session key.
+// A key that was saved on a page is never given back.
 fn service_credential<'a>(config: &'a crate::core::config::Config, field: &str) -> Option<&'a str> {
+    let saved = |id: &str| config.saved_services.contains(&id);
     match field {
+        "integrations.tmdbToken" | "integrations.tmdb.token" if saved("tmdb") => None,
+        "integrations.tvdbKey" | "integrations.tvdb.key" if saved("tvdb") => None,
         "integrations.tmdbToken" => config.tmdb_token.as_deref(),
         "integrations.tvdbKey" => config.tvdb_key.as_deref(),
         "integrations.tmdb.token" if config.integration("tmdb").is_none() => {

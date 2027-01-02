@@ -410,6 +410,23 @@ pub(super) fn state_with_instance(
     }
     .unwrap();
     let settings = Arc::new(singularr::settings::Settings::new(&config, &env, instance));
+    state_made(pool, journal, config, settings, out)
+}
+
+/// The state a running server makes of a configuration that saved connections were laid over.
+pub(super) fn state_of(config: Config, out: &Outbound, pool: &PgPool) -> AppState {
+    let env = BTreeMap::<&str, &str>::new();
+    let settings = Arc::new(singularr::settings::Settings::new(&config, &env, None));
+    state_made(pool, Journal::new(), config, settings, out)
+}
+
+fn state_made(
+    pool: &PgPool,
+    journal: Journal,
+    config: Config,
+    settings: Arc<singularr::settings::Settings>,
+    out: &Outbound,
+) -> AppState {
     AppState::new(Inner {
         engines: Arc::new(EngineSet::from_config(&config, out)),
         metadata: Arc::new(ProviderSet::from_config(&config, out).with_locale(settings.locale())),

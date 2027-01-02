@@ -1,6 +1,9 @@
 //! The services the owner brings and connects on the page (#757): OpenSubtitles.com, a Whisper
-//! service, an AI service, and those that do one of Singularr's own jobs (Radarr, Sonarr, Seerr,
-//! Tautulli, Bazarr, Maintainerr, Cleanuparr), one of each (#834).
+//! service, an AI service, those that do one of Singularr's own jobs (Radarr, Sonarr, Seerr,
+//! Tautulli, Bazarr, Maintainerr, Cleanuparr, #834), and the programs an installation needs beside
+//! it: download clients, indexer managers, Tdarr, Jellyfin and Emby (#845). One of each. TMDB and
+//! TVDB, which describe the titles, take a key alone (#858). Plex signs in on a page of its own
+//! ([`connection`](super::connection)).
 //!
 //! - What the environment names is the environment's: nothing saved is read over it.
 //! - A key and a password are sealed for the address and the account they were given with, so neither
@@ -9,8 +12,9 @@
 //!   connections starts. A row that no longer opens, or whose address another connection has, is left
 //!   out with a word in the log: the start goes on, and what came from it stays.
 use crate::core::config::{
-    AiService, ArrConfig, ArrKind, Config, Integration, IntegrationType, SeerrConfig,
-    SubtitleAccount, TautulliConfig, WHISPER_MODEL, WhisperService, given_service_url,
+    AiService, ArrConfig, ArrKind, Config, DownloadClientConfig, Integration, IntegrationType,
+    MediaServerConfig, MediaServerKind, NO_DOWNLOAD_CLIENT, ProcessorConfig, ProcessorKind,
+    SeerrConfig, SubtitleAccount, TautulliConfig, WHISPER_MODEL, WhisperService, given_service_url,
     integration_warnings,
 };
 use crate::core::error::AppResult;
@@ -18,14 +22,15 @@ use crate::engines::connection::ConnectionSource;
 use crate::engines::feeds::Sealer;
 use serde::{Deserialize, Serialize};
 use singularr_sdk::ai::AI;
+use singularr_sdk::metadata::{TMDB, TVDB};
 use singularr_sdk::subtitles::OPENSUBTITLES;
 use singularr_sdk::whisper::WHISPER;
 use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 
-/// The services that do one of Singularr's own jobs. Each is listed as an integration of its type,
-/// under the type's own name.
-pub const MANAGERS: [IntegrationType; 7] = [
+/// The services that are integrations of their type, under the type's own name: first those that do
+/// one of Singularr's own jobs, then the programs it works with.
+pub const INTEGRATIONS: [IntegrationType; 17] = [
     IntegrationType::Radarr,
     IntegrationType::Sonarr,
     IntegrationType::Seerr,
@@ -33,19 +38,44 @@ pub const MANAGERS: [IntegrationType; 7] = [
     IntegrationType::Bazarr,
     IntegrationType::Maintainerr,
     IntegrationType::Cleanuparr,
+    IntegrationType::Qbittorrent,
+    IntegrationType::Transmission,
+    IntegrationType::Deluge,
+    IntegrationType::Sabnzbd,
+    IntegrationType::Nzbget,
+    IntegrationType::Prowlarr,
+    IntegrationType::Jackett,
+    IntegrationType::Tdarr,
+    IntegrationType::Jellyfin,
+    IntegrationType::Emby,
 ];
 
 /// The services that can be connected, by the id they are listed under.
 pub fn known(service: &str) -> Option<&'static str> {
-    [OPENSUBTITLES, WHISPER, AI]
+    [OPENSUBTITLES, WHISPER, AI, TMDB.id, TVDB.id]
         .into_iter()
-        .chain(MANAGERS.map(IntegrationType::as_str))
+        .chain(INTEGRATIONS.map(IntegrationType::as_str))
         .find(|id| *id == service)
 }
 
-/// The type of a service that does one of Singularr's own jobs.
-pub fn manager(id: &str) -> Option<IntegrationType> {
-    MANAGERS.into_iter().find(|kind| kind.as_str() == id)
+/// Whether a service has one address of its own, which nobody enters.
+pub fn has_own_address(id: &str) -> bool {
+    id == OPENSUBTITLES || describes(id)
+}
+
+/// Whether a service describes titles and takes a key alone.
+pub fn describes(id: &str) -> bool {
+    id == TMDB.id || id == TVDB.id
+}
+
+/// The type of a service that is an integration of its type.
+pub fn integration(id: &str) -> Option<IntegrationType> {
+    INTEGRATIONS.into_iter().find(|kind| kind.as_str() == id)
+}
+
+/// Whether a service of this type signs in with a password. The others take an API key.
+pub fn takes_password(kind: IntegrationType) -> bool {
+    kind.manifest().secret.key == "password"
 }
 
 /// What a service is called with besides its address and names. Never printed.
@@ -124,7 +154,9 @@ pub fn pinned(config: &Config, id: &str) -> bool {
             OPENSUBTITLES => config.opensubtitles != SubtitleAccount::default(),
             WHISPER => config.whisper.is_some(),
             AI => config.ai.is_some(),
-            _ => manager(id).is_none_or(|kind| {
+            _ if id == TMDB.id => config.tmdb_token.is_some(),
+            _ if id == TVDB.id => config.tvdb_key.is_some(),
+            _ => integration(id).is_none_or(|kind| {
                 config
                     .integrations
                     .iter()
@@ -140,11 +172,20 @@ pub fn without(config: &Config, id: &str) -> Config {
         OPENSUBTITLES => config.opensubtitles = SubtitleAccount::default(),
         WHISPER => config.whisper = None,
         AI => config.ai = None,
+        _ if id == TMDB.id => config.tmdb_token = None,
+        _ if id == TVDB.id => config.tvdb_key = None,
         _ => {
             config.integrations.retain(|i| i.id != id);
             config.arrs.retain(|a| a.id != id);
             config.seerr.retain(|s| s.id != id);
             config.tautulli.take_if(|t| t.id == id);
+            config.processors.retain(|p| p.id != id);
+            config.media_servers.retain(|m| m.id != id);
+            let clients = config.downloads.len();
+            config.downloads.retain(|d| d.id != id);
+            if config.downloads.is_empty() && clients > 0 {
+                config.warnings.push(NO_DOWNLOAD_CLIENT.to_string());
+            }
         }
     }
     config.saved_services.retain(|saved| *saved != id);
@@ -174,6 +215,8 @@ pub fn lay(config: &mut Config, id: &'static str, row: &Saved, secrets: Secrets)
                 password: secrets.password,
             }
         }
+        _ if id == TMDB.id => config.tmdb_token = secrets.key,
+        _ if id == TVDB.id => config.tvdb_key = secrets.key,
         (WHISPER, Some(url)) => {
             config.whisper = Some(WhisperService {
                 url,
@@ -188,8 +231,8 @@ pub fn lay(config: &mut Config, id: &'static str, row: &Saved, secrets: Secrets)
                 model: row.model.clone(),
             })
         }
-        (_, Some(url)) => match manager(id) {
-            Some(kind) => integrate(config, kind, url, secrets.key),
+        (_, Some(url)) => match integration(id) {
+            Some(kind) => integrate(config, kind, url, row.account.clone(), secrets),
             None => return,
         },
         _ => return,
@@ -199,11 +242,23 @@ pub fn lay(config: &mut Config, id: &'static str, row: &Saved, secrets: Secrets)
     }
 }
 
-/// List a service that does one of Singularr's own jobs, as the environment would have: the
-/// integration, and what each part of the server takes from it.
-fn integrate(config: &mut Config, kind: IntegrationType, url: String, key: Option<String>) {
+/// List a service as the environment would have: the integration of its type, and what each part of
+/// the server takes from it.
+fn integrate(
+    config: &mut Config,
+    kind: IntegrationType,
+    url: String,
+    user: Option<String>,
+    secrets: Secrets,
+) {
     let id = kind.as_str().to_string();
     *config = without(config, kind.as_str());
+    let key = if takes_password(kind) {
+        secrets.password
+    } else {
+        secrets.key
+    };
+    let user = user.filter(|_| kind.takes_user());
     let arr = match kind {
         IntegrationType::Radarr => Some(ArrKind::Radarr),
         IntegrationType::Sonarr => Some(ArrKind::Sonarr),
@@ -235,7 +290,32 @@ fn integrate(config: &mut Config, kind: IntegrationType, url: String, key: Optio
                 api_key: key.clone(),
             })
         }
+        IntegrationType::Tdarr => config.processors.push(ProcessorConfig {
+            id: id.clone(),
+            kind: ProcessorKind::Tdarr,
+            url: Some(url.clone()),
+            api_key: key.clone(),
+        }),
         _ => {}
+    }
+    if let Some(server) = MediaServerKind::of(kind) {
+        config.media_servers.push(MediaServerConfig {
+            id: id.clone(),
+            kind: server,
+            url: Some(url.clone()),
+            secret: key.clone(),
+            web_url: None,
+        });
+    }
+    if let Some(client) = kind.client() {
+        config.warnings.retain(|w| w != NO_DOWNLOAD_CLIENT);
+        config.downloads.push(DownloadClientConfig {
+            id: id.clone(),
+            kind: client,
+            url: Some(url.clone()),
+            user: user.clone(),
+            secret: key.clone(),
+        });
     }
     config.integrations.push(Integration {
         id,
@@ -244,7 +324,7 @@ fn integrate(config: &mut Config, kind: IntegrationType, url: String, key: Optio
         role: kind.default_role().into(),
         url: Some(url),
         web_url: None,
-        user: None,
+        user,
         secret: key,
         secret_var: String::new(),
         url_var: String::new(),
@@ -299,13 +379,13 @@ pub async fn apply(pool: &PgPool, mut config: Config) -> AppResult<(i64, Config)
 #[derive(Clone, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceConnection {
-    /// `opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`,
-    /// `maintainerr` or `cleanuparr`.
+    /// `opensubtitles`, `whisper`, `ai`, `tmdb`, `tvdb`, or the type of an integration: `radarr`,
+    /// `qbittorrent`.
     pub id: String,
     pub source: ConnectionSource,
     /// Where the service is. Credentials in an address of the environment are withheld.
     pub address: Option<String>,
-    /// The user name saved for OpenSubtitles.com.
+    /// The user name saved for a service that signs in with one.
     pub user: Option<String>,
     pub model: Option<String>,
     pub key_set: bool,
@@ -354,12 +434,15 @@ pub fn view(config: &Config, id: &'static str, row: Option<&Saved>) -> ServiceCo
                     shown.key_set = a.key.is_some();
                 }
             }
-            _ if manager(id).is_some() => {
-                let kind = manager(id);
+            _ if describes(id) => shown.key_set = true,
+            _ if integration(id).is_some() => {
+                let kind = integration(id);
                 let of = |i: &&Integration| Some(i.kind) == kind || i.id == id;
                 if let Some(i) = config.integrations.iter().find(of) {
+                    let password = takes_password(i.kind);
                     shown.address = i.url.as_deref().map(crate::core::config::redact_url);
-                    shown.key_set = i.secret.is_some();
+                    shown.key_set = i.secret.is_some() && !password;
+                    shown.password_set = i.secret.is_some() && password;
                     shown.connected = i.configured();
                 }
             }
@@ -496,11 +579,12 @@ mod tests {
                 c.arrs.clone(),
                 c.seerr.clone(),
                 c.tautulli.clone(),
+                (c.downloads.clone(), c.processors.clone()),
                 c.management_path,
                 c.warnings.clone(),
             )
         };
-        let named: [(&str, &str, &str); 7] = [
+        let named: [(&str, &str, &str); 15] = [
             ("radarr", "RADARR_URL", "RADARR_API_KEY"),
             ("sonarr", "SONARR_URL", "SONARR_API_KEY"),
             ("seerr", "SEERR_URL", "SEERR_API_KEY"),
@@ -508,6 +592,14 @@ mod tests {
             ("bazarr", "BAZARR_URL", "BAZARR_API_KEY"),
             ("maintainerr", "MAINTAINERR_URL", "MAINTAINERR_API_KEY"),
             ("cleanuparr", "CLEANUPARR_URL", "CLEANUPARR_API_KEY"),
+            ("qbittorrent", "QBIT_URL", "QBIT_PASS"),
+            ("transmission", "TRANSMISSION_URL", "TRANSMISSION_PASS"),
+            ("deluge", "DELUGE_URL", "DELUGE_PASS"),
+            ("sabnzbd", "SABNZBD_URL", "SABNZBD_API_KEY"),
+            ("nzbget", "NZBGET_URL", "NZBGET_PASS"),
+            ("prowlarr", "PROWLARR_URL", "PROWLARR_API_KEY"),
+            ("jackett", "JACKETT_URL", "JACKETT_API_KEY"),
+            ("tdarr", "TDARR_URL", "TDARR_API_KEY"),
         ];
         for (id, url, key) in named {
             let id = known(id).unwrap();
@@ -515,9 +607,10 @@ mod tests {
             let mut saved = config(&[]);
             assert!(!pinned(&saved, id) && pinned(&given, id));
             assert!(free(&saved, id, "http://there:7000"));
+            let word = takes_password(integration(id).unwrap());
             let secrets = Secrets {
-                key: Some("k".into()),
-                password: None,
+                key: (!word).then(|| "k".to_string()),
+                password: word.then(|| "k".to_string()),
             };
             let row = at(id, Some("http://there:7000"));
             lay(&mut saved, id, &row, secrets.clone());
@@ -529,6 +622,7 @@ mod tests {
             let none = without(&saved, id);
             assert!(none.integrations.is_empty() && none.arrs.is_empty());
             assert!(none.seerr.is_empty() && none.tautulli.is_none());
+            assert!(none.downloads.is_empty() && none.processors.is_empty());
             // It is reached, and nothing in it can be changed by what only reads it.
             let allow = super::super::service::allowlist(&saved).unwrap();
             assert_eq!(

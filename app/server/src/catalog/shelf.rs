@@ -48,6 +48,19 @@ pub async fn leaving(
     .await
 }
 
+/// The managers that list any of `candidates` themselves: those titles stay in the catalog.
+pub async fn managers_of(
+    conn: &mut PgConnection,
+    candidates: &[i64],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT engine FROM title_engines WHERE title_id = ANY($1) ORDER BY engine",
+    )
+    .bind(candidates)
+    .fetch_all(conn)
+    .await
+}
+
 /// Set those of `candidates` aside that nothing holds: the ones `remove_unheld_titles` removes
 /// right after, in the same transaction.
 pub async fn shelve(

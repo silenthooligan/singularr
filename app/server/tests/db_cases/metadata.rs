@@ -1028,7 +1028,7 @@ async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert!(body.to_string().contains("SINGULARR_TMDB_TOKEN"));
+    assert!(body.to_string().contains("TMDB is not connected"));
     t.drop_db().await;
 }
 

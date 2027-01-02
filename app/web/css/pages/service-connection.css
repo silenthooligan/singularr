@@ -14,6 +14,22 @@
   .se-why:empty, .se-says:empty, .se-fields:empty { display: none; }
   .se-says[data-bad] { color: var(--bad); }
   .se-part { margin-block-end: 20px; }
-  .se-part .mq-btn { justify-self: start; }
+  .se-acts { display: flex; flex-wrap: wrap; gap: 8px; }
   .se-idle { padding: 10px 14px; border-inline-start: 3px solid var(--warn); background: var(--sunk); }
+  /* The services that were found on the network. */
+  .sf-lead { margin: 0 0 16px; color: var(--text-2); }
+  .mq-dialog section > h3 + .sf-list { margin-block-start: 8px; }
+  .sf-list { display: grid; margin: 0 0 16px; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); }
+  .sf-list li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 16px; }
+  .sf-list li + li { border-block-start: 1px solid var(--line); }
+  .sf-list li > div { display: grid; grid-template-columns: minmax(130px, auto) 1fr; column-gap: 16px; align-items: baseline; min-inline-size: 0; }
+  .sf-list b { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+  .sf-list b .mq-icon { color: var(--ok); }
+  .sf-list code { overflow-wrap: anywhere; }
+  .sf-list small { grid-column: 1 / -1; color: var(--text-2); }
+  .sf-list .mq-btn { flex: none; }
+  .sf-none, .sf-wait { margin: 0 0 12px; }
+  .sf-offer { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-block-end: 20px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); }
+  .sf-offer > div { display: grid; gap: 2px; }
+  .sf-offer small { color: var(--text-2); }
 }

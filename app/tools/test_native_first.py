@@ -40,13 +40,12 @@ def no_sideways(page):
 
 
 def providers():
-    """The metadata providers as the server always lists them, here without their variables."""
+    """The metadata providers as the server always lists them, here not connected."""
     return [{"id": key, "type": key, "group": "metadata", "name": name, "role": "", "state": "warn",
-             "detail": f"Not configured: {var} is not set", "configured": False, "source": "default", "env": var,
+             "detail": "Not connected", "configured": False, "editable": True, "source": "default", "env": None,
              "actions": [], "access": "read", "accessSource": "default", "counts": {}, "latency": [], "reads": [],
              "writes": [], "jobs": [], "lastCheck": None, "lastSync": None}
-            for key, name, var in (("tmdb", "The Movie Database", "SINGULARR_TMDB_TOKEN"),
-                                   ("tvdb", "TheTVDB", "SINGULARR_TVDB_KEY"))]
+            for key, name in (("tmdb", "The Movie Database"), ("tvdb", "TheTVDB"))]
 
 
 def management(path):
@@ -177,8 +176,7 @@ def setup_native(browser, base, width):
     expect(page.get_by_role("heading", name="Add a download client")).to_be_focused()
     expect(body.get_by_text("Required", exact=True)).to_be_visible()
     expect(body).to_contain_text("Grabs: qBittorrent or SABnzbd")
-    expect(body.get_by_role("link", name="qBittorrent", exact=True)).to_have_attribute(
-        "href", "/settings?from=setup&step=downloads#tab=integrations&configure=qbittorrent")
+    expect(body.get_by_role("button", name="qBittorrent", exact=True)).to_be_enabled()
     expect(body.get_by_role("link", name="Radarr")).to_have_count(0)
     no_sideways(page)
     capture(page, "setup-native-downloads", width)
@@ -187,7 +185,7 @@ def setup_native(browser, base, width):
     expect(body.get_by_text("At least one indexer", exact=True)).to_be_visible()
     expect(body.get_by_text("No direct indexers", exact=True)).to_be_visible()
     expect(body.get_by_role("button", name="Add indexer", exact=True)).to_be_visible()
-    expect(body.get_by_role("link", name="Prowlarr", exact=True)).to_be_visible()
+    expect(body.get_by_role("button", name="Prowlarr", exact=True)).to_be_visible()
     expect(body).to_contain_text("Indexers kept in an indexer manager")
     no_sideways(page)
     capture(page, "setup-native-indexers", width)
@@ -282,8 +280,7 @@ def setup_connected(browser, base, width):
     first = body.locator(".su-typegroup").first
     expect(first.get_by_role("heading")).to_contain_text("Managers")
     expect(first.get_by_text("Required", exact=True)).to_be_visible()
-    expect(first.get_by_role("link", name="Radarr", exact=True)).to_have_attribute(
-        "href", "/settings?from=setup&step=integrations#tab=integrations&configure=radarr")
+    expect(first.get_by_role("button", name="Radarr", exact=True)).to_be_enabled()
     no_sideways(page)
     capture(page, "setup-connected-managers", width)
     go.click()

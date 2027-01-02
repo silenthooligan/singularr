@@ -136,6 +136,7 @@ jobs:
           WIDTHS=1280,1920 python app/tools/test_written_subtitles.py
           WIDTHS=1280,1920 python app/tools/test_cleanup.py
           WIDTHS=1280,1920 python app/tools/test_service_connection.py
+          WIDTHS=1280,1920 python app/tools/test_service_finder.py
           WIDTHS=1280,1920 python app/tools/test_automations.py
 
   release-scripts:

@@ -21,6 +21,16 @@ pub(super) fn connect(key: Option<String>, out: Outbound) -> Tvdb {
     })
 }
 
+/// Whether TVDB takes this key: one sign-in.
+pub(super) async fn sign_in(key: Option<String>, out: Outbound) -> Result<(), MetadataError> {
+    let session = Session {
+        key,
+        out,
+        token: Mutex::new(None),
+    };
+    session.login().await.map(|_| ())
+}
+
 struct Session {
     key: Option<String>,
     out: Outbound,
@@ -39,9 +49,10 @@ struct RawLogin {
 
 impl Session {
     async fn login(&self) -> Result<String, MetadataError> {
-        let key = self.key.as_deref().ok_or_else(|| {
-            MetadataError::Unsupported("SINGULARR_TVDB_KEY is not set".to_string())
-        })?;
+        let key = self
+            .key
+            .as_deref()
+            .ok_or_else(|| MetadataError::Unsupported("TVDB is not connected".to_string()))?;
         let url = format!(
             "https://{}{}",
             TVDB.spec.host,

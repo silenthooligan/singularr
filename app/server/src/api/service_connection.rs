@@ -1,7 +1,8 @@
-//! Services connected on the page (#757): OpenSubtitles.com, a Whisper service, an AI service, and
-//! those that do one of Singularr's own jobs (#834). The owner alone reads and changes them. Each is
-//! tried before it is saved, and nothing it answers is repeated but the names of an AI service's
-//! models.
+//! Services connected on the page (#757): OpenSubtitles.com, a Whisper service, an AI service, those
+//! that do one of Singularr's own jobs (#834), the programs it works with: download clients, indexer
+//! managers, Tdarr and media servers (#845), and TMDB and TVDB (#858). The owner alone reads and
+//! changes them. Each is tried before it is saved, and nothing it answers is repeated but the names
+//! of an AI service's models.
 use super::{routes::ApiPath, state::AppState};
 use crate::core::auth::Caller;
 use crate::core::checks::Check;
@@ -14,18 +15,20 @@ use crate::core::units;
 use crate::engines::manager_connection::installation_key;
 use crate::engines::service::EngineSet;
 use crate::engines::service_connection::{self as services, Saved, Secrets, ServiceConnection};
-use crate::engines::{connection, service};
+use crate::engines::{connection, finder, service};
+use crate::metadata::{MetadataError, service as metadata};
 use crate::settings::model::SettingsRefused;
 use crate::subtitles::{Subtitles, provider, schedule};
 use axum::extract::{State, rejection::JsonRejection};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use singularr_sdk::ai::{AI_NAME, AiError};
-use singularr_sdk::kinds::EngineError;
+use singularr_sdk::kinds::{EngineError, EngineInfo};
+use singularr_sdk::metadata::{TMDB, TVDB};
 use singularr_sdk::subtitles::{Allowance, OPENSUBTITLES, OPENSUBTITLES_NAME, SubtitleError};
 use singularr_sdk::whisper::{WHISPER, WHISPER_NAME, WhisperError};
 use std::collections::BTreeMap;
@@ -39,11 +42,13 @@ const MODELS_NAMED: usize = 12;
 struct SaveService {
     /// The revision the change is made over: 0 while nothing was ever saved.
     revision: i64,
-    /// The address the server reaches the service at. OpenSubtitles.com has none.
+    /// The address the server reaches the service at. OpenSubtitles.com, TMDB and TVDB have none.
     address: Option<String>,
-    /// OpenSubtitles.com: the user name of the account. Omit it to use only a key of its own.
+    /// The user name, for a service that signs in with one. OpenSubtitles.com: omit it to use only
+    /// a key of its own.
     user: Option<String>,
-    /// OpenSubtitles.com: the password of the account. Omit it to keep the one saved for this user.
+    /// The password. Omit it to keep the one saved for this address and user. Leave it empty to
+    /// remove a download client's.
     #[schema(write_only)]
     password: Option<String>,
     /// An API key. Omit it to keep the one saved for this address, and leave it empty to remove it.
@@ -57,6 +62,16 @@ struct SaveService {
 #[serde(deny_unknown_fields)]
 struct DisconnectService {
     revision: i64,
+}
+
+/// The services that run beside Singularr and are not connected yet.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct FoundServices {
+    /// Those that answered as themselves.
+    found: Vec<finder::FoundService>,
+    /// Those a connected service names, at the address it has them at. They were not asked.
+    named: Vec<finder::FoundService>,
 }
 
 /// A field that is refused, and why.
@@ -83,7 +98,9 @@ fn name_of(id: &str) -> &'static str {
     match id {
         OPENSUBTITLES => OPENSUBTITLES_NAME,
         WHISPER => WHISPER_NAME,
-        _ => services::manager(id).map_or(AI_NAME, |kind| kind.label()),
+        _ if id == TMDB.id => "TMDB",
+        _ if id == TVDB.id => "TVDB",
+        _ => services::integration(id).map_or(AI_NAME, |kind| kind.label()),
     }
 }
 
@@ -125,6 +142,29 @@ fn checked(
         Some(key) => Some(key.to_string()),
         None => kept.key,
     };
+    if services::describes(id) {
+        let other = [change.address, change.user, change.password, change.model];
+        if other.iter().any(Option::is_some) {
+            return Err(refuse("key", "This service takes a key alone."));
+        }
+        let Some(key) = key else {
+            return Err(refuse("key", lacking_key(id)));
+        };
+        // The shorter of the two TMDB gives an account: it does not open the interface used here.
+        if id == TMDB.id && key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(refuse(
+                "key",
+                "This is the API key. Enter the API Read Access Token, the longer of the two.",
+            ));
+        }
+        return Ok((
+            row,
+            Secrets {
+                key: Some(key),
+                password: None,
+            },
+        ));
+    }
     if id == OPENSUBTITLES {
         if change.address.is_some() || change.model.is_some() {
             return Err(refuse(
@@ -165,7 +205,8 @@ fn checked(
             (None, None) => Err(refuse("user", "Enter a user name, or an API key.")),
         };
     }
-    if change.user.is_some() || change.password.is_some() {
+    let signs_in = services::integration(id).filter(|kind| services::takes_password(*kind));
+    if signs_in.is_none() && (change.user.is_some() || change.password.is_some()) {
         return Err(refuse("user", "This service takes a key, and no account."));
     }
     let given = change.address.unwrap_or_default();
@@ -175,6 +216,53 @@ fn checked(
             "Enter an http or https address without credentials.",
         )
     })?;
+    if let Some(kind) = signs_in {
+        if change.key.is_some() {
+            return Err(refuse("key", "This service takes a password, and no key."));
+        }
+        if change.model.is_some() {
+            return Err(refuse("model", "This service has no model."));
+        }
+        row.account = name("user", change.user.as_deref())?;
+        if row.account.is_some() && !kind.takes_user() {
+            return Err(refuse("user", "This service asks for a password alone."));
+        }
+        let same = was.is_some_and(|w| w.address.as_ref() == Some(&address));
+        let password = match change.password {
+            Some(p) if p.len() > 1024 || p.chars().any(char::is_control) => {
+                return Err(refuse(
+                    "password",
+                    "Enter the password without line breaks.",
+                ));
+            }
+            Some(p) => Some(p).filter(|p| !p.is_empty()),
+            None if kept.password.is_some() && !same => {
+                return Err(refuse(
+                    "password",
+                    "Enter the password again for this address.",
+                ));
+            }
+            None => kept
+                .password
+                .filter(|_| was.is_some_and(|w| w.account == row.account)),
+        };
+        return match (&row.account, &password) {
+            (_, None) if row.account.is_some() || !kind.secret_optional() => {
+                Err(refuse("password", "Enter its password."))
+            }
+            (None, Some(_)) if kind.takes_user() => Err(refuse("user", "Enter its user name.")),
+            _ => {
+                row.address = Some(address);
+                Ok((
+                    row,
+                    Secrets {
+                        key: None,
+                        password,
+                    },
+                ))
+            }
+        };
+    }
     if change.key.is_none()
         && key.is_some()
         && was.and_then(|w| w.address.as_ref()) != Some(&address)
@@ -184,7 +272,7 @@ fn checked(
     if key.as_ref().is_some_and(|key| address.contains(key)) {
         return Err(refuse("address", "Enter the address without the key."));
     }
-    if let Some(kind) = services::manager(id) {
+    if let Some(kind) = services::integration(id) {
         if change.model.is_some() {
             return Err(refuse("model", "This service has no model."));
         }
@@ -215,10 +303,47 @@ fn refused_key(e: &OutboundError) -> bool {
 }
 
 fn no_answer(e: &OutboundError) -> Refused {
-    if refused_key(e) {
-        refuse("key", "The service refused this key.")
+    match e {
+        _ if refused_key(e) => refuse("key", "The service refused this key."),
+        OutboundError::Status { status: 404, .. } => {
+            refuse("address", "Another service answers at this address.")
+        }
+        _ => refuse("address", "Nothing answers at this address."),
+    }
+}
+
+/// What a service of this type was refused with, for the field it was entered in.
+fn refused_sign_in(kind: IntegrationType) -> Refused {
+    if services::takes_password(kind) {
+        refuse("password", "The service refused this sign-in.")
     } else {
-        refuse("address", "Nothing answers at this address.")
+        refuse("key", "The service refused this key.")
+    }
+}
+
+fn lacking_key(id: &str) -> &'static str {
+    if id == TMDB.id {
+        "Enter its API Read Access Token."
+    } else {
+        "Enter its API key."
+    }
+}
+
+/// What TMDB or TVDB said to the key, for the field it was entered in.
+fn refused_source(id: &'static str, e: &MetadataError) -> Refused {
+    match e {
+        MetadataError::Refused(_) => refuse(
+            "key",
+            if id == TMDB.id {
+                "TMDB refused this token."
+            } else {
+                "TVDB refused this key."
+            },
+        ),
+        _ => (
+            "key",
+            format!("{} does not answer. Try again later.", name_of(id)),
+        ),
     }
 }
 
@@ -240,7 +365,13 @@ async fn tried(
     let running = s.engines.out.as_ref().ok_or_else(unready)?;
     let allow = service::allowlist(&config).map_err(|_| unready())?;
     let out = connection::direct(running.relisted(allow), &config).map_err(|_| unready())?;
-    if let Some(kind) = services::manager(id) {
+    if services::describes(id) {
+        return metadata::accepts(&config, &out, id)
+            .await
+            .map(|()| None)
+            .map_err(|e| refused_source(id, &e));
+    }
+    if let Some(kind) = services::integration(id) {
         return answers(&EngineSet::from_config(&config, &out), kind)
             .await
             .map(|()| None);
@@ -275,11 +406,41 @@ async fn tried(
     Ok(None)
 }
 
-/// Whether a service that does one of Singularr's own jobs answers as itself and takes its key.
+/// Whether a service answers as itself and takes its key or its sign-in.
 async fn answers(engines: &EngineSet, kind: IntegrationType) -> Result<(), Refused> {
     let id = kind.as_str();
     let unready = || refuse("address", "It could not be tried. Try again.");
+    let unnamed = || EngineInfo {
+        app: None,
+        version: None,
+    };
     let asked = match kind {
+        _ if kind.client().is_some() => {
+            let client = engines.download_client(id).ok_or_else(unready)?;
+            client.downloads().await.map(|_| unnamed())
+        }
+        _ if kind.manages_indexers() => {
+            let source = engines.indexers.iter().find(|s| s.id() == id);
+            let source = source.ok_or_else(unready)?;
+            source.inventory().await.map(|_| unnamed())
+        }
+        _ if kind.serves_media() => {
+            let mut servers = engines.media_servers.iter();
+            let server = servers.find(|s| s.id() == id).ok_or_else(unready)?;
+            match server.identity().await {
+                Ok(server) if server.machine_id.is_none() => {
+                    return Err(refuse(
+                        "address",
+                        "Another service answers at this address.",
+                    ));
+                }
+                asked => asked.map(|_| unnamed()),
+            }
+        }
+        IntegrationType::Tdarr => {
+            let worker = engines.processor(id).ok_or_else(unready)?;
+            worker.status().await.map(|_| unnamed())
+        }
         IntegrationType::Radarr | IntegrationType::Sonarr => {
             engines.arr(id).ok_or_else(unready)?.status().await
         }
@@ -303,8 +464,17 @@ async fn answers(engines: &EngineSet, kind: IntegrationType) -> Result<(), Refus
             Some(app) if !app.eq_ignore_ascii_case(id) => Err(another()),
             _ => Ok(()),
         },
+        Err(EngineError::Outbound(e)) if refused_key(&e) => Err(refused_sign_in(kind)),
+        // Radarr, Sonarr and Prowlarr answer a name they were not told of with this.
+        Err(EngineError::Outbound(OutboundError::Status { status: 400, .. })) => Err((
+            "address",
+            format!(
+                "{} refuses the name in this address. Enter its IP address, or add the name to its allowed hosts.",
+                kind.label()
+            ),
+        )),
         Err(EngineError::Outbound(e)) => Err(no_answer(&e)),
-        Err(EngineError::Login { .. }) => Err(refuse("key", "The service refused this key.")),
+        Err(EngineError::Login { .. }) => Err(refused_sign_in(kind)),
         Err(_) => Err(another()),
     }
 }
@@ -339,7 +509,7 @@ async fn current(s: &AppState, id: &'static str) -> AppResult<Response> {
 
 /// One service, as it is connected
 #[utoipa::path(get, path = "/api/v1/service-connections/{id}", tag = "settings",
-    params(("id" = String, Path, description = "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`")),
+    params(("id" = String, Path, description = "`opensubtitles`, `whisper`, `ai`, `tmdb`, `tvdb`, or the type of an integration: `radarr`, `qbittorrent`, `prowlarr`, `tdarr`")),
     responses((status = 200, body = ServiceConnection), (status = 401, body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc)))]
 async fn read(
@@ -353,7 +523,7 @@ async fn read(
 
 /// Connect a service, or change how it is connected. It is tried first
 #[utoipa::path(put, path = "/api/v1/service-connections/{id}", tag = "settings",
-    params(("id" = String, Path, description = "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`")),
+    params(("id" = String, Path, description = "`opensubtitles`, `whisper`, `ai`, `tmdb`, `tvdb`, or the type of an integration: `radarr`, `qbittorrent`, `prowlarr`, `tdarr`")),
     request_body = SaveService,
     responses((status = 200, body = ServiceConnection), (status = 400, body = ProblemDoc),
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
@@ -419,7 +589,7 @@ async fn save(
 
 /// Disconnect a service. Its key and password are removed
 #[utoipa::path(delete, path = "/api/v1/service-connections/{id}", tag = "settings",
-    params(("id" = String, Path, description = "`opensubtitles`, `whisper`, `ai`, `radarr`, `sonarr`, `seerr`, `tautulli`, `bazarr`, `maintainerr` or `cleanuparr`")),
+    params(("id" = String, Path, description = "`opensubtitles`, `whisper`, `ai`, `tmdb`, `tvdb`, or the type of an integration: `radarr`, `qbittorrent`, `prowlarr`, `tdarr`")),
     request_body = DisconnectService,
     responses((status = 200, body = ServiceConnection), (status = 400, body = ProblemDoc),
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
@@ -436,6 +606,32 @@ async fn disconnect(
     let id = known(&id)?;
     let Json(change) = input.map_err(malformed)?;
     write(&s, &caller, id, change.revision, None, None).await
+}
+
+/// Look for services that run beside Singularr
+///
+/// Asks the usual names and ports of the services that can be connected, on the owner's own network:
+/// one GET each, without a key. Nothing is saved.
+#[utoipa::path(post, path = "/api/v1/service-connections/find", tag = "settings",
+    responses((status = 200, body = FoundServices), (status = 401, body = ProblemDoc),
+        (status = 403, body = ProblemDoc), (status = 502, body = ProblemDoc)))]
+async fn find(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+) -> AppResult<Json<FoundServices>> {
+    caller.owner_only("Service connection")?;
+    let out = s.engines.out.as_ref();
+    let out = out.ok_or_else(|| AppError::Upstream("It could not look. Try again.".into()))?;
+    let page = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let hosts = finder::shared_hosts(&s.config, page);
+    let (found, mut named) = tokio::join!(
+        finder::look(&s.config, out, &hosts),
+        finder::named(&s.config, out)
+    );
+    // One that answered itself needs nobody's word.
+    named.retain(|n| found.iter().all(|f| f.id != n.id));
+    Ok(Json(FoundServices { found, named }))
 }
 
 /// Save the row over the revision it was read at, or disconnect it with none, and wait until the
@@ -539,16 +735,18 @@ fn passed(allowance: Option<&Allowance>, took: std::time::Duration) -> Check {
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new().route(
-        "/service-connections/{id}",
-        get(read).put(save).delete(disconnect),
-    )
+    Router::new()
+        .route("/service-connections/find", post(find))
+        .route(
+            "/service-connections/{id}",
+            get(read).put(save).delete(disconnect),
+        )
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(read, save, disconnect),
-    components(schemas(ServiceConnection, SaveService, DisconnectService))
+    paths(read, save, disconnect, find),
+    components(schemas(ServiceConnection, SaveService, DisconnectService, FoundServices))
 )]
 struct ServiceConnectionApi;
 pub fn openapi() -> utoipa::openapi::OpenApi {

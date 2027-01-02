@@ -45,9 +45,10 @@ pub(super) fn tmdb(token: Option<String>, out: Outbound) -> Tmdb {
 #[async_trait]
 impl Endpoint for MovieDatabase {
     async fn get(&self, path: &str) -> Result<OutResponse, MetadataError> {
-        let token = self.token.as_deref().ok_or_else(|| {
-            MetadataError::Unsupported("SINGULARR_TMDB_TOKEN is not set".to_string())
-        })?;
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| MetadataError::Unsupported("TMDB is not connected".to_string()))?;
         let req = request(&self.out, TMDB.spec, "/3", path)?;
         let url = req.url.clone();
         let res = self

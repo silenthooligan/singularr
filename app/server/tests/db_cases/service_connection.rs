@@ -4,7 +4,7 @@
 //! OpenSubtitles.com answers from the test.
 use super::{
     Area, Grant, Journal, Method, Recorded, StatusCode, TestDb, call, get_ok, granted, outbound,
-    routes, state_with_instance,
+    routes, state_of, state_with_instance,
 };
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
@@ -200,6 +200,382 @@ async fn the_owner_connects_a_service_that_does_one_of_the_jobs() {
     }
     let (_, none) = apply(&t.pool, st.config.clone()).await.unwrap();
     assert!(none.integrations.is_empty() && none.resting_services.is_empty());
+    sqlx::raw_sql(down).execute(&mut *db).await.unwrap();
+    drop(db);
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+    t.drop_db().await;
+}
+
+/// The programs an installation works with, each under its own name and in its own manner of signing
+/// in: a cookie, basic, a session, a password alone, a key in a header or in the query. Tdarr asks for
+/// none. `named` stands for a Radarr that knows its own name only.
+async fn programs() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(|req: axum::extract::Request| async move {
+        let (head, body) = req.into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let body = String::from_utf8_lossy(&body).to_string();
+        let header = |name: &str| {
+            let value = head.headers.get(name).and_then(|v| v.to_str().ok());
+            value.unwrap_or_default().to_string()
+        };
+        // `me:the-key-there`.
+        let signed = header("authorization") == "Basic bWU6dGhlLWtleS10aGVyZQ==";
+        let cookie = header("cookie").contains("SID=there");
+        let query = head.uri.query().unwrap_or_default().to_string();
+        let keyed =
+            header("x-api-key") == "the-key-there" || query.contains("apikey=the-key-there");
+        let no = || StatusCode::UNAUTHORIZED.into_response();
+        let session = [("set-cookie", "SID=there; path=/")];
+        match head.uri.path() {
+            "/qbittorrent/api/v2/auth/login" => {
+                if body.contains("username=me") && body.contains("password=the-key-there") {
+                    (session, "Ok.").into_response()
+                } else {
+                    "Fails.".into_response()
+                }
+            }
+            "/qbittorrent/api/v2/torrents/info" if cookie => "[]".into_response(),
+            "/qbittorrent/api/v2/torrents/info" => StatusCode::FORBIDDEN.into_response(),
+            "/transmission/transmission/rpc" if !signed => no(),
+            "/transmission/transmission/rpc" if header("x-transmission-session-id") != "s" => {
+                let id = [("x-transmission-session-id", "s")];
+                (StatusCode::CONFLICT, id, "").into_response()
+            }
+            "/transmission/transmission/rpc" => {
+                axum::Json(json!({"result": "success", "arguments": {"torrents": []}}))
+                    .into_response()
+            }
+            "/deluge/json" if body.contains("auth.login") => {
+                let yes = body.contains("the-key-there");
+                let session = [("set-cookie", "_session_id=there; path=/json")];
+                let said = axum::Json(json!({"result": yes, "error": null, "id": 1}));
+                if yes {
+                    (session, said).into_response()
+                } else {
+                    said.into_response()
+                }
+            }
+            "/deluge/json" => axum::Json(json!({"error": null, "id": 1, "result":
+                {"connected": true, "torrents": {}, "stats": {}}}))
+            .into_response(),
+            "/sabnzbd/api" if !keyed => {
+                (StatusCode::FORBIDDEN, "API Key Incorrect").into_response()
+            }
+            "/sabnzbd/api" => axum::Json(json!({"queue": {"slots": []}, "history": {"slots": []}}))
+                .into_response(),
+            "/nzbget/jsonrpc" if !signed => no(),
+            "/nzbget/jsonrpc" => {
+                axum::Json(json!({"version": "1.1", "result": []})).into_response()
+            }
+            "/prowlarr/api/v1/indexer"
+            | "/prowlarr/api/v1/appprofile"
+            | "/prowlarr/api/v1/indexerstatus" => {
+                if keyed {
+                    "[]".into_response()
+                } else {
+                    no()
+                }
+            }
+            "/jackett/api/v2.0/indexers/all/results/torznab/api" if !keyed => {
+                "<error code=\"100\" description=\"Invalid API Key\"/>".into_response()
+            }
+            "/jackett/api/v2.0/indexers/all/results/torznab/api" => {
+                "<?xml version=\"1.0\"?><indexers></indexers>".into_response()
+            }
+            "/jellyfin/System/Info" | "/emby/System/Info" => {
+                let given = header("authorization") + &header("x-emby-token");
+                if given.contains("the-key-there") {
+                    axum::Json(json!({"ServerName": "Home", "Id": "one", "Version": "1"}))
+                        .into_response()
+                } else {
+                    no()
+                }
+            }
+            "/tdarr/api/v2/status" => {
+                axum::Json(json!({"status": "good", "version": "2.58"})).into_response()
+            }
+            "/tdarr/api/v2/get-nodes" => axum::Json(json!({})).into_response(),
+            "/named/api/v3/system/status" => {
+                (StatusCode::BAD_REQUEST, "Bad Request - Invalid Hostname").into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, server)
+}
+
+/// What runs beside Singularr is found at its usual name and named by what it answers; a name that
+/// leads outside the owner's network is not asked, and a connected manager names what it uses.
+#[tokio::test]
+async fn services_that_run_already_are_found_and_nothing_is_saved() {
+    let Some(t) = TestDb::new("found_services").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let st = state_with_instance(
+        &t.pool,
+        Journal::new(),
+        &[("RADARR_API_KEY", "the-key-there")],
+        &outbound(recorded.clone()),
+        None,
+    );
+    let app = routes::router(st.clone());
+    let page = |name: &str| format!("<html><head><title>{name}</title></head></html>");
+    recorded.resolves("bazarr", &["172.20.0.5"]);
+    recorded.answer(Method::Get, "http://bazarr:6767/", 200, &page("Bazarr"));
+    // Something else answers at Tdarr's name, and Cleanuparr's leads to a public address.
+    recorded.resolves("tdarr", &["172.20.0.6"]);
+    recorded.answer(Method::Get, "http://tdarr:8265/", 200, &page("Router"));
+    recorded.resolves("cleanuparr", &["198.51.100.7"]);
+    recorded.answer(
+        Method::Get,
+        "http://cleanuparr:11011/",
+        200,
+        &page("Cleanuparr"),
+    );
+    let client = json!([{"implementation": "Transmission", "fields": [
+        {"name": "host", "value": "localhost"}, {"name": "port", "value": 9091}]}]);
+    let at = |path: &str| format!("192.0.2.61:7979/api/v3/{path}");
+    recorded.answer(Method::Get, &at("downloadclient"), 200, &client.to_string());
+    let indexer = json!([{"name": "One (Prowlarr)", "fields": [
+        {"name": "baseUrl", "value": "http://192.0.2.62:9696/3/"}]}]);
+    recorded.answer(Method::Get, &at("indexer"), 200, &indexer.to_string());
+
+    let path = "/api/v1/service-connections/find";
+    let (key, _) = granted(&st, "all", vec![Grant::whole(Area::Settings)]).await;
+    let (status, _, _) = call(&app, "POST", path, &[("authorization", &key)], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(recorded.urls_seen().is_empty());
+
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let (status, text, said) = call(&app, "POST", path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert!(!text.contains("the-key-there"), "{text}");
+    assert_eq!(
+        said,
+        json!({
+            "found": [{"id": "bazarr", "name": "Bazarr", "address": "http://bazarr:6767",
+                "namedBy": null, "password": false}],
+            "named": [
+                {"id": "transmission", "name": "Transmission", "address": "http://192.0.2.61:9091",
+                    "namedBy": "Radarr", "password": true},
+                {"id": "prowlarr", "name": "Prowlarr", "address": "http://192.0.2.62:9696",
+                    "namedBy": "Radarr", "password": false},
+            ],
+        })
+    );
+    let asked = recorded.urls_seen();
+    assert!(!asked.iter().any(|u| u.contains("cleanuparr")), "{asked:?}");
+    let saved: i64 = sqlx::query_scalar("SELECT count(*) FROM service_connections")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(saved, 0);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_owner_connects_the_programs_an_installation_works_with() {
+    let Some(t) = TestDb::new("program_services").await else {
+        return;
+    };
+    let (base, server) = programs().await;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let place = [
+        ("SINGULARR_DATA_DIR", dir.to_str().unwrap()),
+        ("RADARR_URL", ""),
+        ("SONARR_URL", ""),
+        ("SEERR_URL", ""),
+        ("QBIT_USER", ""),
+    ];
+    let out = outbound(Recorded::new());
+    let st = state_with_instance(&t.pool, Journal::new(), &place, &out, None);
+    let app = routes::router(st.clone());
+    let at = |id: &str| format!("/api/v1/service-connections/{id}");
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let ask = async |method: &str, id: &str, body: Value| {
+        let (status, text, answer) =
+            call(&app, method, &at(id), &owner, Some(&body.to_string())).await;
+        assert!(!text.contains("the-key-there"), "{text}");
+        (status, answer)
+    };
+    let refused = async |id: &str, body: Value| {
+        let (status, answer) = ask("PUT", id, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {answer}");
+        answer["errors"].clone()
+    };
+    // What each signs in with, what it says when that is wrong, and what it asks for when it is left
+    // out.
+    let (sign_in, key) = (
+        "The service refused this sign-in.",
+        "The service refused this key.",
+    );
+    let user = |p: &str| json!({"user": "me", "password": p});
+    let word = |p: &str| json!({"password": p});
+    let keyed = |p: &str| json!({"key": p});
+    type With<'a> = &'a dyn Fn(&str) -> Value;
+    let programs: [(&str, Option<With>, Value, Value); 10] = [
+        (
+            "qbittorrent",
+            Some(&user),
+            json!({"password": sign_in}),
+            json!({"password": sign_in}),
+        ),
+        (
+            "transmission",
+            Some(&user),
+            json!({"password": sign_in}),
+            json!({"password": sign_in}),
+        ),
+        (
+            "deluge",
+            Some(&word),
+            json!({"password": sign_in}),
+            json!({"password": "Enter its password."}),
+        ),
+        (
+            "sabnzbd",
+            Some(&keyed),
+            json!({"key": key}),
+            json!({"key": "Enter its API key."}),
+        ),
+        (
+            "nzbget",
+            Some(&user),
+            json!({"password": sign_in}),
+            json!({"password": sign_in}),
+        ),
+        (
+            "prowlarr",
+            Some(&keyed),
+            json!({"key": key}),
+            json!({"key": "Enter its API key."}),
+        ),
+        (
+            "jackett",
+            Some(&keyed),
+            json!({"key": key}),
+            json!({"key": "Enter its API key."}),
+        ),
+        ("tdarr", None, json!(null), json!(null)),
+        (
+            "jellyfin",
+            Some(&keyed),
+            json!({"key": key}),
+            json!({"key": "Enter its API key."}),
+        ),
+        (
+            "emby",
+            Some(&keyed),
+            json!({"key": key}),
+            json!({"key": "Enter its API key."}),
+        ),
+    ];
+    let body = |address: &str, revision: i64, with: Value| {
+        let mut body = json!({"revision": revision, "address": address});
+        for (name, value) in with.as_object().cloned().unwrap_or_default() {
+            body[name] = value;
+        }
+        body
+    };
+    for (id, with, wrong, left_out) in &programs {
+        let there = format!("{base}/{id}");
+        if let Some(with) = with {
+            assert_eq!(
+                refused(id, body(&there, 0, with("another"))).await,
+                *wrong,
+                "{id}"
+            );
+            assert_eq!(
+                refused(id, body(&there, 0, json!({}))).await,
+                *left_out,
+                "{id}"
+            );
+        }
+        let given = with.map_or(json!({}), |with| with("the-key-there"));
+        let elsewhere = refused(id, body(&format!("{base}/else"), 0, given.clone())).await;
+        let another = json!({"address": "Another service answers at this address."});
+        assert_eq!(elsewhere, another, "{id}");
+        let (status, saved) = ask("PUT", id, body(&there, 0, given.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {saved}");
+        assert_eq!(
+            (&saved["address"], &saved["connected"], &saved["source"]),
+            (&json!(there), &json!(true), &json!("saved"))
+        );
+        assert_eq!(saved["user"], given["user"]);
+        assert_eq!(saved["keySet"], given["key"].is_string(), "{id}");
+        assert_eq!(saved["passwordSet"], given["password"].is_string(), "{id}");
+    }
+    // A password stays with its address and its user.
+    let here = format!("{base}/qbittorrent");
+    let kept = body(&here, 1, json!({"user": "me"}));
+    let (status, same) = ask("PUT", "qbittorrent", kept).await;
+    assert_eq!(
+        (status, &same["passwordSet"]),
+        (StatusCode::OK, &json!(true))
+    );
+    for (address, with, why) in [
+        (
+            &base,
+            json!({"user": "me"}),
+            "Enter the password again for this address.",
+        ),
+        (&here, json!({"user": "you"}), "Enter its password."),
+    ] {
+        let why = json!({"password": why});
+        assert_eq!(refused("qbittorrent", body(address, 2, with)).await, why);
+    }
+    let nobody = refused("nzbget", body(&format!("{base}/nzbget"), 1, word("p"))).await;
+    assert_eq!(nobody, json!({"user": "Enter its user name."}));
+    let named = refused(
+        "radarr",
+        body(&format!("{base}/named"), 0, keyed("the-key-there")),
+    )
+    .await;
+    assert!(
+        named["address"]
+            .as_str()
+            .unwrap()
+            .contains("Enter its IP address")
+    );
+
+    // What a start of the connections reads is what the environment would have named.
+    let (_, config) = apply(&t.pool, st.config.clone()).await.unwrap();
+    assert_eq!(config.integrations.len(), programs.len());
+    let engines = EngineSet::from_config(&config, &out);
+    assert_eq!(engines.download_clients.len(), 5);
+    assert_eq!(engines.indexers.len(), 2);
+    assert!(engines.processor("tdarr").is_some());
+    let servers: Vec<&str> = engines.media_servers.iter().map(|s| s.id()).collect();
+    assert_eq!(servers, ["emby", "jellyfin"]);
+
+    // The migration's way back keeps what is connected.
+    let down = include_str!("../../rollback/0178_program_connections.sql");
+    let mut db = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(crate::rollbacks::back_to(178))
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    let error = sqlx::raw_sql(down).execute(&mut *db).await.unwrap_err();
+    assert!(error.to_string().contains("discard a connected service"));
+    sqlx::raw_sql("ROLLBACK").execute(&mut *db).await.unwrap();
+    for (id, ..) in &programs {
+        let revision = if *id == "qbittorrent" { 2 } else { 1 };
+        let (status, gone) = ask("DELETE", id, json!({"revision": revision})).await;
+        assert_eq!(status, StatusCode::OK, "{gone}");
+        assert_eq!(
+            (&gone["connected"], &gone["user"]),
+            (&json!(false), &json!(null))
+        );
+    }
+    let (_, none) = apply(&t.pool, st.config.clone()).await.unwrap();
+    assert!(none.integrations.is_empty() && none.downloads.is_empty());
+    assert!(none.media_servers.is_empty());
     sqlx::raw_sql(down).execute(&mut *db).await.unwrap();
     drop(db);
     server.abort();
@@ -473,6 +849,163 @@ async fn the_owner_connects_the_services_on_the_page() {
     sqlx::raw_sql(down).execute(&mut *db).await.unwrap();
     drop(db);
     server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+    t.drop_db().await;
+}
+
+/// TMDB and TVDB take a key alone (#858). It is tried, sealed and never shown again, the running
+/// server takes it up, and the environment's wins.
+#[tokio::test]
+async fn the_owner_enters_the_keys_that_describe_the_titles() {
+    let Some(t) = TestDb::new("title_sources").await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let place = [("SINGULARR_DATA_DIR", dir.to_str().unwrap())];
+    let recorded = Recorded::new();
+    let out = outbound(recorded.clone());
+    let st = state_with_instance(&t.pool, Journal::new(), &place, &out, None);
+    let app = routes::router(st.clone());
+    let at = |id: &str| format!("/api/v1/service-connections/{id}");
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let ask = async |method: &str, id: &str, body: Value| {
+        let (status, text, answer) =
+            call(&app, method, &at(id), &owner, Some(&body.to_string())).await;
+        assert!(!text.contains("the-long-") && !answer.to_string().contains("the-long-"));
+        (status, answer)
+    };
+    let refused = async |id: &str, body: Value| {
+        let (status, answer) = ask("PUT", id, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        answer["errors"]["key"].as_str().unwrap().to_string()
+    };
+    let panel = async |app: &axum::Router, id: &str| {
+        let listed = get_ok(app, "/api/v1/integrations").await;
+        let mut rows = listed["integrations"].as_array().unwrap().iter();
+        rows.find(|i| i["id"] == id).unwrap().clone()
+    };
+    const TMDB: &str = "api.themoviedb.org/3/configuration";
+    const TVDB: &str = "api4.thetvdb.com/v4/login";
+    for (id, method, url, lacks, no, good) in [
+        (
+            "tmdb",
+            Method::Get,
+            TMDB,
+            "Enter its API Read Access Token.",
+            "TMDB refused this token.",
+            "{}",
+        ),
+        (
+            "tvdb",
+            Method::Post,
+            TVDB,
+            "Enter its API key.",
+            "TVDB refused this key.",
+            r#"{"data": {"token": "one"}}"#,
+        ),
+    ] {
+        let row = panel(&app, id).await;
+        assert_eq!(
+            (&row["detail"], &row["editable"], &row["configured"]),
+            (&json!("Not connected"), &json!(true), &json!(false))
+        );
+        let whole = json!({"revision": 0, "key": format!("the-long-{id}")});
+        assert_eq!(refused(id, json!({"revision": 0})).await, lacks);
+        let mut odd = whole.clone();
+        odd["address"] = json!("http://elsewhere.test");
+        assert_eq!(refused(id, odd).await, "This service takes a key alone.");
+        recorded.answer(method, url, 401, "{}");
+        assert_eq!(refused(id, whole.clone()).await, no);
+        recorded.answer(method, url, 503, "{}");
+        let why = refused(id, whole.clone()).await;
+        assert!(why.ends_with("does not answer. Try again later."), "{why}");
+        recorded.answer(method, url, 200, good);
+        let (status, saved) = ask("PUT", id, whole).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(
+            (&saved["source"], &saved["keySet"], &saved["address"]),
+            (&json!("saved"), &json!(true), &json!(null))
+        );
+    }
+    // The shorter of TMDB's two keys is named as what it is, before anything is asked.
+    let before = recorded.calls_sent().len();
+    let short = json!({"revision": 1, "key": "0123456789abcdef0123456789abcdef"});
+    assert!(
+        refused("tmdb", short)
+            .await
+            .starts_with("This is the API key.")
+    );
+    assert_eq!(recorded.calls_sent().len(), before);
+
+    // What the next set of connections is made with, its list, and its own test.
+    let (_, config) = apply(&t.pool, st.config.clone()).await.unwrap();
+    assert_eq!(config.tmdb_token.as_deref(), Some("the-long-tmdb"));
+    assert_eq!(config.tvdb_key.as_deref(), Some("the-long-tvdb"));
+    assert!(!config.to_string().contains("the-long-"));
+    let running = routes::router(state_of(config, &out, &t.pool));
+    for id in ["tmdb", "tvdb"] {
+        let row = panel(&running, id).await;
+        assert_eq!(
+            (&row["source"], &row["editable"], &row["env"]),
+            (&json!("saved"), &json!(true), &json!(null))
+        );
+        let tested = format!("/api/v1/integrations/{id}/test");
+        let (status, _, answer) = call(&running, "POST", &tested, &owner, None).await;
+        assert_eq!(
+            (status, &answer["ok"]),
+            (StatusCode::OK, &json!(true)),
+            "{answer}"
+        );
+        // A saved key is not given back, by neither of its names.
+        for field in [
+            "integrations.tmdbToken",
+            "integrations.tmdb.token",
+            "integrations.tvdbKey",
+            "integrations.tvdb.key",
+        ] {
+            let same = [owner[0], ("sec-fetch-site", "same-origin")];
+            let body = json!(field).to_string();
+            let asked = call(
+                &running,
+                "POST",
+                "/api/v1/settings/credential",
+                &same,
+                Some(&body),
+            )
+            .await;
+            assert_eq!(asked.0, StatusCode::NOT_FOUND, "{field}: {}", asked.1);
+        }
+    }
+
+    // The environment's wins, and says so.
+    let mut env = place.to_vec();
+    env.push(("SINGULARR_TMDB_TOKEN", "from-the-environment"));
+    let pinned = state_with_instance(&t.pool, Journal::new(), &env, &out, None);
+    let (_, over) = apply(&t.pool, pinned.config.clone()).await.unwrap();
+    assert_eq!(over.tmdb_token.as_deref(), Some("from-the-environment"));
+    assert_eq!(over.tvdb_key.as_deref(), Some("the-long-tvdb"));
+    let theirs = routes::router(pinned);
+    let shown = get_ok(&theirs, &at("tmdb")).await;
+    assert_eq!(
+        (&shown["source"], &shown["editable"], &shown["keySet"]),
+        (&json!("deployment"), &json!(false), &json!(true))
+    );
+    assert_eq!(panel(&theirs, "tmdb").await["env"], "SINGULARR_TMDB_TOKEN");
+
+    for id in ["tmdb", "tvdb"] {
+        let (status, gone) = ask("DELETE", id, json!({"revision": 1})).await;
+        assert_eq!(status, StatusCode::OK, "{gone}");
+        assert_eq!(
+            (&gone["connected"], &gone["keySet"]),
+            (&json!(false), &json!(false))
+        );
+    }
+    let told: bool = sqlx::query_scalar("SELECT bool_or(e::text LIKE '%the-long-%') FROM events e")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert!(!told);
     std::fs::remove_dir_all(dir).unwrap();
     t.drop_db().await;
 }

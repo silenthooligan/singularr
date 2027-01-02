@@ -148,7 +148,7 @@
         const portal = MQ.live ? ws.portal?.url : MQ.root + 'portal/index.html';
         return {
           general: html`<a class="mq-btn mq-btn--ghost" href="${MQ.to('setup')}">${icon('bolt', 'mq-icon--sm')}Management setup</a>`,
-          integrations: html`<button type="button" class="mq-btn mq-btn--primary" data-add-integration>${icon('plus', 'mq-icon--sm')}Add integration</button>`,
+          integrations: html`${MQ.serviceFinder?.may() ? html`<button type="button" class="mq-btn" data-find-services>${icon('search', 'mq-icon--sm')}Find services</button>` : ''}<button type="button" class="mq-btn mq-btn--primary" data-add-integration>${icon('plus', 'mq-icon--sm')}Add integration</button>`,
           indexers: html`<a class="mq-btn" href="/docs/indexers" target="_blank" rel="noopener noreferrer">Indexer guide</a>`,
           libraries: html`<button type="button" class="mq-btn" data-sync-plex${MQ.live ? '' : MQ.off()}>${icon('refresh', 'mq-icon--sm')}Sync libraries</button>`,
           portal: portal ? html`<a class="mq-btn" href="${portal}">${icon('external', 'mq-icon--sm')}Open the site</a>` : '',
@@ -762,8 +762,7 @@
         const editable = fields.some(f => f.editable && !f.withheld);
         const file = i.source === 'file';
         const external = file || i.source === 'environment';
-        const related = integrationGroups().filter(g => (i.group === 'metadata' && g.id === 'metadata')
-          || (i.type === 'radarr' && g.id === 'movieImports') || (i.type === 'qbittorrent' && g.id === 'downloads') || (i.group === 'processing' && g.id === 'processing')
+        const related = integrationGroups().filter(g => (i.type === 'radarr' && g.id === 'movieImports') || (i.type === 'qbittorrent' && g.id === 'downloads') || (i.group === 'processing' && g.id === 'processing')
           || (g.id === 'connections' && i.group !== 'metadata'));
         const manager = MQ.live && MQ.caller?.kind === 'owner' && ['radarr', 'sonarr'].includes(i.type);
         const workspaceKey = manager && MQ.managerConnection.local(fields);
@@ -1112,11 +1111,17 @@
         $('[data-template]', dlg.el).onclick = () => MQ.copy(config, 'Configuration');
       }
       /* A service connected or disconnected: the frame, the list and its page read it again. */
-      async function connectionChanged(type, view) {
+      async function integrationsAgain() {
         try { localStorage.removeItem('mq:ws'); } catch { /* private mode */ }
         cache.delete('integrations.json');
         await draw();
-        if (view.connected) openIntegration(type);
+      }
+      async function connectionChanged(type, view) {
+        await integrationsAgain();
+        if (!view.connected) return;
+        /* Its own page opens next and leads to the takeover: the notice above the list need not say it again. */
+        if (MQ.serviceConnection.manages(type) && MQ.takeover?.may()) MQ.takeover.remember([view.id]);
+        openIntegration(type);
       }
       async function integrationForm(d, t) {
         if (MQ.live && MQ.serviceConnection.adds(t.type, d.integrations)) {
@@ -1131,28 +1136,21 @@
         const taken = new Set(d.integrations.map(i => i.id));
         let id = t.type; for (let n = 2; taken.has(id); n++) id = `${t.type}-${n}`;
         if (d.editable === false) {
-          const providerKey = { tmdb: 'SINGULARR_TMDB_TOKEN', tvdb: 'SINGULARR_TVDB_KEY' }[t.type];
           const partial = t.max === 1 && d.integrations.find(i => i.type === t.type && i.configured === false);
-          if (partial && !providerKey) return openIntegration(partial.id);
-          let instructions, config;
-          if (providerKey) {
-            instructions = html`Set this variable in the application environment. With Compose, update <code>.env</code> and recreate the workspace using the same Compose files as your installation.`;
-            config = `${providerKey}=CHANGEME`;
-          } else {
-            const address = new URL(t.fields.find(f => f.key === 'address').placeholder);
-            if (id !== t.type && address.hostname === t.type) address.hostname = id;
-            const secret = t.fields.find(f => f.type === 'secret');
-            const suffix = { apiKey: 'API_KEY', token: 'TOKEN', password: 'PASS' }[secret.key] || 'CREDENTIAL';
-            const variable = `${id.toUpperCase().replaceAll('-', '_')}_${suffix}`;
-            const lines = ['[[integration]]', `id = "${id}"`, `type = "${t.type}"`, `url = "${address.href.replace(/\/$/, '')}"`, `secret = "${variable}"`];
-            if (t.fields.some(f => f.key === 'username')) lines.push('# user = "username"');
-            instructions = d.file && d.file !== '/etc/singularr/instance.toml'
-              ? html`Add this to the mounted instance file <code>${d.file}</code>. Check the address and set <code>${variable}</code> in the application environment. With Compose, recreate the workspace using your active files.`
-              : html`Save this in <code>singularr.toml</code> beside <code>docker-compose.yml</code>. Check the address and set <code>${variable}</code> in <code>.env</code>. The optional Compose file mounts it read-only and sets <code>SINGULARR_INSTANCE=/etc/singularr/instance.toml</code>. Apply both files with <code>docker compose -f docker-compose.yml -f examples/compose.instance.yml up -d --force-recreate singularr</code>.`;
-            config = lines.join('\n');
-            if (MQ.live && MQ.librarySetup.desktop()) {
-              return serverSetup(d, t, config + '\naccess = "read"', variable, secret, t.fields.some(f => f.key === 'username'));
-            }
+          if (partial) return openIntegration(partial.id);
+          const address = new URL(t.fields.find(f => f.key === 'address').placeholder);
+          if (id !== t.type && address.hostname === t.type) address.hostname = id;
+          const secret = t.fields.find(f => f.type === 'secret');
+          const suffix = { apiKey: 'API_KEY', token: 'TOKEN', password: 'PASS' }[secret.key] || 'CREDENTIAL';
+          const variable = `${id.toUpperCase().replaceAll('-', '_')}_${suffix}`;
+          const lines = ['[[integration]]', `id = "${id}"`, `type = "${t.type}"`, `url = "${address.href.replace(/\/$/, '')}"`, `secret = "${variable}"`];
+          if (t.fields.some(f => f.key === 'username')) lines.push('# user = "username"');
+          const instructions = d.file && d.file !== '/etc/singularr/instance.toml'
+            ? html`Add this to the mounted instance file <code>${d.file}</code>. Check the address and set <code>${variable}</code> in the application environment. With Compose, recreate the workspace using your active files.`
+            : html`Save this in <code>singularr.toml</code> beside <code>docker-compose.yml</code>. Check the address and set <code>${variable}</code> in <code>.env</code>. The optional Compose file mounts it read-only and sets <code>SINGULARR_INSTANCE=/etc/singularr/instance.toml</code>. Apply both files with <code>docker compose -f docker-compose.yml -f examples/compose.instance.yml up -d --force-recreate singularr</code>.`;
+          const config = lines.join('\n');
+          if (MQ.live && MQ.librarySetup.desktop()) {
+            return serverSetup(d, t, config + '\naccess = "read"', variable, secret, t.fields.some(f => f.key === 'username'));
           }
           MQ.dialog({ title: `Add ${t.label}`, body: html`<p class="muted mb-3">${instructions}</p><pre class="mq-code">${config}</pre>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-copy>${icon('copy', 'mq-icon--sm')}Copy</button><button type="button" class="mq-btn mq-btn--primary" data-close>Close</button>` })
             .el.querySelector('[data-copy]').addEventListener('click', () => MQ.copy(config, 'Configuration'));
@@ -1806,7 +1804,7 @@
               if (slot.isConnected) [...slot.querySelectorAll('[data-folders-library]')].find(b => b.dataset.foldersLibrary === id)?.focus();
             },
           });
-          $('[data-archive-library]', drawer.el)?.addEventListener('click', () => MQ.libraryShelf.archive(l));
+          $('[data-archive-library]', drawer.el)?.addEventListener('click', () => MQ.libraryShelf.archive(l, intName));
           $('[data-apply-scan]', drawer.el)?.addEventListener('click', () => applyScan(l));
           if (own && MQ.live) MQ.titleFolders.show($('[data-title-folders]', drawer.el), l);
           $('[data-edit-library]', drawer.el)?.addEventListener('click', () => configure(l));
@@ -2257,6 +2255,7 @@
           return;
         }
         const add = e.target.closest('[data-add-integration]'); if (add) { addIntegration(add.dataset.addIntegration || null); return; }
+        if (e.target.closest('[data-find-services]')) { MQ.serviceFinder.open({ onAdd: () => addIntegration(null), onConnected: integrationsAgain }); return; }
         if (e.target.closest('[data-add-channel]')) { MQ.notify.add(); return; }
         if (e.target.closest('[data-export]')) { exportConfig(); return; }
         if (e.target.closest('[data-sync-plex]')) {

@@ -11,12 +11,15 @@
   const cancel = html`<button type="button" class="mq-btn" data-close>Cancel</button><span class="mq-spacer"></span>`;
 
   /** Each thing archiving does, as a line: what stops first, what stays last. */
-  function effects(e) {
+  function effects(e, name) {
     const stay = e.titles - e.leaving;
+    const names = (e.beside || []).map(name);
+    const other = names.length ? new Intl.ListFormat('en').format(names) : 'another library or service', has = names.length > 1 ? 'have' : 'has';
     const lines = [];
     if (media(e.kind)) {
       if (e.leaving) lines.push(['minus', html`<b>${units(e.kind, e.leaving)}</b> ${e.leaving === 1 ? 'leaves' : 'leave'} Singularr, and it stops following ${e.leaving === 1 ? 'it' : 'them'}.`]);
-      if (e.leaving && stay) lines.push(['check', html`<b>${units(e.kind, stay)}</b> ${stay === 1 ? 'stays' : 'stay'} listed, because another library or service has ${stay === 1 ? 'it' : 'them'} too.`]);
+      if (e.leaving && stay) lines.push(['check', html`<b>${units(e.kind, stay)}</b> ${stay === 1 ? 'stays' : 'stay'} listed, because ${other} ${has} ${stay === 1 ? 'it' : 'them'} too.`]);
+      if (!e.leaving && stay) lines.push(['minus', html`Singularr stops following <b>${units(e.kind, stay)}</b>. ${stay === 1 ? 'It stays' : 'They stay'} listed, because ${other} ${has} ${stay === 1 ? 'it' : 'them'} too.`]);
       if (e.own) lines.push(['minus', e.titles ? 'Searching, better files, new subtitles and imports stop for this library.' : 'Singularr no longer searches or imports for this library.']);
       if (e.underWay) lines.push(['clock', html`<b>${MQ.plural(e.underWay, 'download')}</b> under way ${e.underWay === 1 ? 'finishes' : 'finish'} in the download client and ${e.underWay === 1 ? 'waits' : 'wait'} there. Singularr imports nothing until the library is back.`]);
       lines.push(['check', 'The files on disk, their folders and your media server stay as they are.']);
@@ -28,15 +31,15 @@
     return html`<ul class="ls-effects">${lines.map(([mark, text]) => html`<li data-mark="${mark}">${icon(mark, 'mq-icon--sm')}<span>${text}</span></li>`)}</ul>`;
   }
 
-  async function archive(l) {
+  async function archive(l, name = id => id) {
     const r = await fresh(route(l.id) + '/archive');
     if (!r.ok) { MQ.toast(r.status === 409 ? 'This library is archived already. Reload the page.' : 'Singularr could not say what archiving this library does. Try again.', 'bad'); return; }
     const e = r.data;
     const same = s => s.trim().replace(/\s+/g, ' ').toLowerCase();
     const dialog = MQ.dialog({
       title: `Archive ${e.name}?`,
-      body: html`<form id="ls-archive" class="mq-stack">${effects(e)}
-        ${e.leaving ? html`<label class="mq-field"><span>Type <b>${e.name}</b> to archive it</span><input class="mq-input" name="typed" autocomplete="off" spellcheck="false"></label>` : ''}
+      body: html`<form id="ls-archive" class="mq-stack">${effects(e, name)}
+        ${e.own && e.titles ? html`<label class="mq-field"><span>Type <b>${e.name}</b> to archive it</span><input class="mq-input" name="typed" autocomplete="off" spellcheck="false"></label>` : ''}
         <div role="alert"></div></form>`,
       foot: html`${cancel}<button type="submit" form="ls-archive" class="mq-btn mq-btn--primary" data-confirm-archive>Archive library</button>`,
     });

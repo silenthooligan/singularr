@@ -18,6 +18,8 @@ pub(in crate::api) struct ArchiveEffect {
     titles: i64,
     /// Movies and shows nothing else holds: they leave the catalog until the library comes back.
     leaving: i64,
+    /// The services that hold some of the movies and shows that stay, by their ids.
+    beside: Vec<String>,
     /// Downloads and imports under way for it.
     under_way: i64,
 }
@@ -68,19 +70,20 @@ pub(in crate::api) async fn archive_effect(
         return Ok(conflict("This library is archived already."));
     }
     let d = &record.definition;
-    let (titles, leaving) = match d.kind.as_str() {
+    let (titles, leaving, beside) = match d.kind.as_str() {
         "music" => {
             let held = crate::music::store::library_totals(&s.pool).await?;
-            (held.get(&id).map_or(0, |t| t.albums), 0)
+            (held.get(&id).map_or(0, |t| t.albums), 0, Vec::new())
         }
         "homevideo" | "video" => {
             let held = crate::homemovies::store::library_totals(&s.pool).await?;
-            (held.get(&id).map_or(0, |(n, _)| *n), 0)
+            (held.get(&id).map_or(0, |(n, _)| *n), 0, Vec::new())
         }
         _ => {
             let chosen = store::titles_chosen_in(&mut conn, &id).await?;
             let leaving = shelf::leaving(&mut conn, &id, &chosen).await?;
-            (chosen.len() as i64, leaving)
+            let beside = shelf::managers_of(&mut conn, &chosen).await?;
+            (chosen.len() as i64, leaving, beside)
         }
     };
     let under_way = super::super::impact::under_way(&mut conn, &id).await?;
@@ -91,6 +94,7 @@ pub(in crate::api) async fn archive_effect(
         own: d.choices.mode == Mode::Native,
         titles,
         leaving,
+        beside,
         under_way,
     })
     .into_response())
